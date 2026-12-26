@@ -1362,7 +1362,7 @@ the suite) keep the agent to the folders you give it:
   their images are not checked. An object whose effect SVG has no filter for is checked as the image the file
   draws of it. `selectedOnly` and `document.exportSelection` check the
   selected objects only, and `clipboard.exportSvg` checks the copied objects, following a relative path from
-  the document they came from while it is open; in a frame a request drives, Copy then puts no SVG on the
+  where the document they came from was when they were copied; in a frame a request drives, Copy then puts no SVG on the
   system clipboard. An image whose pixels the document holds exports embedded, and a URL is not checked.
 - The same error refuses, before any file or folder is written, every output of these commands and
   `document.exportPdf` that carries the native document (the native file or template, EPS, `.ai`, `.ait` and
@@ -20101,7 +20101,8 @@ both. The web build has no folder search.
 Placed documents (a `.vectorcraft` file, a PDF or `.ai` page, or an EPS or PostScript file, placed linked)
 work the same way: the document keeps the file's bytes and a preview (JPEG or PNG, 1 px per point, at most 1024 px
 a side), and a save writes the preview (Include Linked Files: the file); output reads the file again, or uses the
-preview with a warning when it is gone or changed.
+preview with a warning when it is gone or changed. The warnings count the previews that the output draws, not those of
+hidden objects or of art outside the artboards it writes.
 `links.list` and `links.info` give them `document: true`, the file's `format` (`VectorCraft`, `PDF`,
 `PDF-compatible .ai`, `EPS`, `PostScript`) and the artboard's or page's `pageWidth` and `pageHeight` (pt). A relinked
 PDF shows the same page and box of the new file. File › Package copies a placed PDF, `.ai` or EPS file as it is. For a `.ai` file read from
@@ -20563,6 +20564,8 @@ lists them all, unless another message has replaced the Copy or Cut's while the 
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
 `clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
+A linked file that the clipboard holds only as a preview is looked for at its path, then at its relative path and by
+name from where the document was when the objects were copied, also after that document is closed.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every

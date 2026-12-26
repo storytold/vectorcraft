@@ -1088,8 +1088,8 @@ impl Renderer {
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
-            NodeKind::Group { children, clip: false } if f.opts.trace_views && !f.opts.outline && Self::trace_view(f, n) != TraceView::Result => {
-                self.draw_trace_view(ctx, f, children, (Self::trace_view(f, n), n.trace_split()), knockout)
+            NodeKind::Group { children, clip: false } if f.opts.trace_view(n) != TraceView::Result => {
+                self.draw_trace_view(ctx, f, n, children, knockout)
             }
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
@@ -1496,20 +1496,11 @@ impl Renderer {
         self.live_root = outer;
     }
 
-    /// The View `n` draws with on screen: Source Image when it is an Image Trace object listed in
-    /// [`RenderOptions::trace_source`], else its own.
-    fn trace_view(f: &Frame, n: &Node) -> TraceView {
-        match &f.opts.trace_source {
-            Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
-            _ => n.trace_view(),
-        }
-    }
-
-    /// An Image Trace object's `children` (the hidden source image, then the traced shapes) as
-    /// `view` shows them on screen, with `split`, the Split view's divider
-    /// ([`TraceView::split_of`]).
-    fn draw_trace_view(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], (view, split): (TraceView, f64), knockout: bool) {
-        let Some((source, shapes)) = children.split_first() else { return };
+    /// Draws the hidden source image and traced shapes as the Image Trace object's view shows them.
+    fn draw_trace_view(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, children: &[Arc<Node>], knockout: bool) {
+        let Some((_, shapes)) = children.split_first() else { return };
+        let view = f.opts.trace_view(n);
+        let source = f.opts.trace_view_source(n);
         if view == TraceView::Split {
             // Each side is drawn once under a plain clip (no layer and no second render), in the
             // image's own pixels so the divider turns with the image: the source image on the part
@@ -1517,13 +1508,10 @@ impl Renderer {
             // of the image's edges included. Without an image, with one of no size or that can't
             // be inverted, or with the divider at the image's left edge, the traced shapes draw as
             // they are.
+            let Some(source) = source else { return self.draw_children(ctx, f, shapes, knockout) };
             let NodeKind::Image(im) = &source.kind else { return self.draw_children(ctx, f, shapes, knockout) };
             let (w, h) = (f64::from(im.width), f64::from(im.height));
-            let at = w * split.clamp(0.0, 1.0);
-            let det = im.xf.determinant();
-            if w <= 0.0 || h <= 0.0 || at <= 0.0 || !det.is_finite() || det.abs() < 1e-12 {
-                return self.draw_children(ctx, f, shapes, knockout);
-            }
+            let at = w * n.trace_split();
             // The result's side covers the image and the traced shapes' cached bounds with their
             // widened strokes, two screen pixels more so anti-aliased edges are not cut, in the
             // image's pixels, less the source's side.
@@ -1556,7 +1544,7 @@ impl Renderer {
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_children(c, fr, shapes, knockout));
             return;
         }
-        if view.shows_source() && matches!(source.kind, NodeKind::Image(_)) {
+        if let Some(source) = source {
             self.draw_forced_arc(ctx, f, source);
         }
         if view.shows_result() {

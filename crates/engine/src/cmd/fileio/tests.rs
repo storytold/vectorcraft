@@ -273,7 +273,9 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
         let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
         assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
-        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, 0, |d| d.node(template.2).is_some()).0;
+        let holds = |doc: &vectorcraft_doc::Document| {
+            with_png_export_warnings(doc, Default::default(), 0, None, |d| d.node(template.2).is_some()).0
+        };
         assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
         let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
         assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
@@ -1506,7 +1508,7 @@ fn template_type_in_a_missing_font_gives_no_substitution_warning() {
                 let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
                 assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
             }
-            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, 0, |_| ());
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, None, |_| ());
             assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
         }
     }

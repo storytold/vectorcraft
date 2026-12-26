@@ -471,7 +471,7 @@ impl<'a> LinkBase<'a> {
     }
 
     /// The open document `st`'s. One with no file of its own looks beside the file it was read from.
-    pub(crate) fn of(st: &'a crate::DocState) -> Self {
+    pub fn of(st: &'a crate::DocState) -> Self {
         Self::of_files(st.path.as_deref(), st.links_from.as_deref())
     }
 
@@ -479,6 +479,32 @@ impl<'a> LinkBase<'a> {
     /// ([`crate::DocState::links_from`]), as [`Self::of`] gives them.
     pub(crate) fn of_files(path: Option<&'a str>, from: Option<&'a str>) -> Self {
         Self { doc: path.or(from), relative: from.or(path), alternate: None }
+    }
+}
+
+/// The files an open document's links are looked for from ([`LinkBase::of`]), for work done once
+/// the document can have changed or closed. The default is that of a document without a file.
+#[derive(Clone, Debug, Default)]
+pub struct LinkPaths {
+    path: Option<String>,
+    from: Option<String>,
+}
+
+impl LinkPaths {
+    /// Those of the open document `st` now.
+    pub fn of(st: &crate::DocState) -> Self {
+        Self { path: st.path.clone(), from: st.links_from.clone() }
+    }
+
+    /// Those of a copy of `st` whose links have their relative paths from the file `dest`
+    /// ([`with_relative_paths`]). A file is still looked for by name beside `st`'s own.
+    pub(crate) fn rebased(st: &crate::DocState, dest: &str) -> Self {
+        Self { path: st.path.clone().or_else(|| st.links_from.clone()), from: Some(absolute_path(dest)) }
+    }
+
+    /// The base to look for the links from.
+    pub fn base(&self) -> LinkBase<'_> {
+        LinkBase::of_files(self.path.as_deref(), self.from.as_deref())
     }
 }
 
@@ -3458,41 +3484,55 @@ fn relative_path(target: &Path, base: &Path) -> Option<String> {
     Some(ups.chain(rest).collect::<Vec<std::borrow::Cow<str>>>().join("/"))
 }
 
-/// The file `link` (of a document looking from `base`) is written relative to: where [`locate`]
-/// finds it, else the place its relative path names from the folder of [`LinkBase::relative`],
-/// else its path.
-fn link_target(link: &LinkInfo, base: LinkBase) -> PathBuf {
+/// Returns the replacement absolute path, if any, and the relative path from `dir`.
+fn paths_relative_to(link: &LinkInfo, base: LinkBase, dir: &Path) -> (Option<String>, Option<String>) {
     if let Some(f) = locate(link, base) {
-        return PathBuf::from(f.path);
+        let relative = relative_path(Path::new(&f.path), dir);
+        let moved = relative.is_none() && fileio::document_path(&link.path, base.doc).as_ref().ok() != Some(&f.path);
+        return (moved.then_some(f.path), relative);
     }
-    match (base.relative, link.relative.as_deref()) {
+    let target = match (base.relative, link.relative.as_deref()) {
         (Some(_), Some(rel)) => fileio::document_path(rel, base.relative).map_or_else(|_| PathBuf::from(&link.path), PathBuf::from),
         _ => PathBuf::from(&link.path),
-    }
+    };
+    (None, relative_path(&target, dir))
 }
 
-/// `d` (looking from `base`) as saved to `dest`: the links' paths relative to its folder written
-/// in; `None` when they are already. A link whose file is not at its path is written relative to
-/// where its file is found, else to the place its relative path names. Links in the layers,
-/// symbols, graph designs, patterns, opacity masks and the art of the stored brushes are all set.
+/// Returns a copy of `d` with link paths relative to the folder of `dest`, or `None` if no link
+/// changes. Looks for each file from `base`. If the file is missing, uses the place named by its
+/// stored relative path or its stored path. If the file is found at a different location and no
+/// relative path is possible, stores the absolute path to the file. Updates links in layers,
+/// symbols, graph designs, patterns, opacity masks and stored brush art.
 pub fn with_relative_paths(d: &Document, base: LinkBase, dest: &str) -> Option<Document> {
     let dest = absolute_path(dest);
     let dir = Path::new(&dest).parent()?;
-    // The relative path of each link by its path and stored relative path, each file looked at once.
-    let mut wanted: BTreeMap<(String, Option<String>), Option<String>> = BTreeMap::new();
+    // Resolve each distinct pair of stored paths once.
+    let key = |l: &LinkInfo| (l.path.clone(), l.relative.clone());
+    let mut wanted = BTreeMap::new();
     let mut look = |l: &LinkInfo| {
-        wanted.entry((l.path.clone(), l.relative.clone())).or_insert_with(|| relative_path(&link_target(l, base), dir));
+        wanted.entry(key(l)).or_insert_with(|| paths_relative_to(l, base, dir));
     };
     let view = with_brush_art(d);
     view.visit_images(|_, im| im.link.iter().for_each(&mut look));
     view.visit_placed(|_, p| look(&p.link));
-    wanted.retain(|(_, stored), rel| rel != stored);
+    wanted.retain(|(_, stored), (path, rel)| path.is_some() || rel != stored);
     if wanted.is_empty() {
         return None;
     }
-    let key = |l: &LinkInfo| (l.path.clone(), l.relative.clone());
     let mut d = d.clone();
-    editing_brush_art(&mut d, |d| d.update_links_where(|l| wanted.contains_key(&key(l)), |l| l.relative = wanted.get(&key(l)).cloned().flatten()));
+    editing_brush_art(&mut d, |d| {
+        d.update_links_where(
+            |l| wanted.contains_key(&key(l)),
+            |l| {
+                if let Some((path, relative)) = wanted.get(&key(l)) {
+                    l.relative.clone_from(relative);
+                    if let Some(path) = path {
+                        l.path.clone_from(path);
+                    }
+                }
+            },
+        );
+    });
     Some(d)
 }
 
@@ -5797,6 +5837,26 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_link_keeps_its_found_path_when_the_destination_is_on_another_drive() {
+        let dir = Folder::new("link-cross-drive");
+        let photo = dir.file("photo.png");
+        write(&photo, b"linked file");
+        let doc = dir.file("art.vectorcraft");
+        let base = LinkBase::file(Some(&doc));
+        let mut link = LinkInfo::new(dir.file("old.png"));
+        link.relative = Some("photo.png".into());
+        let found = fileio::document_path("photo.png", Some(&doc)).unwrap();
+        let source = Path::new(&found);
+        // The destination is only used for path arithmetic.
+        let dest = if relative_path(source, Path::new(r"C:\copy")).is_some() { r"D:\copy" } else { r"C:\copy" };
+        assert_eq!(paths_relative_to(&link, base, Path::new(dest)), (Some(found.clone()), None));
+        assert_eq!(paths_relative_to(&link, base, source.parent().unwrap()), (None, Some("photo.png".into())));
+        link.path = found;
+        assert_eq!(paths_relative_to(&link, base, Path::new(dest)), (None, None));
+    }
 
     /// Unembed keeps an image's RGB profile in the formats that hold one, and writes the colors the
     /// image shows, in sRGB, in the ones that don't.

@@ -252,11 +252,18 @@ pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOpti
 /// frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
-/// no notes.
-pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+/// no notes. The document's links are looked for from `base`. `trace_options` identifies
+/// which Image Trace views draw their source images in the render.
+pub fn with_png_export_warnings<R>(
+    doc: &Document,
+    base: super::links::LinkBase<'_>,
+    artboard: usize,
+    trace_options: Option<&RenderOptions>,
+    draw: impl FnOnce(&Document) -> R,
+) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (full, linked) = super::place::document::full_documents(doc);
+    let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
     let art = art.without_template_sublayers();
@@ -272,8 +279,9 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
-    warnings.extend(linked);
+    let hidden = super::fileio::HiddenArtwork::Omitted;
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), hidden));
+    warnings.extend(super::fonts::drawn_preview_warnings_with_trace_views(&linked, shown, &[], Some(&regions), hidden, trace_options));
     (drawn, warnings)
 }
 

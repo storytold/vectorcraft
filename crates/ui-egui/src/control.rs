@@ -57,6 +57,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -1970,8 +1971,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             opts.trace_views = trace_views == Some(true);
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+            let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
+            let (img, warnings) =
+                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),

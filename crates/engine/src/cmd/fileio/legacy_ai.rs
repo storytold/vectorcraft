@@ -47,6 +47,7 @@ use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_eps::{AiVersion, HiddenObjects};
 
+use super::super::links::LinkBase;
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
 
@@ -189,8 +190,8 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
 }
 
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+/// `range`; default all). The document's links are looked for from `base`.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     use super::super::rasterfx::rasterize_band_warning;
     use vectorcraft_render::addons::halftone::uncut_strokes;
 
@@ -209,7 +210,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let one = super::save::artboard_doc(doc, b, &drawn);
         // Before its appearances are expanded: an open path without a fill is written without one.
         let one = one.with_open_fills_hidden();
-        let (full, placed) = crate::cmd::place::document::full_documents(&one);
+        let (full, placed) = crate::cmd::place::document::full_documents(&one, base);
         let _reads = full.use_prepared_placed_reads();
         let source = full.into_owned();
         // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
@@ -239,6 +240,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
             expand_image_patterns(&mut d)?;
         }
         let images = see_through_images(&d, mode);
+        let mut omitted = vec![];
         if !images.is_empty() {
             if mode == SeeThrough::Flatten {
                 note(&mut enc.warnings, FLATTENED);
@@ -248,12 +250,14 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
                 enc.add_setting_notes([OMITTED.to_string()]);
                 for (_, id) in images {
                     let _ = d.remove(id); // Inside an image left out before: gone already.
+                    omitted.push(id);
                 }
             }
         }
         let o = vectorcraft_eps::LegacyAiOptions { title: doc.info_title().to_owned(), created, hidden, outline_text };
         let out = vectorcraft_eps::export_legacy_ai(&d, &o).map_err(|e| bad(cmd, e))?;
-        for w in placed.iter().chain(&out.warnings) {
+        let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &omitted) };
+        for w in previews.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);
         }
         enc.add_setting_notes(out.setting_notes);
@@ -274,16 +278,45 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 /// The warning for white strokes left in halftone dots since the count was `before`, in the art of
 /// `d` that its file holds. Expanding appearances also makes the dots of the hidden objects that
 /// `hidden` leaves out and of the objects at opacity 0.
-fn written_strokes_warning(mut d: Document, hidden: vectorcraft_eps::HiddenObjects, before: u64) -> Option<&'static str> {
+fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> Option<&'static str> {
     super::super::rasterfx::uncut_strokes_warning(before)?;
-    let omit = matches!(hidden, vectorcraft_eps::HiddenObjects::Omit);
+    super::export::uncut_strokes_warning_over(&written_art(d, hidden), &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// Those of the warnings `all` about previews of linked files that hold for the art of `d` that its
+/// file holds, without the images `omitted`. The file holds template layers too.
+fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjects, omitted: &[NodeId]) -> Vec<String> {
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let mut d = written_art(d, hidden);
+    for layer in &mut d.layers {
+        make_templates_plain(Arc::make_mut(layer));
+    }
+    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+}
+
+/// Make the template layers in layer or group `n`, and `n` itself, ordinary layers.
+fn make_templates_plain(n: &mut Node) {
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template = false;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| c.children().is_some()) {
+        make_templates_plain(Arc::make_mut(c));
+    }
+}
+
+/// `d` without the art that the writer leaves out: the hidden objects that `hidden` leaves out and
+/// the objects at opacity 0.
+fn written_art(mut d: Document, hidden: HiddenObjects) -> Document {
+    let omit = matches!(hidden, HiddenObjects::Omit);
     d.layers.retain(|l| paints(l));
     for layer in &mut d.layers {
         // A hidden layer is written with the hidden objects in it.
         let omit = omit && layer.visible;
         drop_unwritten(Arc::make_mut(layer), omit, false);
     }
-    super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+    d
 }
 
 /// Whether `n` is not at opacity 0, where the writer leaves it out.

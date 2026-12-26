@@ -625,6 +625,49 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
     (walk.fallbacks.unwrap_or_default(), walk.raster_inputs.unwrap_or_default())
 }
 
+/// The warnings of an export about the linked files that it draws from their previews, for `d` as
+/// [`super::place::document::full_documents`] prepares it. `all` is what that gave for all the art
+/// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
+/// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
+/// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
+/// the export writes anyway.
+pub(super) fn drawn_preview_warnings(
+    all: &[String],
+    d: &Document,
+    extra: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+) -> Vec<String> {
+    drawn_preview_warnings_with_trace_views(all, d, extra, areas, hidden, None)
+}
+
+/// Counts previews in printed art and in the hidden source images the trace views draw.
+pub(super) fn drawn_preview_warnings_with_trace_views(
+    all: &[String],
+    d: &Document,
+    extra: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    trace_options: Option<&vectorcraft_render::RenderOptions>,
+) -> Vec<String> {
+    if all.is_empty() {
+        return vec![];
+    }
+    let d = d.without_edit_modes();
+    let d = d.with_open_fills_hidden();
+    let _reads = d.nest_placed_reads();
+    let scoped = vectorcraft_brush::with_placed_brushes(&d);
+    let mounted = scoped.with_placed_art();
+    let mut walk = Printed::new(&mounted);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.hidden = hidden;
+    walk.trace_options = trace_options;
+    let areas = areas.map(PrintAreas::Sheet);
+    walk.children(&mounted.layers, areas.as_ref());
+    walk.children(extra, areas.as_ref());
+    super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default())
+}
+
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
 /// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
@@ -769,6 +812,7 @@ struct Printed<'a> {
     owner: Option<NodeId>,
     /// The hidden objects the output writes, walked as if they were visible.
     hidden: HiddenArtwork,
+    trace_options: Option<&'a vectorcraft_render::RenderOptions>,
 }
 
 /// Intersect a query with the sheet, clip bounds and lower knockout art only as needed. Each
@@ -948,6 +992,7 @@ impl<'a> Printed<'a> {
             raster_inputs: None,
             owner: None,
             hidden: HiddenArtwork::Omitted,
+            trace_options: None,
         }
     }
 
@@ -1194,6 +1239,12 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let offset = print_move(n);
+                let shifted = translated_areas(areas, offset);
+                let areas = shifted.as_ref().or(areas);
+                if let Some(source) = self.trace_options.and_then(|opts| opts.trace_view_source(n)).filter(|source| !source.visible) {
+                    let source_areas = if moved && (own_paint || offset.is_none()) { None } else { areas };
+                    self.node_contents(source, source_areas, true);
+                }
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
                 if moved && (own_paint || offset.is_none()) {
@@ -1205,8 +1256,6 @@ impl<'a> Printed<'a> {
                     self.children(children, None);
                     return;
                 }
-                let shifted = translated_areas(areas, offset);
-                let areas = shifted.as_ref().or(areas);
                 // The measured bounds include the move. Bring them back to child coordinates
                 // so the clip is intersected before the query is translated to its parent.
                 let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));

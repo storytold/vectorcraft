@@ -12,6 +12,7 @@ use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
+use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
 use super::{Encoded, Format, FormatOption, Note};
 
@@ -207,22 +208,22 @@ fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
 }
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for each kind of effect
-/// setting that its version can't hold.
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+/// setting that its version can't hold. The document's links are looked for from `base`.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let mut out = Vec::new();
-    let warnings = encode_to(cmd, f, doc, p, &mut out)?;
+    let warnings = encode_to(cmd, f, doc, p, base, &mut out)?;
     Ok(Encoded::one_with_notes(out, warnings.into_iter().map(Note::loss).collect()))
 }
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer) → its warnings.
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<&'static str>> {
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<&'static str>> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
     let full = if so.version < vectorcraft_format::PLACED_SINCE {
-        crate::cmd::place::document::editable_documents(doc).0
+        crate::cmd::place::document::editable_documents(doc, base).0
     } else if so.include_linked {
-        crate::cmd::place::document::full_documents(doc).0
+        crate::cmd::place::document::full_documents(doc, base).0
     } else {
         std::borrow::Cow::Borrowed(doc)
     };
@@ -239,7 +240,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
         // Every artboard as PDF pages (no editing data: the file is the native document), dated by
         // the document's File Info, so the same document and dates give the same bytes.
         let at = drawn.metadata.modified.or(drawn.metadata.created);
-        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), at)?.0);
+        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), base, at)?.0);
     }
     drop(drawn);
     let native = match full {
@@ -335,10 +336,11 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(so)
 }
 
-/// The original native document carried by an AI file, with validated save options.
-pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<Vec<u8>> {
+/// The original native document carried by an AI file, with validated save options. The files it
+/// includes are looked for from `base`.
+pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkBase<'_>) -> Result<Vec<u8>> {
     let native = if so.include_linked {
-        match crate::cmd::place::document::full_documents(doc).0 {
+        match crate::cmd::place::document::full_documents(doc, base).0 {
             Cow::Borrowed(d) => Cow::Borrowed(d),
             Cow::Owned(full) => {
                 // Include available files, retaining placed objects even when their files

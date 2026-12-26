@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{SaveMode, saves_library_graphic};
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -409,8 +410,10 @@ impl Headless {
         opts.trace_views = trace_views;
         // Linked images and placed documents are drawn from their files, the artboard's background
         // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+        let base = LinkBase::of(st);
         let renderer = &mut self.renderer;
-        let (img, warnings) = with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts));
+        let (img, warnings) =
+            with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
