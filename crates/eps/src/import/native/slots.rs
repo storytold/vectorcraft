@@ -836,6 +836,7 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
+            t.cached_fit = None;
         }
         gone.extend(rest);
     }

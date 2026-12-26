@@ -342,6 +342,7 @@ fn clear_layout_caches(art: &mut Node) {
             text.cached_bounds = None;
             text.cached_baselines.clear();
             text.cached_ink = None;
+            text.cached_fit = None;
         }
     });
 }
