@@ -3210,13 +3210,7 @@ pub(crate) fn resolve_in_own_colors(d: &mut Document, base: LinkBase, update: bo
 }
 
 /// Resolves links in the document's colors, treating substitutes for files gone since `first` as missing.
-pub(crate) fn resolve_with_first_read(
-    d: &mut Document,
-    base: LinkBase,
-    update: bool,
-    low_res_proxy_eps: bool,
-    first: Option<&Document>,
-) -> Resolved {
+pub(crate) fn resolve_with_first_read(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
     let own = super::colormgmt::doc_cms(d);
     let first = first.map(with_brush_art);
     vectorcraft_color::cms::with_active(own, || editing_brush_art(d, |d| resolve_links(d, base, update, low_res_proxy_eps, first.as_deref())))
@@ -3240,9 +3234,12 @@ fn is_unread(d: &Document, g: &Group) -> bool {
         }
 }
 
-/// Whether the first path is gone and the file at `path` has different content.
-pub(crate) fn replaced_missing_file(first: &LinkInfo, path: &str, differs: impl FnOnce() -> bool) -> bool {
-    first.path != path && file_stamp(&absolute_path(&first.path)).is_none() && differs()
+/// Whether the first path is gone and the file at `path` has different content. `document` is the path
+/// of the file that stores the link. A first path that [`fileio::document_path`] refuses counts as gone,
+/// and the file system is not asked about it.
+pub(crate) fn replaced_missing_file(first: &LinkInfo, path: &str, document: Option<&str>, differs: impl FnOnce() -> bool) -> bool {
+    let there = || fileio::document_path(&first.path, document).is_ok_and(|first| file_stamp(&first).is_some());
+    first.path != path && !there() && differs()
 }
 
 /// Resolves `d`'s stored links. A substitute for a file read in `first` is reported as missing
@@ -3273,7 +3270,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         let (status, mut found) = probe(&g, base);
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
-            && replaced_missing_file(&first.link, &f.path, || {
+            && replaced_missing_file(&first.link, &f.path, base.doc, || {
                 if f.bytes.is_none() {
                     f.bytes = read_file(&f.path).ok();
                 }
@@ -3428,7 +3425,8 @@ pub(crate) fn image_paths(d: &Document) -> Vec<(NodeId, String)> {
 /// `links.modified` that show a preview in `d` or are placed documents that the first read gave other
 /// content or another place. `source` gives candidate object IDs in `first` that name the same
 /// file. When `laid_out_again` is true, each restored image fills its box in `d`, and an image is also
-/// restored when its file is gone and `d` shows another file found elsewhere under its name. When a
+/// restored when its file is gone and `d` shows another file found elsewhere under its name;
+/// `document` is the path of the file that stores the links ([`replaced_missing_file`]). When a
 /// saved document is read again, changed files use the same placement rule as [`resolve_links`].
 /// Removes the restored files' missing rows, including substitutes reported as missing by
 /// [`resolve_with_first_read`], and returns the paths of the restored files.
@@ -3438,6 +3436,7 @@ pub(crate) fn give_back<I: IntoIterator<Item = NodeId>>(
     source: impl Fn(NodeId) -> I,
     links: &mut Resolved,
     laid_out_again: bool,
+    document: Option<&str>,
 ) -> Vec<String> {
     let ids = |rows: &[Value]| -> std::collections::HashSet<u64> {
         rows.iter().filter_map(|row| row["ids"].as_array()).flatten().filter_map(Value::as_u64).collect()
@@ -3450,11 +3449,7 @@ pub(crate) fn give_back<I: IntoIterator<Item = NodeId>>(
     // Whether `g`, of which `d` has content of its own, goes back to `was` of the first read.
     let replaced = |g: &Group, was: &Node| {
         let Some((link, key, _)) = linked(was) else { return false };
-        if laid_out_again {
-            replaced_missing_file(link, &g.link.path, || key != g.key)
-        } else {
-            key != g.key || *link != g.link
-        }
+        if laid_out_again { replaced_missing_file(link, &g.link.path, document, || key != g.key) } else { key != g.key || *link != g.link }
     };
     editing_brush_art(d, |d| {
         let listed = |g: &Group| holds(&missing, g) || (holds(&modified, g) && (g.document.is_some() || previewing(d, &g.key)));

@@ -1662,7 +1662,7 @@ impl BeforePolicies {
         let missing = link_ids(&links.missing);
         let source = |id: NodeId| (!missing_before.contains(&id.0)).then_some(id);
         // The previews of CMYK images are made again through the settings `doc` opens with.
-        let (given, previews) = watch_inks_and_previews(|| crate::cmd::links::give_back(doc, &self.doc, source, links, false));
+        let (given, previews) = watch_inks_and_previews(|| crate::cmd::links::give_back(doc, &self.doc, source, links, false, None));
         let mut add = |source: InkSource| inks.get_or_insert_default().add(source);
         if let Some(previews) = previews {
             add(previews);
@@ -1764,8 +1764,9 @@ impl InkFile {
     }
 }
 
-/// Whether a second read loses decoded artwork or substitutes a different file for a link whose first path is gone.
-pub(crate) fn lost_images(first: &Document, second: &Document) -> bool {
+/// Whether a second read of the file at `document` loses decoded artwork or substitutes a different file for a link
+/// whose first path is gone.
+pub(crate) fn lost_images(first: &Document, second: &Document, document: Option<&str>) -> bool {
     use crate::cmd::links::read_blob;
     use crate::cmd::place::dcs::{PlateComparison, compare_plate_files};
     use vectorcraft_doc::ImageBlob;
@@ -1789,7 +1790,7 @@ pub(crate) fn lost_images(first: &Document, second: &Document) -> bool {
                 reread.is_none()
                     || first.is_some_and(|first| {
                         let path = second.map_or("", |link| link.path.as_str());
-                        crate::cmd::links::replaced_missing_file(first, path, || {
+                        crate::cmd::links::replaced_missing_file(first, path, document, || {
                             first.hash.is_none()
                                 || first.hash.as_ref() != second.and_then(|link| link.hash.as_ref())
                                 || compare_plate_files(&blob.plate_files(), path, true) != PlateComparison::Unchanged
@@ -2496,7 +2497,9 @@ impl ReadFile {
     /// it lost an image ([`lost_images`]), with a note ([`OLD_INK_COLORS`]) → whether it did. What
     /// was left to do then is left to do again.
     fn keep_first_read(&mut self) -> bool {
-        let Some(first) = self.first.take().filter(|first| lost_images(&first.loaded.doc, &self.loaded.doc)) else { return false };
+        let Some(first) = self.first.take().filter(|first| lost_images(&first.loaded.doc, &self.loaded.doc, self.path.as_deref())) else {
+            return false;
+        };
         self.put_back(*first);
         // Its linked files aren't read again, so the images they gave stay.
         self.linked = None;
@@ -2516,7 +2519,10 @@ impl ReadFile {
         let type_left = self.type_left;
         self.left = Some(left);
         let read = self.finish_left();
-        if read.is_ok() && !lost_images(&doc, &self.loaded.doc) && link_ids(&self.links.missing).is_subset(&link_ids(&links.missing)) {
+        if read.is_ok()
+            && !lost_images(&doc, &self.loaded.doc, self.path.as_deref())
+            && link_ids(&self.links.missing).is_subset(&link_ids(&links.missing))
+        {
             return Ok(());
         }
         let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);

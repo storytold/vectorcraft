@@ -224,11 +224,11 @@ fn load_sliced(
 /// can't be read by then.
 pub const KEPT_FILES: &str = "files of the placed art couldn't be read again, so it shows them as they were first read";
 
-/// Gives the art of `loaded`, a drawing, the linked images that `first`, the same file read before, shows
-/// and `loaded` has only placeholders of, or another file of the same name in the place of one that is
-/// gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
+/// Gives the art of `loaded`, a drawing read from `path`, the linked images that `first`, the same file read
+/// before, shows and `loaded` has only placeholders of, or another file of the same name in the place of one
+/// that is gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
 /// whether it gives any images back.
-fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms) -> bool {
+fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&str>) -> bool {
     let (Some(board), Some(first_board)) = (&loaded.board, &first.board) else { return false };
     let (Art::Vector { src, nodes, .. }, Art::Vector { src: mut was, nodes: shown, .. }) = (&mut loaded.art, first.art) else { return false };
     let paths: HashMap<NodeId, &str> = board.images.iter().map(|(id, path)| (*id, path.as_str())).collect();
@@ -241,7 +241,7 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms) -> bool {
     let mut links = super::links::unread(src);
     let notes = fileio::dxfimport::missing_image_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
-    let restored = super::links::give_back(src, &was, source, &mut links, true);
+    let restored = super::links::give_back(src, &was, source, &mut links, true, path);
     *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
     if restored.is_empty() {
         return false;
@@ -1554,7 +1554,7 @@ impl PlaceJob {
             }
             (again, _) => (again?, false),
         };
-        kept |= keep_images(&mut loaded, first, &through);
+        kept |= keep_images(&mut loaded, first, &through, str_param(&self.params, "path"));
         if kept && !loaded.warnings.iter().any(|w| w == KEPT_FILES) {
             loaded.warnings.push(KEPT_FILES.to_owned());
         }
@@ -1572,8 +1572,9 @@ fn holds_images(loaded: &Loaded) -> bool {
     }
 }
 
-/// Whether a second read loses artwork, replaces a missing linked file, or changes the number of text pictures.
-fn lost_images(first: &Art, second: &Art) -> bool {
+/// Whether a second read of the file at `path` loses artwork, replaces a missing linked file, or changes the
+/// number of text pictures.
+fn lost_images(first: &Art, second: &Art, path: Option<&str>) -> bool {
     match (first, second) {
         (Art::Vector { src: first, nodes: shown, .. }, Art::Vector { src: second, nodes: reread, .. }) => {
             let document = |src: &Document, nodes: &[Node]| {
@@ -1581,7 +1582,7 @@ fn lost_images(first: &Art, second: &Art) -> bool {
                 doc.layers = nodes.iter().cloned().map(Arc::new).collect();
                 doc
             };
-            fileio::lost_images(&document(first, shown), &document(second, reread))
+            fileio::lost_images(&document(first, shown), &document(second, reread), path)
         }
         (Art::Text(first), Art::Text(second)) => first.pictures.shown.len() != second.pictures.shown.len(),
         _ => false,
@@ -1619,7 +1620,7 @@ impl PlaceRead {
             // them, and neither does art that lost images.
             if let Ok((loaded, slices, inks)) = again
                 && std::mem::discriminant(&loaded.art) == std::mem::discriminant(&self.loaded.art)
-                && !lost_images(&self.loaded.art, &loaded.art)
+                && !lost_images(&self.loaded.art, &loaded.art, str_param(&self.job.params, "path"))
             {
                 // The link is the one to the file as it was when its bytes were read.
                 let link = self.loaded.link.take();

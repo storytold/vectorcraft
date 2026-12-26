@@ -43,7 +43,23 @@ fn a_dcs_substitute_with_different_external_plates_loses_the_first_read() {
 
     let links = resolve(&mut second, base, true, false);
     assert_eq!(links.updated.len(), 1);
-    assert!(crate::cmd::fileio::lost_images(first, &second));
+    assert!(crate::cmd::fileio::lost_images(first, &second, Some(&alternate)));
+}
+
+/// A second read looks for the first path of a link only where links of the document are followed. `Cargo.toml` is
+/// in the folder the tests run in, which a link of a document without a path is not taken from.
+#[test]
+fn a_second_read_does_not_look_at_a_first_path_that_links_do_not_follow() {
+    use crate::cmd::links::replaced_missing_file;
+
+    assert!(std::path::Path::new("Cargo.toml").is_file());
+    let first = vectorcraft_doc::LinkInfo { path: "Cargo.toml".into(), ..Default::default() };
+    assert!(replaced_missing_file(&first, "found.png", None, || true));
+
+    let folder = temp_dir("first-path-followed");
+    write(&folder, "Cargo.toml", b"beside the document");
+    let document = folder.join("art.svg").to_str().unwrap().to_owned();
+    assert!(!replaced_missing_file(&first, "found.png", Some(&document), || true));
 }
 
 #[test]
