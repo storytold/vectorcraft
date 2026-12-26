@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
@@ -607,7 +607,7 @@ pub(crate) fn transform_anchors(
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
-        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
+        let before_extent = (sc.repeater_extent != RepeaterExtent::Whole).then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
@@ -616,7 +616,7 @@ pub(crate) fn transform_anchors(
         if let Some(before) = before_extent {
             let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
             extent_targets.retain(|id| !sel.anchors.contains_key(id));
-            extent_check.record(before, extent_targets);
+            extent_check.record(before, extent_targets, sc.repeater_extent);
         }
         Ok((guides(doc, live), snapped))
     };
@@ -1410,6 +1410,32 @@ pub(super) fn paths_in(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<Nod
     out.into_iter().collect()
 }
 
+/// Reverse the subpaths of path `n` that `flip` marks. The path is no live shape any more, and its
+/// strokes' width profiles and pen recordings and its connector's ends turn with it.
+pub(super) fn reverse_subpaths(n: &mut Node, flip: &[bool]) {
+    // The records are read before the path turns.
+    vectorcraft_doc::blend::reverse_stroke_records(n, flip);
+    if flip.first() == Some(&true)
+        && let Some(extras) = n.extras_if_any()
+    {
+        if let Some(connector) = &mut extras.connector {
+            std::mem::swap(&mut connector.start, &mut connector.end);
+        }
+        if let Some(delta) = &mut extras.port_segment_delta {
+            *delta = -*delta;
+        }
+    }
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
+        *live = None;
+        for (sp, f) in path.subpaths.iter_mut().zip(flip) {
+            if *f {
+                sp.reverse();
+            }
+        }
+    }
+}
+
 fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reverse";
     let want = p.get("reversed").map(|v| v.as_bool().ok_or_else(|| bad(C, "`reversed` must be true or false"))).transpose()?;
@@ -1445,25 +1471,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
         let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
-        // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
-            vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
-            if flip.first() == Some(&true)
-                && let Some(extras) = n.extras_if_any()
-            {
-                if let Some(connector) = &mut extras.connector {
-                    std::mem::swap(&mut connector.start, &mut connector.end);
-                }
-                if let Some(delta) = &mut extras.port_segment_delta {
-                    *delta = -*delta;
-                }
-            }
-        }
-        let path = path_mut(&mut d, *id)?;
-        for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
-            if *f {
-                sp.reverse();
-            }
+            reverse_subpaths(n, &flip);
         }
         turned.push((*id, flip));
     }

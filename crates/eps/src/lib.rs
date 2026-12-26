@@ -20,89 +20,56 @@
 //!
 //! [`import`] reads EPS and PostScript files back: the native document when the file carries one
 //! is [`native`]'s job; other files are run through a small PostScript interpreter, or come in as
-//! their TIFF preview.
+//! their TIFF preview. The reader is `vectorcraft-eps-read`, whose functions this crate exports again,
+//! with the modules both halves use: `ps` (numbers, strings, paths and data encodings), `tiff` (the
+//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers) and `ai_graph`
+//! (the records of a live graph those two write around its group).
 //!
-//! - `ps`: numbers, strings, paths and the data encodings (ASCII85, run-length, Flate).
 //! - `scene`: the document walk that writes the page.
-//! - `tiff`: the TIFF preview.
-//! - `import`: the PostScript interpreter.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
 //! - `ppd`: PostScript Printer Description files ([`parse_ppd`]): page sizes and imageable areas.
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
-//! - `ai_ops`: the path and line style operators those two write.
-//! - `ai_graph`: the records of a live graph those two write around its group.
 //! - `gradient_key`: the key those two find gradient definitions by.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
-mod ai_graph;
-mod ai_ops;
-pub mod dcs;
 mod gradient_key;
-mod import;
-mod latin;
 mod legacy_ai;
 mod ppd;
 mod print;
-mod ps;
 mod scene;
-mod tiff;
+
+/// The reader's module, without the function of the same name.
+mod import {
+    pub(crate) use vectorcraft_eps_read::import::*;
+}
+use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, latin, ps, symbol_guides, tiff};
 
 pub use ai_editing::{
-    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, CREATOR_VERSION_14, EpsEditingData, eps_editing_data, export_ai_editing,
+    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
     private_data as ai_private_data,
 };
-#[cfg(any(test, feature = "work-count"))]
-pub use import::blend_work;
-pub use import::{
-    AiLayers, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD, ai_alone, ai_alone_decoded,
-    ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
-    ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai,
-    import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
-    page_widths_note,
-};
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
+pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
 pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
+/// The reader's function, without its module of the same name.
+pub use vectorcraft_eps_read::import::import;
+pub use vectorcraft_eps_read::{
+    AiLayers, DOS_HEADER, DOS_MAGIC, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, Raster,
+    STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with,
+    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, dcs,
+    decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
+    is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, metafile_preview, native, page, page_widths_note,
+    sections, thumbnail,
+};
+#[cfg(any(test, feature = "work-count"))]
+pub use vectorcraft_eps_read::{ai_decodes, blend_work, included_eps_reads, with_ai_decode_limits};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
-
-#[cfg(any(test, feature = "work-count"))]
-std::thread_local! {
-    static AI_LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
-    static AI_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Included EPS files parsed by open checks on this thread.
-    pub(crate) static INCLUDED_EPS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Run an import with small decoded-byte allowances so tests need no multi-GiB allocation.
-#[cfg(any(test, feature = "work-count"))]
-pub fn with_ai_decode_limits<T>(ordinary: u64, ceiling: u64, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(u64, u64)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            AI_LIMITS.set(self.0);
-        }
-    }
-    let _restore = Restore(AI_LIMITS.replace(Some((ordinary, ceiling))));
-    run()
-}
-
-/// Attempts to decode an editing copy on this thread, including failed attempts.
-#[cfg(any(test, feature = "work-count"))]
-pub fn ai_decodes() -> usize {
-    AI_DECODES.get()
-}
-
-/// Included EPS files parsed by open checks on this thread, for tests that count work instead of timing it.
-#[cfg(any(test, feature = "work-count"))]
-pub fn included_eps_reads() -> usize {
-    INCLUDED_EPS_READS.with(std::cell::Cell::get)
-}
 
 /// The PostScript language level the file needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,14 +173,6 @@ impl Overprint {
     pub fn from_id(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|o| s.trim().eq_ignore_ascii_case(o.id()))
     }
-}
-
-/// An image the caller rendered: straight (not premultiplied) RGBA, row by row from the top.
-#[derive(Clone, Debug, Default)]
-pub struct Raster {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
 }
 
 /// The EPS export settings.
@@ -322,16 +281,6 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     Ok(EpsOutput { bytes, warnings: page.warnings, setting_notes })
 }
 
-/// Comment lines that start a data section the file carries (`%VectorCraft_BeginData: <name>`)
-/// and end it; between them, ASCII85 lines after `% `.
-const BEGIN_DATA: &str = "%VectorCraft_BeginData: ";
-const END_DATA: &str = "%VectorCraft_EndData";
-/// The data sections.
-const NATIVE: &str = "native";
-const THUMBNAIL: &str = "thumbnail";
-/// Largest native document [`native`] inflates (bytes).
-const MAX_NATIVE: u64 = 1 << 30;
-
 /// The DSC comments every file of ours has after its version line: creator, title, date,
 /// language level, data, and the spot colours `custom` with their CMYK equivalents.
 pub(crate) fn comments(s: &mut String, title: &str, created: Option<i64>, level: Level, custom: &[(String, [f32; 4])]) {
@@ -409,70 +358,6 @@ fn data_section(s: &mut String, name: &str, bytes: &[u8]) {
     }
     s.push_str(END_DATA);
     s.push('\n');
-}
-
-/// The bytes of data section `name` in the PostScript `ps`, when it has one that decodes.
-fn read_data(ps: &[u8], name: &str) -> Option<Vec<u8>> {
-    let text = String::from_utf8_lossy(ps);
-    let mut lines = text.lines();
-    lines.find(|l| l.strip_prefix(BEGIN_DATA).is_some_and(|n| n.trim() == name))?;
-    let mut encoded = String::new();
-    for l in lines {
-        if l.starts_with(END_DATA) {
-            return ps::ascii85_decode(&encoded);
-        }
-        encoded.push_str(l.strip_prefix('%').unwrap_or(l));
-    }
-    None
-}
-
-pub use craft_eps::{DOS_HEADER, DOS_MAGIC, Sections, is_eps};
-
-/// `ps` behind a binary header, followed by the TIFF preview `tiff`.
-fn dos_eps(ps: &[u8], tiff: &[u8]) -> Result<Vec<u8>, String> {
-    craft_eps::wrap(ps, Some(tiff), None).map_err(|e| e.to_string())
-}
-
-/// The sections of an EPS file: its PostScript and its TIFF preview (binary header), or the whole
-/// file as PostScript. `None` when a binary header points outside the file.
-pub fn sections(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
-    let s = craft_eps::sections(bytes).ok()?;
-    Some((s.postscript, s.tiff))
-}
-
-/// The Windows metafile preview behind an EPS file's binary header, if it has one.
-pub fn metafile_preview(bytes: &[u8]) -> Option<&[u8]> {
-    craft_eps::sections(bytes).ok()?.metafile
-}
-
-/// The native document an EPS file written by [`export`] carries, if any.
-pub fn native(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (ps, _) = sections(bytes)?;
-    ps::inflate(&read_data(ps, NATIVE)?, MAX_NATIVE)
-}
-
-/// Does the EPS file carry a native document (readable or not)?
-pub fn has_native(bytes: &[u8]) -> bool {
-    let marker = format!("{BEGIN_DATA}{NATIVE}");
-    sections(bytes).is_some_and(|(ps, _)| ps.windows(marker.len()).any(|w| w == marker.as_bytes()))
-}
-
-/// Whether an EPS we wrote carries an additional editing section after its printing program.
-pub fn has_editable_eps_data(bytes: &[u8]) -> bool {
-    sections(bytes).is_some_and(|(ps, _)| {
-        let mut lines = ps.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-        let mut printing_end = false;
-        lines.any(|line| {
-            let found = printing_end && line == b"%AI9_PrivateDataBegin";
-            printing_end = line == b"%AI9_PrintingDataEnd";
-            found
-        })
-    })
-}
-
-/// The PNG thumbnail an EPS file written by [`export`] carries, if any.
-pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
-    read_data(sections(bytes)?.0, THUMBNAIL)
 }
 
 #[cfg(test)]

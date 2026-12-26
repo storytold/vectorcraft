@@ -90,7 +90,7 @@ fn slot(n: &El) -> Option<usize> {
 
 /// Adds the section properties in the paragraphs of `n`, those that [`Reader::block`] reads outside
 /// tables, to `ends`, each with whether its paragraph mark was deleted or moved away.
-fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<(Option<&'a El>, bool)>) {
+pub(super) fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<(Option<&'a El>, bool)>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -226,11 +226,11 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     out
 }
 
-/// Does the header or footer `doc` have text or a picture?
+/// Does the header or footer `doc` have text, a symbol character or a picture?
 fn holds_something(doc: &El) -> bool {
     doc.descendants().any(|n| match local(n) {
         Some("t") => !n.text().trim().is_empty(),
-        Some("drawing" | "pict" | "object") => true,
+        Some("sym" | "drawing" | "pict" | "object") => true,
         _ => false,
     })
 }
@@ -274,7 +274,7 @@ impl<'a> Reader<'a> {
             }
             self.pictures.enter(&part.name, &part.doc, cmd);
             self.lists.start_again();
-            self.block(&part.doc, 0);
+            self.read_story(&part.doc);
             self.end_story();
             if !self.boxes.is_empty() {
                 boxes.push((part, std::mem::take(&mut self.boxes)));

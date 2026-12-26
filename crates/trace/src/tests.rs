@@ -976,6 +976,138 @@ fn params_json_roundtrip_and_partial() {
 }
 
 #[test]
+fn settings_that_say_nothing_about_enlarging_are_saved_without_it() {
+    assert!(serde_json::to_value(TraceParams::default()).unwrap().get("enlarge").is_none());
+    for on in [true, false] {
+        let v = serde_json::to_value(TraceParams { enlarge: Some(on), ..TraceParams::default() }).unwrap();
+        assert_eq!(v["enlarge"], on);
+        assert_eq!(serde_json::from_value::<TraceParams>(v).unwrap().enlarge, Some(on));
+    }
+}
+
+#[test]
+fn a_small_image_is_enlarged_and_a_larger_one_is_not() {
+    let p = preset("6 Colors").unwrap();
+    assert_eq!(p.not_enlarged((ENLARGE_MAX_SIDE, 10)), None);
+    assert_eq!(p.not_enlarged((ENLARGE_MAX_SIDE + 1, 10)), Some(NotEnlarged::TooLarge));
+    assert_eq!(p.not_enlarged((10, ENLARGE_MAX_SIDE + 1)), Some(NotEnlarged::TooLarge));
+}
+
+#[test]
+fn photo_settings_are_not_enlarged() {
+    for p in
+        [preset("High Fidelity Photo"), enhanced_preset("High Fidelity Photo"), preset("Low Fidelity Photo"), enhanced_preset("Low Fidelity Photo")]
+    {
+        let p = TraceParams { enlarge: Some(true), ..p.unwrap() };
+        assert_eq!(p.not_enlarged((64, 64)), Some(NotEnlarged::Photo), "{p:?}");
+    }
+    // The palette counts in Color mode only, and other colors at Low Fidelity Photo's settings are art.
+    let gray = TraceParams { mode: Mode::Grayscale, ..preset("High Fidelity Photo").unwrap() };
+    let fewer = TraceParams { colors: 8, ..preset("Low Fidelity Photo").unwrap() };
+    assert_eq!([gray, fewer].map(|p| p.not_enlarged((64, 64))), [None, None]);
+}
+
+/// Noise names an area of the image: a speck that a trace drops stays dropped in the enlarged image.
+#[test]
+fn an_enlarged_image_drops_the_specks_its_own_size_drops() {
+    let small = Raster::from_fn(48, 48, |x, y| {
+        let speck = (40..42).contains(&x) && (40..42).contains(&y);
+        let square = (8..28).contains(&x) && (8..28).contains(&y);
+        if speck || square { BLACK } else { WHITE }
+    });
+    let large = Raster::from_fn(192, 192, |x, y| small.pixel(x / 4, y / 4));
+    let p = TraceParams { ignore_white: true, ..preset("3 Colors").unwrap() };
+    let paths = |img: &Raster, p: &TraceParams| trace(img, p).paths.len();
+    assert_eq!(paths(&small, &p), 1);
+    assert_eq!(paths(&large, &p), 2, "the speck is over the unscaled Noise");
+    assert_eq!(paths(&large, &p.enlarged(4)), 1);
+}
+
+/// The Automatic palette keeps a rare color by the size of its regions: a color drawn too small to
+/// be one of the picture's stays out of the enlarged picture too, and one that is large enough stays in.
+#[test]
+fn an_enlarged_image_keeps_the_rare_colors_its_own_size_keeps() {
+    let [ground, rare] = [[20, 60, 160, 255], [230, 180, 40, 255]];
+    // Specks of `side` × `side` pixels.
+    let small = |side: u32, count: u32| {
+        Raster::from_fn(96, 96, |x, y| {
+            let speck = y >= 40 && y < 40 + side && x % 20 < side && x / 20 < count;
+            if speck {
+                rare
+            } else if x < 48 {
+                ground
+            } else {
+                [240, 240, 235, 255]
+            }
+        })
+    };
+    let enlarged = |img: &Raster| Raster::from_fn(img.width * 4, img.height * 4, |x, y| img.pixel(x / 4, y / 4));
+    let p = preset("Auto Color").unwrap();
+    let paths = |img: &Raster, p: &TraceParams| trace(img, p).paths.len();
+    // One pixel each: no color of the picture.
+    let specks = small(1, 5);
+    let (own, large) = (paths(&specks, &p), enlarged(&specks));
+    assert_eq!(own, 2);
+    assert!(paths(&large, &TraceParams { enlarged_by: 1, ..p.enlarged(4) }) > own, "each speck is 16 pixels of the enlarged picture");
+    assert_eq!(paths(&large, &p.enlarged(4)), own);
+    // Patches of nine pixels are one of its colors, below Noise as they are.
+    let patches = small(3, 4);
+    assert_eq!(paths(&patches, &p), 6);
+    assert_eq!(paths(&enlarged(&patches), &p.enlarged(4)), 6);
+    // Specks of a color its patches keep still go.
+    let both = Raster::from_fn(96, 96, |x, y| if y == 70 && x % 20 == 5 { rare } else { patches.pixel(x, y) });
+    assert_eq!(paths(&both, &p), 6);
+    assert_eq!(paths(&enlarged(&both), &p.enlarged(4)), 6);
+}
+
+/// However loose Paths is, a round shape of an enlarged image keeps its curves.
+#[test]
+fn an_enlarged_image_keeps_its_curves_at_a_loose_paths() {
+    // With soft edges and with hard ones.
+    let lobed = |soft: bool| {
+        Raster::from_fn(480, 480, |x, y| {
+            let (dx, dy) = (f64::from(x) - 240.0, f64::from(y) - 240.0);
+            let outside = (dx.hypot(dy) - 150.0 - 40.0 * (3.0 * dy.atan2(dx)).cos() + 0.5).clamp(0.0, 1.0);
+            let light = (255.0 * if soft { outside } else { outside.round() }) as u8;
+            [light, light, light, 255]
+        })
+    };
+    for (paths, soft) in [(0.0, true), (0.0, false), (30.0, true), (30.0, false)] {
+        let p = TraceParams { paths, colors: 2, ignore_white: true, ..preset("6 Colors").unwrap() }.enlarged(4);
+        let made = trace(&lobed(soft), &p);
+        let straight = made.paths.iter().flat_map(|p| &p.path.subpaths).flat_map(|sp| &sp.anchors).filter(|a| a.h_out == a.p).count();
+        assert_eq!((made.paths.len(), straight), (1, 0), "Paths {paths}, soft {soft}: {} anchors", made.anchor_count());
+    }
+}
+
+#[test]
+fn an_enlarged_image_is_fitted_as_closely_as_its_own_size() {
+    let tol = |p: &TraceParams| p.outline_style().tol;
+    let p = preset("6 Colors").unwrap();
+    // At every Paths, so that each step of it still counts.
+    for paths in [0.0, 50.0, 92.0] {
+        let p = TraceParams { paths, ..p.clone() };
+        assert_eq!(tol(&p.enlarged(4)), 4.0 * tol(&p), "Paths {paths}");
+    }
+    // Hard edges too, which are followed more loosely.
+    let hard = |paths: f64, size: u32| {
+        let style = TraceParams { paths, ..p.clone() }.enlarged(size).outline_style();
+        style.tol * style.hard
+    };
+    for size in [1, 2, 4] {
+        let steps = [0.0, 15.0, 30.0, 50.0, 92.0].map(|paths| hard(paths, size));
+        assert!(steps.is_sorted_by(|loose, tight| loose > tight), "enlarged {size} times: {steps:?}");
+    }
+    // The stroke width is a length in every mode; Black and White keeps the rest.
+    let line = preset("Outline").unwrap();
+    let large = line.enlarged(4);
+    assert_eq!((large.noise, tol(&large)), (line.noise, tol(&line)));
+    assert_eq!(large.stroke_width, 4.0 * line.stroke_width);
+    // A Noise near the top of its range does not wrap around.
+    assert_eq!(TraceParams { noise: u32::MAX / 2, ..p }.enlarged(4).noise, u32::MAX);
+}
+
+#[test]
 fn decode_png() {
     let img = disc(32, 16.0, 16.0, 10.0);
     let bytes = img.encode_png();
@@ -1554,10 +1686,18 @@ fn a_line_of_one_width_traces_the_same_with_variable_width() {
     // At a corner, a row or column of pixels runs along the other side.
     let square = soft(120, 120, |x, y| (35.3..=40.3).contains(&(x - 60.0).abs().max((y - 60.0).abs())));
     let bend = soft(110, 120, |x, y| (20.0..=80.0).contains(&x) && ((y - 60.0).abs() - (80.0 - x) * 2.0 / 3.0).abs() <= 3.0);
-    for img in [even, ring, square, bend] {
-        let res = trace(&img, &varying(12.0));
-        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{:?}", res.paths);
-        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(12.0) }));
+    // A wide line cut at a slant, whose corners lie far from its middle, and a tight curl with round ends.
+    let wide = soft(300, 220, |x, y| (30.0..=270.0).contains(&x) && (y - 50.0 - (x - 30.0) * 0.5).abs() <= 20.0);
+    let curl = soft(100, 100, |x, y| {
+        let angle = (y - 50.0).atan2(x - 50.0).clamp(-2.4, 2.4);
+        (x - 50.0 - 14.0 * angle.cos()).hypot(y - 50.0 - 14.0 * angle.sin()) <= 2.5
+    });
+    for (what, img, most) in
+        [("even", even, 12.0), ("ring", ring, 12.0), ("square", square, 12.0), ("bend", bend, 12.0), ("wide", wide, 60.0), ("curl", curl, 12.0)]
+    {
+        let res = trace(&img, &varying(most));
+        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{what}: {:?}", res.paths);
+        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(most) }), "{what}");
     }
 }
 

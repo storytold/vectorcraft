@@ -20,6 +20,7 @@
 mod blues;
 pub mod generic;
 pub mod icc;
+mod ink_table;
 pub mod installed;
 pub mod lab;
 pub mod measured;
@@ -34,6 +35,8 @@ use sha2::{Digest, Sha256};
 
 pub use generic::GenericCmyk;
 pub use icc::IccProfile;
+pub(crate) use ink_table::{display_inks, inks};
+pub use ink_table::{with_ink_table, without_ink_table};
 pub use lab::{Lab, delta_e76, delta_e2000};
 pub use no_black::NoBlackTable;
 
@@ -863,6 +866,12 @@ impl Cms {
             },
             ProfileKind::Gray => false,
         }
+    }
+
+    /// Whether [`Self::cmyk_to_srgb`] gives the same colors here as in `other`, the paper color left
+    /// out: the CMYK space and, where that space uses it, the black-point compensation are the same.
+    pub fn shows_inks_as(&self, other: &Self) -> bool {
+        self.same_source_profile(other, ProfileKind::Cmyk) && (self.settings.bpc == other.settings.bpc || matches!(self.cmyk, CmykSpace::Device))
     }
 
     /// Use retained source profiles with this context's current conversion options.
@@ -1931,6 +1940,12 @@ pub fn active() -> Arc<Cms> {
     }
     installed::refresh_document_if_due();
     installed()
+}
+
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
 }
 
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them

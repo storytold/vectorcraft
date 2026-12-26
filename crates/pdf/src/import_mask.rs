@@ -56,6 +56,33 @@ fn is_gray(c: &Color) -> bool {
     (0.005..=0.995).contains(&l)
 }
 
+/// Does a mask with the art `art` hide or show all of what it masks at each point, and lessen none of it?
+/// `false` also when that is not told here: only paths in opaque black and white, in groups and clips or
+/// not, are looked into.
+pub(crate) fn is_black_and_white(art: &Node) -> bool {
+    let plain = |i: &AppearanceItem| {
+        i.opacity() >= 0.999
+            && i.blend() == BlendMode::Normal
+            && match i.paint() {
+                Paint::None => true,
+                Paint::Solid { color, .. } => !is_gray(color),
+                _ => false,
+            }
+    };
+    let mut left = vec![art];
+    while let Some(n) = left.pop() {
+        if n.opacity < 0.999 || n.blend != BlendMode::Normal || n.extras().mask.is_some() || !n.appearance.items.iter().all(plain) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, .. } => left.extend(children.iter().map(|c| &**c)),
+            NodeKind::Path { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// A path covering `page` with one fill and no stroke → the fill's paint and opacity.
 fn covering(n: &Node, page: Rect) -> Option<(&Paint, f32)> {
     let NodeKind::Path { path, .. } = &n.kind else { return None };
@@ -193,9 +220,14 @@ fn changes_on(art: &[Arc<Node>], black: bool, cells: &CellBlends) -> bool {
 }
 
 /// `art`, or the members of the group that is all of it when the group does nothing but isolate them:
-/// the art of a mask with nothing drawn under it is a picture of its own already.
+/// the art of a mask with nothing drawn under it is a picture of its own already. A path that is all of
+/// it does not isolate its blending either.
 fn unisolated(mut art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     let [only] = art.as_mut_slice() else { return art };
+    if only.isolate && matches!(only.kind, NodeKind::Path { .. }) {
+        Arc::make_mut(only).isolate = false;
+        return art;
+    }
     let plain = matches!(only.kind, NodeKind::Group { clip: false, .. })
         && only.isolate
         && only.visible

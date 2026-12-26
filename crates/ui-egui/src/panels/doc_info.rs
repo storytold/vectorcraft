@@ -6,7 +6,7 @@
 use std::sync::{Arc, Weak};
 
 use craft::keymap::CommandRef;
-use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
+use craft::ui::contract::{Gap, Politeness, Show as _, ShowContainer as _, announce};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
@@ -29,6 +29,8 @@ pub struct DocInfoView {
     /// The id of the one category shown; empty for all of them.
     pub category: String,
     localized: Option<LocalizedRows>,
+    /// The document whose font rows last showed a loading value.
+    loading_fonts_for: Option<u64>,
 }
 
 /// Translated values for the displayed categories, in report section and row order. Raw values
@@ -44,6 +46,20 @@ struct LocalizedRows {
 }
 
 impl DocInfoView {
+    fn announce_fonts(&mut self, ui: &Ui, info: &Value, uid: u64, loading: bool) {
+        if ui.is_sizing_pass() {
+            return;
+        }
+        let shown = [("fonts", "fontUses"), ("fontDetails", "fontDetails")]
+            .into_iter()
+            .filter(|(category, _)| self.category.is_empty() || self.category == *category)
+            .any(|(_, list)| info[list].as_array().into_iter().flatten().any(|row| !loading || row["loading"] == true));
+        let previous = std::mem::replace(&mut self.loading_fonts_for, (shown && loading).then_some(uid));
+        if shown && !loading && previous == Some(uid) {
+            announce(ui.ctx(), tl!("Font information updated."), Politeness::Polite);
+        }
+    }
+
     fn localized_values(&mut self, report: &Arc<Value>) -> Arc<LocalizedValues> {
         let language = crate::i18n::current();
         if let Some(held) = &self.localized
@@ -187,8 +203,22 @@ fn shows_path_area(view: &DocInfoView) -> bool {
     view.category.is_empty() || view.category == "objects"
 }
 
+/// Mark the fonts of report `info` that were not found, or not in their own style, as `loading`: they
+/// may be among the installed fonts still being read. `fontUses` and `fontDetails` list the same fonts
+/// in the same order.
+fn mark_loading_fonts(info: &mut Value) {
+    let loading: Vec<bool> = info["fontDetails"].as_array().into_iter().flatten().map(|e| e["match"] != "exact").collect();
+    for list in ["fontUses", "fontDetails"] {
+        let entries = info[list].as_array_mut().into_iter().flatten();
+        for (e, _) in entries.zip(&loading).filter(|(_, loading)| **loading) {
+            e["loading"] = true.into();
+        }
+    }
+}
+
 /// `document.info` with its categories, fetched again only when the document, the scope, the
-/// artboards the Artboard tool has selected or whether Objects is shown change. A frame that
+/// artboards the Artboard tool has selected, whether Objects is shown or whether the installed fonts
+/// are still being read ([`mark_loading_fonts`]) change. A frame that
 /// fetches nothing returns the stored result without copying it and stores nothing; a failed fetch
 /// leaves the stored result as it was.
 pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
@@ -196,13 +226,18 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
     let path_area = shows_path_area(&app.ui.doc_info);
     let artboard_tool = if app.session.tool_id() == "artboard" { app.session.tool_options_of("artboard") } else { Value::Null };
     let st = app.session.active()?;
-    let key = (st.uid, st.revision, selection_only, path_area, artboard_tool);
+    let fonts_loading = st.awaits_fonts();
+    let key = (st.uid, st.revision, selection_only, path_area, artboard_tool, fonts_loading);
     if let Some((cached, info)) = &app.canvas.doc_info
         && *cached == key
     {
         return Some(Arc::clone(info));
     }
-    let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": selection_only, "pathArea": path_area })).ok()?);
+    let mut info = app.session.execute("document.info", &json!({ "selectionOnly": selection_only, "pathArea": path_area })).ok()?;
+    if fonts_loading {
+        mark_loading_fonts(&mut info);
+    }
+    let info = Arc::new(info);
     app.canvas.doc_info = Some((key, Arc::clone(&info)));
     Some(info)
 }
@@ -210,9 +245,15 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(i) = info(app) else {
         app.ui.doc_info.localized = None;
+        if !ui.is_sizing_pass() {
+            app.ui.doc_info.loading_fonts_for = None;
+        }
         Text::new(tl!("No document").to_string()).shade(Shade::Muted).show(ui);
         return;
     };
+    if let Some(((uid, _, _, _, _, loading), _)) = &app.canvas.doc_info {
+        app.ui.doc_info.announce_fonts(ui, &i, *uid, *loading);
+    }
     let localized = app.ui.doc_info.localized_values(&i);
     let sel_only = app.ui.doc_info.selection_only;
     let category = &app.ui.doc_info.category;
@@ -377,6 +418,7 @@ fn font_use_value(e: &Value) -> Option<String> {
     let kind = match e["type"].as_str()? {
         "truetype" => "TrueType",
         "opentype" => "OpenType",
+        "unknown" if e["loading"] == true => tl!("Loading fonts…"),
         "unknown" => tl!("unknown type"),
         _ => return None,
     };
@@ -386,8 +428,12 @@ fn font_use_value(e: &Value) -> Option<String> {
 
 /// A `fontDetails` entry as Font Details shows it: the font's file (or that it is built in) and
 /// what its license allows, the face shown in place of a style the family lacks, the face shown in
-/// place of a font that is not installed, or that it is missing.
+/// place of a font that is not installed, or that it is missing. An entry marked `loading` says that
+/// the fonts are being read.
 fn font_detail_value(e: &Value) -> Option<String> {
+    if e["loading"] == true {
+        return Some(tl!("Loading fonts…").to_string());
+    }
     let found = || {
         let embedding = match e["embedding"].as_str()? {
             "forbidden" => tl!("embedding not allowed"),
@@ -523,7 +569,7 @@ pub(crate) fn save_report(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     if let Some(c) = p.get("category").and_then(Value::as_str).filter(|c| !c.is_empty()) {
         q["category"] = c.into();
     }
-    let r = app.session.execute("document.info", &q).map_err(|e| e.to_string())?;
+    let r = app.session.with_layout_now(|s| s.execute("document.info", &q)).map_err(|e| e.to_string())?;
     let text = r["text"].as_str().unwrap_or_default();
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
@@ -594,6 +640,21 @@ mod tests {
     fn painted(app: &mut VectorcraftApp, category: &str) -> String {
         run(app, "ui.docInfo.category", &json!({ "category": category })).unwrap().unwrap();
         crate::tests_labels::painted_text(app, show)
+    }
+
+    /// While the installed fonts are read, only the fonts not found yet are marked: not one that was
+    /// found and whose type is unknown.
+    #[test]
+    fn only_fonts_not_found_yet_are_marked_as_loading() {
+        let mut info = json!({
+            "fontUses": [{"font": "Found", "type": "unknown", "uses": 1}, {"font": "Late", "type": "unknown", "uses": 1}],
+            "fontDetails": [{"font": "Found", "match": "exact"}, {"font": "Late", "match": "missing"}],
+        });
+        mark_loading_fonts(&mut info);
+        for list in ["fontUses", "fontDetails"] {
+            let marked: Vec<&Value> = info[list].as_array().unwrap().iter().filter(|e| e["loading"] == true).map(|e| &e["font"]).collect();
+            assert_eq!(marked, ["Late"], "{list}");
+        }
     }
 
     /// Artboard, font and other names in the rows are shown as they are, the labels in the UI

@@ -31,7 +31,7 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
 }
 
 /// Whether `art` holds a symbol instance, the art of its opacity masks included.
-fn holds_instances(art: &Node) -> bool {
+pub(crate) fn holds_instances(art: &Node) -> bool {
     matches!(art.kind, NodeKind::SymbolInstance { .. })
         || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
         || art.children().into_iter().flatten().any(|c| holds_instances(c))
@@ -245,6 +245,17 @@ impl Document {
         self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout);
     }
 
+    /// Resolve the inline graphics of the type in `art`, trees that can be outside the document (their
+    /// opacity masks included), against this document's symbols, each measured once for all of them.
+    /// Each text whose inline graphics changed is passed to `layout`, as in
+    /// [`Self::resolve_inline_art_with`].
+    pub fn resolve_trees_inline_art_with(&self, art: &mut [Arc<Node>], layout: &mut dyn FnMut(&mut TextObject)) {
+        let bounds = self.inline_bounds();
+        for n in art {
+            resolve_tree(n, &|name| bounds.bounds(name), layout, &mut vec![]);
+        }
+    }
+
     /// Resolve the type in the art of the symbols in the order of `graph`, this document's, adding
     /// the bounds measured to `measured`.
     fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject)) {
@@ -336,6 +347,7 @@ fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bo
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.cached_fit = None;
     }
     changed
 }

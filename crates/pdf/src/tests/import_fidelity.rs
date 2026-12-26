@@ -385,14 +385,34 @@ fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends
             ),
             &format!("/B gs {background} g 0 0 100 100 re f {square} g 40 40 20 20 re f"),
         );
+        // The background again, in an isolated group.
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
+            ),
+            &format!("/B gs {background} g 0 0 100 100 re f"),
+        );
+        let apart = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> /XObject << /X {} 0 R >> >>",
+                g + 1
+            ),
+            &format!("/X Do /B gs {square} g 40 40 20 20 re f"),
+        );
         let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
-        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group]));
-        let (_, m) = the_mask(&d);
-        let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
-        assert_eq!((below.blend, above.blend), (BlendMode::Normal, mode), "{case}");
-        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
-        for (at, want) in [(10, outside), (50, inside)] {
-            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        for (group, isolates) in [(&group, false), (&apart, true)] {
+            let case = format!("{case}, isolated {isolates}");
+            let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &form]));
+            let (_, m) = the_mask(&d);
+            let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
+            assert_eq!((below.blend, below.isolate, above.blend), (BlendMode::Normal, isolates, mode), "{case}");
+            assert_eq!(below.appearance.fill().map(|f| f.blend), Some(BlendMode::Normal), "{case}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(10, outside), (50, inside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
         }
     }
 }
@@ -964,6 +984,430 @@ fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
     }
 }
 
+/// A page drawing `content` with the patterns of [`tilings`] and the font `/F1`, all of it through a
+/// luminosity mask that draws `mask`.
+fn under_soft_mask(mask: &str, content: &str, cells: &[&str]) -> Vec<u8> {
+    let first = first_extra(1);
+    let soft = format!("/ExtGState << /Soft << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> ", first + cells.len());
+    let resources = format!("{} {HELVETICA}", pattern_resources(first, cells.len()).replacen("/ExtGState << ", &soft, 1));
+    let mut extra = tilings(first, 20, cells);
+    extra.push(stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", mask));
+    one_page(&format!("/Soft gs {content}"), &resources, &extra.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// How many painted objects each object of `d` with a soft mask holds, itself included.
+fn painted_under_masks(d: &Document) -> Vec<usize> {
+    all(d).into_iter().filter(|n| n.extras().mask.is_some()).map(|n| painted_blends(&[Arc::new(n)]).len()).collect()
+}
+
+/// A soft mask that lets half of the art through everywhere.
+const HALF_MASK: &str = "0.5 g 0 0 100 100 re f";
+
+/// Two squares, a red one and a blue one over its corner.
+const OVERLAPPING: &str = "1 0 0 rg 20 20 40 40 re f 0 0 1 rg 40 40 40 40 re f";
+
+/// The soft mask of the graphics state applies to each object drawn (ISO 32000-1, 11.6.4.3), so the lower
+/// of two objects shows through the upper one where they overlap. Objects apart from each other, or that
+/// only touch, have one mask on their group.
+#[test]
+fn a_soft_mask_applies_to_each_of_two_objects_that_overlap() {
+    let d = open(&under_soft_mask(HALF_MASK, OVERLAPPING, &[]));
+    assert_eq!(painted_under_masks(&d), [1, 1]);
+    for d in [&d, &roundtrip(&d)] {
+        let drawn = vectorcraft_testkit::raster::render_artboard(d);
+        // Blue at half on the red at half of white, (255, 128, 128).
+        for (at, want) in [(30, [255, 128, 128]), (50, [128, 64, 191]), (70, [128, 128, 255])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+    let apart = "1 0 0 rg 10 10 20 20 re f 40 10 20 20 re f 60 10 20 20 re f";
+    for (case, content, masks) in [
+        ("apart", apart.to_string(), vec![3]),
+        ("over the last of them", format!("{apart} 70 20 20 20 re f"), vec![3, 1]),
+        ("over the first of them", format!("{apart} 5 5 10 10 re f"), vec![3, 1]),
+        ("beside the one over them", format!("{apart} 5 5 10 10 re f 40 60 20 20 re f"), vec![3, 2]),
+    ] {
+        assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, &content, &[]))), masks, "{case}");
+    }
+}
+
+/// A mask that hides or shows all of the art at each point looks the same on each object and on the group
+/// of them, which keeps the one mask. That is told from its art.
+#[test]
+fn objects_that_overlap_share_a_soft_mask_in_black_and_white() {
+    use crate::import_mask::is_black_and_white as black_and_white;
+    let halves = "1 g 0 0 50 100 re f 0 g 50 0 20 100 re f";
+    let stroked = "0 g 40 40 20 20 re f 0 0 1 RG 10 w 40 40 20 20 re S";
+    assert_eq!(painted_under_masks(&open(&under_soft_mask(halves, OVERLAPPING, &[]))), [2]);
+    assert_eq!(painted_under_masks(&open(&under_soft_mask(halves, stroked, &[]))), [1]);
+    for mask in ["1 g 0 0 50 100 re f 0.9 g 50 0 20 100 re f", "1 g 0 0 50 100 re f 0 G 0.5 g 60 60 20 20 re B"] {
+        for content in [OVERLAPPING, stroked] {
+            assert_eq!(painted_under_masks(&open(&under_soft_mask(mask, content, &[]))), [1, 1], "{mask}: {content}");
+        }
+    }
+
+    let square = |v: f32| rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(v));
+    let group = |children: Vec<Node>| Node::group(NodeId(0), children.into_iter().map(Arc::new).collect());
+    assert!(black_and_white(&group(vec![square(0.0), group(vec![square(1.0)])])));
+    assert!(!black_and_white(&group(vec![square(0.0), group(vec![square(0.5)])])));
+    let mut see_through = square(1.0);
+    see_through.opacity = 0.5;
+    let mut see_through_fill = square(1.0);
+    see_through_fill.appearance.fill_mut().unwrap().opacity = 0.5;
+    let mut blended = square(1.0);
+    blended.blend = BlendMode::Difference;
+    let mut blended_fill = square(1.0);
+    blended_fill.appearance.fill_mut().unwrap().blend = BlendMode::Difference;
+    let masked = square(1.0).with_mask(Some(Box::new(OpacityMask::new(square(0.5), true))));
+    for (case, n) in [
+        ("opacity", see_through),
+        ("a fill's opacity", see_through_fill),
+        ("a blend mode", blended),
+        ("a fill's blend mode", blended_fill),
+        ("a mask", masked),
+    ] {
+        assert!(!black_and_white(&group(vec![n])), "{case}");
+    }
+}
+
+/// A fill and a stroke of one path drawn by two operators are two objects: the soft mask applies to each,
+/// and so does the blend mode, which the fill and the stroke of the one object they come in as then have.
+/// The operator that does both is a knockout group (ISO 32000-1, 11.7.4.4), which the mask and the blend
+/// mode apply to once.
+#[test]
+fn a_fill_and_a_stroke_of_their_own_are_masked_and_blended_one_after_the_other() {
+    use BlendMode::{Multiply, Normal};
+    let square = "40 40 20 20 re";
+    let yellow = "1 1 0 rg 0 0 100 100 re f";
+    let blends = |d: &Document| -> Vec<(BlendMode, Vec<BlendMode>)> {
+        let of = |n: &Node| (n.blend, n.appearance.items.iter().map(AppearanceItem::blend).collect());
+        all(d).iter().filter(|n| n.appearance.items.len() == 2).map(of).collect()
+    };
+    // The colors at x = 37 and 43, where the stroke is outside and inside the square, and in its middle.
+    for (ops, masks, colors) in [
+        // Cyan at half on white, and on the black at half.
+        (format!("0 g {square} f 0 1 1 RG 10 w {square} S"), vec![1, 1], [[128, 255, 255], [64, 191, 191], [128; 3]]),
+        // Cyan at half on white in place of the black.
+        (format!("0 g 0 1 1 RG 10 w {square} B"), vec![1], [[128, 255, 255], [128, 255, 255], [128; 3]]),
+    ] {
+        let d = open(&under_soft_mask(HALF_MASK, &ops, &[]));
+        assert_eq!(painted_under_masks(&d), masks, "{ops}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [37, 43, 50].into_iter().zip(colors) {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+    let modes = pattern_resources(first_extra(1), 0);
+    for (ops, found, colors) in [
+        // Cyan multiplied with the yellow page is green, and magenta red. Magenta on the green is black.
+        (
+            format!("{yellow} /Multiply gs 0 1 1 rg {square} f 1 0 1 RG 10 w {square} S"),
+            (Normal, vec![Multiply; 2]),
+            [[255, 0, 0], [0; 3], [0, 255, 0]],
+        ),
+        (format!("{yellow} /Multiply gs 0 1 1 rg 1 0 1 RG 10 w {square} B"), (Multiply, vec![Normal; 2]), [[255, 0, 0], [255, 0, 0], [0, 255, 0]]),
+    ] {
+        let d = open(&one_page(&ops, &modes, &[]));
+        assert_eq!(blends(&d), [found], "{ops}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [37, 43, 50].into_iter().zip(colors) {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+    // An object with a blend mode opens as it was from a file this app wrote.
+    let d = open(&one_page(&format!("{yellow} /Multiply gs 0 1 1 rg 1 0 1 RG 10 w {square} B"), &modes, &[]));
+    assert_eq!(blends(&roundtrip(&d)), [(Multiply, vec![Normal; 2])]);
+}
+
+/// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
+/// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
+#[test]
+fn a_fill_and_a_stroke_in_an_isolated_group_are_one_path_that_isolates_them() {
+    use BlendMode::{Multiply, Normal};
+    let g = first_extra(1);
+    let square = "40 40 20 20 re";
+    for (fill, colors) in [
+        // Cyan and magenta multiplied with each other are blue. Neither blends with the yellow page.
+        ("0 1 1 rg", Some([[255, 0, 255], [0, 0, 255], [0, 255, 255]])),
+        ("/Pattern cs /P0 scn", None),
+    ] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << {} >>",
+                pattern_resources(g + 1, 1)
+            ),
+            &format!("/Multiply gs {fill} {square} f 1 0 1 RG 10 w {square} S"),
+        );
+        let resources = format!("/XObject << /X {g} 0 R >>");
+        let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /X Do", &resources, &[&form, &tilings(g + 1, 20, &[MIXED_CELL])[0]]));
+        let isolating: Vec<(bool, BlendMode, Vec<BlendMode>)> = all(&d)
+            .iter()
+            .filter(|n| n.isolate)
+            .map(|n| (matches!(n.kind, NodeKind::Path { .. }), n.blend, n.appearance.items.iter().map(AppearanceItem::blend).collect()))
+            .collect();
+        assert_eq!(isolating, [(true, Normal, vec![Multiply; 2])], "{fill}");
+        let Some(colors) = colors else { continue };
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Where the stroke is outside and inside the square, and in the middle of the square.
+        for (at, want) in [37, 43, 50].into_iter().zip(colors) {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A half-opaque fill shows through the half-opaque stroke of its path in an isolated group that is an
+/// element of a knockout group, so each of the two keeps its opacity.
+#[test]
+fn a_fill_shows_through_its_stroke_in_an_isolated_group_in_a_knockout_group() {
+    let g = first_extra(1);
+    let form = |entries: &str, resources: &str, data: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {entries} >> /Resources << {resources} >>"),
+            data,
+        )
+    };
+    let outer = form("/K true", &format!("/XObject << /In {} 0 R >>", g + 1), "0 g 5 5 10 10 re f /In Do");
+    let square = "40 40 20 20 re";
+    let art = format!("/Half gs /Pattern cs /P0 scn {square} f 1 0 1 RG 10 w {square} S");
+    let inner = form("/I true", &pattern_resources(g + 2, 1), &art);
+    let tiling = &tilings(g + 2, 20, &[MIXED_CELL])[0];
+    let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /Out Do", &format!("/XObject << /Out {g} 0 R >>"), &[&outer, &inner, tiling]));
+    let isolating: Vec<(f32, Vec<f32>)> =
+        all(&d).iter().filter(|n| n.isolate).map(|n| (n.opacity, n.appearance.items.iter().map(AppearanceItem::opacity).collect())).collect();
+    // A pattern's opacity is read as written, a plain color's with the color, in 8 bits.
+    assert_eq!(isolating, [(1.0, vec![0.5, 128.0 / 255.0])]);
+}
+
+/// Art drawn through a soft mask in a tiling pattern is grouped by where it is, whether the cell is read
+/// for it or known from the objects before it.
+#[test]
+fn art_in_a_pattern_under_a_soft_mask_is_grouped_alike_however_often_the_pattern_is_used() {
+    let cell = "0 1 1 rg 0 0 20 20 re f";
+    let halves = "1 g 0 0 50 100 re f 0 g 50 0 20 100 re f";
+    let squares = "/Pattern cs /P0 scn 20 40 20 20 re f 30 50 20 20 re f";
+    let stroked = "0 g 40 40 20 20 re f /Pattern CS /P0 SCN 10 w 40 40 20 20 re S";
+    for lines in [0, 1, 20] {
+        // Lines in the pattern, each an object, apart from each other and from the art after them.
+        let before: String = (0..lines).map(|i| format!("/Pattern CS /P0 SCN 2 w {} 5 m {0} 15 l S ", 3 + 4 * i)).collect();
+        for (mask, content, want) in
+            [(HALF_MASK, squares, vec![lines + 1, 1]), (HALF_MASK, stroked, vec![lines + 1, 1]), (halves, squares, vec![lines + 2])]
+        {
+            let d = open(&under_soft_mask(mask, &format!("{before}{content}"), &[cell]));
+            assert_eq!(painted_under_masks(&d), want, "{content} after {lines} lines");
+        }
+        let d = open(&under_soft_mask(halves, &format!("{before}{stroked}"), &[cell]));
+        assert_eq!(painted_under_masks(&d), [lines + 1], "the stroke joins the fill after {lines} lines");
+    }
+}
+
+/// The type of one text object is one element, in which nothing shows through (ISO 32000-1, 9.3.8), and so
+/// is the art of a type 3 glyph: each has one mask. Type of another text object over it has its own.
+#[test]
+fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
+    for (content, masks) in [
+        ("BT /F1 20 Tf 10 50 Td (HH) Tj 0 -8 Td (HH) Tj ET", 1),
+        ("BT /F1 20 Tf 10 50 Td (HH) Tj ET 80 80 5 5 re f BT /F1 20 Tf 10 42 Td (HH) Tj ET", 2),
+        // The text objects with no path between them are not told apart: the first holds the two lines.
+        ("BT /F1 20 Tf 10 50 Td (HH) Tj 0 -8 Td (HH) Tj ET BT /F1 20 Tf 60 10 Td (H) Tj ET", 1),
+        // The see-through stroke of type replaces the fill the same operator draws (11.7.4.4).
+        ("/Half gs BT /F1 20 Tf 2 Tr 10 50 Td (HH) Tj ET BT /F1 20 Tf 2 Tr 10 10 Td (HH) Tj ET", 1),
+    ] {
+        assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, content, &[]))).len(), masks, "{content}");
+    }
+    // The second line lies over the first and the area below both. In one text object the first goes with it.
+    for (between, first_with_area) in [("0 -8 Td", false), ("ET 5 80 5 5 re f BT /F1 20 Tf 10 42 Td", true)] {
+        let content = format!("70 42 20 10 re f BT /F1 20 Tf 10 50 Td (HH) Tj {between} (HHHHHH) Tj ET");
+        let d = open(&under_soft_mask(HALF_MASK, &content, &[]));
+        let mut with_type = vec![];
+        for n in all(&d).iter().filter(|n| n.extras().mask.is_some()) {
+            let mut found = false;
+            n.walk(&mut |n| found |= matches!(n.kind, NodeKind::Text(_)));
+            with_type.push(found);
+        }
+        assert_eq!(with_type, [first_with_area, true], "{content}");
+    }
+    let squares = type3_glyph("/Soft", "1 0 0 rg 0 0 600 600 re f 0 0 1 rg 300 300 600 600 re f");
+    assert_eq!(painted_under_masks(&squares), [2]);
+}
+
+/// The letter A of a type 3 font whose glyph draws `art`, with the graphics state `state`: a gray soft mask
+/// (`/Soft`), one that is an opacity of 0.5 (`/Alpha`) or a blend mode (`/Multiply`).
+fn type3_glyph(state: &str, art: &str) -> Document {
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
+    let gray = stream(form, HALF_MASK);
+    let half = stream(&format!("{form} /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>"), "/Half gs 0 0 100 100 re f");
+    let glyph = stream("", &format!("1000 0 d0 {art}"));
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << >> /CharProcs << /A {} 0 R >> \
+         /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >>",
+        g + 2
+    );
+    let resources = format!(
+        "/Font << /T3 {} 0 R >> /ExtGState << /Soft << /SMask << /S /Luminosity /G {g} 0 R >> >> /Alpha << /SMask << /S /Alpha /G {} 0 R >> >> \
+         /Multiply << /BM /Multiply >> >>",
+        g + 3,
+        g + 1
+    );
+    let bytes = one_page(&format!("{state} gs BT /T3 40 Tf 20 20 Td (A) Tj ET"), &resources, &[&gray, &half, &glyph, &font]);
+    open_with(&bytes, |o| o.text_as = TextAs::Outlines).document
+}
+
+/// A fill and a stroke of one path stay one object with one opacity or blend mode in a type 3 glyph, which
+/// is one object, and in the cell of a pattern, whose blend mode goes to the object painted with it.
+#[test]
+fn a_fill_and_a_stroke_in_a_type3_glyph_or_a_pattern_cell_are_one_object() {
+    use BlendMode::{Multiply, Normal};
+    let art = "0 1 1 rg 200 200 400 400 re f 1 0 1 RG 80 w 200 200 400 400 re S";
+    for (state, opacity, blend) in [("/Soft", 1.0, Normal), ("/Alpha", 0.5, Normal), ("/Multiply", 1.0, Multiply)] {
+        let painted: Vec<Node> = all(&type3_glyph(state, art)).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
+        let [n] = painted.as_slice() else { panic!("one object under {state}: {}", painted.len()) };
+        let rows: Vec<BlendMode> = n.appearance.items.iter().map(AppearanceItem::blend).collect();
+        assert_eq!((rows, n.blend), (vec![Normal; 2], blend), "{state}");
+        assert!((n.opacity - opacity).abs() < 0.01, "{state}: {}", n.opacity);
+    }
+    let cell = "/Multiply gs 0 1 1 rg 5 5 10 10 re f 1 0 1 RG 2 w 5 5 10 10 re S";
+    let d = open(&pattern_page("1 1 0 rg 0 0 100 100 re f /Pattern cs /P0 scn 40 40 20 20 re f", 20, &[cell]));
+    assert_eq!(painted_blends(&d.layers), [Normal, Multiply]);
+}
+
+/// The blend mode of a fill and a stroke by an operator each stays with their object in a form in a knockout
+/// group, whose elements alone blend with the art below. At the bottom of the art of a soft mask the fill has
+/// nothing to blend with, and the stroke blends with the fill.
+#[test]
+fn a_fill_and_a_stroke_blend_as_their_group_does() {
+    use BlendMode::{Multiply, Normal};
+    let both = |n: &Node| {
+        let rows: Vec<BlendMode> = n.appearance.items.iter().map(AppearanceItem::blend).collect();
+        (rows.len() == 2).then_some((n.blend, rows))
+    };
+    let g = first_extra(1);
+    let form = |entries: &str, data: &str| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {entries}"), data);
+    let modes = pattern_resources(g, 0);
+    let art = "/Multiply gs 0 1 1 rg 40 40 20 20 re f 1 0 1 RG 10 w 40 40 20 20 re S";
+    let inner = form(&format!("/Group << /S /Transparency >> /Resources << {modes} >>"), art);
+    let outer =
+        form(&format!("/Group << /S /Transparency /K true >> /Resources << /XObject << /In {} 0 R >> >>", g + 1), "0 g 5 5 10 10 re f /In Do");
+    let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /Out Do", &format!("/XObject << /Out {g} 0 R >>"), &[&outer, &inner]));
+    assert_eq!(all(&d).iter().filter_map(both).collect::<Vec<_>>(), [(Multiply, vec![Normal; 2])]);
+
+    let (_, m) = the_mask(&open(&mask_page("", "/Multiply gs 1 g 40 40 20 20 re f 0.5 G 10 w 40 40 20 20 re S", &[])));
+    let mut found = vec![];
+    m.art.walk(&mut |n| found.extend(both(n)));
+    assert_eq!(found, [(Normal, vec![Normal, Multiply])]);
+}
+
+/// `bytes` opened by an import of at most `limit` objects, and a quarter as many more that only mask
+/// objects one by one.
+fn read_within(limit: usize, bytes: &[u8]) -> ImportReport {
+    let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+    let r = crate::import::read(bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    r.unwrap()
+}
+
+/// Does the import say that objects that overlap share a soft mask?
+fn shares_a_mask(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("too many objects through soft masks"))
+}
+
+/// Does the import say that it left art out?
+fn leaves_out(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("left out"))
+}
+
+/// A soft mask of a group of five rectangles, six objects.
+fn five_rectangles() -> String {
+    (0..5).map(|i| format!("0.5 g {} 0 20 100 re f ", i * 20)).collect()
+}
+
+/// The copies of a soft mask for objects that overlap have a limit of their own. Without room for one the
+/// objects share a mask, which the import says, and none is left out.
+#[test]
+fn the_copies_of_a_soft_mask_for_objects_that_overlap_are_limited() {
+    let mask = five_rectangles();
+    let copy = 6;
+    let within = |limit: usize, content: &str| read_within(limit, &under_soft_mask(&mask, content, &[]));
+    let (shared, left_out) = (shares_a_mask, leaves_out);
+    let enough = (10..100).find(|&limit| painted_under_masks(&within(limit, OVERLAPPING).document) == [1, 1]).expect("room for a mask on each");
+    assert!(!shared(&within(enough, OVERLAPPING)));
+    let short = within(enough - 1, OVERLAPPING);
+    assert_eq!((painted_under_masks(&short.document), shared(&short), left_out(&short)), (vec![2], true, false));
+    // A stroke of its own joins the fill then.
+    let short = within(20, "0 g 40 40 20 20 re f 0 0 1 RG 10 w 40 40 20 20 re S");
+    assert_eq!((painted_under_masks(&short.document), shared(&short), left_out(&short)), (vec![1], true, false));
+    // Of 200 squares on each other, those at the end share a mask.
+    let many = within(400, &"1 0 0 rg 40 40 20 20 re f ".repeat(200));
+    let masks = painted_under_masks(&many.document);
+    assert_eq!((masks.iter().sum::<usize>(), shared(&many), left_out(&many)), (200, true, false));
+    assert!((2..=200 / copy).contains(&masks.len()), "{} masks", masks.len());
+}
+
+/// A see-through pattern stroke is an object of its own without the mask too, so it takes nothing from the
+/// limit of the copies.
+#[test]
+fn tiling_pattern_strokes_leave_room_for_separate_soft_masks() {
+    let content = "40 40 20 20 re f /Half gs /Pattern CS /P0 SCN 10 w 40 40 20 20 re S \
+                   75 75 15 15 re f 75 75 15 15 re S";
+    let bytes = under_soft_mask(&five_rectangles(), content, &["0 1 1 rg 0 0 20 20 re f"]);
+    // Each of the two splits costs six mask objects and one group.
+    let r = read_within(4 * 2 * (6 + 1), &bytes);
+    assert_eq!(painted_under_masks(&r.document), [1, 2, 1]);
+}
+
+/// The lower left corners of 60 squares of 5 pt, apart from each other.
+fn sixty_places() -> impl Iterator<Item = (usize, usize)> {
+    (0..60).map(|i| (4 + i % 12 * 8, 4 + i / 12 * 8))
+}
+
+/// Objects that overlap under a soft mask take copies of it, and those take nothing from the art drawn after
+/// them: a file whose art fits in the import opens whole.
+#[test]
+fn the_copies_of_a_soft_mask_for_objects_that_overlap_leave_no_art_out() {
+    let after: String = sixty_places().map(|(x, y)| format!("{x} {y} 5 5 re f ")).collect();
+    let page = |first: &str| under_soft_mask(&five_rectangles(), &format!("1 0 0 rg {first}{after}"), &[]);
+    let apart: String = (0..10).map(|i| format!("{} 80 5 5 re f ", 4 + i * 8)).collect();
+    let (apart, stacked) = (page(&apart), page(&"4 80 5 5 re f ".repeat(10)));
+    // The least limit at which the file opens whole when none of its objects overlap.
+    let limit = (10..200).find(|&limit| !leaves_out(&read_within(limit, &apart))).expect("room for the art");
+    let r = read_within(limit, &stacked);
+    let masks = painted_under_masks(&r.document);
+    assert_eq!((masks.iter().sum::<usize>(), leaves_out(&r)), (70, false), "{masks:?}");
+    assert!(masks.len() > 1, "some have a mask of their own");
+}
+
+/// A stroke that a soft mask keeps apart from the fill of its path is one more object, which takes nothing
+/// from the art drawn after it either. Those without room join the fill.
+#[test]
+fn the_strokes_a_soft_mask_keeps_apart_leave_no_art_out() {
+    let half = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>";
+    let mask = format!("/ExtGState << /Soft << /SMask << /Type /Mask /S /Alpha /G {} 0 R >> >> >>", first_extra(1));
+    let one_opacity = |content: &str| one_page(&format!("/Soft gs {content}"), &mask, &[&stream(half, "/Half gs 0 0 100 100 re f")]);
+    let of_art = |content: &str| under_soft_mask(&five_rectangles(), content, &[]);
+    type Page<'a> = &'a dyn Fn(&str) -> Vec<u8>;
+    let pages: [(&str, Page<'_>); 2] = [("one opacity", &one_opacity), ("mask art", &of_art)];
+    for (case, page) in pages {
+        let drawn = |stroke: &str| -> Vec<u8> {
+            let squares = sixty_places().map(|(x, y)| (format!("{x} {y} 5 5 re f "), format!("{x} {y} 5 5 re S ")));
+            page(&squares.map(|(f, s)| if stroke.is_empty() { f } else { format!("{f}{stroke} {s}") }).collect::<String>())
+        };
+        let (filled, stroked) = (drawn(""), drawn("0 0 1 RG 1 w"));
+        // The least limit at which the file opens whole without its strokes.
+        let limit = (10..200).find(|&limit| !leaves_out(&read_within(limit, &filled))).expect("room for the fills");
+        let r = read_within(limit, &stroked);
+        let (mut fills, mut strokes, mut apart) = (0, 0, 0);
+        for n in all(&r.document) {
+            let (fill, stroke) = (n.appearance.fill().is_some(), n.appearance.stroke().is_some());
+            fills += usize::from(fill);
+            strokes += usize::from(stroke);
+            apart += usize::from(stroke && !fill);
+        }
+        assert_eq!((fills, strokes, leaves_out(&r), shares_a_mask(&r)), (60, 60, false, true), "{case}");
+        assert!(apart > 0, "{case}: some strokes are masked alone");
+    }
+}
+
 /// A pattern whose cell always draws the same is read only so often, also when some of what it paints
 /// takes the blend mode of the cell and the rest has one of its own.
 #[test]
@@ -979,16 +1423,44 @@ fn a_blending_pattern_in_two_uses_is_not_read_for_each_object() {
     assert_eq!((patterned(&r.document).len(), r.document.patterns.len()), (400, 2), "{:?}", r.warnings);
 }
 
-/// The swatches of a file this app wrote open as they were, also those with a blend mode in their art. The
-/// same file under another app's name shows what its patterns say.
-#[test]
-fn a_swatch_with_a_blend_mode_in_its_art_opens_as_it_was() {
+/// An empty document with a swatch whose art multiplies, and a square filled with the swatch.
+fn blended_swatch() -> (Document, Node) {
     let mut art = rect(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(0.0, 1.0, 1.0));
     art.blend = BlendMode::Multiply;
     let mut blank = Document::new(100.0, 100.0);
     blank.patterns.push(vectorcraft_doc::PatternDef::new("Blended", vec![Arc::new(art)]));
     let mut square = rect(Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
     square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Blended"));
+    (blank, square)
+}
+
+/// The isolation of a group round one object painted with a swatch that blends stays in a file this app
+/// wrote, on the object: it keeps the swatch from blending with the art below. An object with an opacity
+/// does that itself.
+#[test]
+fn an_isolated_group_round_one_object_in_a_blended_swatch_stays() {
+    for (opacity, isolating) in [(1.0, 1), (0.5, 0)] {
+        let (mut d, mut square) = blended_swatch();
+        (square.id, square.opacity) = (d.alloc_id(), opacity);
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square)]);
+        group.isolate = true;
+        add(&mut d, group);
+        for round in 0..2 {
+            d = roundtrip(&d);
+            let objects = all(&d);
+            let isolated = objects.iter().filter(|n| n.isolate && matches!(n.kind, NodeKind::Path { .. })).count();
+            let groups = objects.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).count();
+            assert_eq!((isolated, groups), (isolating, 0), "{opacity}, round {round}");
+            assert_eq!(patterned(&d), [(BlendMode::Normal, vec![BlendMode::Multiply])], "{opacity}, round {round}");
+        }
+    }
+}
+
+/// The swatches of a file this app wrote open as they were, also those with a blend mode in their art. The
+/// same file under another app's name shows what its patterns say.
+#[test]
+fn a_swatch_with_a_blend_mode_in_its_art_opens_as_it_was() {
+    let (blank, square) = blended_swatch();
     let written = |opacity: f32| {
         let (mut d, mut square) = (blank.clone(), square.clone());
         square.opacity = opacity;
@@ -1155,22 +1627,27 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     assert!(!notes_transfer(&r), "{:?}", r.warnings);
 
     // Art with a blend mode at the bottom of the mask has nothing to blend with: a shape, a gradient that
-    // ends at x = 80, and that one in an isolated group.
+    // ends at x = 80, and each of them in an isolated group.
     let bounded = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 80 0] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [0.5] /N 1 >> >> >>";
-    let form = stream(
-        &format!(
-            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
-        ),
-        "/Mul gs /S sh",
-    );
+    let (shape, shade) = ("/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh");
+    let form = |content: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
+            ),
+            content,
+        )
+    };
     let resources = format!("{bounded} /XObject << /X {{0}} >>");
-    for content in ["/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh", "/X Do"] {
-        let r = transferred("Luminosity", cube, content, &resources, &[&form]);
+    for (content, inside) in [(shape, shade), (shade, shade), ("/X Do", shade), ("/X Do", shape)] {
+        let r = transferred("Luminosity", cube, content, &resources, &[&form(inside)]);
+        let content = format!("{content}, {inside}");
         assert!(!notes_transfer(&r), "{content}: {:?}", r.warnings);
         let mut read = 0;
         the_mask(&r.document).1.art.walk(&mut |n| {
             assert_eq!(n.blend, BlendMode::Normal, "{content}");
             let Some(f) = n.appearance.fill() else { return };
+            assert_eq!(f.blend, BlendMode::Normal, "{content}: the fill");
             let color = match &f.paint {
                 Paint::Gradient(g) => g.gradient.sample(0.5).0,
                 paint => paint.color().expect("a gradient or a solid fill"),
@@ -1329,12 +1806,15 @@ fn half_group(isolate: bool) -> Document {
 
 #[test]
 fn isolated_and_non_isolated_groups_round_trip() {
+    // An isolated group of one path is that path, isolating the blending of its fill.
     let back = roundtrip(&half_group(true));
-    let groups: Vec<Node> = all(&back).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })).collect();
-    let [g] = groups.as_slice() else { panic!("one group: {groups:?}") };
-    assert!(g.isolate && g.extras().mask.is_none());
-    assert!((g.opacity - 0.5).abs() < 0.01, "{}", g.opacity);
-    assert_eq!(g.children().unwrap()[0].blend, BlendMode::Multiply);
+    let nodes = all(&back);
+    assert!(nodes.iter().all(|n| !matches!(n.kind, NodeKind::Group { clip: false, .. })), "{nodes:?}");
+    let isolated: Vec<&Node> = nodes.iter().filter(|n| n.isolate).collect();
+    let [m] = isolated.as_slice() else { panic!("one isolated object: {nodes:?}") };
+    assert!(m.extras().mask.is_none());
+    assert!((m.opacity - 0.5).abs() < 0.01, "{}", m.opacity);
+    assert_eq!((m.blend, m.appearance.fill().map(|f| f.blend)), (BlendMode::Normal, Some(BlendMode::Multiply)));
     // Not isolated: its 50% (a constant alpha mask in the file) is opacity again, here on the
     // only object inside, which blends with the backdrop as before.
     let back = roundtrip(&half_group(false));
@@ -1421,8 +1901,12 @@ fn knockout_groups(d: &Document) -> Vec<usize> {
     all(d).iter().filter(|n| n.knockout == Knockout::On).map(|n| n.children().unwrap().len()).collect()
 }
 
-/// A clipping path that cuts the top corners of the page off.
-const CORNERS_CUT: &str = "-20 0 m 120 0 l 50 140 l h W n";
+/// A clipping path within the page that cuts its top corners off.
+const CORNERS_CUT: &str = "0 0 m 100 0 l 100 40 l 70 100 l 30 100 l 0 40 l h W n";
+
+/// The same corners cut off by a triangle that reaches past the page. Art that does is clipped to the
+/// page's box too.
+const CORNERS_CUT_FROM_OUTSIDE: &str = "-20 0 m 120 0 l 50 140 l h W n";
 
 /// Objects of different opacities or blend modes in a clipping path of a knockout group are elements of
 /// that group, as those drawn with no clip are (ISO 32000-1, 8.5.4 and 11.4.6): each hides the art of the
@@ -1434,12 +1918,20 @@ fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_
     let blue = "/H gs 0 0 1 rg 10 40 40 20 re f";
     let green = "/Q gs 0 1 0 rg 30 40 40 20 re f";
     type Colors = Vec<(u32, [u8; 3])>;
-    let cases: [(&str, bool, String, Vec<usize>, Colors); 5] = [
+    let cases: [(&str, bool, String, Vec<usize>, Colors); 6] = [
         (
             "two opacities",
             false,
             format!("q {CORNERS_CUT} {blue} {green} Q"),
             vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
+        ),
+        (
+            // The first clip group is the page's box, round the knockout group.
+            "a clip that reaches past the page",
+            false,
+            format!("q {CORNERS_CUT_FROM_OUTSIDE} {blue} {green} Q"),
+            vec![1, 1, 1],
             vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
         ),
         (

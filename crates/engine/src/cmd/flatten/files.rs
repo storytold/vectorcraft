@@ -4,11 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::apply::stroked;
-use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
+use super::apply::{paints_stroke, stroked};
+use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
 
@@ -31,23 +32,38 @@ pub(super) struct Holds {
     /// a file placed in it, can't be read or changed since it was read, and those in the instances
     /// [`Files::instance`] leaves.
     pub(super) unread: usize,
+    /// Strokes of type, those of its inline graphics included.
+    pub(super) text_strokes: bool,
+    /// Type and strokes, as [`Self::text`] and [`Self::strokes`] count them, in the instances
+    /// [`Files::instance`] leaves: the outline options do not reach them.
+    pub(super) live_text: bool,
+    pub(super) live_strokes: bool,
+    /// Such an instance holds type, and strokes of type or strokes in live objects: the two outline
+    /// options together also turn the strokes of type, and those of live objects with type, into
+    /// fills.
+    pub(super) live_strokes_with_text: bool,
 }
 
-/// What the symbols of one document hold, by name. An instance that changes strokes of its symbol
-/// has an entry of its own, with its id.
-type Symbols = HashMap<(String, Option<NodeId>), Holds>;
+/// What the symbols of one document hold, by name and by how many inline graphics they are shown
+/// inside ([`Files::inline`]). An instance that changes strokes of its symbol has an entry of its
+/// own, with its id.
+type Symbols = HashMap<(String, Option<NodeId>, u32), Holds>;
 
 /// The placed documents one flattening looks at and replaces by their art.
 pub(super) struct Files {
     /// What each file read holds, by its key, its path (one copy of a file can be missing where
-    /// another is there) and by how many files it was looked at inside: at [`MAX_DEPTH`], the files
-    /// in it are not looked at.
-    placed: HashMap<(String, String, usize), Holds>,
+    /// another is there) and by how many files and inline graphics it was looked at inside: at
+    /// [`MAX_DEPTH`], the files in it are not looked at, and at [`MAX_INLINE_DEPTH`], the inline
+    /// graphics in it are not.
+    placed: HashMap<(String, String, usize, u32), Holds>,
     /// What each of the document's symbols that a file's art shows holds, by how many files that art
     /// is in.
     symbols: HashMap<usize, Symbols>,
     /// How many files are being looked at inside one another.
     depth: usize,
+    /// How many inline graphics are being looked at inside one another, those of the files around
+    /// included: at [`MAX_INLINE_DEPTH`], those in them do not draw and are not looked at.
+    inline: u32,
     /// The placed documents replaced by their art, each with the keys of the files it was in and
     /// its own.
     opened: HashMap<NodeId, Vec<String>>,
@@ -63,6 +79,7 @@ impl Files {
             placed: HashMap::new(),
             symbols: HashMap::new(),
             depth: 0,
+            inline: 0,
             opened: HashMap::new(),
             stay: HashSet::new(),
             left: MAX_EXPAND_NODES as u64,
@@ -102,7 +119,7 @@ impl Files {
         if self.depth >= MAX_DEPTH || p.art_xf(p.natural()).is_none() {
             return Holds::default();
         }
-        let at = (p.key.clone(), p.link.path.clone(), self.depth);
+        let at = (p.key.clone(), p.link.path.clone(), self.depth, self.inline);
         if let Some(h) = self.placed.get(&at) {
             return *h;
         }
@@ -148,11 +165,19 @@ impl Files {
     /// hold. Such an instance stays as it is.
     fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
         let h = self.symbol_in(d, n, name, known);
-        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n, &mut HashSet::new()) {
+        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n) {
             // The type and strokes can also be the symbol's own: then the warning still says that
             // art stays.
             let unread = self.files_with_art(d, n, false, &mut HashMap::new()).max(1);
-            return Holds { any_text: h.any_text, any_strokes: h.any_strokes, unread, ..Holds::default() };
+            return Holds {
+                any_text: h.any_text,
+                any_strokes: h.any_strokes,
+                unread,
+                live_text: h.text || h.live_text,
+                live_strokes: h.strokes || h.live_strokes,
+                live_strokes_with_text: h.text && (h.any_strokes || h.text_strokes) || h.live_strokes_with_text,
+                ..Holds::default()
+            };
         }
         h
     }
@@ -161,7 +186,7 @@ impl Files {
     /// instance adds to it or takes from it.
     fn symbol_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
         let restroked = n.extras().symbol_overrides.iter().any(|o| o.stroke.is_some());
-        let key = (name.to_owned(), restroked.then_some(n.id));
+        let key = (name.to_owned(), restroked.then_some(n.id), self.inline);
         if let Some(h) = known.get(&key) {
             return *h;
         }
@@ -182,15 +207,19 @@ impl Files {
     /// How many placed documents whose files hold type or strokes, or can't be read, are in `n`, art
     /// of `d`, with those in its symbols, its opacity masks and the inline graphics of its type.
     /// Hidden ones count, as they do outside symbols, and those in a clipping path (`clipping`: `n`
-    /// is in one) do not. `known`: how many are in the symbols of `d`, by name.
-    fn files_with_art(&mut self, d: &Document, n: &Node, clipping: bool, known: &mut HashMap<String, usize>) -> usize {
+    /// is in one) do not. `known`: how many are in the symbols of `d`, by name and by how many inline
+    /// graphics they are shown inside.
+    fn files_with_art(&mut self, d: &Document, n: &Node, clipping: bool, known: &mut HashMap<(String, u32), usize>) -> usize {
         let clipping = clipping || n.is_clipping_path();
         let mut count = match &n.kind {
             NodeKind::PlacedDocument(p) if !clipping => usize::from(self.placed(d, p) != Holds::default()),
             NodeKind::SymbolInstance { symbol, .. } if !clipping => self.files_in_symbol(d, symbol, known),
-            NodeKind::Text(t) if !clipping => {
+            NodeKind::Text(t) if !clipping && self.inline < MAX_INLINE_DEPTH => {
+                self.inline += 1;
                 let inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
-                inline.fold(0, |sum: usize, i| sum.saturating_add(self.files_in_symbol(d, &i.symbol, known)))
+                let count = inline.fold(0, |sum: usize, i| sum.saturating_add(self.files_in_symbol(d, &i.symbol, known)));
+                self.inline -= 1;
+                count
             }
             _ => 0,
         };
@@ -203,13 +232,14 @@ impl Files {
         count
     }
 
-    fn files_in_symbol(&mut self, d: &Document, name: &str, known: &mut HashMap<String, usize>) -> usize {
-        if let Some(count) = known.get(name) {
+    fn files_in_symbol(&mut self, d: &Document, name: &str, known: &mut HashMap<(String, u32), usize>) -> usize {
+        let key = (name.to_owned(), self.inline);
+        if let Some(count) = known.get(&key) {
             return *count;
         }
-        known.insert(name.to_owned(), 0);
+        known.insert(key.clone(), 0);
         let count = d.symbols.iter().find(|s| s.name == name).map_or(0, |s| self.files_with_art(d, &s.art, false, known));
-        known.insert(name.to_owned(), count);
+        known.insert(key, count);
         count
     }
 
@@ -224,8 +254,18 @@ impl Files {
     fn shown_art(&mut self, d: &Document, n: &Node, (leaf, clipping): (bool, bool), symbols: &mut Symbols, h: &mut Holds) {
         let clipping = clipping || n.is_clipping_path();
         let inner = match &n.kind {
-            NodeKind::Text(_) => {
+            NodeKind::Text(t) => {
                 (h.text, h.any_text) = (true, true);
+                let frame = t.type_path_appearance().is_some_and(paints_stroke);
+                h.text_strokes |= frame || paints_stroke(&n.appearance) || t.runs.iter().any(|r| r.style.has_stroke());
+                if self.inline < MAX_INLINE_DEPTH {
+                    self.inline += 1;
+                    for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                        let graphic = self.symbol_in(d, n, &inline.symbol, symbols);
+                        h.text_strokes |= graphic.any_strokes || graphic.text_strokes || graphic.live_strokes_with_text;
+                    }
+                    self.inline -= 1;
+                }
                 return;
             }
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } => {
@@ -242,6 +282,10 @@ impl Files {
         h.any_text |= inner.any_text;
         h.any_strokes |= inner.any_strokes;
         h.strokes |= leaf && inner.strokes;
+        h.live_text |= inner.live_text;
+        h.live_strokes |= leaf && inner.live_strokes;
+        h.text_strokes |= inner.text_strokes;
+        h.live_strokes_with_text |= inner.live_strokes_with_text;
         h.unread = h.unread.saturating_add(inner.unread);
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -287,41 +331,47 @@ impl Files {
     }
 }
 
-/// Whether `art` of `d`, or a symbol in it that is not in `seen`, holds a placed document, in its
-/// opacity masks and the inline graphics of its type too.
-fn places_files(d: &Document, art: &Node, seen: &mut HashSet<String>) -> bool {
-    fn in_symbol(d: &Document, name: &str, seen: &mut HashSet<String>) -> bool {
-        seen.insert(name.to_owned()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| places_files(d, &s.art, seen))
+/// Whether `art` of `d`, or a symbol in it, holds a placed document, in its opacity masks and the
+/// inline graphics of its type too. Without recursion through the symbols: nothing limits how many
+/// inline graphics a document has inside one another.
+fn places_files(d: &Document, art: &Node) -> bool {
+    let (mut seen, mut names, mut next) = (HashSet::new(), vec![], Some(art));
+    while let Some(art) = next {
+        let (mut found, mut used) = (false, vec![]);
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| match &n.kind {
+            NodeKind::PlacedDocument(_) => found = true,
+            NodeKind::SymbolInstance { symbol, .. } => used.push(symbol.as_str()),
+            NodeKind::Text(t) => used.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+        // The first symbol used is looked into first, with all it uses.
+        names.extend(used.into_iter().rev());
+        let mut unseen = std::iter::from_fn(|| names.pop()).filter(|name| seen.insert(*name));
+        next = unseen.find_map(|name| d.symbols.iter().find(|s| s.name == name)).map(|s| &*s.art);
     }
-    let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-        found = found
-            || match &n.kind {
-                NodeKind::PlacedDocument(_) => true,
-                NodeKind::SymbolInstance { symbol, .. } => in_symbol(d, symbol, seen),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(d, &i.symbol, seen)),
-                _ => false,
-            };
-    });
-    found
+    false
 }
 
 /// Whether the box of object `id` of `d` is measured, and no object on the way would draw an
 /// unpainted path of that box: `id` is in an envelope, which maps its content by the box around it,
 /// or area type wraps around it or a group that holds it, and it is held only by envelopes and by
-/// groups and layers without effects or paint of their own that are not compound shapes.
+/// groups and layers without effects or paint of their own that are not compound shapes. A Pathfinder
+/// effect counts only on a layer or a group that does not clip: on the others it combines nothing.
 fn is_measured(d: &Document, id: NodeId) -> bool {
-    let plain = |n: &Node| {
-        !n.is_compound_shape()
-            && !n.appearance.effects.iter().any(|e| e.visible)
-            && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
+    let changed = |n: &Node| {
+        let combines = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
+        n.appearance.effects.iter().any(|e| e.visible && (combines || !effects::is_pathfinder(&e.id)))
     };
+    let plain = |n: &Node| !n.is_compound_shape() && !changed(n) && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
     let Some(path) = d.ancestry(id) else { return false };
     let mut measured = false;
     for n in path.into_iter().filter_map(|holder| d.node(holder)) {
         measured |= n.extras().wrap.is_some() && !n.is_layer();
         if n.id == id {
-            return measured && !n.appearance.effects.iter().any(|e| e.visible);
+            return measured && !changed(n);
         }
         match n.kind {
             NodeKind::Envelope { .. } => measured = true,
@@ -353,17 +403,32 @@ pub(super) fn unread_warning(count: usize) -> Option<String> {
     }
 }
 
+/// The warning an output gives when the outline options left type (`text`) or strokes as they are
+/// in symbol instances of placed documents ([`Holds::live_text`], [`Holds::live_strokes`]). It says
+/// what may stay: a writer that applies the instance's perspective or effects outlines some of it.
+pub(crate) fn live_instance_warning(text: bool, strokes: bool) -> Option<String> {
+    let what = match (text, strokes) {
+        (false, false) => return None,
+        (true, false) => "type",
+        (false, true) => "strokes",
+        (true, true) => "type and strokes",
+    };
+    Some(format!(
+        "{what} may not be converted to outlines in a placed document's symbol instance that is in perspective or has effects on its fills or strokes: its symbol or opacity mask holds another placed document"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Rect, shapes};
+    use craft_geom::{Affine, Point, Rect, shapes};
     use serde_json::json;
     use vectorcraft_color::Paint;
-    use vectorcraft_doc::{Appearance, Effect, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Symbol, TextObject, TextRun};
 
     use super::super::FlattenOptions;
-    use super::super::apply::{apply, plan};
+    use super::super::apply::{LeftArt, apply, plan};
     use super::*;
     use crate::tests_links::{Folder, session, write};
 
@@ -469,10 +534,61 @@ mod tests {
         let plan = plan(&d, &[id], &o, true, None).unwrap();
         assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
         d.images.clear();
-        let mut unread = 0;
-        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut unread).unwrap();
+        let mut left = LeftArt::default();
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut left).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-        assert_eq!(unread, 1);
+        assert_eq!((left.unread, left.live.len()), (1, 0));
+    }
+
+    /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the
+    /// visible one off, which would combine that art, and keeps a hidden one listed.
+    #[test]
+    fn an_opened_file_leaves_out_the_placed_documents_pathfinder_effect() {
+        let dir = Folder::new("flatten-files-pathfinder");
+        let (mut d, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-pathfinder");
+        let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let n = d.node_mut(id).unwrap();
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        Files::new().open(&mut d, id, None).unwrap();
+        let group = d.node(id).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(group.appearance.effects, kept);
+    }
+
+    /// The art of a file in an envelope gets the box that the envelope measures also when the placed
+    /// document or the envelope has a Pathfinder effect, which does nothing there.
+    #[test]
+    fn a_pathfinder_effect_keeps_the_box_a_file_gets_in_an_envelope() {
+        let dir = Folder::new("flatten-files-pathfinder-box");
+        let src = dir.file("frame.vectorcraft");
+        linked_frame(&src, "flatten-files-pathfinder-box");
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": src, "at": [200, 150], "crop": "bounding"})).unwrap()["ids"][0].clone();
+        let id = NodeId(placed.as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [placed]})).unwrap();
+        s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap();
+        let d = Document::clone(&s.doc().unwrap().doc);
+        let (envelope, ..) = d.position(id).unwrap();
+        let envelope = envelope.unwrap();
+        assert!(matches!(d.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
+
+        let opened = |on: Option<NodeId>| {
+            let mut d = d.clone();
+            if let Some(on) = on {
+                d.node_mut(on).unwrap().appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+            }
+            Files::new().open(&mut d, id, None).unwrap();
+            d.node(id).unwrap().clone()
+        };
+        let plain = opened(None);
+        let first = &plain.children().unwrap()[0];
+        assert!(matches!(first.kind, NodeKind::Path { .. }), "the box");
+        assert!(*first.appearance == Appearance::basic(Paint::None, Paint::None, 0.0), "the box has no paint");
+        for on in [id, envelope] {
+            assert!(opened(Some(on)) == plain, "{on:?}");
+        }
     }
 
     /// A placed document without a height draws nothing: nothing in its file is outlined, and it
@@ -560,10 +676,53 @@ mod tests {
         assert!(!files.placed_within(d, p, Some(NodeId(1))).text, "too deep in an opened file");
     }
 
+    /// Inline graphics are looked into as deep as they draw, also in type whose graphics go so deep
+    /// that looking at them all would run out of stack.
+    #[test]
+    fn inline_graphics_are_looked_into_as_deep_as_they_draw() {
+        let dir = Folder::new("flatten-files-inline");
+        let (mut linked, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-inline");
+        let link = linked.remove(id).unwrap();
+        let type_with = |d: &mut Document, graphic: usize| {
+            let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+            t.runs = vec![TextRun::inline(InlineArt::new(graphic.to_string()), CharStyle::default())];
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let drawn = MAX_INLINE_DEPTH as usize;
+        for (graphics, looked_at) in [(1, true), (drawn, true), (drawn + 1, false), (10_000, false)] {
+            // Each graphic holds type with the next one, and the last one is the link.
+            let mut d = linked.clone();
+            let mut symbols = vec![];
+            for i in 1..graphics {
+                let art = Arc::new(type_with(&mut d, i));
+                symbols.push(Symbol { dynamic: false, name: (i - 1).to_string(), art });
+            }
+            symbols.push(Symbol { dynamic: false, name: (graphics - 1).to_string(), art: link.clone() });
+            d.symbols.extend(symbols);
+            let n = type_with(&mut d, 0);
+
+            let (mut files, mut holds) = (Files::new(), Holds::default());
+            files.art(&d, &n, (true, false), &mut HashMap::new(), &mut holds);
+            assert_eq!(holds.text_strokes, looked_at, "the strokes of the link in {graphics} graphics");
+            let count = files.files_with_art(&d, &n, false, &mut HashMap::new());
+            assert_eq!(count, usize::from(looked_at), "the links in {graphics} graphics");
+            assert_eq!(files.inline, 0);
+            assert!(places_files(&d, &n), "{graphics} graphics");
+        }
+    }
+
     #[test]
     fn the_unread_warning_counts_placed_documents() {
         assert_eq!(unread_warning(0), None);
         assert!(unread_warning(1).unwrap().starts_with("1 placed document can"));
         assert!(unread_warning(3).unwrap().starts_with("3 placed documents can"));
+    }
+
+    #[test]
+    fn the_live_instance_warning_names_what_stays() {
+        assert_eq!(live_instance_warning(false, false), None);
+        for (text, strokes, what) in [(true, false, "type"), (false, true, "strokes"), (true, true, "type and strokes")] {
+            assert!(live_instance_warning(text, strokes).unwrap().starts_with(&format!("{what} may not be converted to outlines")), "{what}");
+        }
     }
 }

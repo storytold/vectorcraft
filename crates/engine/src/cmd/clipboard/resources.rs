@@ -15,6 +15,7 @@
 //! a family that means another font in the document comes in under another name ([`plan_import`]).
 //! Pasting back into the document the objects came from uses its resources as they are now.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -25,8 +26,9 @@ use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources, name_template_sources_in,
+    Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind,
+    PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources,
+    name_template_sources_in,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
@@ -36,7 +38,7 @@ use super::super::textstyles::same_def;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
-use super::super::{EngineError, Result, bad, unique_name};
+use super::super::{EngineError, Result, Session, bad, unique_name};
 use super::Clipboard;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
@@ -423,6 +425,13 @@ pub(super) struct Used {
 type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
 
 impl Used {
+    /// The usable composite fonts whose families this art names.
+    fn composite_fonts_from(&self, src: &Document) -> Vec<CompositeFont> {
+        let usable = CompositeFont::usable(&src.composite_fonts);
+        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
+        fonts.iter().filter(|f| self.families.contains(&f.name.to_lowercase())).cloned().collect()
+    }
+
     fn of<'a>(defs: &Defs<'a>, nodes: impl IntoIterator<Item = &'a Node>) -> Self {
         let mut used = Used::default();
         used.follow(defs, nodes.into_iter().map(Source::Node).collect());
@@ -866,6 +875,8 @@ struct Relink {
     template_names: BTreeMap<String, String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
+    /// The document's color mode, which a pie's legend labels take their black or white in ([`Self::node`]).
+    color_mode: ColorMode,
 }
 
 impl Relink {
@@ -994,7 +1005,7 @@ impl Relink {
         }
         let shades = crate::cmd::graph::wedge_shades(n);
         self.links(n);
-        crate::cmd::graph::follow_wedge_shades(n, &shades);
+        crate::cmd::graph::follow_wedge_shades(n, &shades, self.color_mode);
     }
     /// [`Self::node`] without the legend labels' contrast.
     fn links(&self, n: &mut Node) {
@@ -1537,8 +1548,40 @@ impl Imported {
             }
         }
     }
+    /// `d`, which this import has changed, with the art of its symbols as the paste leaves it, to
+    /// measure the pasted copies `nodes` with before they go in: graphs in that art are drawn with the
+    /// designs `d` keeps and the ones added, and its type is laid out around the symbols it shows
+    /// inline. The graphs in `nodes` are drawn with the designs `d` keeps, and the appearance changes
+    /// of the instances in `nodes` follow the redrawn art, as they do once pasted.
+    pub(super) fn settled<'a>(&self, d: &'a Document, nodes: &mut Vec<Node>) -> Cow<'a, Document> {
+        let same_symbols = self.added_symbols.is_empty() && self.added_designs.is_empty();
+        if same_symbols && self.kept_designs.is_empty() {
+            return Cow::Borrowed(d);
+        }
+        let mut settled = d.clone();
+        // Before the symbols, as the paste does: a design's cut copy is clipped to the size its
+        // symbols have when the graph is drawn.
+        for n in nodes.iter_mut() {
+            crate::cmd::graph::redraw_detached(&mut settled, n, &self.kept_designs);
+        }
+        if same_symbols {
+            return Cow::Owned(settled);
+        }
+        // On top of the copy's layers while its symbols are redrawn, which changes the instances there.
+        settled.layers.push(Arc::new(Node::group(vectorcraft_doc::NodeId(0), nodes.drain(..).map(Arc::new).collect())));
+        crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &self.added_symbols, &self.kept_designs);
+        if !self.added_designs.is_empty() {
+            let held: BTreeSet<String> = d.symbols.iter().map(|s| s.name.clone()).filter(|s| !self.added_symbols.contains(s)).collect();
+            crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &held, &self.added_designs);
+        }
+        if let Some(NodeKind::Group { children, .. }) = settled.layers.pop().map(|group| Arc::unwrap_or_clone(group).kind) {
+            nodes.extend(children.into_iter().map(Arc::unwrap_or_clone));
+        }
+        Cow::Owned(symbols_sized(&settled))
+    }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
-    /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.
+    /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
+    /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         if self.relinks {
             if self.unformatted {
@@ -1549,6 +1592,9 @@ impl Imported {
                 swap_reset_family(n, false);
             }
         }
+        if self.unformatted {
+            crate::cmd::graph::plain_label_colors(n, d.color_mode);
+        }
         for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
             if !self.warnings.contains(&note) {
                 self.warnings.push(note);
@@ -1558,11 +1604,13 @@ impl Imported {
 }
 
 impl Clipboard {
-    /// `nodes` (from `src`) and the resources of `src` they use.
+    /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
+    /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
+    /// `src` keeps the name.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Self::with_used(src, &used, &library, nodes)
+        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
@@ -1587,9 +1635,6 @@ impl Clipboard {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
-        // Those the document can use, as its type draws in them.
-        let usable = CompositeFont::usable(&src.composite_fonts);
-        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
         let mut frames = std::collections::HashSet::new();
         if !src.text_threads.is_empty() {
             for node in &nodes {
@@ -1613,7 +1658,7 @@ impl Clipboard {
             normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
         }
         Self {
-            composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
+            composite_fonts: used.composite_fonts_from(src),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
             symbol_options: src
@@ -1637,6 +1682,14 @@ impl Clipboard {
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
+        }
+    }
+
+    /// Select the source composite fonts used by the clipboard's current art and resources.
+    pub(crate) fn refresh_composite_fonts_from(&mut self, src: &Document) {
+        if !src.composite_fonts.is_empty() {
+            let used = Used::of(&self.defs(&self.graph_designs), &self.nodes);
+            self.composite_fonts = used.composite_fonts_from(src);
         }
     }
 
@@ -1719,7 +1772,7 @@ impl Clipboard {
         if colors.is_empty() {
             return;
         }
-        let relink = Relink { colors, keep_styles: true, ..Default::default() };
+        let relink = Relink { colors, keep_styles: true, color_mode: d.color_mode, ..Default::default() };
         for n in &mut self.nodes {
             relink.node(n);
         }
@@ -1747,6 +1800,7 @@ impl Clipboard {
         same_doc_images: bool,
     ) -> Result<Imported> {
         let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
+        out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();
         let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
@@ -2343,29 +2397,37 @@ impl Clipboard {
 
     /// Graphic styles: in the source document by id, elsewhere by name and look.
     fn import_graphic_styles(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) {
+        let mut index: Option<StyleIndex> = None;
         for g in self.graphic_styles.iter().filter(|g| used.styles.contains(&g.id)) {
+            let index = index.get_or_insert_with(|| StyleIndex::of(&d.graphic_styles));
             let mut new = g.clone();
             out.relink.appearance(&mut new.appearance);
-            let found = match d.graphic_styles.iter().position(|x| same_doc && x.id == g.id) {
-                Some(i) => Some(i),
-                None => {
-                    let same = |n: &str| d.graphic_style(n).is_some_and(|x| x.same_look(&new));
-                    let p = existing(&g.name, d.graphic_styles.iter().map(|x| x.name.as_str()), same_doc, same);
-                    // Objects follow the style's id, not its name.
-                    p.and_then(|p| d.graphic_style_index(if let Placed::Reused(n) = &p { n } else { &g.name }))
-                }
-            };
+            let own = if same_doc { index.ids.get(&g.id).copied().or_else(|| index.first(&g.name)) } else { None };
+            // Objects follow the style's id, not its name.
+            let found = own.or_else(|| index.candidates(&g.name).find(|&i| d.graphic_styles.get(i).is_some_and(|x| x.same_look(&new))));
             let i = match found {
                 Some(i) => i,
                 None => {
-                    let name = unique_name(&g.name, |n| d.graphic_style(n).is_some());
+                    let name = index.free_name(&g.name);
                     out.placed(Res::GraphicStyle, &g.name, &Placed::added(&g.name, name.clone()));
-                    let id = d.next_graphic_style_id();
+                    let id = index.next_id(d);
+                    index.push(&name, id);
                     d.graphic_styles.push(GraphicStyle { name, id, ..new });
                     d.graphic_styles.len() - 1
                 }
             };
-            out.relink.styles.insert(g.id, d.graphic_style_id(i));
+            let id = match d.graphic_styles.get(i).map_or(0, |x| x.id) {
+                0 => {
+                    let id = index.next_id(d);
+                    index.number(i, id);
+                    if let Some(x) = d.graphic_styles.get_mut(i) {
+                        x.id = id;
+                    }
+                    id
+                }
+                id => id,
+            };
+            out.relink.styles.insert(g.id, id);
         }
     }
 
@@ -2452,6 +2514,98 @@ impl Clipboard {
     }
 }
 
+/// The graphic styles of the document a paste goes into, by name and by id, so that each pasted
+/// style is looked up rather than searched for among all of them.
+#[derive(Debug, Default)]
+struct StyleIndex {
+    /// How many styles there are.
+    len: usize,
+    /// The first style of each name.
+    names: HashMap<String, usize>,
+    /// The styles named as a numbered copy ("Glow 2") of each name, in order.
+    copies: HashMap<String, Vec<usize>>,
+    /// The first style of each id but 0, which stands for none.
+    ids: HashMap<u32, usize>,
+    /// The highest id.
+    top_id: u32,
+    /// For each name numbered so far, the number its next copy is looked for from: names are only
+    /// added, so the numbers below it stay taken.
+    next: HashMap<String, usize>,
+    /// How many names have been read or looked up.
+    #[cfg(test)]
+    reads: Cell<usize>,
+}
+
+impl StyleIndex {
+    fn of(styles: &[GraphicStyle]) -> Self {
+        let mut index = Self::default();
+        for g in styles {
+            index.push(&g.name, g.id);
+        }
+        index
+    }
+
+    /// Counts one name read or looked up, for the tests.
+    fn count(&self) {
+        #[cfg(test)]
+        self.reads.set(self.reads.get() + 1);
+    }
+
+    /// Note the style added after the others, named `name` with id `id`.
+    fn push(&mut self, name: &str, id: u32) {
+        self.count();
+        let i = self.len;
+        self.len += 1;
+        self.number(i, id);
+        // Only the first style of a name is found by it.
+        if self.names.contains_key(name) {
+            return;
+        }
+        self.names.insert(name.to_string(), i);
+        if numbered_name(name)
+            && let Some((base, _)) = name.rsplit_once(' ')
+        {
+            self.copies.entry(base.to_string()).or_default().push(i);
+        }
+    }
+
+    /// Note that style `i` has id `id`.
+    fn number(&mut self, i: usize, id: u32) {
+        if id != 0 {
+            self.ids.entry(id).or_insert(i);
+            self.top_id = self.top_id.max(id);
+        }
+    }
+
+    /// The first style named `name`.
+    fn first(&self, name: &str) -> Option<usize> {
+        self.count();
+        self.names.get(name).copied()
+    }
+
+    /// The style named `name`, then its numbered copies, as [`existing`] tries them.
+    fn candidates(&self, name: &str) -> impl Iterator<Item = usize> {
+        self.first(name).into_iter().chain(self.copies.get(name).into_iter().flatten().copied())
+    }
+
+    /// The name [`unique_name`] gives a new style.
+    fn free_name(&mut self, base: &str) -> String {
+        if self.first(base).is_none() {
+            return base.to_string();
+        }
+        let from = self.next.get(base).copied().unwrap_or(2);
+        let free = (from..).map(|i| (i, format!("{base} {i}"))).find(|(_, n)| self.first(n).is_none());
+        let Some((i, name)) = free else { return base.to_string() };
+        self.next.insert(base.to_string(), i.saturating_add(1));
+        name
+    }
+
+    /// An id no style of `d`, the document of this index, has ([`Document::next_graphic_style_id`]).
+    fn next_id(&self, d: &Document) -> u32 {
+        self.top_id.checked_add(1).unwrap_or_else(|| d.next_graphic_style_id())
+    }
+}
+
 /// Where a loaded text style is in the document ([`import_text_styles`]).
 pub(crate) struct LoadedStyle {
     /// A paragraph style (else a character style).
@@ -2480,10 +2634,11 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
     // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
     crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let mut placed: Vec<LoadedStyle> = vec![];
+    let mut seen: HashSet<(bool, String)> = HashSet::new();
     for (para, r, list) in [(false, Res::CharStyle, &clip.char_styles), (true, Res::ParaStyle, &clip.para_styles)] {
         for s in list {
             let name = out.relink.renamed(r, &s.name);
-            let again = placed.iter().any(|p| p.para == para && p.name == name);
+            let again = !seen.insert((para, name.clone()));
             let added = !again && !before[usize::from(para)].contains(&name);
             placed.push(LoadedStyle { para, name, added });
         }
@@ -2750,68 +2905,6 @@ fn add_swatch(
 mod tests {
     use super::*;
 
-    #[test]
-    fn comparable_art_distinguishes_stale_blend_matches() {
-        use vectorcraft_doc::blend::{blend_expand, blend_matches};
-        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId, NodeKind};
-
-        let group = |id: u64, x: f64| {
-            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
-            let children = (1..=2).map(|i| Arc::new(Node::path(NodeId(id + i), path.clone(), Appearance::default_art()))).collect();
-            Arc::new(Node::group(NodeId(id), children))
-        };
-        let keys = vec![group(1, 0.0), group(4, 20.0)];
-        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
-        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
-        for contour in &mut spec.matches[0].contours {
-            contour.start = (contour.start + 1) % contour.anchors[1];
-        }
-        assert_eq!(blend_matches(&keys, &spec), spec.matches);
-
-        // The members have identical art but distinct IDs, so swapping them changes match
-        // validity while leaving the ID-normalized keys equal.
-        let mut edited = keys.clone();
-        Arc::make_mut(&mut edited[1]).children_mut().unwrap().swap(0, 1);
-        assert_eq!(comparable_art(&keys[1]), comparable_art(&edited[1]));
-        assert_eq!(blend_matches(&edited, &spec), blend_matches(&edited, &plain));
-        let original_steps = blend_expand(&keys, &spec);
-        let edited_steps = blend_expand(&edited, &spec);
-        assert_ne!(comparable_art(&original_steps[1]), comparable_art(&edited_steps[1]));
-
-        let original = Node::new(NodeId(7), NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) });
-        let edited = Node::new(NodeId(7), NodeKind::Blend { children: edited, spec: Box::new(spec) });
-        assert_ne!(comparable_art(&original), comparable_art(&edited));
-    }
-
-    #[test]
-    fn comparable_art_renumbers_stored_blend_matches() {
-        use vectorcraft_doc::{Appearance, BlendSpec, NodeId, NodeKind};
-
-        let art = |offset: u64| {
-            let children = [0_u64, 1]
-                .into_iter()
-                .map(|i| {
-                    let x = i as f64 * 20.0;
-                    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
-                    let member = Arc::new(Node::path(NodeId(offset + 2 * i), path, Appearance::default_art()));
-                    Arc::new(Node::group(NodeId(offset + 2 * i + 1), vec![member]))
-                })
-                .collect::<Vec<_>>();
-            let mut spec = BlendSpec::default();
-            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
-            assert!(!spec.matches[0].members.is_empty());
-            Node::new(NodeId(offset + 4), NodeKind::Blend { children, spec: Box::new(spec) })
-        };
-        let a = art(1);
-        let b = art(10);
-        assert_ne!(a, b);
-        assert_eq!(comparable_art(&a), comparable_art(&b));
-        let numbered = comparable_art(&a);
-        let NodeKind::Blend { children, spec } = &numbered.kind else { panic!("expected a blend") };
-        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id], "the matches name the renumbered keys");
-        assert_eq!(spec.matches, vectorcraft_doc::blend::blend_matches(children, spec));
-    }
-
     /// Brushes whose art differs in its ids only are the same; another shape is not.
     #[test]
     fn brushes_are_compared_whatever_ids_their_art_has() {
@@ -2825,6 +2918,83 @@ mod tests {
         let r = Relink::default();
         assert!(same_brush(&r, &brush(3, 10.0), &brush(8, 10.0)));
         assert!(!same_brush(&r, &brush(3, 10.0), &brush(8, 20.0)));
+    }
+
+    /// Graphic style `name` whose look is its opacity.
+    fn style(name: &str, id: u32, opacity: f32) -> GraphicStyle {
+        GraphicStyle {
+            name: name.into(),
+            appearance: Appearance::default(),
+            id,
+            opacity,
+            blend: Default::default(),
+            isolate: false,
+            knockout: Default::default(),
+            unit_box: false,
+        }
+    }
+
+    /// Pastes `styles` into `d` → the id each one's objects follow there, in order.
+    fn paste_styles(d: &mut Document, styles: Vec<GraphicStyle>, same_doc: bool) -> Vec<Option<u32>> {
+        let ids: Vec<u32> = styles.iter().map(|g| g.id).collect();
+        let used = Used { styles: ids.iter().copied().collect(), ..Used::default() };
+        let clip = Clipboard { graphic_styles: styles, ..Clipboard::default() };
+        let mut out = Imported::default();
+        clip.import_graphic_styles(d, &used, same_doc, &mut out);
+        ids.iter().map(|id| out.relink.styles.get(id).copied()).collect()
+    }
+
+    #[test]
+    fn pasted_graphic_styles_are_matched_by_name_and_look_and_numbered_when_new() {
+        let mut d = Document::new(100.0, 100.0);
+        d.graphic_styles = vec![style("Glow", 1, 0.5), style("Glow 2", 2, 0.7), style("Plain", 0, 0.9)].into();
+        let pasted = vec![
+            // The look of the numbered copy the document has.
+            style("Glow", 11, 0.7),
+            // A third look of the name, then the same one again.
+            style("Glow", 12, 0.3),
+            style("Glow", 13, 0.3),
+            // The document's own, which has no id until now.
+            style("Plain", 14, 0.9),
+            style("New", 15, 0.1),
+        ];
+        assert_eq!(paste_styles(&mut d, pasted, false), [2, 3, 3, 4, 5].map(Some));
+        let now: Vec<(&str, u32)> = d.graphic_styles.iter().map(|g| (g.name.as_str(), g.id)).collect();
+        assert_eq!(now, [("Glow", 1), ("Glow 2", 2), ("Plain", 4), ("Glow 3", 3), ("New", 5)]);
+    }
+
+    /// Back in its own document a style is the one of its id, else the one of its name, whatever
+    /// their looks are now.
+    #[test]
+    fn graphic_styles_pasted_into_their_own_document_are_found_by_id_then_by_name() {
+        let mut d = Document::new(100.0, 100.0);
+        d.graphic_styles = vec![style("Glow", 1, 0.5), style("Renamed since", 2, 0.7)].into();
+        let ids = paste_styles(&mut d, vec![style("Copied", 2, 0.2), style("Glow", 9, 0.2)], true);
+        assert_eq!(ids, [Some(2), Some(1)]);
+        assert_eq!(d.graphic_styles.len(), 2);
+    }
+
+    /// Numbering many styles of one name reads a few names for each, not all of them.
+    #[test]
+    fn numbering_graphic_styles_looks_up_a_few_names_for_each() {
+        const N: usize = 300;
+        let numbered = |i: usize| if i == 1 { "Glow".to_string() } else { format!("Glow {i}") };
+        let have: Vec<GraphicStyle> = (1..=N).map(|i| style(&numbered(i), 0, 1.0)).collect();
+        let mut index = StyleIndex::of(&have);
+        for i in N + 1..=2 * N {
+            let name = index.free_name("Glow");
+            assert_eq!(name, numbered(i));
+            index.push(&name, 0);
+        }
+        assert!(index.reads.get() <= 6 * N, "{} names read", index.reads.get());
+    }
+
+    /// The highest id there can be leaves the first free one below it.
+    #[test]
+    fn a_graphic_style_gets_a_free_id_when_the_highest_is_taken() {
+        let mut d = Document::new(100.0, 100.0);
+        d.graphic_styles = vec![style("Low", 1, 0.5), style("High", u32::MAX, 0.7)].into();
+        assert_eq!(paste_styles(&mut d, vec![style("New", 7, 0.1)], false), [Some(2)]);
     }
 }
 

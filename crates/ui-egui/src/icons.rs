@@ -355,15 +355,16 @@ mod tests {
         }
     }
 
-    /// An id that no set has draws nothing and raises no error at build time. Every icon id this crate's code
-    /// writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
+    /// An id that no set has draws nothing and raises no error at build time. Every icon id the code of this crate and
+    /// of the dialogs' crate writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
     /// app's set. Other ids built in match arms and tuple tables are not scanned.
     #[test]
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
         let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
-        let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             for entry in entries {

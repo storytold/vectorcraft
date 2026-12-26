@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::progress::Progress;
+use vectorcraft_engine::cmd::fileio::{self, progress::Progress};
 use vectorcraft_engine::file_access::ScopeHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::font_install::Cancel;
@@ -499,6 +499,13 @@ impl Background {
         self.hide(Kind::Save)
     }
 
+    /// Hides document `uid`'s saves in progress from the progress window (they go on).
+    pub(crate) fn hide_saves_of(&mut self, uid: u64) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == Kind::Save && j.doc == Some(uid)) {
+            j.hidden = true;
+        }
+    }
+
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
         self.awaits() || !self.lookups.is_empty()
@@ -606,7 +613,7 @@ fn start(
             "vectorcraft-save",
             Box::new(move |lane| {
                 let r = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
+                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b).inspect(|()| fileio::settle_new(p)))))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
                 // The app may have quit meanwhile: nothing to hand it to.
                 let _ = tx.send((id, r));
