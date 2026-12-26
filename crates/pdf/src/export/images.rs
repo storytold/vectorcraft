@@ -57,7 +57,7 @@ impl ImageKey {
 
 /// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
 /// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
-/// they have one.
+/// they have one. Also a gradient's pixels in the process inks it puts down ([`process_image`]).
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
@@ -96,6 +96,34 @@ impl CustomImage for Tinted {
     fn device_n_space(&self) -> Option<DeviceNSpace> {
         self.device_n.clone()
     }
+}
+
+/// Which of the process inks pixels of CMYK ink amounts `inks` put down where `alpha` shows them.
+pub(super) fn printed_inks(inks: &[u8], alpha: &[u8]) -> [bool; 4] {
+    let mut used = [false; 4];
+    for (pixel, _) in inks.as_chunks::<4>().0.iter().zip(alpha).filter(|(_, a)| **a > 0) {
+        for (used, ink) in used.iter_mut().zip(pixel) {
+            *used |= *ink > 0;
+        }
+    }
+    used
+}
+
+/// An image of `width` × `height` pixels of CMYK ink amounts `inks` in a DeviceN space of the `used`
+/// process inks, with `alpha` as its soft mask when some pixel isn't opaque. The plates of the other
+/// inks keep what is below it where it overprints (ISO 32000-1, 8.6.7). `None` without a used ink, and
+/// when the buffers don't hold that many pixels.
+pub(super) fn process_image(inks: &[u8], used: [bool; 4], alpha: Vec<u8>, (width, height): (u32, u32), interpolate: bool) -> Option<Image> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || inks.len() as u64 != pixels * 4 || alpha.len() as u64 != pixels {
+        return None;
+    }
+    let colorants = Process::ALL.into_iter().zip(used).filter(|(_, used)| *used).map(|(ink, _)| Colorant::Process(ink));
+    let space = DeviceNSpace::new(colorants)?;
+    let tints = inks.as_chunks::<4>().0.iter().flat_map(|pixel| pixel.iter().zip(used).filter(|(_, used)| *used).map(|(ink, _)| *ink)).collect();
+    let alpha = alpha.iter().any(|a| *a < 255).then(|| Arc::new(alpha));
+    let image = Tinted { color: Arc::new(tints), alpha, width, height, space: ImageColorspace::DeviceN, device_n: Some(space) };
+    Image::from_custom(image, interpolate).ok()
 }
 
 impl Exporter<'_> {
