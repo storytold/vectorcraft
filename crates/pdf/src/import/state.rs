@@ -748,7 +748,8 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`],
+    /// [`Builder::split_mixed`]).
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,

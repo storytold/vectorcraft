@@ -458,13 +458,19 @@ impl<'p> Builder<'p> {
     /// comes with the group whose layer it goes to. Any other group noted stays one object.
     fn split_mixed(&mut self, mut n: Arc<Node>, group: Option<usize>) -> Vec<(Arc<Node>, Option<usize>)> {
         let Some(MixedClip { drawn, .. }) = self.mixed.remove(&n.id) else { return vec![(n, group)] };
-        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
-        // The groups after the first are ones the file doesn't draw, so each counts as an object too.
-        let Some(left) = self.objects_left.checked_sub(MORE_WAYS_TO_SHOW).filter(|_| clips) else {
+        let path = if let NodeKind::Group { children, clip: true } = &n.kind { children.first() } else { None };
+        let anchors = path.map(|path| path.path_data().map_or(0, PathData::anchor_count));
+        // The groups after the first are ones the file doesn't draw, so each counts as an object too, and
+        // the anchors of its copy of the clipping path count.
+        let left = anchors.and_then(|anchors| {
+            let anchors = self.clip_anchors_left.checked_sub(anchors.checked_mul(MORE_WAYS_TO_SHOW)?)?;
+            Some((self.objects_left.checked_sub(MORE_WAYS_TO_SHOW)?, anchors))
+        });
+        let Some(left) = left else {
             self.keep_whole(art_of(Arc::make_mut(&mut n)), &drawn);
             return vec![(n, group)];
         };
-        self.objects_left = left;
+        (self.objects_left, self.clip_anchors_left) = left;
         let mut first = Arc::unwrap_or_clone(n);
         let mut art = first.children_mut().map(std::mem::take).unwrap_or_default().into_iter();
         let Some(clip) = art.next() else { return vec![] };
@@ -478,7 +484,9 @@ impl<'p> Builder<'p> {
                 }
             }
         }
-        self.objects_left += (MORE_WAYS_TO_SHOW + 1).saturating_sub(parts.len());
+        let unused = (MORE_WAYS_TO_SHOW + 1).saturating_sub(parts.len());
+        self.objects_left += unused;
+        self.clip_anchors_left += unused * anchors.unwrap_or_default();
         let mut split = Vec::with_capacity(parts.len());
         for (i, (_, group, art)) in parts.into_iter().enumerate() {
             let (mut n, mut clip) = (first.clone(), clip.clone());
@@ -3848,6 +3856,22 @@ mod tests {
             let found: Vec<_> = split.iter().map(|(n, g)| (*g, n.children().unwrap().len(), n.children().unwrap()[1].opacity)).collect();
             assert_eq!(found, [(Some(UNSORTED), 2, 0.5), (None, 2, 0.25)]);
         });
+    }
+
+    /// A clip group splits by the layers of its art while there is room for the anchors of the copies of
+    /// its clipping path. Only the copies made count.
+    #[test]
+    fn the_copies_of_a_clip_split_by_layer_stay_within_the_anchors_left() {
+        for (anchors, groups, left) in [(6, 2, 3), (5, 1, 5)] {
+            with_builder(9, usize::MAX, |b| {
+                b.clip_anchors_left = anchors;
+                let mut clip = clip_group(b, &[(1.0, BlendMode::Normal); 2]);
+                b.note_mixed(&mut clip, vec![Some(UNSORTED), None]);
+                let split = b.split_mixed(Arc::new(clip), None);
+                let hidden = split.iter().flat_map(|(n, _)| n.children().unwrap()).filter(|n| !n.visible).count();
+                assert_eq!((split.len(), hidden, b.clip_anchors_left), (groups, 2 - groups, left), "{anchors} anchors");
+            });
+        }
     }
 
     /// A clip group of a triangle round rectangles, each with an opacity and a blend mode of `art`.
