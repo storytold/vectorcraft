@@ -39,8 +39,8 @@ const PLACEMENT_SLOT_SHIFT: u32 = 20;
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
-/// What the placements of a [`effects::placed_image_group`], or of type or an image that a Rasterize
-/// image is made of, share while they are drawn, if anything.
+/// What the placements of a [`effects::placed_image_group`], or of type, an image or a symbol instance
+/// that a Rasterize image is made of, share while they are drawn, if anything.
 #[derive(Default)]
 struct GroupImages {
     /// The image that its Rasterize effect makes.
@@ -56,7 +56,7 @@ struct GroupImages {
 enum FxDraw {
     /// An object whose own image no Transform effect places.
     Object,
-    /// Type or an image, in one of the places of its image ([`Renderer::draw_staged`]).
+    /// Type, an image or a symbol instance, in one of the places of its image ([`Renderer::draw_staged`]).
     Stage,
     /// A [`effects::placed_image_group`].
     Group,
@@ -155,6 +155,16 @@ fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
     #[cfg(test)]
     SHAPE_BOUNDS_MEASURES.set(SHAPE_BOUNDS_MEASURES.get() + 1);
     drawn_bounds(symbols, node)
+}
+
+/// The most objects that the art of `a` can take of the frame's symbol budget
+/// ([`Renderer::charge_fx_instance`]). `None` when `a` is no symbol instance.
+fn fx_instance_objects(symbols: &SymbolBoxes, a: &Node) -> Option<u64> {
+    let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return None };
+    Some(symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
+        Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
+        None => s.art.count() as u64,
+    }))
 }
 
 /// The art of the symbol that `n` shows, when it is an instance of a symbol of the document.
@@ -773,7 +783,7 @@ impl Renderer {
     /// each of `maps`, the Transform effects after that Rasterize effect, the lowest first: its art
     /// and its image, on the image's own pixel grid, move with each map. A map that flattens the
     /// art leaves nothing to draw. `shape` is a path's own path with its fill rule, and `None` for
-    /// type and images; with `kept`, `stage` is kept across frames and so are the geometry and
+    /// type, images and symbol instances; with `kept`, `stage` is kept across frames and so are the geometry and
     /// rasters drawn for it. With more than one map, the image is made once for all of them
     /// ([`Kept::for_placements`]), and so are the images placed in it that charge no symbols and no
     /// band pixels, outside Rasterize bands ([`PlacedImages`]); each placement keeps its own rasters
@@ -830,20 +840,24 @@ impl Renderer {
         }
     }
 
-    /// Draw type or an image `a` with its Rasterize image in the places that the Transform effects
-    /// after it put it in. `false`, with nothing drawn, when no Transform effect places an image of
-    /// `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its
-    /// document.
+    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform
+    /// effects after it put it in. `false`, with nothing drawn, when no Transform effect places an image
+    /// of `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its document.
     fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
         if !stages_art(a) {
             return false;
         }
         let Some(stage) = self.rasterize_stage_of(f, a, cache.then(|| a.clone())) else { return false };
+        let previous = self.fx_stage_instance;
+        if matches!(a.kind, NodeKind::SymbolInstance { .. }) {
+            self.fx_stage_instance = Some(a.id);
+        }
         self.draw_staged(ctx, f, stage, None);
+        self.fx_stage_instance = previous;
         true
     }
 
-    /// Draw `stage`, type or an image that a Rasterize image is made of, in one of the places of that
+    /// Draw `stage`, type, an image or a symbol instance that a Rasterize image is made of, in one of the places of that
     /// image ([`Self::draw_staged`]): its art with its raster effects, or the images that earlier
     /// Transform effects place in it with the raster effects around them
     /// ([`effects::placed_image_group`]). With `kept`, `stage` is kept across frames.
@@ -1098,16 +1112,25 @@ impl Renderer {
         {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) || !self.charge_fx_instance(f.symbols, a) {
+        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) {
             return;
         }
+        let charged = matches!(a.kind, NodeKind::SymbolInstance { .. }) && self.fx_stage_instance == Some(a.id);
         // A path whose Transform effects after its Rasterize effect hold options that reach its
         // fills and strokes: its image moves with them as for any other path, and raster effects
-        // after those paint around the image.
+        // after those paint around the image. The member charges any symbol work still due. Check
+        // for room before painting effects around an instance that still needs to be charged.
         if !f.opts.outline
             && let Some((group, kept)) = self.placed_group_of(a, cache.then(|| a.clone()))
         {
-            return self.draw_placed_group(ctx, f, &group, kept);
+            if charged || self.fits_fx_instance(f.symbols, a) {
+                self.draw_placed_group(ctx, f, &group, kept);
+            }
+            return;
+        }
+        // Charge a symbol instance once for all the places its image is drawn in.
+        if !charged && !self.charge_fx_instance(f.symbols, a) {
+            return;
         }
         if !f.opts.outline
             && let NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } = &a.kind
@@ -1125,8 +1148,8 @@ impl Renderer {
     /// The art of `a` and the raster effects around it ([`Self::draw_object_fx_art`]). `draws` tells
     /// what `a` is.
     fn draw_fx_group(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, draws: FxDraw) {
-        // One of several placements of the image that the Rasterize effect of a group, of type or of
-        // an image makes ([`Self::draw_placed_group`], [`Self::draw_staged_art`]). What a group holds
+        // One of several placements of the image that the Rasterize effect of a group, of type, of an
+        // image or of a symbol instance makes ([`Self::draw_placed_group`], [`Self::draw_staged_art`]). What a group holds
         // is not one of them, but holds the images that they share.
         let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
         let images = match draws {
@@ -1166,7 +1189,13 @@ impl Renderer {
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    let mut source = source.clone();
+                    // The Transform effects that place an image of the instance do not move its art.
+                    if let Some(marks) = &a.extras().image_marks {
+                        source.appearance.effects = a.appearance.effects.clone();
+                        source.extras_mut().image_marks = Some(marks.clone());
+                    }
+                    let original = self.make_fx_art(symbols, &Arc::new(source));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
@@ -1193,8 +1222,8 @@ impl Renderer {
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With
-    /// `placed`, `a` is a [`effects::placed_image_group`], or type or an image in one of the places of
-    /// its image.
+    /// `placed`, `a` is a [`effects::placed_image_group`], or type, an image or a symbol instance in one
+    /// of the places of its image.
     fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>, placed: Option<GroupImages>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
@@ -1270,8 +1299,10 @@ impl Renderer {
                         None => rasterizes.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
-                // A symbol's art can change while the instance doesn't: no cached shadows.
-                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
+                // A symbol's art can change while the instance doesn't: no cached shadows, nor any of
+                // the group that an image of an instance is placed in.
+                let shows_symbol = matches!(a.kind, NodeKind::SymbolInstance { .. }) || (group && crate::node_checks::holds_instance(a));
+                let cache = (cache && !shows_symbol).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
                 // Rasterize's bounds hold the brush art already, and so does the reach of placed images.
                 let reach = match bounds {
                     Some(b) => reach.union(b),
@@ -1310,11 +1341,7 @@ impl Renderer {
     /// can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), since the art made for the
     /// instance ([`Self::fx_art`]) does not tell how many it holds. True for any other object.
     pub(crate) fn charge_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
-        let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return true };
-        let count = symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
-            Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
-            None => s.art.count() as u64,
-        });
+        let Some(count) = fx_instance_objects(symbols, a) else { return true };
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         if room {
@@ -1323,6 +1350,18 @@ impl Renderer {
             self.note_symbol_left_out();
         }
         self.symbol_nodes = used;
+        room
+    }
+
+    /// [`Self::charge_fx_instance`] without charging the art: for an instance that a group draws, which
+    /// is charged when the group draws it.
+    fn fits_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
+        let Some(count) = fx_instance_objects(symbols, a) else { return true };
+        let mut used = self.symbol_nodes;
+        let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
+        if !room {
+            self.note_symbol_left_out();
+        }
         room
     }
 

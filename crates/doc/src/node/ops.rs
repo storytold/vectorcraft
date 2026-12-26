@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::extras::Extras;
+use super::extras::{Extras, ImageMarks};
 use super::ids::{LayerColor, NodeId};
 use super::kind::NodeKind;
 use super::live_shape::{LiveShape, Scaling, moves_only};
@@ -69,8 +69,9 @@ impl Node {
 
     /// The type path of type `self` as the path object it draws as, behind the characters: its
     /// frame or path in document space, with the type path's own fills and strokes
-    /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
-    /// for type in perspective, and for a type path without stored paint.
+    /// ([`crate::TextObject::type_path_appearance`]) and this node's id. In the art of a symbol
+    /// instance that images are placed of, it counts them as the type does ([`ImageMarks`]). None for
+    /// anything else, for type in perspective, and for a type path without stored paint.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {
@@ -80,6 +81,11 @@ impl Node {
         let mut frame = Node::path(self.id, t.type_path_outline()?, ap.clone());
         if let Some(paths) = &self.extras().mounted_stroke_path {
             frame.extras_mut().mounted_stroke_path = Some(paths.clone());
+        }
+        // The other marks are of the type's own effects, which the frame does not have.
+        if let Some(marks) = self.extras().image_marks.as_deref().filter(|marks| marks.symbol_images > 0) {
+            let around = ImageMarks { draws: marks.draws, images: marks.images, symbol_images: marks.symbol_images, ..Default::default() };
+            frame.extras_mut().image_marks = Some(Box::new(around));
         }
         Some(frame)
     }
@@ -649,6 +655,16 @@ impl Node {
     /// when symbols nest 32 deep in its art.
     pub fn geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         self.geometric(Some(symbols))
+    }
+
+    /// [`Node::geometric_bounds_with`] the symbols of `doc` for art that shows a symbol instance, and
+    /// [`Node::geometric_bounds`] for any other art and without a document
+    /// ([`crate::Document::symbol_boxes_for`]).
+    pub fn geometric_bounds_in(&self, doc: Option<&crate::Document>) -> Option<Rect> {
+        match doc.and_then(|doc| doc.symbol_boxes_for(self)) {
+            Some(symbols) => self.geometric_bounds_with(&symbols),
+            None => self.geometric_bounds(),
+        }
     }
 
     /// Children that contribute to a container's editing bounds. A live trace retains a hidden bitmap for

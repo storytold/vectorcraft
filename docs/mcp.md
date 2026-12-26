@@ -19390,8 +19390,10 @@ become opaque black and the rest become transparent. The description of Effect �
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
 clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
-when that effect does not clip to the art. With no params, `document.rasterEffectsSettings` reports the settings. Changes
-take one undo step.
+when that effect does not clip to the art. Where a Transform effect moves such an image of a fill or stroke, the clip
+group has the edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of
+an object whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
+settings. Changes take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
 inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
@@ -19481,29 +19483,32 @@ Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black
 its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
-only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
-those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
-so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+only visible raster effect still in the object's own list, and makes an image of at most 64 million pixels and at most
+32,768 pixels per side. That image holds what the raster effects of the object's fills and strokes paint.
+For a group or layer, a Transform that makes copies can move earlier raster effects, and those of its own fills and
+strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's
+appearance, so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
 and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
-on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
+in the object's own list with it, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
-When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
-they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
-copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image or a
+symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
+on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
 raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type and
-images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
-a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
-its inline graphics.
+Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
+or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
+frame, without its inline graphics. What a raster effect of the object's fills and strokes paints, such as a Drop
+Shadow, is part of the image and moves with its pixel grid, on the canvas and in PDF export, SVG export and Expand
+Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
@@ -19519,9 +19524,9 @@ Feather, Inner Glow or Rasterize with `clippingMask`, which cut it to the outlin
 fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the moved
 art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
-Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
-place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
+only visible raster effect in the object's own list and the image is within the size limits above.
+The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
+is left, the result is that place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
 place, as described above; with `clippingMask`, each image in that group has its own clip group. An object whose
 Transform effects can't make all the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
@@ -19533,8 +19538,9 @@ the earlier ones inside it. The 1,001 places are then counted from that Rasteriz
 image an earlier one is inside, with each Rasterize after a Transform effect counted as a raster effect. At most
 eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
-As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
-with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
+place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
+the instance. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
@@ -19550,12 +19556,12 @@ geometry effect such as Roughen follows the Transform effects, Rasterize makes i
 a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
-the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
+the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
 per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
-If another visible raster effect stays on the parent or the grid exceeds either limit, PDF and SVG also finish
+If another visible raster effect stays in the path's own list or the grid exceeds either limit, PDF and SVG also finish
 the image with Document Raster Effects Settings and fill the gap with white.
 PDF settings can also flatten transparency or resample images.
 When a CMYK document is drawn in ink planes, the outermost transparent `bitmap` effect reads its content blended
