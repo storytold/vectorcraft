@@ -2847,15 +2847,12 @@ impl Writer<'_> {
             let paint = clip.clip_paint();
             paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
         };
-        n.children()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !self.writes_nothing(c))
-            .any(|(i, c)| {
+        n.children().into_iter().flatten().enumerate().filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !self.writes_nothing(c)).any(
+            |(i, c)| {
                 let other = self.own_link(c).is_some_and(|u| u != url);
                 (other || self.holds_other_link(c, url)) && (i > 0 || !n.clips() || painted(c))
-            })
+            },
+        )
     }
 
     /// For each element of a knockout group without a link of its own, the link of its innermost
