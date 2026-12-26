@@ -1,8 +1,8 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files,
-    roxmltree, server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, roxmltree,
+    server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
@@ -652,9 +652,8 @@ impl<'a> Showing<'a> {
         let has_text = |n: XNode| n.children().filter(XNode::is_text).any(|t| t.text().is_some_and(|t| !t.trim().is_empty()));
         let has_sheet = xml.descendants().any(|n| n.tag_name().name() == "style" && has_text(n));
         let (important, unread) = css.of_rules(sets_display_important);
-        let is_read = |name: &&str| {
-            resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true)
-        };
+        let is_read =
+            |name: &&str| resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
         let inherited = INHERITED.iter().copied().filter(is_read).collect();
         Self {
             svg,

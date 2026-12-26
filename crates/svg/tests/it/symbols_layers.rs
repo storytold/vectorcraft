@@ -2252,11 +2252,9 @@ fn a_hidden_object_alone_in_hidden_art_stays_in_a_group() {
 fn art_hidden_with_important_imports_hidden() {
     for tag in ["g", "svg", "switch"] {
         let rule = format!("<style>svg>{tag}{{display:none!important}}</style>");
-        for (sheet, own) in [
-            ("", r#"style="display:none!important""#),
-            (rule.as_str(), ""),
-            (rule.as_str(), r#"style="fill:#f00;display:none !important""#),
-        ] {
+        for (sheet, own) in
+            [("", r#"style="display:none!important""#), (rule.as_str(), ""), (rule.as_str(), r#"style="fill:#f00;display:none !important""#)]
+        {
             let body = format!(r#"{sheet}<{tag} {own}><rect width="9" height="9"/></{tag}>"#);
             let expected = ["Layer Layer 1", "  Path (hidden)", "  Path"];
             assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag} {sheet} {own}");
@@ -2360,9 +2358,8 @@ fn art_stays_hidden_when_a_first_child_rule_follows_a_style_comment() {
 fn an_unrelated_first_child_rule_preserves_inherited_opacity() {
     for tag in ["svg", "switch"] {
         for hidden in ["", r#"display="none""#] {
-            let art = format!(
-                r#"<g opacity="0.5"><path d="M50 50H60V60Z"/><{tag} opacity="inherit" {hidden}><rect width="9" height="9"/></{tag}></g>"#
-            );
+            let art =
+                format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/><{tag} opacity="inherit" {hidden}><rect width="9" height="9"/></{tag}></g>"#);
             let d = import(&beside_art(&format!("<style>rect.unrelated:first-child{{opacity:.25}}</style>{art}"))).unwrap();
             assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0], "{art}");
         }
@@ -2430,9 +2427,8 @@ fn a_hidden_svg_of_another_namespace_is_not_imported() {
 /// Hidden flowed text (`<flowRoot>`) imports hidden, by itself and in a hidden nested `<svg>`.
 #[test]
 fn hidden_flowed_text_imports_hidden() {
-    let flow = |more: &str| {
-        format!(r#"<flowRoot {more}><flowRegion><rect width="80" height="40"/></flowRegion><flowPara>Flowed</flowPara></flowRoot>"#)
-    };
+    let flow =
+        |more: &str| format!(r#"<flowRoot {more}><flowRegion><rect width="80" height="40"/></flowRegion><flowPara>Flowed</flowPara></flowRoot>"#);
     for body in [flow(r#"display="none""#), format!(r#"<svg display="none">{}</svg>"#, flow(""))] {
         let d = import(&beside_art(&body)).unwrap();
         let mut texts = vec![];
