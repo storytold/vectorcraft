@@ -3034,6 +3034,35 @@ fn drawings_the_export_writes_read_back() {
     }
 }
 
+/// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
+/// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
+#[test]
+fn a_binary_export_reads_back_as_the_ascii_one() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Größe".into());
+    let id = doc.alloc_id();
+    let rect = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 70.0));
+    let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0);
+    doc.insert(Some(layer), 0, Node::path(id, rect, look)).unwrap();
+    for version in [crate::DxfVersion::R12, crate::DxfVersion::R13, crate::DxfVersion::R2004, crate::DxfVersion::R2018] {
+        let ascii = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let binary = crate::DxfOptions { binary: true, ..ascii.clone() };
+        let (ascii, binary) = (crate::export(&doc, &ascii).unwrap(), crate::export(&doc, &binary).unwrap());
+        assert!(ascii.bytes.starts_with(b"  0"), "{version:?}: ASCII by default");
+        assert!(binary.bytes.starts_with(BINARY_SENTINEL), "{version:?}");
+        assert_eq!(craft_dxf::parse(&binary.bytes).unwrap(), craft_dxf::parse(&ascii.bytes).unwrap(), "{version:?}");
+        assert_eq!(binary.warnings, ascii.warnings, "{version:?}");
+        let (want, got) = (open(&ascii.bytes, &points()), open(&binary.bytes, &points()));
+        let art = |r: &Imported| leaves(&r.document).iter().map(bounds).collect::<Vec<_>>();
+        assert!(!art(&want).is_empty(), "{version:?}");
+        assert_eq!(art(&got), art(&want), "{version:?}");
+        let layers = |r: &Imported| r.document.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(layers(&got), layers(&want), "{version:?}");
+        assert_eq!(got.warnings, want.warnings, "{version:?}");
+    }
+}
+
 #[test]
 fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     let mut doc = Document::new(200.0, 100.0);

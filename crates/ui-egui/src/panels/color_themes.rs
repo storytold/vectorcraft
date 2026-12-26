@@ -472,12 +472,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .kind(TabKind::Text)
         .shown(cur)
         .show_items(ui, &Names(&titles), &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()).id_salt(("ct-tab", *key)));
-    for event in strip.response.events {
-        if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-            && let Some(&tab) = keys.last()
-        {
-            app.ui.color_themes_panel.tab = tab;
-        }
+    if let Some(tab) = crate::tab_picks::picked_tab(strip, Some(&cur)) {
+        app.ui.color_themes_panel.tab = tab;
     }
     if app.ui.color_themes_panel.tab == MY_THEMES { my_themes(app, ui) } else { create(app, ui) }
 }
@@ -658,6 +654,15 @@ mod tests {
 
     fn themes(app: &VectorcraftApp) -> &[ColorTheme] {
         &app.session.prefs.color_themes
+    }
+
+    /// In a panel too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_my_themes() {
+        let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
+        assert_eq!(panel.app().ui.color_themes_panel.tab, CREATE);
+        panel.pick_hidden_tab("My Themes");
+        assert_eq!(panel.app().ui.color_themes_panel.tab, MY_THEMES);
     }
 
     #[test]
