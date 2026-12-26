@@ -694,8 +694,10 @@ fn erase_target(
 ) -> Option<Vec<PathData>> {
     if !erase_as_area(doc, id, pd, rule) {
         let (closed, open): (Vec<_>, Vec<_>) = pd.subpaths.iter().cloned().partition(|sp| sp.closed);
-        // Under a painted stroke of a group or layer the whole path is cut as an outline.
-        if closed.is_empty() || !paints_area(doc, id) || !doc.hides_open_fill_of(id) || has_painted_ancestor_stroke(doc, id) {
+        // Under a painted stroke of a compound path, group or layer the whole path is cut as an outline.
+        let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+        let stroked = compound.is_some_and(has_painted_stroke) || has_painted_ancestor_stroke(doc, id);
+        if closed.is_empty() || !paints_area(doc, id) || !doc.hides_open_fill_of(id) || stroked {
             return outline(pd);
         }
         let (closed, open) = (PathData::new(closed), PathData::new(open));

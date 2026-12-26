@@ -1604,24 +1604,27 @@ impl DrawnSymbols {
 /// Object `n` of `d` expanded as Don't Fill Open Paths draws it
 /// ([`Document::expandable_with_open_fills_hidden`]). `expand` gets the form to expand, and the art it
 /// gives keeps the fills that the setting hides. An object that draws nothing with the setting on, `n`
-/// or one in it, is left as it is where expanding would take its fill away ([`unseen_in`]).
+/// or one in it, is left as it is where expanding would take its fill away ([`unseen_in`]). `before`:
+/// the document as it was before a command that expands several objects of it.
 fn expand_as_drawn(
     d: &mut Document,
     n: Node,
+    before: Option<&DrawnFills>,
     skip: &mut AppearanceSkip,
     expand: impl FnOnce(&mut Document, Node, &mut AppearanceSkip) -> Option<Node>,
 ) -> Option<Node> {
     if !hides_fills(d, &n) {
         return expand(d, n, skip);
     }
-    let mut unseen = unseen_in(d, &n, false);
+    let look = |d: &Document, n: &Node| before.map_or_else(|| unseen_in(d, n, false), |b| b.unseen_in(n, false));
+    let mut unseen = look(d, &n);
     if unseen.left.contains(&n.id) {
         return None;
     }
     // A blend's steps have the colors that are drawn.
     let n = match super::live::with_baked_blends(d, &n, false, &bakes, &unseen.left) {
         Some(baked) => {
-            unseen = unseen_in(d, &baked, false);
+            unseen = look(d, &baked);
             baked
         }
         None => n,
@@ -2188,7 +2191,7 @@ fn fresh_ids_listed(d: &mut Document, c: &mut Node, seen: &mut HashSet<NodeId>, 
 /// would take `raster` past its limits, a stroke is too complex to outline or a geometry effect
 /// could not be applied in full.
 pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_brush::Brush], out: &mut Vec<NodeId>, raster: &mut RasterBudget) {
-    expand_node_except(d, id, brushes, &mut AppearanceSkip::default(), out, raster);
+    expand_node_except(d, id, brushes, (None, &mut AppearanceSkip::default()), out, raster);
 }
 
 /// Expand the appearance of the paths, compound paths and compound shapes in the layers and in their
@@ -2295,12 +2298,12 @@ fn find_brushed(n: &Node, names: &[String], objects: &mut Vec<NodeId>, masked: &
 /// effect of a group or layer around one still reshapes it with the rest of its members, and the
 /// copies of it that such an effect makes are left as they are too. A clipping path expands in its
 /// clip group ([`clip_place`]), which gets the art of what it paints; the art it clips and the clip
-/// group's own appearance stay as they are.
+/// group's own appearance stay as they are. `before`: see [`expand_as_drawn`].
 fn expand_node_except(
     d: &mut Document,
     id: NodeId,
     brushes: &[vectorcraft_brush::Brush],
-    skip: &mut AppearanceSkip,
+    (before, skip): (Option<&DrawnFills>, &mut AppearanceSkip),
     out: &mut Vec<NodeId>,
     raster: &mut RasterBudget,
 ) {
@@ -2328,7 +2331,7 @@ fn expand_node_except(
             (id, m)
         }
         None => {
-            let m = expand_as_drawn(d, n, skip, |d, n, skip| expanded_node(d, n, brushes, skip, &mut listed, raster));
+            let m = expand_as_drawn(d, n, before, skip, |d, n, skip| expanded_node(d, n, brushes, skip, &mut listed, raster));
             if d.setup.dont_fill_open_paths
                 && let Some(m) = &m
             {
@@ -3154,10 +3157,11 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         let mut out = vec![];
         let threaded = super::threads::frames(d);
         let mut selected = sel.objects.clone();
+        let drawn = DrawnFills::of(&before);
         for id in &roots {
             let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
-            expand_node_except(d, *id, &brushes, &mut skip, &mut out, &mut raster);
+            expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
             if direct_clip {
                 selected.extend_from_slice(&out[from..]);
             }

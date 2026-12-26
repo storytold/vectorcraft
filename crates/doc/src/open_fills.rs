@@ -536,8 +536,10 @@ pub fn has_closed_part(n: &Node) -> bool {
             }
             joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
         }
-        // The steps between keys without a closed subpath have none either.
-        NodeKind::Blend { children, .. } => children.iter().any(|c| has_closed_part(c)),
+        // The steps, copies and pieces made of members without a closed subpath have none either.
+        NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            n.children().into_iter().flatten().any(|c| c.visible && has_closed_part(c))
+        }
         // The own fills of a group take no shape from these.
         NodeKind::RulerGuide { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => false,
         _ => true,

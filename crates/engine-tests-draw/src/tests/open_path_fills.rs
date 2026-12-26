@@ -700,17 +700,24 @@ fn the_eraser_leaves_nothing_of_a_ring_beside_an_open_path() {
     assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
 }
 
-/// Under the painted stroke of a group, the Eraser cuts a path of open and closed subpaths as an outline,
-/// with the setting on or off: a marquee inside the square makes no hole for that stroke to go around.
+/// Under the painted stroke of a group or compound path, the Eraser cuts a path of open and closed
+/// subpaths as an outline, with the setting on or off: a marquee inside the square makes no hole for that
+/// stroke to go around.
 #[test]
-fn the_eraser_makes_no_hole_in_a_mixed_path_under_a_stroke_of_its_group() {
-    for setting in [false, true] {
+fn the_eraser_makes_no_hole_in_a_mixed_path_under_a_stroke_around_it() {
+    for (compound, setting) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut s = session();
         let id = filled(&mut s, MIXED);
-        let group = grouped(&mut s, &[id]);
+        let around = if compound {
+            let other = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
+            on(&mut s, "object.compoundPath.make", &[id, other], json!({}));
+            doc(&s).parent_of(id).unwrap()
+        } else {
+            grouped(&mut s, &[id])
+        };
         s.edit("t", |d, _| {
             let black = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 2.0);
-            d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Stroke(black));
+            d.node_mut(around).unwrap().appearance.items.push(AppearanceItem::Stroke(black));
             Ok(())
         })
         .unwrap();
@@ -718,7 +725,7 @@ fn the_eraser_makes_no_hole_in_a_mixed_path_under_a_stroke_of_its_group() {
         run(&mut s, "select.none", json!({}));
         let before = paths(doc(&s));
         run(&mut s, "path.eraseRegion", json!({"rect": [20, 20, 10, 10]}));
-        assert_eq!(paths(doc(&s)), before, "setting {setting}");
+        assert_eq!(paths(doc(&s)), before, "compound {compound}, setting {setting}");
     }
 }
 
@@ -1582,24 +1589,32 @@ fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
     }
 }
 
-/// Document Info leaves out the gradient fill of a group whose members, or the keys of a blend in it,
-/// are all open paths, and counts it when one of them is closed.
+/// Document Info leaves out the gradient fill of a group whose members, or the objects of a blend or
+/// repeat in it, are all open paths, and counts it when one of them is closed.
 #[test]
 fn document_info_leaves_out_the_fill_of_a_group_of_open_paths() {
     let (open, closed) = ("M10 60 L30 60 L30 80", "M10 60 L30 60 L30 80 L10 80 Z");
-    let cases =
-        [("open members", open, false, 0),("a closed member", closed, false, 1), ("open keys", open, true, 0), ("a closed key", closed, true, 1)];
-    for (what, member, blend, want) in cases {
+    let (blend, repeat) = (("object.blend.make", json!({"steps": 1})), ("object.repeat.grid", json!({"rows": 2, "cols": 2})));
+    let cases = [
+        ("open members", open, None, 0),
+        ("a closed member", closed, None, 1),
+        ("open keys", open, Some(&blend), 0),
+        ("a closed key", closed, Some(&blend), 1),
+        ("a repeat of open paths", open, Some(&repeat), 0),
+        ("a repeat with a closed path", closed, Some(&repeat), 1),
+    ];
+    for (what, member, live, want) in cases {
         let mut s = session();
         let ids = [BENT, member].map(|d| filled(&mut s, d));
         run(&mut s, "paint.setFill", json!({"ids": [ids[0].0], "gradient": {"kind": "linear"}}));
         let gradient = doc(&s).node(ids[0]).unwrap().appearance.items.iter().find(|i| matches!(i, AppearanceItem::Fill(_))).unwrap().clone();
         run(&mut s, "paint.setFill", json!({"none": true, "ids": [ids[0].0, ids[1].0]}));
-        let group = if blend {
-            let id = run(&mut s, "object.blend.make", json!({"ids": [ids[0].0, ids[1].0], "steps": 1}))["id"].as_u64().unwrap();
-            grouped(&mut s, &[NodeId(id)])
-        } else {
-            grouped(&mut s, &ids)
+        let group = match live {
+            Some((command, params)) => {
+                let id = on(&mut s, command, &ids, params.clone())["id"].as_u64().unwrap();
+                grouped(&mut s, &[NodeId(id)])
+            }
+            None => grouped(&mut s, &ids),
         };
         s.edit("t", |d, _| {
             d.node_mut(group).unwrap().appearance.items.push(gradient);
