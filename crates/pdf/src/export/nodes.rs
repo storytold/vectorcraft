@@ -4,7 +4,7 @@ use std::sync::Arc;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
 use crate::tags::Tagging;
@@ -112,7 +112,15 @@ pub(super) type SharedMasks = HashMap<MaskId, Option<DrawnMask>>;
 
 /// The strokes that a clipping path paints over the artwork, the opacity masks they share with what
 /// it painted before them, and their optional tagging override.
-type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<Tagging>);
+type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<StrokeTags>);
+
+/// How the type in the strokes that a clipping path paints is tagged, after its fills.
+enum StrokeTags {
+    /// As other passes of type that the fills tagged.
+    Reuse(Tagging),
+    /// As in the fills, without the characters of these objects, which the fills recorded.
+    SkipNested(Vec<NodeId>),
+}
 
 /// The drawing of an opacity mask.
 pub(super) struct DrawnMask {
@@ -723,12 +731,22 @@ impl Exporter<'_> {
             s.pop();
         }
         if let Some(stroke) = stroke {
-            if let Some(stroke_tagging) = stroke_tagging {
-                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, &stroke, page, &mut shared);
-                self.tagging = tagging;
-            } else {
-                self.clip_part(s, &stroke, page, &mut shared);
+            match stroke_tagging {
+                Some(StrokeTags::Reuse(tagging)) => {
+                    let tagging = std::mem::replace(&mut self.tagging, tagging);
+                    self.clip_part(s, &stroke, page, &mut shared);
+                    self.tagging = tagging;
+                }
+                Some(StrokeTags::SkipNested(nodes)) => {
+                    let Tagging::Inside(shown) = &mut self.tagging else { return };
+                    let before = shown.skip_nested.len();
+                    shown.skip_nested.extend(nodes);
+                    self.clip_part(s, &stroke, page, &mut shared);
+                    if let Tagging::Inside(shown) = &mut self.tagging {
+                        shown.skip_nested.truncate(before);
+                    }
+                }
+                None => self.clip_part(s, &stroke, page, &mut shared),
             }
         }
     }
@@ -761,14 +779,17 @@ impl Exporter<'_> {
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
-            let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
+            let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested_nodes.len() } else { 0 };
             let before = (self.tags.len(), nested(&self.tagging));
             self.clip_part(s, fill, page, &mut shared);
-            if matches!(clip.kind, NodeKind::Text(_)) {
-                if nested(&self.tagging) > before.1 {
-                    stroke_tagging = Some(Tagging::Off);
+            if clip.clips_as_type() {
+                if let Tagging::Inside(shown) = &self.tagging
+                    && let Some(nodes) = shown.nested_nodes.get(before.1..).filter(|nodes| !nodes.is_empty())
+                {
+                    stroke_tagging = Some(StrokeTags::SkipNested(nodes.to_vec()));
                 } else if self.tags.len() > before.0 {
-                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
+                    let again = if matches!(clip.kind, NodeKind::Text(_)) { Tagging::Again } else { Tagging::AgainFrom };
+                    stroke_tagging = u32::try_from(before.0).ok().map(again).map(StrokeTags::Reuse);
                 }
             }
         }

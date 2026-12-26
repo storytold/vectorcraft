@@ -16,7 +16,9 @@ use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeK
 use vectorcraft_render::effects;
 
 use crate::cmd::effectcmd::has_seeded_frame;
-use crate::cmd::flatten::{Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place};
+use crate::cmd::flatten::{
+    Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place, painted_clipping_piece,
+};
 use crate::cmd::graph::holds_total;
 
 /// The paths, in a symbol's art, of the objects that an instance changes, each with whether one
@@ -312,12 +314,17 @@ impl TypeOutliner {
     /// among them that stayed type, as past the limit on their art.
     fn outline(&mut self, doc: &mut Document, texts: &[NodeId]) -> HashSet<NodeId> {
         let mut stayed = HashSet::new();
+        let outlined: HashSet<_> = texts.iter().copied().collect();
         for text in texts {
-            let stays = match outline_text_in_place(doc, *text, &mut self.work, &|_| {}) {
+            let stays = match outline_text_in_place(doc, *text, &mut self.work, &|id| outlined.contains(&id), &|_| {}) {
                 // Type with inline graphics past the limit on their art, which draws another way with
                 // instances of them: what clipping type paints, or the type itself.
                 Ok(Some(out)) => out.painted.iter().any(holds_graphics),
-                Ok(None) => doc.node(*text).is_some_and(holds_graphics),
+                Ok(None) => {
+                    let left = doc.node(*text);
+                    self.held |= left.is_some_and(is_type) && painted_clipping_piece(doc, *text);
+                    left.is_some_and(holds_graphics)
+                }
                 Err(_) => {
                     self.too_many = true;
                     false

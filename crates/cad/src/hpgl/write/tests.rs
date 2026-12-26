@@ -738,6 +738,38 @@ fn a_clear_gradient_stroke_leaves_a_clipping_path_to_its_fill() {
     }
 }
 
+/// A marked group of type that clips is drawn as the type in it is on its own: letters with a stroke in its color over the
+/// clipped art, others in their fill below it, and a painted frame in its own color below both.
+#[test]
+fn a_clipping_group_of_painted_type_plots_as_its_type_does() {
+    let paint = |r, g, b| Paint::solid(Color::rgb8(r, g, b));
+    let pens = [(false, vec![[255, 255, 0], [0, 0, 255], [0, 0, 0]]), (true, vec![[255, 255, 0], [0, 0, 0], [255, 0, 0]])];
+    for (stroked_type, want) in pens {
+        let plotted = |grouped: bool| {
+            let d = doc_with(|d| {
+                let stroke = if stroked_type { paint(255, 0, 0) } else { Paint::None };
+                let style = CharStyle { size: 30.0, fill: paint(0, 0, 255), stroke, stroke_width: 1.0, ..CharStyle::default() };
+                let mut area = TextObject::point(Point::ZERO, "O", style);
+                area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
+                area.type_path_paint = Some(Box::new(Appearance::basic(paint(255, 255, 0), Paint::None, 1.0)));
+                let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+                if grouped {
+                    clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                    clip.extras_mut().clip_pieces = true;
+                }
+                let clipped = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::BLACK);
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+                group.set_clips(true);
+                vec![group]
+            });
+            plot(&d, &opts(&d))
+        };
+        let (alone, grouped) = (plotted(false), plotted(true));
+        assert_eq!(grouped.pens, want, "stroked: {stroked_type}");
+        assert_eq!(text(&grouped), text(&alone), "stroked: {stroked_type}");
+    }
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]

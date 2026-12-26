@@ -364,6 +364,24 @@ fn a_filled_and_stroked_type_clip_has_one_paragraph() {
     assert_eq!(paragraphs[0].places, 2);
 }
 
+/// Each frame of a painted story that clips is one paragraph, also when it is stroked after the fills of all the frames.
+#[test]
+fn a_type_clip_of_several_filled_and_stroked_frames_has_a_paragraph_for_each() {
+    let frames = [(101, 30.0, "One"), (102, 60.0, "Two")].map(|(id, y, text)| {
+        let mut frame = type_at(y, text);
+        frame.id = NodeId(id);
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[0].style.stroke_width = 1.0;
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(NodeId(103), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| (p.actual.as_deref(), p.places)).collect::<Vec<_>>(), [(Some("One"), 2), (Some("Two"), 2)]);
+}
+
 #[test]
 fn a_type_clip_whose_passes_both_write_text_is_read_once() {
     let mut clip = type_at(30.0, "Clip");
@@ -584,6 +602,34 @@ fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
         let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": outlined}})));
         assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Before Inner after"), next]);
     }
+}
+
+#[test]
+fn both_paint_passes_of_an_inline_clipping_story_contribute_text_once() {
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());
+    text.runs.push(TextRun::inline(InlineArt::new("Art"), style()));
+    text.runs.push(TextRun::new(" after", style()));
+    let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(text)))]);
+
+    let frames = [(30.0, "Filled", style().fill), (60.0, "Stroked", Paint::None)].map(|(y, text, fill)| {
+        let mut frame = type_at(y, text);
+        frame.id = d.alloc_id();
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        t.runs[0].style.fill = fill;
+        t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[0].style.stroke_width = 1.0;
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(d.alloc_id(), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let mut art = rect(10.0);
+    art.id = d.alloc_id();
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(group) });
+
+    let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
+    let [outer] = &paragraphs[..] else { panic!("one paragraph") };
+    assert_eq!(outer.actual.as_deref(), Some("Before Filled Stroked after"));
 }
 
 #[test]

@@ -3742,7 +3742,7 @@ fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolB
     if opt.fill_only && !opt.hides_below
         || opt.outline
         || opt.type_path_only
-        || !matches!(clip.kind, NodeKind::Text(_))
+        || !clip.clips_as_type()
         || clip_contains(clip, p, false)
     {
         return None;

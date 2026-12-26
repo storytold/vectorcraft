@@ -451,10 +451,13 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
-    // A placed document whose file can't be read stays linked, also when nothing else changes.
-    if let Some(warning) = unread_warning(left.unread) {
+    let left_warnings = [
+        unread_warning(left.unread),
+        (!left.unoutlined_clipping_text.is_empty()).then(|| super::apply::UNOUTLINED_CLIPPING_TEXT.to_owned()),
+    ];
+    if left_warnings.iter().any(Option::is_some) {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
-        details.push(json!(warning));
+        details.extend(left_warnings.into_iter().flatten().map(Value::String));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
         out["warningDetails"] = json!(details);
     }

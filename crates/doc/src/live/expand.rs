@@ -496,7 +496,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // clipping path gives only its region, which the separate art would widen.
     if !w.hooks.clipping
         && n.clips()
-        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
+        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && first.clips_as_type())
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
         return w.map_separated(n, &separated);

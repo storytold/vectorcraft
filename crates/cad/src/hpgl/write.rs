@@ -1199,8 +1199,6 @@ impl<'a> Walk<'a> {
             self.node(background, false);
         }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
-        let type_stroke =
-            |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
@@ -1213,7 +1211,7 @@ impl<'a> Walk<'a> {
             let outer = std::mem::replace(&mut self.fill_clip, clip);
             if paint.stroke.is_none() {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !first.clips_as_type() && first.visible && first.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1242,16 +1240,12 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if first.extras().clip_pieces {
+            if first.clips_as_type() {
+                self.node(&without_frame_paint(first), false);
+            } else if first.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(first.kind, NodeKind::Text(_)) {
-                let mut foreground = (**first).clone();
-                if let NodeKind::Text(t) = &mut foreground.kind {
-                    t.type_path_paint = None;
-                }
-                self.node(&foreground, false);
             } else {
                 if spread_asked {
                     self.spread_warning(stroke, true);
@@ -1669,6 +1663,31 @@ fn top_stroke<'n>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &
         }
         _ => None,
     })
+}
+
+/// Whether `n` is type with a character stroke that paints, or a group that holds some, with it and the
+/// groups around it shown and not fully transparent.
+fn type_stroke(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)),
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && c.opacity > 0.0 && type_stroke(c)),
+        _ => false,
+    }
+}
+
+/// Type `n`, or a group of it, without the paint of its type paths and frames.
+fn without_frame_paint(n: &Node) -> Node {
+    let mut n = n.clone();
+    match &mut n.kind {
+        NodeKind::Text(t) => t.type_path_paint = None,
+        NodeKind::Group { children, clip: false } => {
+            for c in children {
+                *c = Arc::new(without_frame_paint(c));
+            }
+        }
+        _ => {}
+    }
+    n
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),

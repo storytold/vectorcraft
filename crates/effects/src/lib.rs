@@ -121,6 +121,7 @@ pub use raster::{
     raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::builds_solid;
+pub use reshape::clear_clipping_text_paint;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
     clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined,

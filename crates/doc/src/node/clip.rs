@@ -412,7 +412,8 @@ impl Node {
     /// type paint as clipping paths, and so does a group of the pieces a clipping path's fills and
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
-    /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// or strokes. Type in such a group paints its own parts there, as it does as a clipping path. No
+    /// part has the object's text wrap options, which go with the region it clips to.
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -427,14 +428,25 @@ impl Node {
             AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
-            let part = |fill: bool| {
-                let mut paints = false;
-                let mut n = pieces_of(self, fill, &|i| item(fill, i), &mut paints)?;
+            let as_art = |mut n: Node| {
                 n.extras_mut().clip_pieces = false;
                 n.extras_mut().wrap = None;
-                paints.then_some(n)
+                n
             };
-            return ClipPaint { background: None, fill: part(true), stroke: part(false) };
+            let part = |fill: bool| {
+                let mut paints = false;
+                let n = pieces_of(self, fill, plate, &|i| item(fill, i), &mut paints)?;
+                paints.then(|| as_art(n))
+            };
+            let (fill, stroke) = (part(true), part(false));
+            let background = backgrounds_of(self, plate).map(as_art).map(|mut n| {
+                if fill.is_some() || stroke.is_some() {
+                    n.name = None;
+                    n.extras_mut().attrs = None;
+                }
+                n
+            });
+            return ClipPaint { background, fill, stroke };
         }
         let runs = match &self.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => None,
@@ -483,6 +495,18 @@ impl Node {
                 frame
             });
         ClipPaint { background, fill, stroke }
+    }
+
+    /// Whether this object clips as type does as a clipping path, with frames or type paths that paint
+    /// behind the clipped art ([`ClipPaint::background`]) and characters that become outlines: type,
+    /// or a group of a clipping path's pieces ([`crate::NodeExtras::clip_pieces`]) that holds type,
+    /// such as the frames of one story.
+    pub fn clips_as_type(&self) -> bool {
+        match &self.kind {
+            NodeKind::Text(_) => true,
+            NodeKind::Group { clip: false, .. } => self.extras().clip_pieces && holds_type(self),
+            _ => false,
+        }
     }
 
     /// This path, compound path or type with only its fills: without its strokes, its characters'
@@ -551,22 +575,58 @@ fn transforms_paint(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "distort.transform" && ["patterns", "strokes"].iter().any(|k| e.params.get(k).is_some_and(on)))
 }
 
+/// Is `n` type, or a plain group that holds some at any depth?
+fn holds_type(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(_) => true,
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| holds_type(c)),
+        _ => false,
+    }
+}
+
+/// Group `n` with `kept` in place of its members; `None` without any.
+fn with_members(n: &Node, kept: Vec<Arc<Node>>) -> Option<Node> {
+    if kept.is_empty() {
+        return None;
+    }
+    let mut m = n.clone();
+    if let Some(ch) = m.children_mut() {
+        *ch = kept;
+    }
+    Some(m)
+}
+
+/// `n`, a group of a clipping path's pieces or one of them, keeping only what the type in it paints
+/// behind the glyph clip ([`ClipPaint::background`]); `None` when it holds no shown type that does.
+fn backgrounds_of(n: &Node, plate: bool) -> Option<Node> {
+    match &n.kind {
+        _ if !n.visible => None,
+        NodeKind::Text(_) => n.clip_paint_on(plate).background,
+        NodeKind::Group { children, clip: false } => {
+            with_members(n, children.iter().filter_map(|c| backgrounds_of(c, plate).map(Arc::new)).collect())
+        }
+        _ => None,
+    }
+}
+
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
-/// holds none. A hidden stroke beside a fill, whose width an effect around the pieces takes, makes no
-/// piece of a stroke. `paints` is set when one of the kept fills or strokes paints.
-fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
+/// holds none. Type keeps its own fills or strokes ([`Node::clip_paint_on`] with `plate`). A hidden
+/// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke.
+/// `paints` is set when one of the kept fills or strokes paints.
+fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
-    if let NodeKind::Group { children, clip: false } = &n.kind {
-        let kept: Vec<_> = children.iter().filter_map(|c| pieces_of(c, fill, paints_item, paints).map(std::sync::Arc::new)).collect();
-        if kept.is_empty() {
-            return None;
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => {
+            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate, shows, paints).map(Arc::new)).collect());
         }
-        let mut m = n.clone();
-        if let Some(ch) = m.children_mut() {
-            *ch = kept;
+        NodeKind::Text(_) => {
+            let own = n.clip_paint_on(plate);
+            let part = if fill { own.fill } else { own.stroke };
+            *paints |= part.is_some();
+            return part;
         }
-        return Some(m);
+        _ => {}
     }
     let items = &n.appearance.items;
     let filled = items.iter().any(AppearanceItem::is_fill);
@@ -577,7 +637,7 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
     if !items.iter().any(held) {
         return None;
     }
-    *paints |= items.iter().any(paints_item);
+    *paints |= items.iter().any(shows);
     Some(n.clone())
 }
 

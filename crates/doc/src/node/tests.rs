@@ -1688,6 +1688,50 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+/// A clipping path that is a group of type paints its members' frames, fills and strokes when it is marked as a group of
+/// pieces, each part holding the members that have it, and nothing without the mark.
+#[test]
+fn a_marked_group_of_type_paints_as_its_members_do() {
+    use crate::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = || Paint::solid(Color::BLACK);
+    let frame = |id: u64, fill: Paint, stroke: Paint, framed: bool| {
+        let style = CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Ab", style);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)) };
+        t.type_path_paint = framed.then(|| Box::new(Appearance::basic(black(), Paint::None, 0.0)));
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    };
+    let mut hidden = frame(6, black(), black(), true);
+    Arc::make_mut(&mut hidden).visible = false;
+    let members = vec![frame(2, black(), Paint::None, false), frame(3, Paint::None, black(), true), frame(4, black(), black(), false), hidden];
+    let mut group = Node::group(NodeId(1), members);
+    group.name = Some("Story".into());
+    group.extras_mut().wrap = Some(crate::TextWrap { offset: 3.0, invert: false });
+    assert!(!group.clips_as_type());
+    let paint = group.clip_paint();
+    assert!(paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none(), "{paint:?}");
+
+    group.extras_mut().clip_pieces = true;
+    assert!(group.clips_as_type());
+    let paint = group.clip_paint();
+    // The members of a part that show, with whether they are type.
+    let shown = |part: &Option<Node>| -> Vec<(u64, bool)> {
+        let part = part.as_ref().unwrap();
+        assert!(!part.extras().clip_pieces && part.extras().wrap.is_none(), "{part:?}");
+        part.children().unwrap().iter().filter(|c| c.visible).map(|c| (c.id.0, matches!(c.kind, NodeKind::Text(_)))).collect()
+    };
+    assert_eq!(shown(&paint.background), [(3, false)], "the painted frame, as a path");
+    assert_eq!(shown(&paint.fill), [(2, true), (4, true)]);
+    assert_eq!(shown(&paint.stroke), [(3, true), (4, true)]);
+    assert_eq!(paint.background.unwrap().name, None, "the characters have the name");
+
+    let mut plain = Node::group(NodeId(5), vec![Arc::new(Node::path(NodeId(7), Default::default(), Appearance::default_art()))]);
+    plain.extras_mut().clip_pieces = true;
+    assert!(!plain.clips_as_type(), "a group of pieces without type");
+}
+
 /// The ids of `n` and the objects in it that have text wrap options, with those options.
 fn text_wraps(n: &Node) -> Vec<(u64, crate::TextWrap)> {
     let mut found = vec![];

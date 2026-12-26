@@ -11,8 +11,8 @@ use super::{
     Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
 };
 use crate::tags::{Shown, Tag, Tagging};
-use vectorcraft_doc::FillLayer;
 use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_doc::{FillLayer, NodeId};
 use vectorcraft_effects::glyphs_overlap;
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
@@ -249,6 +249,7 @@ impl Exporter<'_> {
                 self.node(s, &node, page, true);
                 if let Tagging::Inside(shown) = &mut self.tagging {
                     shown.inline.push((ig.byte, std::mem::take(&mut shown.nested)));
+                    shown.nested_nodes.clear();
                 }
             }
             self.inline_depth -= 1;
@@ -257,7 +258,7 @@ impl Exporter<'_> {
             self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
         }
         if let Some(outer) = outer {
-            self.end_tag(s, outer, t, &layout);
+            self.end_tag(s, outer, n.id, t, &layout);
         }
     }
 
@@ -266,22 +267,24 @@ impl Exporter<'_> {
     /// the type can't be marked. `real`: its characters are written as text where their fonts
     /// allow it.
     fn start_tag(&mut self, s: &mut Surface, n: &Node, t: &TextObject, layout: &TextLayout, real: bool) -> Option<Tagging> {
-        match self.tagging {
+        // The index of the tag this pass uses again, if any.
+        let again = match self.tagging {
             Tagging::Off => return None,
-            Tagging::On => {
-                if !u32::try_from(self.tags.len()).ok().is_some_and(|index| crate::tags::mark(s, false, index)) {
-                    self.warn("some text couldn't be tagged and is left out of the structure tree");
-                    return None;
-                }
+            Tagging::Again(index) => Some(index),
+            Tagging::AgainFrom(from) => (from..).zip(self.tags.iter().skip(from as usize)).find(|(_, tag)| tag.node == n.id).map(|(index, _)| index),
+            Tagging::Inside(ref shown) if shown.skip_nested.contains(&n.id) => return Some(std::mem::take(&mut self.tagging)),
+            Tagging::On | Tagging::Inside(_) => None,
+        };
+        let mut tag = None;
+        if !matches!(self.tagging, Tagging::Inside(_)) {
+            tag = again.or_else(|| u32::try_from(self.tags.len()).ok());
+            if !tag.is_some_and(|index| crate::tags::mark(s, false, index)) {
+                self.warn("some text couldn't be tagged and is left out of the structure tree");
+                return None;
+            }
+            if again.is_none() {
                 self.tags.push(Tag { node: n.id, actual: None });
             }
-            Tagging::Again(index) => {
-                if !crate::tags::mark(s, false, index) {
-                    self.warn("some text couldn't be tagged and is left out of the structure tree");
-                    return None;
-                }
-            }
-            Tagging::Inside(_) => {}
         }
         // Characters with a stroke alone are drawn as their stroked outlines.
         let written = real
@@ -299,24 +302,20 @@ impl Exporter<'_> {
                     self.writes_as_text(layout, gi, g)
                 }
             });
-        Some(std::mem::replace(&mut self.tagging, Tagging::Inside(Shown { written, ..Default::default() })))
+        Some(std::mem::replace(&mut self.tagging, Tagging::Inside(Shown { tag, written, ..Default::default() })))
     }
 
     /// End the type object that [`Self::start_tag`] started, `outer` being what it returned. When
     /// its characters aren't all written as text in character order, are bent along a path, or
     /// stand in an inline graphic, its element spells them all out ([`shown_text`]).
-    fn end_tag(&mut self, s: &mut Surface, outer: Tagging, t: &TextObject, layout: &TextLayout) {
+    fn end_tag(&mut self, s: &mut Surface, outer: Tagging, id: NodeId, t: &TextObject, layout: &TextLayout) {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
             Tagging::Off => {}
-            Tagging::On | Tagging::Again(_) => {
-                let index = match self.tagging {
-                    Tagging::Again(index) => Some(index),
-                    _ => self.tags.len().checked_sub(1).and_then(|i| u32::try_from(i).ok()),
-                };
-                if let Some(index) = index {
+            Tagging::On | Tagging::Again(_) | Tagging::AgainFrom(_) => {
+                if let Some(index) = shown.tag {
                     // A second pass can write the same characters again.
-                    if (!shown.written || matches!(self.tagging, Tagging::Again(_)))
+                    if (!shown.written || !matches!(self.tagging, Tagging::On))
                         && let Some(tag) = self.tags.get_mut(index as usize)
                     {
                         tag.actual = Some(shown_text(&t.plain_text(), layout, shown.inline));
@@ -336,6 +335,7 @@ impl Exporter<'_> {
                     around.nested.push(' ');
                 }
                 around.nested.push_str(&characters);
+                around.nested_nodes.push(id);
             }
         }
     }

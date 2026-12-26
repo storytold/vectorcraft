@@ -258,6 +258,8 @@ fn write(
         inline_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
+        identified: HashSet::new(),
+        type_frames: false,
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
         shared_masks: SharedMasks::new(),
@@ -617,6 +619,11 @@ struct Writer<'a> {
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
+    /// Objects written without their identity, which another element has ([`Writer::identity_hidden`]).
+    /// In a clipping group of type that is an object's fill, then its stroke, then its frame.
+    identified: HashSet<vectorcraft_doc::NodeId>,
+    /// Writing the frames that clipping type paints, whose paths are not editable paths of the type.
+    type_frames: bool,
     /// The filters that paint knockout shapes black (knockout masks), by the region attributes
     /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,

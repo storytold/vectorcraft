@@ -9139,10 +9139,11 @@ fn legacy_linked_area_type_used_as_a_mask_keeps_its_state() {
     assert_eq!(frames.iter().map(|n| (n.name.as_deref(), wrap_of(n))).collect::<Vec<_>>(), [(None, wrap), (Some("Story"), wrap)]);
 }
 
-/// Linked type set in modes 4 to 6, or in a painted frame, keeps its paint and doesn't clip, with a warning: the group it
-/// would clip as isn't painted.
+/// Linked type set in modes 4 to 6, or in a painted frame, clips as unpainted linked type does and keeps its paint: the group
+/// of its frames has the mark of a clipping path that its members paint. So it does as the only part of a compound path.
+/// Unpainted linked type clips without the mark.
 #[test]
-fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
+fn painted_legacy_linked_area_type_used_as_a_mask_clips_and_keeps_its_paint() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
     let paint = "0 0 0 1 k\n1 0 0 XA\n1 w\n";
     let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
@@ -9152,19 +9153,38 @@ fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
         (linked_type("5"), (None, red), 0),
         (linked_type("6"), (black, red), 0),
         (painted_frame, (None, None), 2),
+        (linked_type("7"), (None, None), 0),
     ];
-    for (text, kept, frames_painted) in cases {
-        let r = legacy_read(&format!("q\n{paint}{text}{square}Q\n"));
+    for ((text, kept, frames_painted), compound) in cases.iter().flat_map(|case| [(case, false), (case, true)]) {
+        let story = if compound { format!("*u\n{text}*U\n") } else { text.clone() };
+        let r = legacy_read(&format!("q\n{paint}{story}{square}Q\n"));
         let a = art(&r.doc);
-        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{text}: {:?}", a[0].kind) };
-        let [second, first, over] = children.as_slice() else { panic!("{text}: {children:?}") };
-        assert!(matches!(over.kind, NodeKind::Path { clipping: false, .. }), "{text}");
-        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{text}");
-        assert_eq!(run_paint(first), kept, "{text}");
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(linked_clip_frames(clip).len(), 2, "{story}");
+        let marked = kept.0.is_some() || kept.1.is_some() || *frames_painted > 0;
+        assert_eq!(clip.extras().clip_pieces, marked, "{story}");
+        let [second, first] = clip.children().unwrap().as_slice() else { panic!("{story}: {clip:?}") };
+        assert!(matches!(clipped, [over] if matches!(over.kind, NodeKind::Path { clipping: false, .. })), "{story}: {clipped:?}");
+        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{story}");
+        assert_eq!(run_paint(first), *kept, "{story}");
         let painted = [first, second].into_iter().filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())).count();
-        assert_eq!(painted, frames_painted, "{text}");
-        assert_eq!(r.warnings, [MASK_NOT_CLIPPED], "{text}");
+        assert_eq!(painted, *frames_painted, "{story}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{story}");
     }
+}
+
+/// The transparency of wraparound text goes to each frame of the painted linked type in it, with a warning: the frames blend
+/// separately, so it changes how they look where they overlap.
+#[test]
+fn painted_legacy_linked_area_type_used_as_a_mask_takes_the_transparency_of_its_wraparound_text() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let r = legacy_read(&format!("q\n*w\n0 0 0 1 k\n{}*W\n0 0.5 0 0 0 Xy\n{square}Q\n", linked_type("4")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((linked_clip_frames(clip).len(), clip.extras().clip_pieces, clipped.len()), (2, true, 1), "{clip:?}");
+    assert_eq!(clip.children().unwrap().iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.5; 2]);
+    let warned = |text: &str| r.warnings.iter().any(|w| w.contains(text));
+    assert_eq!((warned(MASK_NOT_CLIPPED), warned("group transparency")), (false, true), "{:?}", r.warnings);
 }
 
 /// Linked type used as a mask in the art of text that was never updated is one object there: a name after the text is
@@ -9692,8 +9712,8 @@ fn legacy_wraparound_type_used_as_a_mask_merges_tags_from_its_stand_in() {
 }
 
 /// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: area type in wraparound text
-/// after another one, and area type with linked areas that are painted in a compound path, some of which are past the reader's
-/// limits, or in an opacity mask's art, through whose frames the story isn't laid out.
+/// after another one, and area type with linked areas that are painted beside a path in a compound path, some of which are
+/// past the reader's limits, or in an opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9848,8 +9868,8 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let (clip, clipped) = clip_and_art(&a[0]);
     assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
     assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Painted linked areas in a compound path, or in a group in one: the compound path doesn't clip the group. A long
-    // story there loses a frame, as outside one.
+    // Painted linked areas beside a path in a compound path, or in a group in one: the compound path doesn't clip the
+    // group. A long story there loses a frame, as outside one.
     for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
         let painted = |mode| (format!("0 g\n1 0 0 XA\n1 w\n{}", linked_type(mode)), 2);
         for (story, texts) in [painted("4"), painted("5"), painted("6"), (long.clone(), 1)] {

@@ -43,6 +43,9 @@ pub(crate) enum Tagging {
     On,
     /// Another pass of a type object uses its existing tag.
     Again(u32),
+    /// Another pass of a group of type objects, whose first pass made the tags from this index on.
+    /// Each one uses its existing tag, or is marked as a new one when it has none there.
+    AgainFrom(u32),
     /// They stand in an inline graphic of the type object being drawn, and belong to it.
     Inside(Shown),
 }
@@ -60,6 +63,8 @@ impl Tagging {
 /// What a type object being drawn shows.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
+    /// The index of its own tag; none for type in an inline graphic of another type object.
+    pub tag: Option<u32>,
     /// Whether all its characters, and no others, are written as text in reading order, in one pass
     /// per run.
     /// Characters in inline graphics also require replacement text.
@@ -68,6 +73,10 @@ pub(crate) struct Shown {
     pub inline: Vec<(usize, String)>,
     /// The characters in the inline graphic being drawn.
     pub nested: String,
+    /// The type objects whose characters are in `nested`.
+    pub nested_nodes: Vec<NodeId>,
+    /// Objects whose characters an earlier clipping paint pass records.
+    pub skip_nested: Vec<NodeId>,
 }
 
 /// Refuse tags in a file whose PDF version has none.

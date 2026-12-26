@@ -1028,6 +1028,125 @@ fn creating_outlines_of_clipping_type_without_letters_keeps_the_art_hidden() {
     }
 }
 
+/// A clip group of a blue rectangle whose clipping path is the group of two threaded frames of type with `change`, painting as
+/// its members do ([`vectorcraft_doc::NodeExtras::clip_pieces`]): the session, the clip group and the frames.
+fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let area = json!({"x": 400, "y": 250, "text": "HEO HEO HEO", "size": 48, "area": {"width": 140, "height": 70}});
+    let a = id(s.execute("text.create", &area).unwrap());
+    let b = id(s.execute("shape.rectangle", &json!({"x": 560, "y": 250, "width": 140, "height": 70})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let story = NodeId(id(s.execute("object.group", &json!({})).unwrap()));
+    let art = id(s.execute("shape.rectangle", &json!({"x": 430, "y": 240, "width": 200, "height": 90})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [art]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [art]})).unwrap();
+    let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [art, story.0]})).unwrap()));
+    let frames = [NodeId(a), NodeId(b)];
+    s.edit("Painted story", |d, _| {
+        let marks = d.node_mut(story).unwrap().extras_mut();
+        (marks.clip_intersect, marks.clip_pieces) = (false, true);
+        for frame in frames {
+            let Some(NodeKind::Text(t)) = d.node_mut(frame).map(|n| &mut n.kind) else { panic!("type") };
+            change(t);
+            t.cached_bounds = None;
+        }
+        Ok(())
+    })
+    .unwrap();
+    (s, mask, frames)
+}
+
+/// Outlining the painted type of a story that clips leaves the clip group looking as it did, in Create Outlines of the clip
+/// group, in that of one frame, whose other frame stays type, and in Convert All Text to Outlines. One undo brings the type
+/// back.
+#[test]
+fn outlining_a_painted_story_that_clips_keeps_its_region_and_paint() {
+    let _fonts = adding_fonts();
+    let kinds: [(&str, Change); 2] = [("painted", painted), ("framed", framed)];
+    for (name, change) in kinds {
+        for how in ["clip group", "one frame", "flatten"] {
+            let what = format!("{name}, {how}");
+            let (mut s, mask, frames) = story_clip(change);
+            let before = Document::clone(&s.doc().unwrap().doc);
+            let shown = picture(&before);
+            let clip = &before.node(mask).unwrap().children().unwrap()[0];
+            assert!(clip.clips_as_type(), "{what}: {clip:?}");
+            match how {
+                "clip group" => drop(create_outlines(&mut s, mask, &what)),
+                "one frame" => {
+                    s.execute("select.set", &json!({"ids": [frames[0].0]})).unwrap();
+                    s.execute("type.createOutlines", &json!({})).unwrap();
+                    let mut left = vec![];
+                    s.doc().unwrap().doc.walk(|n| left.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+                    assert_eq!(left, [frames[1]], "{what}: the other frame clips and paints as one object");
+                }
+                _ => {
+                    let params = json!({"ids": [mask.0], "textToOutlines": true, "strokesToOutlines": true});
+                    s.execute("object.flattenTransparency", &params).unwrap();
+                    assert!(outlined(s.doc().unwrap().doc.node(mask).unwrap()), "{what}");
+                }
+            }
+            let doc = &s.doc().unwrap().doc;
+            vectorcraft_testkit::invariants::check_document(doc).unwrap();
+            same_look(&what, &shown, &picture(doc)).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.node(mask), before.node(mask), "{what}");
+        }
+    }
+}
+
+#[test]
+fn flattening_one_painted_clipping_frame_keeps_the_other_frames_paint() {
+    let _fonts = adding_fonts();
+    let (mut s, _, [first, second]) = story_clip(framed);
+    let before = picture(&s.doc().unwrap().doc);
+
+    s.execute("object.flattenTransparency", &json!({"ids": [first.0], "textToOutlines": true})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let mut live = vec![];
+    doc.walk(|n| live.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+    assert_eq!(live, [second]);
+    let clip = doc.node(doc.parent_of(second).unwrap()).unwrap();
+    assert!(clip.clips_as_type());
+    let paint = doc.node(second).unwrap().clip_paint();
+    assert!(paint.background.is_some() && paint.fill.is_some() && paint.stroke.is_some());
+    vectorcraft_testkit::invariants::check_document(doc).unwrap();
+    same_look("one flattened frame", &before, &picture(doc)).unwrap();
+}
+
+#[test]
+fn creating_outlines_of_one_overlapping_clipping_frame_requires_all_linked_type() {
+    let _fonts = adding_fonts();
+    let (mut s, _, [first, second]) = story_clip(framed);
+    s.edit("Overlap clipping frames", |d, _| {
+        d.node_mut(second).unwrap().transform(Affine::translate((-100.0, 0.0)), true);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    let state = |s: &Session| {
+        let d = s.doc().unwrap();
+        (d.doc.clone(), d.selection.clone(), d.history.undo.len(), d.history.redo.len())
+    };
+    let before = state(&s);
+
+    let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Select all the linked type in the clipping path to create outlines.");
+    assert_eq!(state(&s), before);
+
+    let result = s.execute("object.flattenTransparency", &json!({"ids": [first.0], "textToOutlines": true})).unwrap();
+    assert_eq!(result["warning"], "Some clipping type could not be converted to outlines.");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(first), before.0.node(first));
+    assert_eq!(doc.node(second), before.0.node(second));
+}
+
 /// The members of the clip group keep their ids, and one undo brings the type back.
 #[test]
 fn flattening_type_that_clips_keeps_the_clipped_art_and_undoes_in_one_step() {

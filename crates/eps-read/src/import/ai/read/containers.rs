@@ -729,8 +729,15 @@ impl<'a> Reader<'a> {
     /// the clipping paths of (at `clips`). The frames of each linked text object are then one member, a group. Type that can't
     /// clip is taken out of `clips`, with a warning, and its frames are members of their own.
     fn compound_type_shape(&mut self, kind: &Kind, kids: &mut Vec<Node>, clips: &mut Vec<usize>) -> Option<TypeShape> {
-        if !matches!(kind, Kind::Compound) || !clips.iter().any(|&i| kids.get(i).is_some_and(is_type)) {
+        let holds_mask = |clips: &[usize]| clips.iter().any(|&i| kids.get(i).is_some_and(is_type));
+        if !matches!(kind, Kind::Compound) || !holds_mask(clips) {
             return None;
+        }
+        if !self.is_linked_story(kids) && self.leave_painted_stories(kids, clips) {
+            self.warn(MASK_NOT_CLIPPED);
+            if !holds_mask(clips) {
+                return None;
+            }
         }
         // Type doesn't clip with parts that an opacity mask is kept for, which their places among `kids` find.
         if !kids.iter().any(|k| self.masked_parts.contains_key(&k.id)) {
@@ -744,6 +751,22 @@ impl<'a> Reader<'a> {
             self.leave_type_unclipped(kids, clips);
         }
         shape
+    }
+
+    /// Take painted linked text objects among `kids`, the members of a compound path that ends, out of its clipping paths
+    /// `clips`: what one paints beside other members goes on objects of their own ([`Self::take_type_paint`]), where its story
+    /// isn't laid out through its frames. Returns whether there were any.
+    fn leave_painted_stories(&mut self, kids: &[Node], clips: &mut Vec<usize>) -> bool {
+        let story = |linked: &HashMap<NodeId, NodeId>, i: usize| kids.get(i).and_then(|n| linked.get(&n.id)).copied();
+        let painted: HashSet<NodeId> =
+            clips.iter().filter(|&&i| kids.get(i).is_some_and(is_painted)).filter_map(|&i| story(&self.linked_clips, i)).collect();
+        let (left, kept): (Vec<usize>, Vec<usize>) =
+            clips.drain(..).partition(|&i| story(&self.linked_clips, i).is_some_and(|first| painted.contains(&first)));
+        *clips = kept;
+        for n in left.iter().filter_map(|&i| kids.get(i)) {
+            self.linked_clips.remove(&n.id);
+        }
+        !left.is_empty()
     }
 
     /// Take the type among `kids`, the members of a compound path that ends, out of its clipping paths `clips`. The frames of
@@ -1742,8 +1765,8 @@ impl<'a> Reader<'a> {
         }
         let others: Vec<usize> = clips.iter().copied().filter(|&i| thread_of(i).is_none()).collect();
         // A group adds a level over its frames. The levels that other clipping paths add are checked where they nest
-        // ([`Self::clip_first`]). The art of the frames' opacity masks can be too deep: the type paints nothing for a
-        // mask to show in, so the document leaves the mask out and the letters still clip.
+        // ([`Self::clip_first`]). The art of the frames' opacity masks can be too deep: the document leaves the mask out
+        // and the letters still clip.
         if at + 2 > vectorcraft_doc::MAX_DEPTH {
             self.warn(MASK_NOT_CLIPPED);
             return (kids, others);
@@ -1935,8 +1958,10 @@ impl<'a> Reader<'a> {
     }
 
     /// The frames of one linked text object used as a mask as one clipping path: a plain group, which clips to the
-    /// letters of all its members. Only its shown members clip, so the group takes the frames' visibility and lock.
+    /// letters of all its members. Only its shown members clip, so the group takes the frames' visibility and lock. The
+    /// group of a story that is painted paints as its type does ([`vectorcraft_doc::NodeExtras::clip_pieces`]).
     pub(super) fn linked_type_group(&mut self, mut frames: Vec<Node>) -> Node {
+        let painted = frames.iter().any(is_painted);
         let shown = frames.iter().all(|n| n.visible);
         let locked = frames.iter().any(|n| n.locked);
         let on_comment_lines = frames.iter().any(|n| self.hidden_ids.contains(&n.id));
@@ -1945,6 +1970,9 @@ impl<'a> Reader<'a> {
         }
         let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children: frames.into_iter().map(Arc::new).collect(), clip: false });
         (group.visible, group.locked) = (shown, locked);
+        if painted {
+            group.extras_mut().clip_pieces = true;
+        }
         if on_comment_lines {
             self.hidden_ids.insert(group.id);
         }
@@ -4154,10 +4182,10 @@ pub(super) fn depth(n: &Node) -> usize {
 /// How many levels `nodes` go down to, each with the levels over it: the most levels over a node and in it ([`depth`]).
 /// The frames of a linked text object share one opacity mask's art, which is read once and not for every frame.
 ///
-/// The opacity masks of the frames in `linked` (`Reader::linked_clips`) and of a group that holds only such frames don't
-/// count: that type paints nothing for a mask to show in, and the document leaves out a mask that is too deep.
+/// The opacity masks of the unpainted frames in `linked` (`Reader::linked_clips`) and of a group that holds only such frames
+/// don't count: that type paints nothing for a mask to show in, and the document leaves out a mask that is too deep.
 fn deepest<'a>(nodes: impl IntoIterator<Item = (usize, &'a Node)>, linked: &HashMap<NodeId, NodeId>) -> usize {
-    let is_frame = |n: &Node| linked.contains_key(&n.id);
+    let is_frame = |n: &Node| linked.contains_key(&n.id) && !is_painted(n);
     let only_frames = |n: &Node| n.children().is_some_and(|c| !c.is_empty() && c.iter().all(|c| is_frame(c)));
     let mut deepest = 0;
     let mut todo: Vec<(&Node, usize)> = nodes.into_iter().map(|(over, n)| (n, over + 1)).collect();
@@ -4180,9 +4208,9 @@ fn deepest<'a>(nodes: impl IntoIterator<Item = (usize, &'a Node)>, linked: &Hash
 /// The frames of the linked text object that `group` holds ([`Reader::linked_type_group`]), hidden and locked as it is.
 /// What was written for the group after text that was never updated goes where it does after other linked type: the
 /// transparency, the text wrap and the opacity mask to every frame, the name, the URL and tags and the ids (through `ids`,
-/// a group's id and its frame's) to the last one. The type is unpainted, so its transparency shows only once it is painted.
-/// What the wrap and the mask, with the `looks` kept for its objects ([`Reader::masked_looks`]), weigh for each frame after
-/// the first is added to `copies`, as for other linked type ([`Reader::count_linked_frames`]).
+/// a group's id and its frame's) to the last one. What the wrap and the mask, with the `looks` kept for its objects
+/// ([`Reader::masked_looks`]), weigh for each frame after the first is added to `copies`, as for other linked type
+/// ([`Reader::count_linked_frames`]).
 fn linked_type_frames(
     mut group: Node,
     looks: &std::collections::BTreeMap<NodeId, Node>,

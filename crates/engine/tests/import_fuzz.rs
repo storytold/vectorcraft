@@ -7368,6 +7368,96 @@ fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
     assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
 }
 
+/// One line of large type in each of two linked areas, in rendering mode `mode` with a red fill and a green stroke. `framed`:
+/// the areas are filled yellow.
+fn painted_linked_areas(mode: u8, framed: bool) -> String {
+    let paint = if framed { "f" } else { "n" };
+    let area = |x: u8, y: u8| {
+        let (right, top) = (x + 90, y + 45);
+        format!(
+            "1 0 0 1 {x} {top} 0 Tp\n1 1 0 Xa\n{x} {y} m\n{x} {top} L\n{right} {top} L\n{right} {y} L\n{x} {y} L\n{paint}\nTP\n{mode} Tr\n1 0 0 Xa\n/_Helvetica 30 Tf\n"
+        )
+    };
+    format!("[]0 d\n0.9 w\n0 1 0 XA\n1 To\n{}(HEM ) Tx\n{}(WIN) Tx\nTO\n", area(10, 50), area(100, 5))
+}
+
+/// Painted type in linked areas used as a mask (rendering modes 4 to 6, §5.7 and §15.3.2) clips the square to its letters and
+/// paints: its frames and its fill show under the square, and its stroke over it. The picture is checked against pictures of
+/// the same type that isn't a mask, of the frames and of the square, on the canvas and in the SVG and PDF files of the
+/// document. The type stays linked type.
+#[test]
+fn painted_linked_areas_used_as_a_mask_clip_and_paint_in_every_output() {
+    use vectorcraft_doc::{ColorMode, NodeKind};
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const YELLOW: [u8; 3] = [255, 255, 0];
+    const WHITE: [u8; 3] = [255; 3];
+    let square = "0 0 1 Xa\n30 0 m\n30 100 L\n150 100 L\n150 0 L\n30 0 L\nf\n";
+    // The art after `art` is stroked black in every file.
+    let open = |art: &str| {
+        let mut l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&format!("{art}0.8 w\n0 G\n")).as_bytes()).unwrap();
+        l.doc.color_mode = ColorMode::Rgb;
+        l
+    };
+    // Rows of `doc` on white, three pixels to a point.
+    let picture = |doc: &Document| -> Vec<[u8; 3]> {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let r = vectorcraft_render::Renderer::new().render(doc, 600, 300, craft_geom::Affine::scale(3.0), &opts);
+        (0..300).flat_map(|y| (0..600).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)).map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 48);
+    let (letters, strokes) = (picture(&open(&painted_linked_areas(0, false)).doc), picture(&open(&painted_linked_areas(1, false)).doc));
+    // Spaces have no letters, so only the frames show.
+    let blank = painted_linked_areas(0, true).replace("(HEM )", "(   )").replace("(WIN)", "(  )");
+    let (frames, art) = (picture(&open(&blank).doc), picture(&open(square).doc));
+    for (mode, framed) in [(4, false), (5, false), (6, false), (7, false), (6, true)] {
+        let l = open(&format!("q\n{}{square}Q\n", painted_linked_areas(mode, framed)));
+        let what = format!("mode {mode}, framed {framed}");
+        assert!(!l.warnings.iter().any(|w| w.contains("used as a mask")), "{what}: {:?}", l.warnings);
+        let [thread] = &l.doc.text_threads[..] else { panic!("{what}: one thread: {:?}", l.doc.text_threads) };
+        let kids = l.doc.layers[0].children().unwrap();
+        let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("{what}: {kids:?}") };
+        let clip = &group.children().unwrap()[0];
+        let texts: Vec<_> = clip.children().unwrap().iter().rev().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+        assert_eq!(texts, *thread, "{what}");
+
+        let svg = vectorcraft_svg::import(&vectorcraft_svg::export(&l.doc, &Default::default())).unwrap();
+        let pdf = vectorcraft_engine::export_pdf(&l.doc, &vectorcraft_pdf::PdfOptions::default()).unwrap();
+        let pdf = vectorcraft_pdf::import(&pdf).unwrap();
+        for (output, doc) in [("canvas", &l.doc), ("SVG", &svg), ("PDF", &pdf)] {
+            // How many pixels show the stroke, the square in a letter, the fill or nothing in a letter, and what is around.
+            let (mut seen, mut wrong) = ([0_usize; 4], [0_usize; 4]);
+            for (i, shown) in picture(doc).into_iter().enumerate() {
+                let behind = if framed && near(frames[i], YELLOW) { YELLOW } else { WHITE };
+                let (stroked, bare) = (near(strokes[i], GREEN), near(strokes[i], WHITE));
+                let (inside, outside) = (near(letters[i], RED), near(letters[i], WHITE));
+                let (kind, want) = if stroked && matches!(mode, 5 | 6) {
+                    (0, GREEN)
+                } else if bare && inside && near(art[i], BLUE) {
+                    (1, BLUE)
+                } else if bare && inside && near(art[i], WHITE) {
+                    (2, if matches!(mode, 4 | 6) { RED } else { behind })
+                } else if bare && outside && (near(frames[i], WHITE) || near(frames[i], YELLOW)) {
+                    (3, behind)
+                } else {
+                    // An edge.
+                    continue;
+                };
+                seen[kind] += 1;
+                wrong[kind] += usize::from(!near(shown, want));
+            }
+            assert_eq!(seen.map(|n| n > 200), [matches!(mode, 5 | 6), true, true, true], "{what}, {output}: {seen:?}");
+            // The letters of a file read again can be a part of a pixel away.
+            let share = if output == "canvas" { 50 } else { 5 };
+            for (wrong, seen) in wrong.into_iter().zip(seen) {
+                assert!(wrong * share <= seen, "{what}, {output}: {wrong} of {seen} pixels");
+            }
+        }
+    }
+}
+
 /// The linked areas as a mask in a compound path (§5.3.5), with a rectangle over a part of both areas.
 fn linked_compound_mask() -> String {
     let rect = "140 20 m\n140 80 L\n160 80 L\n160 20 L\n140 20 L\nh\nW\nn\n";

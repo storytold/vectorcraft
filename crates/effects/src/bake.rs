@@ -1627,7 +1627,18 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
     m
 }
 
-/// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its
+/// Does `c`, clipping type or a group of it ([`Node::clips_as_type`]), have geometry effects or a
+/// perspective: its own, its fills' or strokes', its frame's, or those of shown type in the group?
+fn clipping_type_bakes(c: &Node) -> bool {
+    has_geometry(&c.appearance.effects)
+        || c.projection().is_some()
+        || has_item_geometry(c)
+        || c.type_path_shape().is_some_and(|frame| needs_bake(&frame))
+        || matches!(&c.kind, NodeKind::Group { children, clip: false } if children.iter().any(|c| c.visible && clipping_type_bakes(c)))
+}
+
+/// Clip group or clipping layer `n` whose clipping path is type, or a group of it
+/// ([`Node::clips_as_type`]), with geometry effects (its own, its
 /// fills' or strokes', its frame's, or a perspective), baked as the canvas draws it: the type becomes a
 /// clipping path of the region the canvas clips to ([`crate::clip_outline`]). Frame artwork paints
 /// once behind that clip. The character fills (with their
@@ -1637,13 +1648,7 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
 /// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (first, rest) = n.children()?.split_first()?;
-    if !n.clips()
-        || !matches!(first.kind, NodeKind::Text(_))
-        || !(has_geometry(&first.appearance.effects)
-            || first.projection().is_some()
-            || has_item_geometry(first)
-            || first.type_path_shape().is_some_and(|frame| needs_bake(&frame)))
-    {
+    if !n.clips() || !first.clips_as_type() || !clipping_type_bakes(first) {
         return None;
     }
     let Some(clip) = clip_region_path(first) else {

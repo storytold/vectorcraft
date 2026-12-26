@@ -1267,7 +1267,11 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
 /// Freeze a type clipping region before its painted frame can become an image rectangle.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
     let first = n.children()?.first()?;
-    (n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. }) && first.type_path_shape().is_some_and(|shape| needs(&shape, which)))
+    let frame = match &first.kind {
+        NodeKind::Group { .. } if first.clips_as_type() => first.clip_paint().background,
+        _ => first.type_path_shape(),
+    };
+    (n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. }) && frame.is_some_and(|shape| needs(&shape, which)))
         .then(|| effects::separate_type_clip(n))
         .flatten()
 }

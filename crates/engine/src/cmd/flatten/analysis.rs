@@ -2092,22 +2092,46 @@ pub(crate) struct OutlinedInPlace {
 /// it clips to ([`outlined_clipping_text`]), and so does a live object there that holds it
 /// ([`live_clip_region`]). When the type is itself the clipping path of a group or layer that is not
 /// in another clipping path, what it paints becomes art of that group or layer
-/// ([`effects::separate_type_clip`]). The art of the type's inline graphics counts toward `work`
-/// ([`outlined_text_within`]). An error, with `d` unchanged, when that live object makes too many
-/// objects for `work` to know its region.
+/// ([`effects::separate_type_clip`]). So does what a group of type that is the clipping path paints,
+/// with the paint of type outside `outlined` kept in the clipping path ([`separate_clipping_pieces`]).
+/// If that paint cannot stay in place or a seeded mask cannot be baked in full, the type stays in
+/// place and this returns `Ok(None)`.
+/// The art of the type's inline graphics counts toward `work` ([`outlined_text_within`]).
+/// An error, with `d` unchanged, when that live object makes too many objects for `work` to know its region.
 pub(crate) fn outline_text_in_place(
     d: &mut Document,
     id: NodeId,
     work: &mut LiveClipWork,
+    outlined: &dyn Fn(NodeId) -> bool,
     finish: &dyn Fn(&mut Node),
 ) -> Result<Option<OutlinedInPlace>, TooManyLiveObjects> {
+    let Ok(pieces) = separate_clipping_pieces(d, id, &|other| other == id || outlined(other)) else { return Ok(None) };
+    // The copies are ordinary art, in no clipping path. One that can't be outlined is among what the type
+    // paints, as type.
+    let mut stayed = vec![];
+    for (_, copy) in pieces.iter().flat_map(|p| &p.copies) {
+        let graphics = work.graphics_left(d, *copy);
+        if outline_text_as(d, *copy, Clips::Nothing, None, graphics, finish).is_none() {
+            stayed.extend(d.node(*copy).cloned());
+        }
+    }
     let clips = clips_by(d, id);
     let live = match clips {
         Clips::Part { holder, live: Some(live) } => work.region(d, holder, live)?,
         _ => None,
     };
     let graphics = work.graphics_left(d, id);
-    Ok(outline_text_as(d, id, clips, live, graphics, finish))
+    let mut out = outline_text_as(d, id, clips, live, graphics, finish);
+    if let (Some(out), Some(pieces)) = (&mut out, pieces) {
+        for art in pieces.art {
+            let Some(n) = d.node_mut(art) else { continue };
+            finish(n);
+            out.painted.push(n.clone());
+        }
+        out.painted.append(&mut stayed);
+        out.moved = pieces.moved;
+    }
+    Ok(out)
 }
 
 /// [`outline_text_in_place`], for type that clips as `clips` tells, with the region and the source
@@ -2245,6 +2269,222 @@ fn clear_nonpainting_row_effects(n: &mut Node) {
     {
         clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
     }
+}
+
+/// Whether `id` is in a clipping group marked to paint as its type does.
+pub(crate) fn painted_clipping_piece(d: &Document, id: NodeId) -> bool {
+    if let Clips::Part { holder, live: None } = clips_by(d, id) {
+        d.node(holder).and_then(Node::children).and_then(|children| children.first()).is_some_and(|clip| clip.extras().clip_pieces)
+    } else {
+        false
+    }
+}
+
+/// What [`separate_clipping_pieces`] put in a document for a group of clipping type.
+pub(crate) struct SeparatedPieces {
+    /// Each separated type object's id and the id of its copy with fills or strokes.
+    pub copies: Vec<(NodeId, NodeId)>,
+    /// The objects that paint: the group of the type's frames, of its fills and of its strokes.
+    pub art: Vec<NodeId>,
+    /// The group or layer that the type clips and the clip group in it that now has its fills and
+    /// strokes, when they moved.
+    pub moved: Option<(NodeId, NodeId)>,
+}
+
+pub(crate) enum SeparateClippingPiecesError {
+    KeepLinkedPaint,
+    IncompleteEffect,
+}
+
+/// When type `id` of `d` is in a group of type that is the clipping path of a group or layer and
+/// paints ([`Node::clips_as_type`]), put what the group paints beside the region it clips to
+/// ([`effects::separate_clipping_text_paint`]): its frames and its strokes around the clip group, its
+/// fills behind the clipped art. The type stays in the clipping path without paint, and the copies
+/// that paint stay type for the caller to outline. The paint of a hidden group stays hidden. Type that
+/// `outlined` does not hold for stays in the group with its paint. Returns an error if that changes
+/// how the group looks ([`stays_apart`], [`keep_type`]) or a seeded mask cannot be baked in full.
+/// Returns `Ok(None)` for other type.
+/// In either case `d` stays unchanged.
+pub(crate) fn separate_clipping_pieces(
+    d: &mut Document,
+    id: NodeId,
+    outlined: &dyn Fn(NodeId) -> bool,
+) -> Result<Option<SeparatedPieces>, SeparateClippingPiecesError> {
+    let Clips::Part { holder, live: None } = clips_by(d, id) else { return Ok(None) };
+    let Some(mut shown) = d.node(holder).cloned() else { return Ok(None) };
+    let Some(first) = shown.children_mut().and_then(|children| children.first_mut()) else { return Ok(None) };
+    let source = first.clone();
+    let first = Arc::make_mut(first);
+    if !matches!(first.kind, NodeKind::Group { .. }) || !first.clips_as_type() {
+        return Ok(None);
+    }
+    let mut stays = false;
+    each_type(first, &mut |n| {
+        if !outlined(n.id) {
+            effects::clear_clipping_text_paint(n);
+            stays = true;
+        }
+    });
+    let (clip, visible, locked) = (first.id, std::mem::replace(&mut first.visible, true), first.locked);
+    let Some(mut separated) = effects::separate_clipping_text_paint(&shown, true) else { return Ok(None) };
+    if stays {
+        let region = clipping_group_mut(&mut separated, clip).ok_or(SeparateClippingPiecesError::KeepLinkedPaint)?;
+        if !stays_apart(d, &source, outlined) || !keep_type(region, &source, outlined) {
+            return Err(SeparateClippingPiecesError::KeepLinkedPaint);
+        }
+        region.extras_mut().clip_pieces = true;
+    }
+    keep_sublayers(&mut separated);
+    let mut out = SeparatedPieces { copies: vec![], art: vec![], moved: None };
+    let clips = separated.clips();
+    // Baking and copying pieces can change the document's ids and resources.
+    let mut staged = d.clone();
+    for (i, c) in separated.children_mut().into_iter().flatten().enumerate() {
+        let c = Arc::make_mut(c);
+        if c.id == holder {
+            for (i, c) in c.children_mut().into_iter().flatten().enumerate().filter(|(_, c)| c.id == clip) {
+                settle_piece(&mut staged, Arc::make_mut(c), i == 0, (visible, locked), &mut out)
+                    .map_err(|_| SeparateClippingPiecesError::IncompleteEffect)?;
+            }
+            c.id = staged.alloc_id();
+            out.moved = Some((holder, c.id));
+        } else if c.id == clip {
+            settle_piece(&mut staged, c, clips && i == 0, (visible, locked), &mut out)
+                .map_err(|_| SeparateClippingPiecesError::IncompleteEffect)?;
+        }
+    }
+    if let Some((_, inner)) = out.moved {
+        let paint = separated.children().into_iter().flatten().map(|c| c.id).filter(|id| out.art.contains(id)).collect();
+        separated.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: inner, paint }));
+    }
+    let Some(node) = staged.node_mut(holder) else { return Ok(None) };
+    *node = separated;
+    *d = staged;
+    Ok(Some(out))
+}
+
+/// Pass each type object in `n`, a plain group or one of its members, to `f`.
+fn each_type(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
+    match &mut n.kind {
+        NodeKind::Text(_) => f(n),
+        NodeKind::Group { children, clip: false } => children.iter_mut().for_each(|c| each_type(Arc::make_mut(c), f)),
+        _ => {}
+    }
+}
+
+/// Whether what the type in `group` that `outlined` holds for paints is beside what the other type there
+/// paints, so that it can move under or over that without a change.
+fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) -> bool {
+    let (mut moves, mut stays) = (vec![], vec![]);
+    let mut known = true;
+    group.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Group { clip: false, .. })
+            && (has_effects(n) || n.appearance.paints_members() || !n.has_default_transparency())
+        {
+            known = false;
+        }
+        if !known || !matches!(n.kind, NodeKind::Text(_)) {
+            return;
+        }
+        let paint = n.clip_paint();
+        let parts = [paint.background, paint.fill, paint.stroke];
+        let mut drawn = None;
+        for part in parts.iter().flatten() {
+            let Some(bounds) = vectorcraft_render::painted_bounds(d, part).filter(finite) else {
+                known = false;
+                return;
+            };
+            drawn = craft_geom::union_opt(drawn, Some(bounds));
+        }
+        let boxes: &mut Vec<Rect> = if outlined(n.id) { &mut moves } else { &mut stays };
+        boxes.extend(drawn);
+    });
+    known && !moves.iter().any(|a| stays.iter().any(|b| a.overlaps(*b)))
+}
+
+/// The clipping path `clip` in `n`, a group or layer that clips to it or that holds the clip group that
+/// does.
+fn clipping_group_mut(n: &mut Node, clip: NodeId) -> Option<&mut Node> {
+    let clips = n.clips();
+    let children = n.children_mut()?;
+    let at = if clips { 0 } else { children.iter().position(|c| c.clips() && c.children().and_then(|m| m.first()).is_some_and(|m| m.id == clip))? };
+    let child = Arc::make_mut(children.get_mut(at)?);
+    if clips { Some(child) } else { child.children_mut()?.first_mut().map(Arc::make_mut) }
+}
+
+/// Restore the paint of type outside `outlined` in `region`. Return false if the region wraps
+/// outlined type in a group to preserve strokes for an Outline Stroke effect.
+fn keep_type(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -> bool) -> bool {
+    if matches!(source.kind, NodeKind::Text(_)) {
+        if outlined(source.id) {
+            return matches!(region.kind, NodeKind::Text(_));
+        }
+        *region = source.clone();
+        return true;
+    }
+    let (Some(members), Some(sources)) = (region.children_mut(), source.children()) else { return true };
+    members.iter_mut().zip(sources).all(|(member, source)| keep_type(Arc::make_mut(member), source, outlined))
+}
+
+/// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
+/// that a copy under another id draws the same.
+fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::IncompleteEffect> {
+    fn settle(n: &mut Node) {
+        vectorcraft_doc::random_transform::settle_own(n);
+        n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+    }
+    bake_seeded_masks(d, n)?;
+    settle(n);
+    Ok(())
+}
+
+/// Show and lock `piece`, a part of a group of clipping type, as that group is, and give one that
+/// paints (not the `region`) ids of its own, noted in `out`. Its type is laid out as part of the
+/// original paragraphs. A group in the region around type that keeps strokes gets an id of its own.
+fn settle_piece(
+    d: &mut Document,
+    piece: &mut Node,
+    region: bool,
+    (visible, locked): (bool, bool),
+    out: &mut SeparatedPieces,
+) -> Result<(), effects::IncompleteEffect> {
+    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = (NodeId, bool)>, copies: &mut Vec<(NodeId, NodeId)>) {
+        let id = n.id;
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some((source, continues)) = sources.next()
+        {
+            t.first_para_continues = continues;
+            copies.push((source, id));
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            pair(Arc::make_mut(c), sources, copies);
+        }
+    }
+    fn own_ids(d: &mut Document, n: &mut Node) {
+        let id = n.id;
+        let Some(children) = n.children_mut() else { return };
+        let shared = children.iter().any(|c| c.id == id);
+        children.iter_mut().for_each(|c| own_ids(d, Arc::make_mut(c)));
+        if shared {
+            n.id = d.alloc_id();
+        }
+    }
+    (piece.visible, piece.locked) = (visible, locked);
+    if region {
+        own_ids(d, piece);
+        return Ok(());
+    }
+    settle_random(d, piece)?;
+    let mut sources = vec![];
+    piece.walk(&mut |c| {
+        if let NodeKind::Text(t) = &c.kind {
+            sources.push((c.id, t.first_para_continues));
+        }
+    });
+    *piece = d.reid(piece);
+    pair(piece, &mut sources.into_iter(), &mut out.copies);
+    out.art.push(piece.id);
+    Ok(())
 }
 
 /// Put `text`, the clipping path of group or layer `holder`, in pieces
@@ -3000,6 +3240,68 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_type_cannot_move_apart_when_a_frame_shadow_reaches_another_frame() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut frame = |x| {
+            let style = CharStyle { fill: Paint::None, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "A", style);
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)) };
+            text.type_path_paint = Some(Box::new(Appearance::default_art()));
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+        };
+        let first = frame(0.0);
+        let second = Arc::new(frame(30.0));
+        let group = Node::group(d.alloc_id(), vec![Arc::new(first.clone()), second]);
+        let outlined = |id: NodeId| id == first.id;
+        assert!(stays_apart(&d, &group, &outlined));
+
+        let mut shadowed = group.clone();
+        Arc::make_mut(&mut shadowed.children_mut().unwrap()[0]).appearance.effects.push(Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 30, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        assert!(!stays_apart(&d, &shadowed, &outlined));
+    }
+
+    #[test]
+    fn clipping_type_cannot_move_apart_across_group_appearance() {
+        use vectorcraft_doc::{TextKind, TextObject};
+
+        let frame = |id, x| {
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)) };
+            text.type_path_paint = Some(Box::new(Appearance::default_art()));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(text))))
+        };
+        let d = Document::new(100.0, 100.0);
+        let outlined = |id: NodeId| id == NodeId(1);
+        let inner = Node::group(NodeId(3), vec![frame(1, 0.0)]);
+        let group = Node::group(NodeId(4), vec![Arc::new(inner), frame(2, 30.0)]);
+        assert!(stays_apart(&d, &group, &outlined));
+
+        for nested in [false, true] {
+            let mut group = group.clone();
+            let target = if nested { Arc::make_mut(&mut group.children_mut().unwrap()[0]) } else { &mut group };
+            target.appearance.effects.push(Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 30, "copies": 1}),
+                visible: true,
+            });
+            assert!(!stays_apart(&d, &group, &outlined));
+        }
+        let mut painted = group.clone();
+        painted.appearance = Appearance::default_art().into();
+        assert!(!stays_apart(&d, &painted, &outlined));
+        let mut translucent = group;
+        translucent.opacity = 0.5;
+        assert!(!stays_apart(&d, &translucent, &outlined));
+    }
 
     #[test]
     fn the_source_of_glass_reaches_as_far_as_it_shifts() {
@@ -5233,7 +5535,7 @@ mod tests {
             let plain = sc.plain(&holder);
             assert_eq!(draws_image(&plain, sc.o.no_transparency.as_ref().unwrap()), image, "{what}");
             // Type outlined where it is follows the effects of the layer it is on.
-            let out = outline_text_in_place(&mut outlined, NodeId(id), &mut LiveClipWork::default(), &|_| {}).unwrap().unwrap();
+            let out = outline_text_in_place(&mut outlined, NodeId(id), &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
 
             for (how, art) in [("converted", &plain), ("outlined in place", outlined.node(out.id).unwrap())] {
                 let (images, paths) = images_and_paths(art);
@@ -5596,12 +5898,12 @@ mod tests {
         d.insert(Some(layer), 0, group).unwrap();
 
         let mut work = LiveClipWork::default();
-        assert!(with_generation_budget(1, || outline_text_in_place(&mut d, first, &mut work, &|_| {})).is_err());
-        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).is_err(), "its other type does not evaluate it again");
+        assert!(with_generation_budget(1, || outline_text_in_place(&mut d, first, &mut work, &|_| false, &|_| {})).is_err());
+        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| false, &|_| {}).is_err(), "its other type does not evaluate it again");
         assert!(d.node(live_id).is_some() && d.node(second).is_some());
 
         let mut spent = LiveClipWork { shown: 1, ..Default::default() };
-        assert!(outline_text_in_place(&mut d, first, &mut spent, &|_| {}).is_err(), "the edit's budget is spent");
+        assert!(outline_text_in_place(&mut d, first, &mut spent, &|_| false, &|_| {}).is_err(), "the edit's budget is spent");
 
         // Art that paints nothing leaves the budget of the others. A fill of the layer around it paints
         // its region, unless the layer is at 0% opacity too.
@@ -5617,12 +5919,12 @@ mod tests {
             let shows = filled && opacity > 0.0;
             assert_eq!(clips_unpainted_art(&d, first), !shows);
             let mut work = LiveClipWork::default();
-            assert!(outline_text_in_place(&mut d, first, &mut work, &|_| {}).unwrap().is_some());
+            assert!(outline_text_in_place(&mut d, first, &mut work, &|_| false, &|_| {}).unwrap().is_some());
             assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [shows, !shows], "filled: {filled}, opacity {opacity}");
         }
 
         let mut work = LiveClipWork::default();
-        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).unwrap().is_some());
+        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| false, &|_| {}).unwrap().is_some());
         assert!(d.node(live_id).is_none(), "the region takes the place of the live object");
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES);
     }
@@ -5659,14 +5961,14 @@ mod tests {
         let (mut hidden, mut shaped) = (d.clone(), d.clone());
         hidden.node_mut(texts[0]).unwrap().visible = false;
         let mut spent = LiveClipWork::default();
-        outline_text_in_place(&mut hidden, texts[0], &mut spent, &|_| {}).unwrap().unwrap();
+        outline_text_in_place(&mut hidden, texts[0], &mut spent, &|_| false, &|_| {}).unwrap().unwrap();
         let one = vectorcraft_doc::MAX_SYMBOL_NODES - spent.hidden_graphics.get();
         assert!(one > 1 && spent.graphics.get() == vectorcraft_doc::MAX_SYMBOL_NODES, "{one}");
 
         let mut work = LiveClipWork { graphics: Cell::new(2 * one + 1), ..Default::default() };
         let mut instances = vec![];
         for id in texts {
-            let out = outline_text_in_place(&mut d, id, &mut work, &|_| {}).unwrap().unwrap();
+            let out = outline_text_in_place(&mut d, id, &mut work, &|_| false, &|_| {}).unwrap().unwrap();
             let (mut found, mut marked) = (0, 0);
             d.node(out.id).unwrap().walk(&mut |n| {
                 found += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
@@ -5684,7 +5986,7 @@ mod tests {
             params: serde_json::json!({"rotate": 30}),
             visible: true,
         });
-        assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| {}).unwrap().is_none());
+        assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| false, &|_| {}).unwrap().is_none());
         assert!(work.graphics_stay(&shaped, texts[3], None));
         assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], None), "the limit is not reached");
         shaped.node_mut(texts[3]).unwrap().visible = false;
@@ -5700,7 +6002,10 @@ mod tests {
         past_own.symbols.iter_mut().find(|s| s.name == "Dot").unwrap().art = Arc::new(blend);
         let outline = |left: u64| {
             let (mut d, mut work) = (past_own.clone(), LiveClipWork { graphics: Cell::new(left), ..Default::default() });
-            let out = vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| {})).unwrap();
+            let out = vectorcraft_doc::live::with_generation_budget(1, || {
+                outline_text_in_place(&mut d, texts[3], &mut work, &|_| false, &|_| {})
+            })
+            .unwrap();
             (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], out.as_ref()))
         };
         let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -5714,10 +6019,10 @@ mod tests {
         transparent.node_mut(texts[3]).unwrap().opacity = 0.0;
         let mut work = LiveClipWork { graphics: Cell::new(0), ..Default::default() };
         assert!(!work.shows(&transparent, texts[3]));
-        assert!(outline_text_in_place(&mut transparent, texts[3], &mut work, &|_| {}).unwrap().is_some());
+        assert!(outline_text_in_place(&mut transparent, texts[3], &mut work, &|_| false, &|_| {}).unwrap().is_some());
         assert!(work.hidden_graphics.get() < vectorcraft_doc::MAX_SYMBOL_NODES);
 
-        assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| {}).unwrap().is_some());
+        assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().is_some());
     }
 
     /// Type at 0% opacity, or in a group that is, does not show, unless its shapes still draw: it
@@ -5849,7 +6154,7 @@ mod tests {
         });
 
         let mut work = LiveClipWork::for_output(Some(page.clone()));
-        assert!(outline_text_in_place(&mut d.clone(), on_page, &mut work, &|_| {}).unwrap().is_some());
+        assert!(outline_text_in_place(&mut d.clone(), on_page, &mut work, &|_| false, &|_| {}).unwrap().is_some());
         let one = MAX_SYMBOL_NODES - work.shown;
         assert!(one > 0 && work.hidden == MAX_SYMBOL_NODES);
 
@@ -5857,7 +6162,7 @@ mod tests {
         let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": -100}), visible: true };
         moved.node_mut(layer).unwrap().appearance.effects.push(effect);
         let mut work = LiveClipWork::for_output(Some(page.clone()));
-        assert!(outline_text_in_place(&mut moved, off_page, &mut work, &|_| {}).unwrap().is_some());
+        assert!(outline_text_in_place(&mut moved, off_page, &mut work, &|_| false, &|_| {}).unwrap().is_some());
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES, "an effect moves it onto the page");
 
         // Inside a group with a shadow or a stroke, and as a key of a blend.
@@ -5880,14 +6185,14 @@ mod tests {
             };
             d.insert(Some(layer), 0, around).unwrap();
             let mut work = LiveClipWork::for_output(Some(page.clone()));
-            assert!(outline_text_in_place(&mut d, off_page, &mut work, &|_| {}).unwrap().is_some());
+            assert!(outline_text_in_place(&mut d, off_page, &mut work, &|_| false, &|_| {}).unwrap().is_some());
             assert_eq!([work.shown, work.hidden].map(|left| left < MAX_SYMBOL_NODES), [shows, !shows], "{what}");
         }
 
         // Not enough for both.
         let mut work = LiveClipWork { shown: 2 * one - 1, ..LiveClipWork::for_output(Some(page)) };
         for id in [off_page, on_page] {
-            assert!(outline_text_in_place(&mut d, id, &mut work, &|_| {}).unwrap().is_some());
+            assert!(outline_text_in_place(&mut d, id, &mut work, &|_| false, &|_| {}).unwrap().is_some());
         }
         assert_eq!((work.shown, work.hidden), (one - 1, MAX_SYMBOL_NODES - one));
     }

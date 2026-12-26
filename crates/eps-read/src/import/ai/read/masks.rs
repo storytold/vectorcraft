@@ -143,6 +143,11 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Is what is read the art of a multi-layer mask, between its `Mb` and `Md`?
+    pub(super) fn defines_multi_mask(&self) -> bool {
+        self.multi_mask.as_ref().is_some_and(|m| m.mask.is_none())
+    }
+
     /// `Mb`: a multi-layer mask starts.
     fn begin_multi_mask(&mut self) -> Result<(), String> {
         if self.multi_mask.is_some() {

@@ -1668,17 +1668,18 @@ impl Reader<'_> {
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
         // of linked areas are one mask: they become one clipping path when the container around them
-        // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
-        // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
-        // story isn't laid out through its frames: they don't clip there. Type masks can move out of visible
+        // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
+        // outside the layers, where the story isn't laid out through its frames: they don't clip there.
+        // Neither do painted ones that define a mask over several layers, each of which has a copy of
+        // the mask. Type masks can move out of visible
         // wraparound text when it ends ([`Reader::end_wraparound`]). Type in a compound path, or in groups in one, is
         // one clipping path with its paths when the compound path ends ([`Reader::type_shape`]), where the
         // frames of linked areas are one part. The frames up to the clipping group or opacity mask's art
         // are checked, a group in either included.
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
-        let one_clip = frames.len() == 1
-            || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
+        let copied = self.defines_multi_mask() && nodes.iter().any(|(n, unread)| *unread || is_painted(n));
+        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || copied);
         let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);

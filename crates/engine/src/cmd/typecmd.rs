@@ -602,11 +602,18 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+const SELECT_LINKED_CLIPPING_TYPE: &str = "Select all the linked type in the clipping path to create outlines.";
 const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    const REFUSALS: [&str; 5] = [
+        RUBY_LAYOUT_OMITTED,
+        INCOMPLETE_PLANE_OUTLINES,
+        INCOMPLETE_CLIPPING_OUTLINES,
+        SELECT_LINKED_CLIPPING_TYPE,
+        TOO_MANY_CLIPPING_OBJECTS,
+    ];
     matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
@@ -1004,7 +1011,8 @@ fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut sup
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| false, &|_| {})
+        .map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
     Ok(region.map(|region| region.id))
 }
 
@@ -1172,6 +1180,16 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     children
 }
 
+fn clipping_piece_error(error: super::flatten::SeparateClippingPiecesError, on_plane: bool) -> EngineError {
+    use super::flatten::SeparateClippingPiecesError::{IncompleteEffect, KeepLinkedPaint};
+    let message = match error {
+        KeepLinkedPaint => SELECT_LINKED_CLIPPING_TYPE,
+        IncompleteEffect if on_plane => INCOMPLETE_PLANE_OUTLINES,
+        IncompleteEffect => INCOMPLETE_CLIPPING_OUTLINES,
+    };
+    EngineError::Other(message.into())
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
 /// roots stay selected, with the outlines in place of the type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -1206,6 +1224,31 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     new_sel.push(region);
                 }
                 out.push(region);
+                continue;
+            }
+            // What the type to outline in a group of clipping type paints becomes art of its own. The
+            // copies of the type there are outlined too.
+            let outlined = |id: NodeId| id == tid || queue.iter().any(|(waiting, ..)| *waiting == id);
+            if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined)
+                .map_err(|error| clipping_piece_error(error, on_plane))?
+            {
+                for id in parts.art {
+                    let mut frames = true;
+                    d.node(id).into_iter().for_each(|n| n.walk(&mut |c| frames &= !matches!(c.kind, NodeKind::Text(_))));
+                    if frames {
+                        out.push(id);
+                        if selected.contains(&tid) {
+                            new_sel.push(id);
+                        }
+                    }
+                }
+                queue.push_front((tid, seed, preserved_runs));
+                for (source, copy) in parts.copies {
+                    if selected.contains(&source) {
+                        selected.insert(copy);
+                    }
+                    queue.push_front((copy, source, None));
+                }
                 continue;
             }
             let clipping = !matches!(clips, Clips::Nothing);

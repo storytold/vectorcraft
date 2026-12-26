@@ -12,7 +12,7 @@ use super::analysis::{
     Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
     clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
     has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
-    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
+    painted, painted_clipping_piece, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -917,6 +917,8 @@ pub(super) struct LeftArt {
     /// How many placed documents, those in symbol instances included, still hold art that an
     /// outline option leaves as it is ([`Kept::unread`]): one placed document can hold several.
     pub(super) unread: usize,
+    /// Targeted clipping type that keeps its paint as live type.
+    pub(super) unoutlined_clipping_text: Vec<NodeId>,
     /// The objects with symbol instances that stay ([`Kept::live`]).
     pub(super) live: Vec<LiveArt>,
 }
@@ -928,6 +930,15 @@ enum Step {
     Text { id: NodeId, leaf: bool },
     /// A leaf shape other than type.
     Leaf(NodeId),
+}
+
+impl Step {
+    fn text_id(&self) -> Option<NodeId> {
+        match *self {
+            Self::Text { id, .. } => Some(id),
+            Self::Leaf(_) => None,
+        }
+    }
 }
 
 /// Where [`Kept::visit`] is in the object it walks.
@@ -2633,9 +2644,14 @@ pub(crate) struct OutputNotes {
     pub(crate) live_strokes: bool,
     /// Such type or strokes are left, wherever the instance is.
     pub(crate) live_anywhere: bool,
+    unoutlined_clipping_text: bool,
 }
 
 impl OutputNotes {
+    pub(crate) fn clipping_text_warning(&self) -> Option<&'static str> {
+        self.unoutlined_clipping_text.then_some(UNOUTLINED_CLIPPING_TEXT)
+    }
+
     /// Note the objects `live` of `d` that show on one of `regions` (anywhere when `None`).
     fn note_live(&mut self, d: &Document, live: &[LiveArt], regions: Option<&[Rect]>) {
         self.live_anywhere = !live.is_empty();
@@ -3696,6 +3712,8 @@ fn flatten_expanded_with(
     let mut left = LeftArt::default();
     apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut left)?;
     notes.note_live(&d, &left.live, note_regions);
+    notes.live_anywhere |= !left.unoutlined_clipping_text.is_empty();
+    notes.unoutlined_clipping_text = left.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -4369,6 +4387,7 @@ pub(super) fn apply_with_repeat_placement(
     let mut files = Files::new();
     *left = LeftArt::default();
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
+    let mut outlined_text: HashSet<_> = plan.work.iter().flat_map(|k| k.steps.iter().filter_map(Step::text_id)).collect();
     for k in plan.work {
         let opened = files.opened();
         let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
@@ -4379,7 +4398,10 @@ pub(super) fn apply_with_repeat_placement(
             brushes = vectorcraft_brush::library(d);
         }
         let _fonts = lend_opened_fonts(d, &files);
-        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
+        outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
+        let (id, unoutlined) = outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips, &outlined_text)?;
+        ids.push(id);
+        left.unoutlined_clipping_text.extend(unoutlined);
     }
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());
@@ -4580,8 +4602,8 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped and the colorized images Preserve Overprints keeps
 /// made opaque. Type that is a clipping path clips as it did, its fills and strokes art of its group
-/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). → the id
-/// now standing for the object.
+/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). Returns the
+/// id now standing for the object and the clipping type that stays editable.
 fn outline_kept(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
@@ -4589,8 +4611,11 @@ fn outline_kept(
     o: &FlattenOptions,
     regions: Option<&[Rect]>,
     live_clips: &mut LiveClipWork,
-) -> Result<NodeId> {
+    outlined_text: &HashSet<NodeId>,
+) -> Result<(NodeId, Vec<NodeId>)> {
     let mut root = k.id;
+    let mut unoutlined = vec![];
+    let mut reported = HashSet::new();
     let mut replaced = HashSet::new();
     // Groups and layers whose own fills and strokes a clip group in them took, by id.
     let mut moved = HashMap::new();
@@ -4606,29 +4631,14 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
-            let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
-            let out = match outline_text_in_place(d, id, live_clips, &finish) {
-                // Output draws such type live.
-                Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => {
-                    return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
-                }
-                Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page. As
-                // there, one that clips for a group or layer at 0% opacity counts when strokes become
-                // outlines.
-                Err(TooManyLiveObjects)
-                    if regions.is_none()
-                        && d.is_visible(id)
-                        && !clips_nothing_shown(d, id)
-                        && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
-                {
-                    return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
-                }
-                // One that is hidden, clips nothing that shows or is outside the output stays live, its
-                // type included.
-                Err(TooManyLiveObjects) => None,
-            };
+            let out = outline_kept_text(d, id, o, regions, live_clips, &|id| outlined_text.contains(&id), &finish)?;
+            if out.is_none() && d.is_visible(id) && painted_clipping_piece(d, id) && reported.insert(id) {
+                unoutlined.push(id);
+            }
             if let Some(out) = out {
+                unoutlined.extend(out.painted.iter().filter_map(|n| {
+                    (matches!(n.kind, NodeKind::Text(_)) && d.is_visible(n.id) && reported.insert(n.id)).then_some(n.id)
+                }));
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -4688,8 +4698,42 @@ fn outline_kept(
             (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
         }
     }
-    Ok(root)
+    Ok((root, unoutlined))
 }
+
+/// Outline one kept text object and report live art that exceeds the limits for conversion.
+fn outline_kept_text(
+    d: &mut Document,
+    id: NodeId,
+    o: &FlattenOptions,
+    regions: Option<&[Rect]>,
+    live_clips: &mut LiveClipWork,
+    outlined: &dyn Fn(NodeId) -> bool,
+    finish: &dyn Fn(&mut Node),
+) -> Result<Option<super::analysis::OutlinedInPlace>> {
+    let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
+    match outline_text_in_place(d, id, live_clips, outlined, finish) {
+        // Output draws such type live.
+        Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => Err(EngineError::Other(TOO_MANY_GRAPHICS.into())),
+        Ok(out) => Ok(out),
+        // For output, the plan has reported each of these objects that shows on a page. As
+        // there, one that clips for a group or layer at 0% opacity counts when strokes become
+        // outlines.
+        Err(TooManyLiveObjects)
+            if regions.is_none()
+                && d.is_visible(id)
+                && !clips_nothing_shown(d, id)
+                && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
+        {
+            Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()))
+        }
+        // One that is hidden, clips nothing that shows or is outside the output stays live, its
+        // type included.
+        Err(TooManyLiveObjects) => Ok(None),
+    }
+}
+
+pub(super) const UNOUTLINED_CLIPPING_TEXT: &str = "Some clipping type could not be converted to outlines.";
 
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
 pub(super) fn stroked(n: &Node) -> bool {
@@ -5416,6 +5460,48 @@ mod tests {
         assert_eq!(count(&sc.plain(&text)), (0, 1), "plain art");
         sc.symbol_nodes_left = 0;
         assert_eq!(count(&sc.plain(&text)), (1, 0), "past the limit");
+    }
+
+    #[test]
+    fn flatten_reports_painted_clipping_type_copies_that_stay_live() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point((10.0, 30.0).into(), "A", style);
+        text.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let text_id = text.id;
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let (_, reported) = outline_kept(&mut d, &[], kept, &options, Some(&[]), &mut work, &HashSet::from([text_id])).unwrap();
+
+        assert!(d.node(text_id).is_none());
+        let mut live = HashSet::new();
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                live.insert(n.id);
+            }
+        });
+        assert_eq!(live.len(), 2);
+        assert_eq!(reported.len(), live.len());
+        assert_eq!(reported.into_iter().collect::<HashSet<_>>(), live);
     }
 
     /// Raster coverage and plain art of a clip group that type clips look as the group does, with
@@ -7238,7 +7324,7 @@ mod tests {
                     }
                 });
                 for t in texts {
-                    let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| {}).unwrap() else { continue };
+                    let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap() else { continue };
                     if d.node(root).is_none() {
                         id = out.id;
                     }

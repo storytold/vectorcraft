@@ -491,6 +491,53 @@ fn review13_background_only_clip_identity() {
     }
 }
 
+/// Each frame of a clipping story has its identity on one element, even when it paints only its background.
+#[test]
+fn the_frames_of_a_clipping_story_keep_one_identity_each() {
+    for characters in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let looks = [
+            ("filled", characters, false, false),
+            ("stroked", false, characters, false),
+            ("both", characters, characters, false),
+            ("frame-only", false, false, false),
+            ("shadowed-frame", false, false, true),
+        ];
+        let frames = looks.map(|(name, fill, stroke, shadow)| {
+            let mut t = point("Hi");
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            for r in &mut t.runs {
+                let paint = |on: bool| if on { Paint::solid(vectorcraft_color::Color::BLACK) } else { Paint::None };
+                (r.style.fill, r.style.stroke, r.style.stroke_width) = (paint(fill), paint(stroke), 1.0);
+            }
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.name = Some(name.into());
+            n.edit_attrs(|a| a.data.push(("role".into(), name.into())));
+            if shadow {
+                n.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "stylize.dropShadow".into(),
+                    params: serde_json::json!({"x": 10, "y": 10, "blur": 2}),
+                    visible: true,
+                });
+            }
+            Arc::new(n)
+        });
+        let mut story = Node::group(d.alloc_id(), frames.to_vec());
+        story.name = Some("story".into());
+        story.extras_mut().clip_pieces = true;
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"story\"").count(), 1, "{svg}");
+        for (name, ..) in looks {
+            assert_eq!(svg.matches(&format!("id=\"{name}\"")).count(), 1, "{name}: {svg}");
+            assert_eq!(svg.matches(&format!("data-role=\"{name}\"")).count(), 1, "{name}: {svg}");
+        }
+    }
+}
+
 /// Separating a frame to bake its effects keeps the text object's SVG identity on one element.
 #[test]
 fn baked_type_frame_keeps_one_text_identity() {
