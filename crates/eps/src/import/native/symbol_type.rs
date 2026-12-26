@@ -268,7 +268,7 @@ fn symbol_content(
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
-        let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to)).flatten());
+        let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to, &mut read.notes)).flatten());
         match made {
             Some((node, region)) => content.push(Content::Made(node, region, true)),
             None if story.blank_point(info.frame) => content.push(Content::Empty),

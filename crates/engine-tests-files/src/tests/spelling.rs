@@ -365,6 +365,36 @@ fn the_custom_dictionary_file_is_read_and_kept_up_to_date() {
     run(&mut s, "text.spelling.removeWord", json!({"word": "kqzvwy"}));
 }
 
+/// A script reads the custom dictionary but cannot change it: the words are the app's, and undoing
+/// or rolling back the run would leave them changed. Outside a script the commands work.
+#[test]
+fn a_script_reads_the_custom_dictionary_but_does_not_change_it() {
+    let _one_at_a_time = dictionary_lock();
+    let dir = vectorcraft_testkit::TempDir::new("spelling-script");
+    let file = dir.join("Custom Dictionary.txt");
+    std::fs::write(&file, "mqzvwx\n").unwrap();
+    let mut s = session();
+    s.attach_custom_dictionary(file.clone());
+    for (id, params) in [
+        ("text.spelling.addWord", json!({"word": "nqzvwx"})),
+        ("text.spelling.removeWord", json!({"word": "mqzvwx"})),
+        ("text.spelling.changeWord", json!({"word": "mqzvwx", "to": "nqzvwx"})),
+        ("text.spelling.editDictionary", json!({"remove": ["mqzvwx"], "add": ["nqzvwx"]})),
+        ("text.spelling.importDictionary", json!({"data": "nqzvwx"})),
+    ] {
+        let source = format!("try {{ vc.run('{id}', {params}); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}");
+        let r = run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+        assert_eq!(r["log"], json!([format!("a script cannot run `{id}`")]));
+        assert!(in_dictionary(&mut s, "mqzvwx") && !in_dictionary(&mut s, "nqzvwx"), "{id}: the words are as they were");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mqzvwx\n", "{id}: so is the file");
+    }
+    let source = "vc.log(vc.run('text.spelling.dictionary', {}).words.indexOf('mqzvwx') >= 0);\
+        vc.log(vc.run('text.spelling.importDictionary', {data: 'nqzvwx', preview: true}).words);";
+    assert_eq!(run(&mut s, "script.run", json!({"source": source, "name": "t.js"}))["log"], json!([true, ["nqzvwx"]]));
+    run(&mut s, "text.spelling.removeWord", json!({"word": "mqzvwx"}));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("mqzvwx"));
+}
+
 #[test]
 fn ignore_all_skips_a_word_in_the_active_document_only() {
     let _one_at_a_time = dictionary_lock();
