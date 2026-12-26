@@ -17262,7 +17262,9 @@ fn a_cmyk_documents_rgb_freeform_gradient_is_a_mesh_of_cmyk_colors() {
     let back = read_back(&doc);
     let children = back.layers[0].children().unwrap();
     let NodeKind::Group { children, clip: true } = &children[0].kind else { panic!("{:?}", children[0].kind) };
-    for p in &mesh_of(&children[1]).points {
+    let points = &mesh_of(&children[1]).points;
+    assert!(!points.is_empty());
+    for p in points {
         assert!(matches!(p.color, Color::Cmyk { .. }), "{:?}", p.color);
         let want = crate::ai_ops::in_mode(freeform_shows(&g, at, p.p).0, ColorMode::Cmyk).to_rgb();
         assert!(p.color.to_rgb().iter().zip(want).all(|(a, b)| (a - b).abs() < 5e-3), "{:?} shows as {want:?}", p.color);
