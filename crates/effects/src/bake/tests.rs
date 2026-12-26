@@ -1791,6 +1791,13 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
     for id in [900, 903, 911, 921, 931] {
         assert!(is_instance(&out, id), "{id} stays as it is");
     }
+    // An export that writes the hidden layer with the hidden objects in it, and no other hidden art,
+    // places the instance in that layer and the visible one.
+    let by_layer = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..WrittenLayers::default() };
+    let out = bake_document_placing_symbols_by_layer(&d, true, &by_layer).unwrap();
+    for (id, stays) in [(900, false), (901, true), (903, true), (911, true), (921, true), (931, false)] {
+        assert_eq!(is_instance(&out, id), stays, "{id}, by layer");
+    }
 }
 
 /// `leaf` in `levels` groups, with ids from `id` up.
@@ -3001,6 +3008,25 @@ fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
             assert!(n.appearance.effects.is_empty() && !holds_live(n), "{what}, linked: {linked}; the group's effect is applied");
         }
     }
+}
+
+/// A Repeater without a distortion takes its boundary only from a path or compound path, so what is
+/// in a group there leaves the allowance to the distorted Repeater after it.
+#[test]
+fn a_repeater_in_an_unused_boundary_leaves_the_allowance_to_the_next_one() {
+    let shown = distorted_repeater(960);
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &shown);
+    assert!(cost > 0);
+    let square = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let boundary = Node::group(NodeId(902), vec![Arc::new(distorted_repeater(910))]);
+    let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square)], Arc::new(boundary));
+    let mut d = doc_with(Node::new(NodeId(900), NodeKind::Repeat(spec)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, shown).unwrap();
+    let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+    let NodeKind::Repeat(kept) = &out.node(NodeId(900)).unwrap().kind else { panic!("a Repeater") };
+    assert!(kept.boundary().is_some_and(|b| holds_live(b)), "the boundary stays as it is");
+    assert!(!holds_live(out.node(NodeId(960)).unwrap()), "the Repeater after it is baked");
 }
 
 /// A blend from `key` to a square, whose one step copies the square when `key` is of another kind.

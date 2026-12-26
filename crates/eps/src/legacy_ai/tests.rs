@@ -4381,7 +4381,7 @@ fn opaque_tint_alpha_flattens_after_rgb_conversion() {
     }
 }
 
-/// Baked frame strokes retain overprint through stroke-to-fill conversion.
+/// The strokes of a frame whose effects are applied stay strokes and keep their overprint.
 #[test]
 fn review6_baked_frame_preserves_printing() {
     for overprint in [false, true] {
@@ -4394,7 +4394,7 @@ fn review6_baked_frame_preserves_printing() {
         doc.node_mut(id).unwrap().locked = true;
         let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
         let text = String::from_utf8(out.bytes).unwrap();
-        assert!(text.contains(&format!("\n{} O\n", u8::from(overprint))), "stroke conversion keeps overprint");
+        assert!(text.contains(&format!("\n{} R\n", u8::from(overprint))), "the frame's stroke keeps its overprint");
     }
 }
 
@@ -4487,6 +4487,1652 @@ fn a_placed_documents_symbols_and_tiles_are_written() {
         }
     });
     assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)], "the tiles, then the symbol");
+}
+
+/// The first and last columns of `doc`, 200 × 100, that are red halfway down.
+fn red_columns(doc: &Document) -> Option<(u32, u32)> {
+    let img = vectorcraft_testkit::raster::render_region(doc, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+    let red: Vec<u32> = (0..200).filter(|&x| vectorcraft_testkit::raster::channel_diff(img.pixel(x, 50), [255, 0, 0, 255]) < 24).collect();
+    Some((*red.first()?, *red.last()?))
+}
+
+/// A visible effect.
+fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+}
+
+/// A Repeater that fills a square 70 points wide, 15 points from the left, with red copies side by
+/// side. With `distorted`, the boundary's Transform effect moves them 40 points to the right.
+fn repeater(doc: &mut Document, distorted: bool) -> Node {
+    let boundary = shape(doc, shapes::rectangle(Rect::new(15.0, 15.0, 85.0, 85.0)), Paint::None, Paint::None);
+    let dot = shape(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(dot)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    grid.distorted = distorted;
+    let effects = vec![effect("distort.transform", serde_json::json!({"moveH": 40}))];
+    grid.boundary_distortion = distorted.then(|| Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A distorted Repeater's copies are written where its boundary's effects put them, in every layer the
+/// file holds and in a symbol. The layers keep how they show and print, and the file still says that
+/// live objects are written as their art.
+#[test]
+fn a_distorted_repeater_is_written_with_its_distortion() {
+    for place in ["a layer", "a template layer", "a template sublayer", "a hidden layer", "a symbol", "a layer in a symbol"] {
+        let file = |distorted: bool| {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut art = repeater(&mut doc, distorted);
+            let mut layer = doc.layers[0].id;
+            if place == "a template sublayer" {
+                let sublayer = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+                let id = sublayer.id;
+                doc.insert(Some(layer), 0, sublayer).unwrap();
+                layer = id;
+            }
+            if place == "a layer in a symbol" {
+                let mut template = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+                if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+                    (*template, *children) = (true, vec![Arc::new(art)]);
+                }
+                art = Node::group(doc.alloc_id(), vec![Arc::new(template)]);
+            }
+            if place.ends_with("a symbol") {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+            }
+            // Hidden itself too: a hidden layer is written with its hidden objects, also when others are left out.
+            art.visible = place != "a hidden layer";
+            doc.insert(Some(layer), 0, art).unwrap();
+            let holder = doc.node_mut(layer).unwrap();
+            holder.visible = place != "a hidden layer";
+            if let NodeKind::Layer { template, .. } = &mut holder.kind {
+                *template = place.contains("template");
+            }
+            export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap()
+        };
+        let (plain, moved) = (file(false), file(true));
+        let columns = |out: &LegacyAiOutput| {
+            let mut read = crate::import(&out.bytes).unwrap().document;
+            for layer in &mut read.layers {
+                let layer = Arc::make_mut(layer);
+                layer.visible = true;
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = false;
+                }
+            }
+            red_columns(&read)
+        };
+        let (left, right) = columns(&plain).unwrap();
+        assert_eq!(columns(&moved), Some((left + 40, right + 40)), "{place}");
+        let layers = |out: &LegacyAiOutput| -> Vec<String> {
+            String::from_utf8_lossy(&out.bytes).lines().filter(|l| l.ends_with(" Lb")).map(str::to_owned).collect()
+        };
+        assert_eq!(layers(&moved), layers(&plain), "{place}");
+        for out in [&plain, &moved] {
+            assert!(out.warnings.iter().any(|w| w == LIVE), "{place}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), "{place}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Crop Marks on an undistorted Repeater's boundary preserve its exported copies.
+#[test]
+fn a_repeater_boundary_with_crop_marks_keeps_its_copies() {
+    let exported_columns = |marked| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = repeater(&mut doc, false);
+        let boundary = Arc::make_mut(art.children_mut().unwrap().last_mut().unwrap());
+        boundary.appearance = Appearance::default_art().into();
+        if marked {
+            boundary.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        }
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        red_columns(&crate::import(&out.bytes).unwrap().document)
+    };
+    let plain = exported_columns(false);
+    assert!(plain.is_some());
+    assert_eq!(exported_columns(true), plain);
+}
+
+/// Template copies of an unnamed symbol instance survive baking its definition.
+#[test]
+fn a_template_repeater_keeps_copies_of_an_unnamed_symbol_instance() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+
+    for in_symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut tile = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        tile.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 20})));
+        doc.symbols.push(Symbol { name: "Tile".into(), art: Arc::new(tile), dynamic: false });
+        let source = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile".into(), xf: Affine::IDENTITY });
+        let boundary = shape(&mut doc, shapes::rectangle(Rect::new(15.0, 15.0, 85.0, 85.0)), Paint::None, Paint::None);
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+        assert!(spec.instances(Some(&doc)) > 1);
+
+        let mut art = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        if in_symbol {
+            doc.symbols.push(Symbol { name: "Copies".into(), art: Arc::new(art), dynamic: false });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert!(red_columns(&back).is_some_and(|(left, right)| right - left > 20), "in a symbol: {in_symbol}");
+    }
+}
+
+/// The smallest allowance that `fits`, up to that of a few Repeaters.
+fn least_room(fits: impl Fn(usize) -> bool) -> usize {
+    let (mut short, mut room) = (0, 1 << 15);
+    assert!(!fits(short) && fits(room));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if fits(middle) { &mut room } else { &mut short }) = middle;
+    }
+    room
+}
+
+/// A hidden distorted Repeater that the file leaves out takes nothing from what the shown one may
+/// generate, also when hidden art elsewhere is written. A Repeater in a group or layer at 0% opacity
+/// also takes nothing. A Repeater that the file holds uses the allowance.
+#[test]
+fn a_repeater_left_out_takes_nothing_from_the_allowance() {
+    // `hidden`: the hidden-object setting and where the Repeater below the shown one is.
+    // `None` without it.
+    let kept = |hidden: Option<(HiddenObjects, &str)>, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let off = doc.add_layer(Some("Off"));
+        doc.node_mut(off).unwrap().visible = false;
+        if let Some((_, place)) = hidden {
+            let mut below = repeater(&mut doc, true);
+            below.visible = false;
+            if place == "a group with an effect" {
+                below = Node::group(doc.alloc_id(), vec![Arc::new(below)]);
+                let mut off = effect("distort.transform", serde_json::json!({"moveH": 5}));
+                off.visible = false;
+                below.appearance.effects.push(off);
+            }
+            if place == "a symbol" {
+                let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden copies".into(), art });
+                below = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Hidden copies".into(), xf: Affine::IDENTITY });
+            }
+            if place == "a group at 0% opacity" {
+                below.visible = true;
+                below = Node::group(doc.alloc_id(), vec![Arc::new(below)]);
+                below.opacity = 0.0;
+            }
+            let parent = if place == "a layer at 0% opacity" {
+                below.visible = true;
+                let transparent = doc.add_layer(Some("Transparent"));
+                doc.node_mut(transparent).unwrap().opacity = 0.0;
+                transparent
+            } else {
+                layer
+            };
+            doc.insert(Some(parent), usize::MAX, below).unwrap();
+        }
+        let shown = repeater(&mut doc, true);
+        doc.insert(Some(layer), usize::MAX, shown).unwrap();
+        let options = LegacyAiOptions { hidden: hidden.map_or(HiddenObjects::Omit, |(to, _)| to), ..LegacyAiOptions::default() };
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &options)).unwrap();
+        !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    };
+    let room = least_room(|limit| kept(None, limit));
+    for place in ["a layer", "a group with an effect", "a symbol"] {
+        assert!(kept(Some((HiddenObjects::Omit, place)), room), "the hidden Repeater is left out of {place}");
+        assert!(!kept(Some((HiddenObjects::Layer, place)), room), "the file holds both, one in {place}");
+    }
+    assert!(kept(Some((HiddenObjects::Layer, "a group at 0% opacity")), room));
+    assert!(kept(Some((HiddenObjects::Layer, "a layer at 0% opacity")), room));
+}
+
+/// A symbol root at 0% opacity leaves the Repeater allowance available for visible art.
+#[test]
+fn a_transparent_symbol_root_takes_nothing_from_the_repeater_allowance() {
+    let fits = |with_symbol, limit| {
+        let mut doc = Document::new(200.0, 100.0);
+        if with_symbol {
+            let copies = repeater(&mut doc, true);
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(copies)]);
+            root.opacity = 0.0;
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Transparent".into(), art: Arc::new(root) });
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Transparent".into(), xf: Affine::IDENTITY });
+            doc.insert(doc.default_layer(), 0, instance).unwrap();
+        }
+        let copies = repeater(&mut doc, true);
+        doc.insert(doc.default_layer(), usize::MAX, copies).unwrap();
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &LegacyAiOptions::default())).unwrap();
+        !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    };
+    let room = least_room(|limit| fits(false, limit));
+    assert!(fits(true, room));
+}
+
+/// A group with its own fill keeps the member geometry it can paint.
+#[test]
+fn a_painted_group_keeps_its_zero_opacity_member() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let mut member = shape(&mut doc, square, red(), Paint::None);
+    member.opacity = 0.0;
+    member.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+    group.appearance.set_fill(red());
+    assert!(without_unwritten_bakes(&group, false, &doc.symbol_boxes().quick()).is_none());
+}
+
+/// An instance can make a transparent symbol member visible before its effect is baked.
+#[test]
+fn an_opacity_override_keeps_a_symbol_members_paint() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let mut member = shape(&mut doc, square, red(), Paint::None);
+    member.opacity = 0.0;
+    member.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]));
+    doc.symbols.push(Symbol { dynamic: true, name: "Mark".into(), art });
+    let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() }];
+    doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+    let baked = bake_written(&doc, HiddenObjects::Layer).doc.unwrap();
+    let mut painted = false;
+    baked.layers[0].walk(&mut |n| {
+        painted |= n.opacity > 0.0 && matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.iter().any(vectorcraft_effects::paints);
+    });
+    assert!(painted);
+}
+
+/// A distorted Repeater in a group whose clipping path has no outline is not in the file, so it takes
+/// nothing from what the shown one may generate. With a clipping path that has one, it does.
+#[test]
+fn a_repeater_clipped_away_takes_nothing_from_the_allowance() {
+    // `below`: whether the clipping path of the group below the shown Repeater has an outline, and
+    // whether that group is in a symbol's art. `None` without the group.
+    let kept = |below: Option<(bool, bool)>, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        if let Some((outlined, in_symbol)) = below {
+            let mut clip = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::None, Paint::None);
+            if !outlined {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(clip) });
+                clip = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            }
+            let clipped = repeater(&mut doc, true);
+            let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
+            if in_symbol {
+                let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped copies".into(), art });
+                group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped copies".into(), xf: Affine::IDENTITY });
+            }
+            doc.insert(Some(layer), usize::MAX, group).unwrap();
+        }
+        let shown = repeater(&mut doc, true);
+        doc.insert(Some(layer), usize::MAX, shown).unwrap();
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &LegacyAiOptions::default())).unwrap();
+        !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    };
+    let room = least_room(|limit| kept(None, limit));
+    for in_symbol in [false, true] {
+        assert!(kept(Some((false, in_symbol)), room), "the file holds one, in a symbol: {in_symbol}");
+        assert!(!kept(Some((true, in_symbol)), room), "the file holds both, in a symbol: {in_symbol}");
+    }
+}
+
+/// A Repeater draws no symbol from its boundary, which is only used as a path or compound path. One that
+/// it repeats is drawn.
+#[test]
+fn a_symbol_in_an_unused_boundary_is_not_shown() {
+    let mut doc = Document::new(100.0, 100.0);
+    let art = Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None));
+    for name in ["Repeated", "Boundary"] {
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: art.clone() });
+    }
+    let [repeated, boundary] = ["Repeated", "Boundary"]
+        .map(|name| Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })));
+    let spec = vectorcraft_doc::RepeatSpec::repeater(vec![repeated], boundary);
+    let root = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(spec)));
+    assert_eq!(symbols_shown(&doc, vec![&root], Some(false)), HashSet::from(["Repeated".to_owned()]));
+}
+
+/// The art of an opacity mask uses no allowance, as the file does not hold it. A mask that is on still
+/// triggers a warning.
+#[test]
+fn a_repeater_symbol_in_an_opacity_mask_takes_nothing_from_the_shown_ones() {
+    let mut doc = Document::new(100.0, 100.0);
+    let art = Arc::new(repeater(&mut doc, true));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let member = shape(&mut doc, square, red(), Paint::None);
+    for disabled in [false, true] {
+        let mut mask = vectorcraft_doc::OpacityMask::new(instance.clone(), false);
+        mask.disabled = disabled;
+        let mut member = member.clone();
+        member.extras_mut().mask = Some(Box::new(mask));
+        let mut group = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]));
+        empty_masks(&mut group);
+        let left = children(&group)[0].extras().mask.as_ref().unwrap();
+        assert_eq!((left.disabled, left.art.count()), (disabled, 1), "the mask stays, without its art");
+    }
+    // Vector Halftone samples the masks of the objects in its group.
+    let halftone = |doc: &mut Document, n: Node| {
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n)]);
+        group.appearance.effects.push(effect("addon.color.halftone", serde_json::json!({})));
+        Arc::new(group)
+    };
+    let mut masked = member.clone();
+    let mask = Node::group(doc.alloc_id(), vec![Arc::new(member.clone())]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, false)));
+    let mut group = halftone(&mut doc, masked);
+    empty_masks(&mut group);
+    assert_eq!(children(&group)[0].extras().mask.as_ref().unwrap().art.count(), 2, "the mask that the effect samples");
+    // The effect also samples the symbols that such a mask or a pattern tile shows, but not its own mask.
+    let mut masked = member.clone();
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance.clone(), false)));
+    let mut tiled = member.clone();
+    tiled.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::None, 0.0).into();
+    let mut own = Node::clone(&halftone(&mut doc, member.clone()));
+    own.extras_mut().mask = masked.extras().mask.clone();
+    let [in_mask, in_tile] = [&masked, &tiled].map(|n| Node::clone(&halftone(&mut doc, n.clone())));
+    for (what, n, want) in [
+        ("no Vector Halftone", masked, false),
+        ("the mask of a member", in_mask, true),
+        ("a pattern tile", in_tile, true),
+        ("the mask of the object with the effect", own, false),
+    ] {
+        let mut doc = doc.clone();
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Tiles", vec![Arc::new(instance.clone())]));
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        assert_eq!(symbols_sampled(&doc).contains("Copies"), want, "{what}");
+    }
+    let shown = repeater(&mut doc, true);
+    // Also in a group whose effect can use its members, and in a symbol that such a group shows.
+    for place in ["the layer", "a blurred group", "a symbol in a blurred group"] {
+        let file = |masked: bool, limit| {
+            let mut doc = doc.clone();
+            let mut member = member.clone();
+            if masked {
+                member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance.clone(), false)));
+            }
+            if place == "a symbol in a blurred group" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(member) });
+                member = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: Affine::IDENTITY });
+            }
+            if place != "the layer" {
+                member = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+                member.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 2})));
+            }
+            doc.insert(doc.default_layer(), 0, member).unwrap();
+            doc.insert(doc.default_layer(), 1, shown.clone()).unwrap();
+            vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &LegacyAiOptions::default())).unwrap()
+        };
+        let fits = |out: &LegacyAiOutput| !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let room = least_room(|limit| fits(&file(false, limit)));
+        let masked = file(true, room);
+        assert!(fits(&masked), "in {place}");
+        assert!(masked.warnings.iter().any(|w| w == TRANSPARENCY), "in {place}");
+    }
+}
+
+/// Art that a symbol's clipping path hides at the size of the symbol is written for an instance whose
+/// size gives that path an outline: two bars that an effect moves apart overlap at twice the size.
+#[test]
+fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
+    let columns = |scale: f64| {
+        let mut doc = Document::new(200.0, 100.0);
+        let bar = |doc: &mut Document, x: f64| shape(doc, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 100.0)), Paint::None, Paint::None);
+        let still = bar(&mut doc, 50.0);
+        let mut moved = bar(&mut doc, 10.0);
+        moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 80})));
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(still), Arc::new(moved)]);
+        clip.extras_mut().clip_intersect = true;
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 1})));
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art });
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::scale_non_uniform(scale, 1.0) });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        red_columns(&crate::import(&out.bytes).unwrap().document)
+    };
+    assert_eq!(columns(1.0), None, "the bars are apart");
+    assert_eq!(columns(2.0), Some((100, 119)), "the bars overlap");
+}
+
+/// A Pathfinder effect takes in the art that a clipping path without an outline hides, in its group and in
+/// the art of a symbol there.
+#[test]
+fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
+    for in_symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mark = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::None, Paint::None);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let clip = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut clipped = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 80.0)), red(), Paint::None);
+        clipped.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+        let mut below = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
+        if in_symbol {
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art });
+            below = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        }
+        let above = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 20.0, 90.0, 80.0)), red(), Paint::None);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(above)]);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 89)), "in a symbol: {in_symbol}");
+    }
+}
+
+/// Clipped members survive until template cleanup restores the outline of a compound shape.
+#[test]
+fn clipped_members_survive_template_cleanup() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let first = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut last = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), red(), Paint::None);
+    last.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Intersect;
+    let mut template = Node::layer(doc.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind else { panic!("expected a layer") };
+    *is_template = true;
+    children.push(Arc::new(shape(&mut doc, square.clone(), red(), Paint::None)));
+    let mut member = shape(&mut doc, square, red(), Paint::None);
+    member.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let template = Arc::new(template);
+    let mut sketched = Sketched::default();
+    for in_symbol in [false, true] {
+        let child = if in_symbol {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketch".into(), art: template.clone() });
+            sketched.names.insert("Sketch".into());
+            sketched.only.insert("Sketch".into(), vec![true]);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketch".into(), xf: Affine::IDENTITY }))
+        } else {
+            template.clone()
+        };
+        let nested = Node::group(doc.alloc_id(), vec![child]);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(first.clone()), Arc::new(nested), Arc::new(last.clone())]);
+        clip.extras_mut().compound_shape = true;
+        assert!(vectorcraft_effects::clip_outline(&clip).is_none());
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member.clone())], clip: true });
+        for scales in [false, true] {
+            assert!(without_unwritten_bakes(&group, scales, &doc.symbol_boxes().quick()).is_none(), "template in a symbol: {in_symbol}");
+        }
+        let mut group = Arc::new(group);
+        clear_templates(&mut group, &sketched, false, LeftOut::from_file(false), &mut HashSet::new(), &mut || doc.alloc_id());
+        assert!(vectorcraft_effects::clip_outline(&group.children().unwrap()[0]).is_some(), "template in a symbol: {in_symbol}");
+    }
+}
+
+/// A Pathfinder effect of a group leaves the hidden objects in it where `hiddenObjects` puts them: in
+/// a hidden layer, visible in their places, or left out with a note. In a hidden layer they stay.
+#[test]
+fn a_pathfinder_effect_keeps_the_hidden_objects_in_its_group() {
+    let modes = [HiddenObjects::Layer, HiddenObjects::Visible, HiddenObjects::Omit];
+    for (hidden, place) in modes.into_iter().flat_map(|mode| ["a layer", "a hidden layer", "a symbol"].map(|place| (mode, place))) {
+        for (on_top, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("{hidden:?}, {place}, on top: {on_top}, in a clipping group: {nested}");
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            let mut below = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 20.0, 100.0, 80.0)), blue, Paint::None);
+            below.visible = false;
+            if nested {
+                let clip = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 95.0, 100.0)), Paint::None, Paint::None);
+                below = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(below)], clip: true });
+            }
+            let mut art = vec![Arc::new(below)];
+            for (left, right) in [(20.0, 50.0), (40.0, 80.0)] {
+                art.push(Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(left, 20.0, right, 80.0)), red(), Paint::None)));
+            }
+            if on_top {
+                art.reverse();
+            }
+            let mut group = Node::group(doc.alloc_id(), art);
+            group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+            if place == "a symbol" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "United".into(), art: Arc::new(group) });
+                group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+            }
+            doc.insert(Some(layer), 0, group).unwrap();
+            let in_hidden = place == "a hidden layer";
+            doc.node_mut(layer).unwrap().visible = !in_hidden;
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            assert!(!out.warnings.iter().any(|w| w == HIDDEN), "{what}: {:?}", out.warnings);
+            let left_out = hidden == HiddenObjects::Omit && !in_hidden;
+            assert_eq!(out.setting_notes.iter().any(|w| w == HIDDEN), left_out, "{what}: {:?}", out.setting_notes);
+            let mut back = crate::import(&out.bytes).unwrap().document;
+            let colored = |doc: &Document, x: u32, color: [u8; 4]| {
+                let drawn = vectorcraft_testkit::raster::render_region(doc, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(x, 50);
+                vectorcraft_testkit::raster::channel_diff(drawn, color) < 24
+            };
+            let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+            assert_eq!(colored(&back, 30, red), !in_hidden, "{what}: the united squares");
+            assert_eq!(colored(&back, 90, blue), hidden == HiddenObjects::Visible && !in_hidden, "{what}: the hidden square shows");
+            for layer in &mut back.layers {
+                Arc::make_mut(layer).visible = true;
+            }
+            assert_eq!(colored(&back, 90, blue), !left_out, "{what}: the file holds the hidden square");
+            assert_eq!(colored(&back, 97, blue), !left_out && !nested, "{what}: its clipping path");
+            // In its place, or in a hidden layer above.
+            let covers = !left_out && (on_top || (hidden == HiddenObjects::Layer && !in_hidden));
+            assert_eq!(colored(&back, 70, blue), covers, "{what}: the hidden square covers the others");
+        }
+    }
+}
+
+/// A hidden rasterized operand stays inside its Pathfinder group when the export omits it.
+#[test]
+fn omitted_pathfinder_members_stay_in_the_operation_before_expansion() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut off = shape(&mut doc, square, red(), Paint::None);
+    off.visible = false;
+    off.appearance.effects.push(effect("rasterize", serde_json::json!({})));
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+    group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+    let layer = doc.layers[0].clone();
+
+    assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Omit), (false, true));
+    assert!(Arc::ptr_eq(&doc.layers[0], &layer));
+}
+
+/// A Pathfinder group with a template layer in it stays as it is before the expansion. A hidden object
+/// beside that layer is reported, and one in the layer is not.
+#[test]
+fn hidden_objects_in_a_template_layer_are_not_reported_before_expansion() {
+    for in_template in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut inside = shape(&mut doc, square.clone(), red(), Paint::None);
+        inside.visible = !in_template;
+        let mut beside = shape(&mut doc, square, red(), Paint::None);
+        beside.visible = in_template;
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(inside)]);
+        }
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(beside), Arc::new(sketch)]);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (!in_template, false), "in the template layer: {in_template}");
+    }
+}
+
+/// A nested template keeps its hidden Pathfinder member beside its own operation.
+#[test]
+fn a_protected_pathfinder_group_prepares_its_nested_template() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+    off.visible = false;
+    let off_id = off.id;
+    let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+    let sketch_id = sketch.id;
+    let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+    (*template, *children) = (true, vec![Arc::new(off), Arc::new(shown)]);
+    sketch.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    let nested = Node::group(doc.alloc_id(), vec![Arc::new(sketch)]);
+    let nested_id = nested.id;
+    let beside = Arc::new(shape(&mut doc, square, red(), Paint::None));
+    let mut outer = Node::group(doc.alloc_id(), vec![beside.clone(), Arc::new(nested)]);
+    outer.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    let outer_id = doc.insert(doc.default_layer(), 0, outer).unwrap();
+
+    assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (false, false));
+    let outer = &doc.layers[0].children().unwrap()[0];
+    assert_eq!(outer.id, outer_id);
+    assert!(vectorcraft_effects::cuts_members(outer));
+    let [sibling, nested] = outer.children().unwrap().as_slice() else { panic!("expected the original members") };
+    assert!(Arc::ptr_eq(sibling, &beside));
+    assert_eq!(nested.id, nested_id);
+    let holder = &nested.children().unwrap()[0];
+    assert!(holder.is_template());
+    let [hidden, art] = holder.children().unwrap().as_slice() else { panic!("expected hidden art beside the operation") };
+    assert_eq!(hidden.id, off_id);
+    assert!(!hidden.visible);
+    assert_eq!(art.id, sketch_id);
+    assert!(vectorcraft_effects::cuts_members(art));
+}
+
+/// Bitmaps, guides, empty paths and zero-opacity members leave a hidden member below the Pathfinder result.
+#[test]
+fn non_drawing_members_do_not_count_as_shown() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let mut transparent = shape(&mut doc, square.clone(), red(), Paint::None);
+    transparent.opacity = 0.0;
+    let nested = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut transparent_group = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+    transparent_group.opacity = 0.0;
+    let mut guide = shape(&mut doc, square.clone(), red(), Paint::None);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("expected a path") };
+    *is_guide = true;
+    let empty = shape(&mut doc, PathData::new(vec![]), red(), Paint::None);
+    let bitmap = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "source".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+    off.visible = false;
+    let off_id = off.id;
+    let shown = shape(&mut doc, square, red(), Paint::None);
+    let mut group = Node::group(
+        doc.alloc_id(),
+        vec![Arc::new(transparent), Arc::new(transparent_group), Arc::new(guide), Arc::new(empty), Arc::new(bitmap), Arc::new(off), Arc::new(shown)],
+    );
+    group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    let group_id = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    keep_hidden_members(&mut doc, HiddenObjects::Visible);
+    let holder = &doc.layers[0].children().unwrap()[0];
+    let children = holder.children().unwrap();
+    assert_eq!(children[0].id, off_id);
+    assert_eq!(children[1].id, group_id);
+}
+
+/// Report hidden operands lost when a symbol instance expands as art.
+#[test]
+fn hidden_members_in_expanding_symbol_instances_are_reported() {
+    for (on_instance, on_fill, on_group, cuts, adjusts, expands) in [
+        (false, false, false, false, false, false),
+        (true, false, false, false, false, true),
+        (false, true, false, false, false, true),
+        (false, false, true, false, false, false),
+        (false, false, true, true, false, true),
+        (false, false, false, false, true, true),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+        art.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        let art = Arc::new(art);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: art.clone() });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let transform = effect("distort.transform", serde_json::json!({"moveH": 10}));
+        if on_instance {
+            instance.appearance.effects.push(transform.clone());
+        }
+        if on_fill {
+            instance.appearance.set_fill(red());
+            instance.appearance.fill_mut().unwrap().effects.push(transform.clone());
+        }
+        if adjusts {
+            instance.appearance.effects.push(effect("adjust.hueSaturation", serde_json::json!({"hue": 90})));
+        }
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        if on_group {
+            group.appearance.effects.push(transform);
+        }
+        if cuts {
+            group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (expands, false));
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Omit), (false, expands));
+        Arc::make_mut(&mut doc.layers[0]).visible = false;
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Omit), (expands, false));
+        assert!(Arc::ptr_eq(&doc.symbols[0].art, &art));
+    }
+}
+
+/// Pathfinder reports hidden symbol art consumed in a layer or in another symbol.
+#[test]
+fn hidden_art_in_a_symbol_used_as_a_pathfinder_operand_is_reported() {
+    for nested in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+        off.visible = false;
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let other = shape(&mut doc, square, red(), Paint::None);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance), Arc::new(other)]);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        if nested {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "United".into(), art: Arc::new(group) });
+            group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        for (hidden, warned, noted) in [(HiddenObjects::Layer, true, false), (HiddenObjects::Omit, false, true)] {
+            if !nested {
+                assert_eq!(keep_hidden_members(&mut doc.clone(), hidden), (warned, noted));
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            assert_eq!(out.warnings.iter().filter(|w| *w == HIDDEN).count(), usize::from(warned));
+            assert_eq!(out.setting_notes.iter().filter(|w| *w == HIDDEN).count(), usize::from(noted));
+        }
+    }
+}
+
+/// A copied clipping path keeps its outline with randomized Transform effects.
+#[test]
+fn a_hidden_pathfinder_member_keeps_the_randomized_clip_outline() {
+    for grouped in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+        let mut clip = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 20, "random": true})));
+        if grouped {
+            clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+            clip.extras_mut().clip_intersect = true;
+            clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 20, "random": true})));
+        }
+        let outline = vectorcraft_effects::clip_outline(&clip).unwrap();
+        let clip = Arc::new(clip);
+        let parent = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip.clone()], clip: true });
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+
+        let recovered = hidden_group(&parent, vec![Arc::new(off)], &mut || doc.alloc_id()).unwrap();
+        let copied = &recovered.children().unwrap()[0];
+        assert_ne!(copied.id, clip.id);
+        assert_eq!(vectorcraft_effects::clip_outline(copied), Some(outline), "grouped: {grouped}");
+        if grouped {
+            assert!(Arc::ptr_eq(&copied.children().unwrap()[0], &clip.children().unwrap()[0]));
+        }
+    }
+}
+
+/// A hidden group keeps its text clip and live effect while clearing character and frame paint.
+#[test]
+fn a_hidden_group_keeps_the_effect_on_its_text_clip() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut painted = style(24.0, red());
+    painted.stroke = Paint::solid(Color::BLACK);
+    painted.stroke_width = 2.0;
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "H", painted.clone());
+    text.runs.push(TextRun::new("I", painted));
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)) };
+    text.type_path_paint = Some(Box::new(Appearance::basic(red(), Paint::solid(Color::BLACK), 2.0)));
+    let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+    assert!(clip.clip_paint().background.is_some());
+    let outline = vectorcraft_effects::clip_outline(&clip).unwrap();
+    let clip = Arc::new(clip);
+    let parent = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip.clone()], clip: true });
+    let mut member = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), red(), Paint::None);
+    member.visible = false;
+
+    let hidden = hidden_group(&parent, vec![Arc::new(member)], &mut || doc.alloc_id()).unwrap();
+    let copied = &hidden.children().unwrap()[0];
+    let NodeKind::Text(text) = &copied.kind else { panic!("expected a text clip") };
+    assert!(!text.runs.is_empty(), "the text keeps its characters");
+    assert!(text.runs.iter().all(|run| run.style.fill.is_none() && run.style.stroke.is_none()));
+    assert!(text.type_path_paint.is_none());
+    assert_eq!(copied.appearance.effects, clip.appearance.effects);
+    assert_eq!(vectorcraft_effects::clip_outline(copied), Some(outline));
+}
+
+/// A hidden object that a Pathfinder effect would take in is reported when its group clips by painted
+/// type without glyphs, which gives the copy beside the operation nothing to clip by.
+#[test]
+fn a_hidden_member_without_a_clip_outline_to_copy_is_reported() {
+    for place in ["the layer", "a symbol", "a symbol that nothing shows"] {
+        for with_hidden in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+            let text = TextObject::point(craft_geom::Point::ZERO, "", style(24.0, red()));
+            let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            clip.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+            clip.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 10})));
+            assert!(vectorcraft_effects::clip_outline(&clip).is_none() && can_gain_outline(&clip, true));
+            let mut member = shape(&mut doc, square.clone(), red(), Paint::None);
+            member.visible = !with_hidden;
+            let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+            let shown = shape(&mut doc, square, red(), Paint::None);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clipped), Arc::new(shown.clone())]);
+            group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+            if place != "the layer" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "United".into(), art: Arc::new(group) });
+                group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+            }
+            if place == "a symbol that nothing shows" {
+                group = shown;
+            }
+            doc.insert(doc.default_layer(), 0, group).unwrap();
+            let lost = with_hidden && place != "a symbol that nothing shows";
+            for (hidden, warned) in [(HiddenObjects::Layer, true), (HiddenObjects::Omit, false)] {
+                let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+                let what = format!("{place}, hidden: {with_hidden}, {hidden:?}: {:?}, {:?}", out.warnings, out.setting_notes);
+                assert_eq!(out.warnings.iter().any(|w| w == HIDDEN), lost && warned, "{what}");
+                assert_eq!(out.setting_notes.iter().any(|w| w == HIDDEN), lost && !warned, "{what}");
+            }
+        }
+    }
+}
+
+/// A hidden object below shown art in a nested group stays below what the Pathfinder effect makes.
+#[test]
+fn a_hidden_member_below_shown_art_in_its_subgroup_stays_below() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let mut off = shape(&mut doc, square.clone(), blue, Paint::None);
+    off.visible = false;
+    let shown = shape(&mut doc, square, red(), Paint::None);
+    let nested = Node::group(doc.alloc_id(), vec![Arc::new(off), Arc::new(shown)]);
+    let other = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 20.0, 90.0, 80.0)), red(), Paint::None);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(nested), Arc::new(other)]);
+    group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Visible, ..LegacyAiOptions::default() }).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0).pixel(50, 50);
+    assert!(vectorcraft_testkit::raster::channel_diff(drawn, [255, 0, 0, 255]) < 24, "{drawn:?}");
+}
+
+/// Hidden Shaper and Image Trace sources stay inside their Pathfinder members.
+#[test]
+fn pathfinder_leaves_hidden_sources_in_place() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+    off.visible = false;
+    let sources = Node::group(doc.alloc_id(), vec![Arc::new(off)]);
+    let face = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut shaper = Node::group(doc.alloc_id(), vec![Arc::new(sources), Arc::new(face)]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    let mut bitmap = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "source".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    bitmap.visible = false;
+    let traced_path = shape(&mut doc, square, red(), Paint::None);
+    let mut trace = Node::group(doc.alloc_id(), vec![Arc::new(bitmap), Arc::new(traced_path)]);
+    trace.extras_mut().trace = Some(Box::new(serde_json::json!({})));
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shaper), Arc::new(trace)]);
+    group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    let group = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    keep_hidden_members(&mut doc, HiddenObjects::Visible);
+    assert_eq!(doc.layers[0].children().unwrap()[0].id, group);
+}
+
+/// A template layer keeps hidden art beside its Pathfinder operation, with or without a clipping path.
+#[test]
+fn a_template_layer_keeps_its_hidden_pathfinder_members() {
+    for clipping in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+        off.visible = false;
+        let off_id = off.id;
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut members = vec![Arc::new(off), Arc::new(shown)];
+        if clipping {
+            members.insert(0, Arc::new(shape(&mut doc, square, Paint::None, Paint::None)));
+        }
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let layer_id = layer.id;
+        let NodeKind::Layer { template, children, clip, .. } = &mut layer.kind else { panic!("a layer") };
+        (*template, *children, *clip) = (true, members, clipping);
+        layer.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (false, false));
+        let holder = &doc.layers[0];
+        assert!(holder.is_template());
+        assert!(!holder.clips());
+        let [hidden, art] = holder.children().unwrap().as_slice() else { panic!("hidden art and the Pathfinder operation") };
+        assert!(!hidden.visible);
+        let off = if clipping {
+            assert!(hidden.clips());
+            &hidden.children().unwrap()[1]
+        } else {
+            hidden
+        };
+        assert_eq!(off.id, off_id);
+        assert!(!off.visible);
+        assert_eq!(art.id, layer_id);
+        assert_eq!(art.clips(), clipping);
+        assert!(!art.is_template());
+        assert!(vectorcraft_effects::cuts_members(art));
+    }
+}
+
+/// A hidden path without paint survives Pathfinder export preparation once, with its bounds preserved.
+#[test]
+fn pathfinder_keeps_unpainted_hidden_paths_without_copying_their_stand_ins() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut off = shape(&mut doc, shapes::rectangle(Rect::new(70.0, 20.0, 90.0, 80.0)), Paint::None, Paint::None);
+    off.visible = false;
+    let off_id = off.id;
+    let shown = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 80.0)), red(), Paint::None);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+    group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    let bounds = group.geometric_bounds();
+    let group = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    for _ in 0..2 {
+        keep_hidden_members(&mut doc, HiddenObjects::Layer);
+        let art = doc.node(group).unwrap();
+        let stand_in = &art.children().unwrap()[1];
+        assert_ne!(stand_in.id, off_id);
+        assert_eq!(stand_in.opacity, 0.0);
+        assert_eq!(art.geometric_bounds(), bounds);
+        assert_eq!(doc.layers[0].children().unwrap()[0].children().unwrap().len(), 2);
+        assert_eq!(doc.node(off_id).unwrap().geometric_bounds(), stand_in.geometric_bounds());
+    }
+}
+
+/// The hidden objects that a Pathfinder effect takes out of the art of a symbol with 9-slice guides are
+/// reported, including when the effect belongs to a template layer.
+#[test]
+fn hidden_members_lost_in_a_nine_slice_symbol_are_reported() {
+    for is_template in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut off = shape(&mut doc, shapes::rectangle(Rect::new(100.0, 20.0, 140.0, 80.0)), red(), Paint::None);
+        off.visible = false;
+        let mut layer = Node::layer(doc.alloc_id(), "United", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+            (*template, *children) = (is_template, vec![Arc::new(square), Arc::new(off)]);
+        }
+        layer.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(layer)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art });
+        doc.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale_non_uniform(2.0, 1.0) });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == HIDDEN), "template: {is_template}: {:?}", out.warnings);
+    }
+}
+
+/// Where the art beside a template layer keeps a Pathfinder effect in a symbol with 9-slice guides, only
+/// the hidden objects of that art are reported.
+#[test]
+fn a_split_pathfinder_in_a_nine_slice_symbol_reports_only_hidden_members_outside_the_template() {
+    for hidden_outside in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut square = |x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 80.0)), red(), Paint::None);
+        let shown = square(20.0);
+        let mut outside = square(60.0);
+        outside.visible = !hidden_outside;
+        let mut inside = square(100.0);
+        inside.visible = false;
+        let mut layer = Node::layer(doc.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+            (*template, *children) = (true, vec![Arc::new(inside)]);
+        }
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(outside), Arc::new(layer)]);
+        art.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale_non_uniform(2.0, 1.0) });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == HIDDEN), hidden_outside, "{:?}", out.warnings);
+    }
+}
+
+/// The hidden objects that a Pathfinder effect takes out of the art of a symbol are reported when an
+/// instance changes objects in that art, which are found by their places.
+#[test]
+fn hidden_objects_lost_in_a_changed_symbol_are_reported() {
+    let mut doc = Document::new(200.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let mut off = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 20.0, 100.0, 80.0)), red(), Paint::None);
+    off.visible = false;
+    let mut art = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(off)]);
+    art.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "United".into(), art: Arc::new(art) });
+    let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    shown.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(blue), ..Default::default() }];
+    doc.insert(doc.default_layer(), 0, shown).unwrap();
+    for (hidden, warned, noted) in [(HiddenObjects::Layer, true, false), (HiddenObjects::Omit, false, true)] {
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == HIDDEN), warned, "{hidden:?}: {:?}", out.warnings);
+        assert_eq!(out.setting_notes.iter().any(|w| w == HIDDEN), noted, "{hidden:?}: {:?}", out.setting_notes);
+    }
+}
+
+/// The hidden distorted Repeater of a symbol that a hidden layer shows too is written in that layer only.
+/// The instance in a visible layer leaves it out, so it takes nothing from what the others may generate.
+#[test]
+fn a_repeater_left_out_of_one_instance_takes_nothing_from_the_allowance() {
+    let file = |in_visible: bool, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let off = doc.add_layer(Some("Off"));
+        doc.node_mut(off).unwrap().visible = false;
+        let mut below = repeater(&mut doc, true);
+        below.visible = false;
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden copies".into(), art });
+        for holder in std::iter::once(off).chain(in_visible.then_some(layer)) {
+            let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Hidden copies".into(), xf: Affine::IDENTITY });
+            doc.insert(Some(holder), usize::MAX, shown).unwrap();
+        }
+        let shown = repeater(&mut doc, true);
+        doc.insert(Some(layer), usize::MAX, shown).unwrap();
+        let options = LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() };
+        vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &options)).unwrap()
+    };
+    let kept = |in_visible: bool, limit: usize| !file(in_visible, limit).warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+    // With room for the Repeater in the hidden layer and the shown one.
+    let room = least_room(|limit| kept(false, limit));
+    assert!(kept(true, room), "the visible instance takes nothing");
+    let paths = |in_visible: bool| {
+        let mut paths = 0;
+        crate::import(&file(in_visible, room).bytes).unwrap().document.walk(|n| paths += usize::from(n.path_data().is_some()));
+        paths
+    };
+    assert_eq!(paths(true), paths(false), "the hidden layer still holds the hidden Repeater, and the visible one does not");
+}
+
+/// A hidden object in the art of a symbol with 9-slice guides still sets where the guides cut that art
+/// when the file leaves the object out, also when it is an instance of a symbol with hidden art of its own.
+#[test]
+fn a_hidden_object_left_out_keeps_the_nine_slice_guides_in_place() {
+    for (hidden, nested) in [(HiddenObjects::Omit, false), (HiddenObjects::Omit, true), (HiddenObjects::Layer, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut mark = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 40.0, 20.0, 60.0)), red(), Paint::None);
+        mark.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+        let mut frame = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
+        frame.visible = false;
+        if nested {
+            let dot = shape(&mut doc, shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0)), red(), Paint::None);
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(dot)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Framed".into(), art });
+            frame = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Framed".into(), xf: Affine::IDENTITY });
+            frame.visible = false;
+        }
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(mark)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art });
+        doc.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        // The mark is left of the guide at 25 points, where the art keeps its size.
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((15, 29)), "{hidden:?}, nested: {nested}");
+    }
+}
+
+/// A live effect in a symbol's art is written applied, as the instance shows it, also when the art's
+/// own root is hidden, which instances do not follow.
+#[test]
+fn an_effect_in_a_symbols_art_is_written_applied() {
+    for visible in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        art.visible = visible;
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let back = crate::import(&write(&doc).bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((60, 119)), "visible root: {visible}");
+    }
+}
+
+/// An effect still on a layer or symbol instance does not take in the art of the template layer in it,
+/// and neither does a compound shape that holds the instance.
+#[test]
+fn an_effect_leaves_the_template_layer_in_its_object_in_place() {
+    for (in_symbol, compound) in [(false, false), (true, false), (true, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(square)]);
+        }
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 40}));
+        if in_symbol {
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(sketch)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art });
+            let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+            shown.appearance.effects.push(moved);
+            if compound {
+                shown = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+                shown.extras_mut().compound_shape = true;
+                // An effect beside the instance, so that the document is baked.
+                let mut other = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), red(), Paint::None);
+                other.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 9})));
+                doc.insert(doc.default_layer(), 0, other).unwrap();
+            }
+            doc.insert(doc.default_layer(), 0, shown).unwrap();
+        } else {
+            doc.insert(doc.default_layer(), 0, sketch).unwrap();
+            Arc::make_mut(&mut doc.layers[0]).appearance.effects.push(moved);
+        }
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 79)), "in a symbol: {in_symbol}, compound: {compound}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "no other art loses the effect: {:?}", out.warnings);
+    }
+}
+
+/// An effect on a layer, group or symbol instance moves the art beside a template layer in it, and the
+/// template layer stays in place, below or above that art as before.
+#[test]
+fn an_effect_moves_the_art_beside_a_template_layer() {
+    for place in ["a layer", "a group in a symbol", "an instance", "a group with an instance"] {
+        for on_top in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), red(), Paint::None);
+            let still = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 20.0, 160.0, 80.0)), red(), Paint::None);
+            // Where the effect puts the square.
+            let crossing = shape(&mut doc, shapes::rectangle(Rect::new(70.0, 0.0, 80.0, 30.0)), blue, Paint::None);
+            let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+            if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+                (*template, *children) = (true, vec![Arc::new(still), Arc::new(crossing)]);
+            }
+            let mut art = vec![Arc::new(sketch), Arc::new(square)];
+            if on_top {
+                art.reverse();
+            }
+            let moved = effect("distort.transform", serde_json::json!({"moveH": 40}));
+            if place == "a layer" {
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                *layer.children_mut().unwrap() = art;
+                layer.appearance.effects.push(moved);
+            } else {
+                let mut group = Node::group(doc.alloc_id(), art);
+                if place == "a group in a symbol" {
+                    group.appearance.effects.push(moved.clone());
+                }
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(group) });
+                let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+                if place == "a group with an instance" {
+                    shown = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+                }
+                if place != "a group in a symbol" {
+                    shown.appearance.effects.push(moved);
+                }
+                doc.insert(doc.default_layer(), 0, shown).unwrap();
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            let back = crate::import(&out.bytes).unwrap().document;
+            assert_eq!(red_columns(&back), Some((60, 159)), "{place}, template on top: {on_top}");
+            assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "{place}, template on top: {on_top}: {:?}", out.warnings);
+            let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(75, 25);
+            let front = if on_top { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+            assert!(vectorcraft_testkit::raster::channel_diff(drawn, front) < 24, "{place}, template on top: {on_top}: {drawn:?}");
+        }
+    }
+}
+
+/// A hidden symbol member omitted above a template layer leaves the effect on visible art below it, also
+/// when the template layer itself is hidden and left out.
+#[test]
+fn an_omitted_symbol_member_does_not_split_art_across_a_template() {
+    for hidden_sketch in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, mut above] = [20.0, 150.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let still = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 20.0, 140.0, 80.0)), blue, Paint::None);
+        above.visible = false;
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        sketch.visible = !hidden_sketch;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(sketch), Arc::new(above)]);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((60, 89)), "a hidden template layer: {hidden_sketch}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "a hidden template layer: {hidden_sketch}");
+    }
+}
+
+/// The hidden template layer that is left out of a symbol is not between the objects of a group below and
+/// above the instance, with or without other art in the symbol, so the group's effect moves them.
+#[test]
+fn an_omitted_template_layer_in_a_symbol_is_not_between_art() {
+    for with_art in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, in_symbol, above] =
+            [10.0, 45.0, 90.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let still = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 20.0, 180.0, 80.0)), red(), Paint::None);
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        sketch.visible = false;
+        let mut art = vec![Arc::new(sketch)];
+        if with_art {
+            art.push(Arc::new(in_symbol));
+        }
+        let mut art = Node::group(doc.alloc_id(), art);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(instance), Arc::new(above)]);
+        group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((50, 159)), "art in the symbol: {with_art}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "art in the symbol: {with_art}");
+    }
+}
+
+/// Art on both sides of a template layer keeps its order around it, without the effect on them, so
+/// that the art below does not cover the template layer.
+#[test]
+fn art_on_both_sides_of_a_template_layer_keeps_its_order() {
+    let mut doc = Document::new(200.0, 100.0);
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let page = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), green, Paint::None);
+    let still = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let over = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+        (*template, *children) = (true, vec![Arc::new(still)]);
+    }
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    *layer.children_mut().unwrap() = vec![Arc::new(page), Arc::new(sketch), Arc::new(over)];
+    layer.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(red_columns(&back), Some((20, 79)), "the template layer shows over the page");
+    let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(25, 25);
+    assert!(vectorcraft_testkit::raster::channel_diff(drawn, [0, 0, 255, 255]) < 24, "the square above it: {drawn:?}");
+    assert!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "the effect left out: {:?}", out.warnings);
+}
+
+/// A compound path whose paths are all hidden still paints, and Crop Marks go around hidden members, so
+/// both count as art where hidden objects are left out. A plain group of hidden objects does not, and
+/// neither does one whose only effect is off.
+#[test]
+fn a_compound_path_of_hidden_paths_counts_as_art() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut part = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    part.visible = false;
+    let part = Arc::new(part);
+    let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![part.clone()], rule: FillRule::EvenOdd });
+    let group = Node::group(doc.alloc_id(), vec![part]);
+    let mut marked = group.clone();
+    marked.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+    let mut off = group.clone();
+    off.appearance.effects.push(vectorcraft_doc::Effect { visible: false, ..effect("distort.transform", serde_json::json!({"moveH": 5})) });
+    for (what, n, want) in [
+        ("a compound path", compound, vec![false]),
+        ("a group with Crop Marks", marked, vec![false]),
+        ("a plain group", group, vec![]),
+        ("a group whose effect is off", off, vec![]),
+    ] {
+        let mut runs = vec![];
+        add_runs(&n, &Sketched::default(), LeftOut::from_file(true), &mut runs);
+        assert_eq!(runs, want, "{what}");
+    }
+}
+
+/// An object at 0% opacity is not in the file, so it does not count as art. Crop Marks go around it and
+/// a Pathfinder effect takes it in, so there it counts, and it does in a clipping path too.
+#[test]
+fn an_object_at_no_opacity_counts_as_art_only_where_it_shapes_some() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut clear = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    clear.opacity = 0.0;
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    let NodeKind::Layer { template, .. } = &mut sketch.kind else { panic!("expected a layer") };
+    *template = true;
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(sketch), Arc::new(clear)]);
+    let with = |id: &str| {
+        let mut group = group.clone();
+        group.appearance.effects.push(effect(id, serde_json::json!({})));
+        group
+    };
+    let from_file = LeftOut::from_file(false);
+    for (what, n, left_out, want) in [
+        ("a plain group", group.clone(), from_file, vec![true]),
+        ("a group with a Transform effect", with("distort.transform"), from_file, vec![true]),
+        ("a group with Crop Marks", with("cropMarks"), from_file, vec![true, false]),
+        ("a group with a Pathfinder effect", with("pathfinder.add"), from_file, vec![true, false]),
+        ("a group with Trap", with("pathfinder.trap"), from_file, vec![true, false]),
+        ("a group in a clipping path", group.clone(), LeftOut::default(), vec![true, false]),
+    ] {
+        let mut runs = vec![];
+        add_runs(&n, &Sketched::default(), left_out, &mut runs);
+        assert_eq!(runs, want, "{what}");
+    }
+}
+
+/// An object or a template layer at 0% opacity does not keep the shown art of a layer, a group or a
+/// symbol from coming apart from the template layer, so the effect around them moves that art.
+#[test]
+fn art_at_no_opacity_does_not_split_art_across_a_template() {
+    for (place, clear_sketch) in ["a layer", "a group", "a symbol"].into_iter().flat_map(|place| [(place, false), (place, true)]) {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, mut above] = [20.0, 100.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let still = shape(&mut doc, shapes::rectangle(Rect::new(180.0, 20.0, 190.0, 80.0)), blue, Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        (if clear_sketch { &mut sketch } else { &mut above }).opacity = 0.0;
+        let art = vec![Arc::new(below), Arc::new(sketch), Arc::new(above)];
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 40}));
+        if place == "a layer" {
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            *layer.children_mut().unwrap() = art;
+            layer.appearance.effects.push(moved);
+        } else {
+            let mut group = Node::group(doc.alloc_id(), art);
+            group.appearance.effects.push(moved);
+            if place == "a symbol" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(group) });
+                group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+            }
+            doc.insert(doc.default_layer(), 0, group).unwrap();
+        }
+        let what = format!("{place}, a template layer at 0% opacity: {clear_sketch}");
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((60, if clear_sketch { 169 } else { 89 })), "{what}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// Crop Marks around the hidden member of a group stay in the file beside a template layer in the group,
+/// though the member is left out. So do those of an instance of a symbol with a member at 0% opacity.
+#[test]
+fn crop_marks_around_an_omitted_member_stay_beside_a_template_layer() {
+    let paths = |marks: bool, in_symbol: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let [mut off, still] = [80.0, 100.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 40.0, x + 10.0, 60.0)), red(), Paint::None));
+        (off.visible, off.opacity) = if in_symbol { (true, 0.0) } else { (false, 1.0) };
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(sketch), Arc::new(off)]);
+        if in_symbol {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(group) });
+            group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        }
+        if marks {
+            group.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let mut paths = 0;
+        crate::import(&out.bytes).unwrap().document.walk(|n| paths += usize::from(n.path_data().is_some()));
+        paths
+    };
+    for in_symbol in [false, true] {
+        assert!(paths(true, in_symbol) > paths(false, in_symbol), "in a symbol: {in_symbol}");
+    }
+}
+
+/// A template between parts of a clipping path causes a warning when an effect on its outline is lost.
+#[test]
+fn a_template_inside_the_clipping_outline_reports_lost_geometry() {
+    for geometry in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let below = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        let still = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        let above = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(still)]);
+        }
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(sketch), Arc::new(above)]);
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        clip.appearance = Appearance::basic(blue, Paint::None, 0.0).into();
+        if geometry {
+            clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        }
+        let shown = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 100.0, 90.0)), red(), Paint::None);
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), geometry, "{:?}", out.warnings);
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 79)), "geometry: {geometry}");
+    }
+}
+
+/// The file holds no art of a symbol that only a clipping path shows, so nothing of it is reported.
+#[test]
+fn a_symbol_used_only_to_clip_has_no_template_loss_warning() {
+    let mut doc = Document::new(200.0, 100.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let below = shape(&mut doc, square.clone(), red(), Paint::None);
+    let still = shape(&mut doc, square.clone(), red(), Paint::None);
+    let above = shape(&mut doc, square.clone(), red(), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+        (*template, *children) = (true, vec![Arc::new(still)]);
+    }
+    let mut art = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(sketch), Arc::new(above)]);
+    art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clip".into(), art: Arc::new(art) });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Affine::IDENTITY });
+    let shown = shape(&mut doc, square, red(), Paint::None);
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(instance), Arc::new(shown)], clip: true });
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "{:?}", out.warnings);
+}
+
+/// The fill and stroke of a clipping group draw around the template layer in it, also without other art
+/// there, so leaving them out is reported.
+#[test]
+fn paint_left_out_of_a_clipping_group_with_a_template_layer_is_reported() {
+    for painted in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let clip = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Paint::None, Paint::None);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(square)]);
+        }
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(sketch)], clip: true });
+        if painted {
+            // A fill below the contents and a stroke above them.
+            let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            group.appearance = Appearance::basic(blue.clone(), blue, 2.0).into();
+            group.appearance.set_contents_at(1);
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), painted, "{:?}", out.warnings);
+    }
+}
+
+/// A template inside the clipping path can cause the clipping group's own appearance to be lost, also when
+/// hidden objects are left out.
+#[test]
+fn a_template_in_the_clipping_path_reports_lost_group_appearance() {
+    for painted in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let outline = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(outline)]);
+        let clip = Node::group(doc.alloc_id(), vec![Arc::new(sketch)]);
+        let member = shape(&mut doc, square, red(), Paint::None);
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        if painted {
+            group.appearance = Appearance::basic(red(), red(), 2.0).into();
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        for hidden in [HiddenObjects::Layer, HiddenObjects::Omit] {
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), painted, "{hidden:?}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The effect of a template layer applies to its art, except for a template layer in it, so nothing is
+/// reported.
+#[test]
+fn an_effect_of_a_template_layer_itself_is_kept() {
+    let mut doc = Document::new(200.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+        (*template, *children) = (true, vec![Arc::new(square)]);
+    }
+    sketch.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+    let id = sketch.id;
+    doc.insert(doc.default_layer(), 0, sketch).unwrap();
+    let check = |doc: &Document, last: u32| {
+        let out = export_legacy_ai(doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((60, last)));
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "{:?}", out.warnings);
+    };
+    check(&doc, 119);
+    // Another template layer in it stays in place, above the square.
+    let still = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 20.0, 160.0, 80.0)), red(), Paint::None);
+    let mut inner = Node::layer(doc.alloc_id(), "Inner sketch", vectorcraft_doc::LayerColor::Preset(3));
+    if let NodeKind::Layer { template, children, .. } = &mut inner.kind {
+        (*template, *children) = (true, vec![Arc::new(still)]);
+    }
+    doc.insert(Some(id), usize::MAX, inner).unwrap();
+    check(&doc, 159);
+}
+
+/// The effect of a symbol's art or of an instance that a template layer in the art keeps from being
+/// applied is reported when the file holds the instance. Pathfinder effects on an instance are inactive.
+#[test]
+fn an_effect_left_out_of_a_symbol_is_reported_only_when_the_file_holds_it() {
+    for (on_instance, effect_id) in [(false, "distort.transform"), (true, "distort.transform"), (true, "pathfinder.add")] {
+        for (visible, hidden, reported) in
+            [(true, HiddenObjects::Omit, true), (false, HiddenObjects::Omit, false), (false, HiddenObjects::Layer, true)]
+        {
+            let mut doc = Document::new(200.0, 100.0);
+            let [below, still, above] =
+                [20.0, 60.0, 100.0].map(|x| Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None)));
+            let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+            if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+                (*template, *children) = (true, vec![still]);
+            }
+            let mut art = Node::group(doc.alloc_id(), vec![below, Arc::new(sketch), above]);
+            let effect = effect(effect_id, serde_json::json!({"moveH": 5}));
+            let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+            shown.visible = visible;
+            (if on_instance { &mut shown } else { &mut art }).appearance.effects.push(effect);
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+            doc.insert(doc.default_layer(), 0, shown).unwrap();
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            let warned = out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN);
+            assert_eq!(
+                warned,
+                reported && effect_id != "pathfinder.add",
+                "{effect_id} on the instance: {on_instance}, visible: {visible}, {hidden:?}: {:?}",
+                out.warnings
+            );
+        }
+    }
+}
+
+/// A layer with Crop Marks is still written as a layer, which holds its art and the marks.
+#[test]
+fn a_layer_with_crop_marks_stays_a_layer() {
+    let mut doc = Document::new(200.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    layer.name = Some("Cut".into());
+    layer.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(back.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Cut"]);
+    assert_eq!(red_columns(&back), Some((20, 79)), "the layer's art");
+    let mut paths = 0;
+    back.walk(|n| paths += usize::from(n.path_data().is_some()));
+    assert!(paths > 1, "the marks beside the square");
+}
+
+/// A symbol instance that the file leaves out, beside art whose effect is applied, is not reported as
+/// written as its art. One that goes to a hidden layer is.
+#[test]
+fn a_live_object_is_reported_only_when_the_file_holds_it() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let mark = square.clone();
+    square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    shown.visible = false;
+    doc.insert(doc.default_layer(), 0, shown).unwrap();
+    for (hidden, reported) in [(HiddenObjects::Omit, false), (HiddenObjects::Layer, true)] {
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == LIVE), reported, "{hidden:?}: {:?}", out.warnings);
+    }
+}
+
+/// A symbol instance that is the clipping path of a group is not written as art, and it has no outline
+/// to clip by, so the file holds none of the clipped art either. No live object is reported then.
+#[test]
+fn a_live_object_that_clips_or_is_clipped_away_is_not_reported() {
+    for (instance_clips, instance_clipped, reported) in [(true, false, false), (true, true, false), (false, true, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        // An effect beside the group, so that the document is baked.
+        let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mark = square.clone();
+        square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.insert(doc.default_layer(), 0, square).unwrap();
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let members = [instance_clips, instance_clipped].map(|instance| {
+            Arc::new(if instance {
+                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY })
+            } else {
+                shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None)
+            })
+        });
+        let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: members.to_vec(), clip: true });
+        doc.insert(doc.default_layer(), 0, clipped).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let live = out.warnings.iter().any(|w| w == LIVE);
+        assert_eq!(live, reported, "clipping path: {instance_clips}, clipped: {instance_clipped}: {:?}", out.warnings);
+    }
 }
 
 /// A foreign legacy file is checked against its printed page. Both process and spot
