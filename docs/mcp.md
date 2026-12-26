@@ -13970,14 +13970,22 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order), `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted,
-  templates stay), `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
+  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
+  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
+  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
+  ordinary objects in their places),
+  `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
+  clipping masks are released as by `layer.merge`),
+  `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
   sources group of a Live Paint group or a Shaper Group, for the last path such a group can be drawn from while shown
   ones with no size stay, for a Shaper Group's last shown path while hidden ones stay, and while an opacity mask is
   edited; a Live Paint group left with only hidden paths has no faces or edges, as after `layer.move`; in isolation
   mode both menus turn it off when the new layer would go outside the isolated art), `layer.releaseToLayers {id?, build?}` and
-  `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies),
-  `layer.reverse {ids?}`, `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
+  `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies;
+  a clipping layer keeps its clipping path below the new sublayers; refused for a group that is a clipping path or is
+  inside one, or when there are no objects to release; the menu turns both off in those cases),
+  `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path
+  keeps its place and does not count as one of them; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
   `layer.outlineOthers` / `layer.previewAll` (Ctrl/Cmd+Alt-clicking an eye runs Outline Others for the row's layer, or
   Preview All Layers when the others are in Outline already), `layer.lockOthers` / `layer.unlockAll` (Alt-clicking an eye or a lock
   runs Hide or Lock Others for the row's layer, or Show or Unlock All when the others already are; in isolation mode
@@ -28316,7 +28324,8 @@ art is. `needlessClipGroups` and `needlessGroups` leave clipping paths and the o
 
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the
-opacity of the groups they were in. From the selection, locked and hidden groups stay whole. With `ids`, it also takes
+opacity of the groups they were in. A group that is the clipping path of a clipping group or layer that stays, or is inside
+that path, stays whole. From the selection, locked and hidden groups stay whole. With `ids`, it also takes
 apart the locked and hidden groups the ids name and the groups inside the groups and layers they name (a named layer
 stays a layer), but not groups on a locked artboard; an object of a hidden group becomes hidden, and an object of a
 locked group becomes locked. Locked and hidden objects stay locked or hidden and are left out of the selection.

@@ -1051,6 +1051,90 @@ fn deep_ungroup_named_locked_and_hidden_groups() {
     assert_eq!(s.doc().unwrap().selection.objects, [off_board]);
 }
 
+fn clipping_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+    NodeKind::Group { children: c, clip: true }
+}
+
+fn child_ids(s: &Session, id: NodeId) -> Vec<NodeId> {
+    node(s, id).unwrap().children().unwrap().iter().map(|c| c.id).collect()
+}
+
+/// A group that is the clipping path of a clipping group, and a group inside that path, stay whole
+/// with no undo step, `includeClipGroups` or not: without the group, its first object alone would
+/// clip. With the clipping group itself taken apart, the groups in its clipping path go too.
+#[test]
+fn deep_ungroup_keeps_a_group_that_clips() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let b = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
+    let inner = wrap_all(&mut s, &[b], plain_group);
+    let mask = wrap_all(&mut s, &[a, inner], plain_group);
+    let clip = wrap_all(&mut s, &[mask, art], clipping_group);
+    assert!(node(&s, mask).unwrap().is_clipping_path());
+    for (group, clips) in [(mask, false), (mask, true), (inner, false), (inner, true)] {
+        select(&mut s, &[group]);
+        let steps = undo_steps(&s);
+        let r = s.execute("addon.cleanup.deepUngroup", &json!({"includeClipGroups": clips})).unwrap();
+        assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(0), json!([group.0]), steps));
+        assert_eq!((child_ids(&s, clip), child_ids(&s, mask), child_ids(&s, inner)), (vec![mask, art], vec![a, inner], vec![b]));
+    }
+    select(&mut s, &[clip]);
+    let r = s.execute("addon.cleanup.deepUngroup", &json!({"includeClipGroups": true})).unwrap();
+    assert_eq!((r["ungrouped"].clone(), r["ids"].clone()), (json!(3), json!([a.0, b.0, art.0])));
+}
+
+/// In a named clipping layer, the group that clips the layer stays and the other groups go, as one
+/// undo step.
+#[test]
+fn deep_ungroup_of_a_clipping_layer_keeps_its_clipping_path() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let b = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
+    let mask = wrap_all(&mut s, &[a, b], plain_group);
+    let above = wrap_all(&mut s, &[art], plain_group);
+    change(&mut s, layer, |n| n.set_clips(true));
+    let steps = undo_steps(&s);
+    let r = s.execute("addon.cleanup.deepUngroup", &json!({"ids": [layer.0]})).unwrap();
+    assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(1), json!([art.0]), steps + 1));
+    assert_eq!((child_ids(&s, layer), child_ids(&s, mask)), (vec![mask, art], vec![a, b]));
+    assert!(node(&s, mask).unwrap().is_clipping_path());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(child_ids(&s, layer), [mask, above]);
+}
+
+/// Separated clipping paint in the groups taken apart stays out of the bounds that the effects of a
+/// layer above them measure: the layer lists the objects left in place of each group, also of a
+/// group inside another one.
+#[test]
+fn deep_ungroup_keeps_separated_clipping_paint_out_of_effect_bounds() {
+    for (nested, whole) in [(false, true), (true, true), (true, false)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let mask = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+        let art = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let clip = wrap_all(&mut s, &[mask, art], clipping_group);
+        let (a, b) = (rect(&mut s, 0.0, 0.0, 20.0, 20.0), rect(&mut s, 30.0, 30.0, 20.0, 20.0));
+        let inner = wrap_all(&mut s, &[a, b], plain_group);
+        let other = rect(&mut s, 60.0, 60.0, 20.0, 20.0);
+        let outer = wrap_all(&mut s, &[inner, other], plain_group);
+        let listed = if nested { inner } else { outer };
+        change(&mut s, layer, |n| {
+            n.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint: vec![listed] }));
+        });
+        let paint = |s: &Session| node(s, layer).unwrap().clip_paint_bounds().unwrap().paint.clone();
+        select(&mut s, &[if whole { outer } else { inner }]);
+        s.execute("addon.cleanup.deepUngroup", &json!({})).unwrap();
+        assert!(node(&s, inner).is_none());
+        let left = if nested { vec![a, b] } else { vec![a, b, other] };
+        assert_eq!(paint(&s), left, "nested {nested}, whole {whole}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paint(&s), [listed]);
+    }
+}
+
 #[test]
 fn rejoin_joins_pieces_within_the_gap_only() {
     let mut s = session();
