@@ -70,11 +70,11 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
-    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
-    has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
-    stage_maps, staged, without_clipped_raster,
+    container_outer_effects, copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged,
+    finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster,
+    has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline,
+    outer_effects, outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in,
+    solid_art_in, solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -2404,12 +2404,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         // The copies of a group or layer that carry its raster effects are measured with them.
         let ran = self.ran(n);
-        let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            outer_effects(n)
-        } else {
-            &ran.as_deref().unwrap_or(n).appearance.effects
+        let own = match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
+            _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(own, n.id.0)))
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&own, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box

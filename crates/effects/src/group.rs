@@ -2343,22 +2343,26 @@ fn take_sublayer_guides(n: &mut Node, out: &mut Vec<Arc<Node>>, is_guide: &impl 
 /// or art made from it: they are not drawn. `art` then holds only what the group draws and is no
 /// Shaper group. Other art stays as it is, the Shaper groups among its members included.
 pub(crate) fn drop_shaper_sources(art: &mut Node) {
-    if art.extras().shaper.is_none() {
-        return;
-    }
+    take_shaper_sources(art);
+}
+
+/// [`drop_shaper_sources`] that returns the original shapes it takes out.
+fn take_shaper_sources(art: &mut Node) -> Option<Arc<Node>> {
+    art.extras().shaper.as_ref()?;
     art.extras_mut().shaper = None;
-    if !art.clips()
-        && let Some(ch) = art.children_mut().filter(|ch| !ch.is_empty())
-    {
-        ch.remove(0);
+    if art.clips() {
+        return None;
     }
+    art.children_mut().filter(|ch| !ch.is_empty()).map(|ch| ch.remove(0))
 }
 
 /// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group with own
 /// fills or strokes that become art (`paint`) still has its original shapes, whose geometry they
-/// paint too.
+/// paint too. When only hidden ones do and a Transform effect makes copies, those shapes are in
+/// `sources` instead, reshaped as the art was.
 struct PreparedContainer {
     m: Node,
+    sources: Option<Node>,
     guides: Vec<Arc<Node>>,
     paint: bool,
     carry: crate::Carry,
@@ -2487,6 +2491,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         drop_shaper_sources(&mut m);
     }
     let mut carry = crate::Carry::default();
+    let mut sources = None;
     let mut before_effects = None;
     // Its ruler guides take no part: they go back above the evaluated art at the end. With effects
     // that replace or copy the art, so do its guides among the art and those in its sublayers and
@@ -2511,6 +2516,17 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             m = crate::reshape::outlined_members(doc, &m);
             members_as_drawn(doc, &mut m);
         }
+        // Art without a visible fill or stroke of its own can be copied whole, which leaves out the
+        // original shapes that the hidden ones paint too: the shapes take the effects on their own.
+        if paint
+            && !has_own_paint(n)
+            && crate::reshape::geometry_makes_copies(&n.appearance.effects)
+            && let Some(shapes) = take_shaper_sources(&mut m)
+        {
+            let mut shapes = Node::group(n.id, vec![shapes]);
+            crate::reshape::reshape_leaves_as(&mut shapes, m.clone(), &fx, &n.appearance.effects, doc);
+            sources = Some(shapes);
+        }
         // An effect that can close an open subpath runs on the members before the group's own fills
         // paint them, so which subpaths those fills leave out is settled before the first such effect.
         if n.appearance.items.iter().any(open_fills::fills_only_closed) && fx.iter().any(|e| !open_fills::keeps_ends(&e.id)) {
@@ -2527,7 +2543,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    Some(PreparedContainer { m, guides, paint, carry, before_effects })
+    Some(PreparedContainer { m, sources, guides, paint, carry, before_effects })
 }
 
 /// `n`, a group or layer, as plain art: its Pathfinder effects evaluated, its geometry effects
@@ -2734,6 +2750,42 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
     measured_bounds(&Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()))
 }
 
+/// Take the open subpaths out of the art that the own fills of the container `id` paint in `art`, its
+/// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]).
+fn settle_closed_parts(id: NodeId, art: &mut Node) {
+    let Some(members) = art.children_mut() else { return };
+    members.retain_mut(|c| {
+        if is_container(c) {
+            settle_closed_parts(id, Arc::make_mut(c));
+            return true;
+        }
+        if c.id != id || !c.appearance.items.iter().any(open_fills::fills_only_closed) {
+            return true;
+        }
+        let c = Arc::make_mut(c);
+        for i in &mut c.appearance.items {
+            i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
+        }
+        keep_closed_subpaths(c)
+    });
+}
+
+/// Take the open subpaths out of `n`, a path or compound path: art with several subpaths is a
+/// compound path once an effect has reshaped it. Is anything left?
+fn keep_closed_subpaths(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Path { path, .. } => {
+            path.subpaths.retain(|sp| sp.closed);
+            !path.subpaths.is_empty()
+        }
+        NodeKind::Compound { children, .. } => {
+            children.retain_mut(|c| keep_closed_subpaths(Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        _ => true,
+    }
+}
+
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
 /// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
@@ -2774,6 +2826,10 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
     let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
+    // An effect after the copies runs on the art of the own fills, and can close an open subpath.
+    if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
+        settle_closed_parts(n.id, &mut piece);
+    }
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };

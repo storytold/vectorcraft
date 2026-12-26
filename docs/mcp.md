@@ -8824,8 +8824,8 @@ When a Shaper Group's own Transform effect makes copies, each copy holds the fac
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
 a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
-Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own) or a
+perspective. The copies of the solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
 or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
@@ -9879,20 +9879,22 @@ already walks Image Trace. Short agent entry points:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
-  budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
+  budget, the command is refused: delete the hidden rows first. A row's own geometry effects stay live on that row's
+  path in each copy, except that a painted row with a Transform effect that has Random on becomes the art it draws; the
+  command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
-  shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
-  perspective, or a painted row with geometry effects of its own. The brush art then goes
+  shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints
+  (also one on a painted row) or a perspective. The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
   is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them
   is refused before any edit: hide or delete the Transform effect first. When no brushed stroke draws brush art, for
   want of a paint, a width, an opacity above 0 or painted art in its brush, no copies are made and the brushed strokes
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
-  an empty group. The editable shape keeps all its effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects,
+  an empty group. The editable shape keeps all its effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". When a visible geometry effect on the shape or one of its
   members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
-  brushed stroke that draws brush art is refused before any edit: turn that effect off first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  brushed stroke that draws brush art is refused before any edit: turn that effect off or make fewer copies first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
   Visible painted brush rows must all be above or all below the other painting rows. The generated
@@ -19886,6 +19888,8 @@ only visible raster effect still on that object, and makes an image of at most 6
 32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
 those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+Geometry effects on a fill or stroke of the group's own, such as Offset Path, then run on what that fill or stroke
+paints in each copy.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group

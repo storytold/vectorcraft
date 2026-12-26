@@ -1339,8 +1339,12 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran), piece)?;
     // The copies of a group or layer that carry its raster effects are measured with them in `b`.
-    let own = if is_container(n) { effects::outer_effects(n) } else { &ran.appearance.effects };
-    Some(spread(symbols, &effects::raster_effects_of(own, n.id.0), b))
+    let own = if is_container(n) {
+        effects::container_outer_effects(Some(symbols.document()), n)
+    } else {
+        std::borrow::Cow::Borrowed(ran.appearance.effects.as_slice())
+    };
+    Some(spread(symbols, &effects::raster_effects_of(&own, n.id.0), b))
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -1942,7 +1946,8 @@ fn measured_cull_bounds_in(
                     .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
                     .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
             }?;
-            Some(with_own_raster_reach(symbols, n, b))
+            let o = outset(symbols, &effects::raster_effects_of(&effects::drawn_outer_effects(n, art), n.id.0), b);
+            Some(b.inflate(o, o))
         }
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
             // Culling keeps the source art of a Shaper group, which paints nothing.
