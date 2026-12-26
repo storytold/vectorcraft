@@ -376,6 +376,11 @@ pub struct NodeExtras {
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
     /// from; documents do not save it.
     pub gradient_box: Option<Rect>,
+    /// For a piece that a clipping path leaves of a shape, the whole shape with the one fill or
+    /// stroke that paints the piece, when its gradient follows the outline: a contour gradient, or
+    /// one along or across a stroke. A 3D effect sets it on the pieces its meshes are built from;
+    /// documents do not save it.
+    pub gradient_art: Option<std::sync::Arc<Node>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -461,6 +466,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slicing_box: None,
     layout_box: None,
     gradient_box: None,
+    gradient_art: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
@@ -502,6 +508,48 @@ impl Node {
     #[inline]
     pub fn extras_if_any(&mut self) -> Option<&mut NodeExtras> {
         self.extras.0.as_deref_mut()
+    }
+
+    /// Give this object, which takes the place of `from`, the text wrap options of `from`, so area
+    /// type goes on wrapping around it. The options stay on one object: the parts made of a path,
+    /// compound path, type, image or gradient mesh lose the copies they hold. What a group or live
+    /// object holds keeps its own. Art of a symbol instance or placed document that has wrap objects
+    /// inside and no options itself goes without the options, which would stop those objects from
+    /// moving type. Options that the art itself has are replaced, and what it holds keeps its own. An
+    /// object whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
+    /// not even options it held already, and its parts lose their copies in the same way. Nothing
+    /// changes when `from` has no text wrap.
+    pub fn take_text_wrap(&mut self, from: &Node) {
+        if from.extras().wrap.is_none() {
+            return;
+        }
+        let size = crate::text::wrap_outline_units(self);
+        let too_large = size > crate::text::MAX_TAKEN_WRAP && size > crate::text::wrap_outline_units(from);
+        match from.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Mesh(_) => {
+                if self.holds_text_wrap() {
+                    self.clear_text_wrap();
+                }
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if self.extras().wrap.is_none() && self.holds_text_wrap() => return,
+            _ => {}
+        }
+        self.extras_mut().wrap = from.extras().wrap.filter(|_| !too_large);
+    }
+
+    /// Does this object or anything in it have text wrap options?
+    fn holds_text_wrap(&self) -> bool {
+        self.extras().wrap.is_some() || self.children().into_iter().flatten().any(|c| c.holds_text_wrap())
+    }
+
+    /// Take the text wrap options off this object and everything in it.
+    fn clear_text_wrap(&mut self) {
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = None;
+        }
+        for c in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(c).clear_text_wrap();
+        }
     }
 
     /// The live shape of a path object, if it is one.
