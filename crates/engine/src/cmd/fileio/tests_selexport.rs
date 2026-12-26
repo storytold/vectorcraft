@@ -7,6 +7,7 @@ use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
+use super::export::export_crop;
 use super::*;
 
 include!("../../tests/support/cmd/fileio/tests_selexport.rs");

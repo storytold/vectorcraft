@@ -1271,7 +1271,6 @@ mod tests {
                 measured(&symbols, |m| {
                     let got = m.effect_scale(&n);
                     assert!((got - growth * std::f64::consts::SQRT_2).abs() < 1e-9, "{what}, object {id}: {got}");
-                    None
                 });
             };
             let before = searched.get();
@@ -1313,7 +1312,6 @@ mod tests {
                 assert!(nested - cycle >= 4, "{order:?}: 2 objects in Holder and 2 in Shadowed: {}", nested - cycle);
                 assert!((growth("Shadowed") - 4.0).abs() < 1e-9, "Shadowed after {order:?}");
                 assert_eq!(searched.get(), nested, "{order:?}: Shadowed is not searched again");
-                None
             });
         }
     }
@@ -1350,7 +1348,6 @@ mod tests {
             let growth = Cell::new(0.0);
             measured(&symbols, |m| {
                 growth.set(m.effect_scale(&text) / std::f64::consts::SQRT_2);
-                None
             });
             growth.get()
         };
@@ -1404,7 +1401,6 @@ mod tests {
             let looks = |id: u64| {
                 measured(&symbols, |m| {
                     assert_eq!(m.may_draw_brush(&instance_of(id, name)), may, "{name}, object {id}");
-                    None
                 });
                 searched.get()
             };

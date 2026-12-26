@@ -531,7 +531,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     const CONTENTS: u8 = 1;
     const ABOVE: u8 = 2;
     let mut own = Appearance { items: n.appearance.items.clone(), contents_index: n.appearance.contents_index, ..Default::default() };
-    if let Some(b) = crate::reshape::clip_bounds(n) {
+    if let Some(b) = crate::reshape::clip_bounds(doc, n) {
         own.pin_gradients(b);
     }
     let on_shapes_only = ON_SHAPES_ONLY.get();

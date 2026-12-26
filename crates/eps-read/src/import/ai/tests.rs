@@ -1451,7 +1451,7 @@ fn a_long_gradient_name_in_a_librarys_art_keeps_its_encoding_note() {
             let shaded = format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
             let data = stream(&format!("{defs}{}", symbols(&symbol("Shade", &shaded, 5))));
             let mut names = obj::Names::default();
-            super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+            super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names, |_| None).expect("the symbol");
             let notes = names.notes();
             assert_eq!(notes.iter().any(|n| n.contains("isn't UTF-8")), noted, "{newline} {other}: {notes:?}");
             assert_eq!(notes.iter().any(|n| n == SWATCH_NAMES_SHORTENED), noted, "{newline} {other}: {notes:?}");
@@ -1472,7 +1472,7 @@ fn a_symbol_named_like_an_unused_gradient_leaves_no_name_note() {
         let def = GRADIENT_G.replace("(G)", &format!("({gradient})"));
         let data = stream(&format!("{def}{}", symbols(&symbol(shown, &dot(), 5))));
         let mut names = obj::Names::default();
-        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names, |_| None).expect("the symbol");
         assert_eq!(read.symbols[0].0.name, shown);
         let notes = names.notes();
         assert!(notes.is_empty(), "{notes:?}");
@@ -1583,7 +1583,7 @@ fn a_swatch_named_like_an_unused_gradient_leaves_no_name_note() {
         let art = format!("{ink}{}f\n", rect_path(-2.0, -2.0, 2.0, 2.0));
         let data = stream(&format!("{def}{}", symbols(&symbol("Dot", &art, 5))));
         let mut names = obj::Names::default();
-        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names, |_| None).expect("the symbol");
         assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [shown]);
         let notes = names.notes();
         assert!(notes.is_empty(), "a symbol's color: {notes:?}");
@@ -13238,7 +13238,7 @@ fn a_placed_pdfs_separated_image_names_its_plate_after_its_swatch() {
     assert_eq!(shown, [["Harbor 2"]]);
 
     let data = stream(&with_placed_symbol(&both(-8104.0, 8257.0), ""));
-    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default()).expect("the symbol");
+    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
     assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Harbor", "Harbor 2"]);
     let mut shown = vec![];
     vectorcraft_doc::swatches::walk_with_masks(&read.symbols[0].0.art, &mut |n| {
@@ -13292,7 +13292,7 @@ fn a_placed_pdfs_separated_image_past_the_most_inks_takes_no_swatch() {
     let data = stream(&with_placed_symbol(&both(-8104.0, 8257.0), ""));
     let mut page = Document::new(100.0, 100.0);
     page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
-    let read = super::symbols(data.as_bytes(), &page, &mut Names::default()).expect("the symbol");
+    let read = super::symbols(data.as_bytes(), &page, &mut Names::default(), |_| None).expect("the symbol");
     assert_eq!((read.swatches.len(), read.swatches.iter().any(|s| s.name.starts_with("Harbor"))), (MOST, false));
     assert!(read.inks_warning.as_ref().is_some_and(warned), "{:?}", read.inks_warning);
     let mut shown = vec![];
@@ -13328,7 +13328,7 @@ fn symbols_read_beside_a_page_bring_their_placed_pdfs_patterns_and_inks() {
     let data = stream(&with_placed_symbol(&placed_pdf(&pdf, -8104.0, 8257.0), ""));
     let mut page = Document::new(100.0, 100.0);
     page.patterns.push(vectorcraft_doc::PatternDef::new("Placed Pattern", vec![]));
-    let read = super::symbols(data.as_bytes(), &page, &mut Names::default()).expect("the symbol");
+    let read = super::symbols(data.as_bytes(), &page, &mut Names::default(), |_| None).expect("the symbol");
     assert_eq!(read.symbols.len(), 1);
     let names: Vec<&str> = read.patterns.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Placed Pattern 2"]);
@@ -13349,7 +13349,7 @@ fn symbols_read_beside_a_page_bring_their_placed_pdfs_patterns_and_inks() {
 #[test]
 fn symbols_read_beside_a_page_bring_the_ink_of_a_separated_image() {
     let data = stream(&with_placed_symbol(&placed_pdf(&separated_image_pdf(), -8104.0, 8257.0), ""));
-    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default()).expect("the symbol");
+    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
     assert_eq!(read.images.values().filter(|image| image.is_separated()).count(), 1);
     let inks: Vec<(&str, bool)> = read.swatches.iter().map(|s| (s.name.as_str(), s.spot)).collect();
     assert_eq!(inks, [("Harbor", true)]);
