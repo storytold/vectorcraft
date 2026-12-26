@@ -6501,7 +6501,13 @@ fn a_nested_compound_shape_takes_part_as_the_area_its_effects_leave() {
         with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), bar]), effect("pathfinder.divide", serde_json::json!({"precision": 1.0})));
     thin.extras_mut().compound_shape = true;
     let united = with_effect(closed_only.clone(), effect("pathfinder.add", serde_json::json!({})));
-    for (what, shape, want) in [("a fill of closed paths", closed_only, 800.0), ("closed outlines", united, 900.0), ("a thin part", thin, 100.0)] {
+    let outlined = with_effect(thin.clone(), effect("pathfinder.outline", serde_json::json!({})));
+    for (what, shape, want) in [
+        ("a fill of closed paths", closed_only, 800.0),
+        ("closed outlines", united, 900.0),
+        ("a thin part", thin, 100.0),
+        ("a thin part, then outlines", outlined, 100.0),
+    ] {
         let out = member_leaves(None, &shape, None);
         let [one] = &out[..] else { panic!("{what}: one path: {out:?}") };
         assert!((area(one) - want).abs() < 0.01, "{what}: {}, not {want}", area(one));
