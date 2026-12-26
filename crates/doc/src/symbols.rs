@@ -1647,7 +1647,7 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Runs `measure` with all of [`MAX_PLACED_COPY_WORK`], whatever was used before, and leaves the
     /// work left outside it, and whether some was refused there, as they were.
-    fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
+    pub(crate) fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
         let left = self.copies_left.replace(Some(MAX_PLACED_COPY_WORK));
         let refused = self.copy_refused.get();
         let r = measure();
@@ -2673,6 +2673,16 @@ pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u
 /// its unlinked opacity masks ([`crate::pattern::place_art`]).
 pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
     geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node, MaskScope::default()))
+}
+
+/// The work of copying `node` alone, without its children: the node, its anchors and the art of its
+/// opacity mask. Live Repeats count as nodes, since a copy does not lay them out.
+pub(crate) fn own_copy_work(node: &Node) -> u64 {
+    fn with_children(node: &Node) -> u64 {
+        node.children().into_iter().flatten().fold(own_copy_work(node), |work, child| work.saturating_add(with_children(child)))
+    }
+    let mask = node.extras().mask.as_ref().map_or(0, |mask| with_children(&mask.art));
+    geometry_work(node).saturating_add(mask).saturating_add(1)
 }
 
 /// The geometry of the masks of `node`, in `outer`, and its descendants that

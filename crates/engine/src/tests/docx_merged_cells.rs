@@ -237,6 +237,30 @@ fn deleted_cells_start_no_merged_set() {
     assert_places(2, &[gone_row(&[(DOWN, "y"), ("", "z")]), row(&[(BELOW, "a"), ("", "b")]), last], "a\tb\n\tc");
 }
 
+/// A deleted first cell of a set merged across stays in the set that the one above covers, whose other cells
+/// are one blank cell. A row whose cells are all deleted ends no set.
+#[test]
+fn a_deleted_first_cell_does_not_end_a_block_of_merged_cells() {
+    let deleted = r#"<w:cellDel w:id="1" w:author="A"/>"#;
+    let pair = |down: &str| [format!("{ACROSS}{down}"), format!("{AFTER}{down}")];
+    let (first, below) = (pair(DOWN), pair(BELOW));
+    let gone = format!("{deleted}{}", below[0]);
+    let top = row(&[(&first[0], "a"), (&first[1], "x"), ("", "b")]);
+    let last = row(&[(&below[0], "x"), (&below[1], "x"), ("", "d")]);
+    let middle = |first: &str| row(&[(first, "x"), (&below[1], "x"), ("", "c")]);
+    assert_places(3, &[top.clone(), middle(&gone), last.clone()], "a\tb\n\tc\n\td");
+    assert_places(3, &[top.clone(), middle(&gone), middle(&gone), last.clone()], "a\tb\n\tc\n\tc\n\td");
+    // Below a cell that takes as many columns.
+    let one = row(&[(&format!("{}{DOWN}", span("2")), "a"), ("", "b")]);
+    assert_places(3, &[one, middle(&gone), last.clone()], "a\tb\n\tc\n\td");
+    // Below a set of the second column only, the deleted cell is not in the set.
+    let second = row(&[("", "a"), (DOWN, "b"), ("", "e")]);
+    assert_places(3, &[second, middle(&gone)], "a\tb\te\n\tc");
+    // A row of deleted cells.
+    let all = row(&[(&gone, "x"), (&format!("{deleted}{}", below[1]), "x"), (deleted, "x")]);
+    assert_places(3, &[top, all, last], "a\tb\n\td");
+}
+
 /// The tab to a covered cell isn't underlined or struck through like the mark of the cell before it.
 #[test]
 fn the_tab_to_a_covered_cell_has_no_line() {
