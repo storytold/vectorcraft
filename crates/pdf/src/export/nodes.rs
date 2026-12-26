@@ -564,8 +564,13 @@ impl Exporter<'_> {
                 knocks_out.then(|| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE)).flatten()
             })
             .collect();
+        let last_silhouette = silhouettes.iter().rposition(Option::is_some);
         for (i, (c, measured)) in elements.iter().enumerate() {
-            let Some(near) = measured.bounds.map_or_else(|| Some(vec![]), |b| overlaps.outlines.above(i, Some(b))) else {
+            let near = match measured.bounds {
+                Some(b) if last_silhouette.is_some_and(|last| i < last) => overlaps.outlines.above(i, Some(b)),
+                _ => Some(vec![]),
+            };
+            let Some(near) = near else {
                 self.warn(KNOCKOUT_WARP_PIECES);
                 self.warp_piece(s, c, measured, page, knockout);
                 continue;

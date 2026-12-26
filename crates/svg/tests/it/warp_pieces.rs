@@ -815,19 +815,23 @@ fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
     }
 }
 
-/// When too many pieces of warped images overlap, those past the limit are written without masks and
-/// the export says so.
+/// When the top piece knocks out by its outline, each lower piece needs one mask containing the top
+/// triangle. The export warns and omits masks past the comparison limit. When every piece knocks
+/// out by its own alpha, the export writes no knockout masks and gives no overlap warning.
 #[test]
 fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
-    for (count, warns) in [(8, false), (1100, true)] {
+    for (count, top_by_outline, warns, expected_masks) in [(8, true, false, 7..=7), (1100, true, true, 1..=1098), (1100, false, false, 0..=0)] {
         let mut d = Document::new(100.0, 100.0);
         let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
-        // The pieces knock out by their own alpha, so none of them needs a mask.
         piece.knockout_shape = true;
-        let d = knockout_page(d, vec![piece; count], false);
+        let mut pieces = vec![piece; count];
+        pieces[count - 1].knockout_shape = !top_by_outline;
+        let d = knockout_page(d, pieces, false);
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
         let warned = warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
-        assert_eq!(warned, warns, "{count} pieces: {warnings:?}");
+        assert_eq!(warned, warns, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {warnings:?}");
+        let masks = svg.matches("<mask id=\"knockout").count();
+        assert!(expected_masks.contains(&masks), "{count} pieces, top knocks out by outline: {top_by_outline}, masks: {masks}");
         assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "{count} pieces share one image");
     }
 }

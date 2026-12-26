@@ -2752,17 +2752,22 @@ impl Writer<'_> {
             .iter()
             .map(|c| c.knocked_out_outline().and_then(|_| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)))
             .collect();
+        let last_silhouette = silhouettes.iter().rposition(Option::is_some);
         let outlines = vectorcraft_effects::PieceBoxes::new(elements.iter().map(|c| self.outline_box(c)), 2.0);
         let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let boxes = self.paint_boxes(&pieces);
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces, self.links_images());
         for (i, c) in elements.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
-            // A piece whose box can't be told can reach any other.
-            let near = match boxes[i] {
-                Some(None) => Some(vec![]),
-                Some(Some(reach)) if reach.is_finite() => outlines.above(i, Some(reach)),
-                _ => outlines.above(i, None),
+            let near = if last_silhouette.is_some_and(|last| i < last) {
+                // A piece whose box can't be told can reach any other.
+                match boxes[i] {
+                    Some(None) => Some(vec![]),
+                    Some(Some(reach)) if reach.is_finite() => outlines.above(i, Some(reach)),
+                    _ => outlines.above(i, None),
+                }
+            } else {
+                Some(vec![])
             };
             let Some(near) = near else {
                 self.warn(KNOCKOUT_WARP_PIECES);

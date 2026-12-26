@@ -1272,21 +1272,23 @@ fn a_blending_warp_piece_with_a_clipping_stroke_uses_soft_masks() {
     }
 }
 
-/// When too many pieces of warped images overlap, those past the limit are drawn without soft masks and
-/// the export says so.
+/// When the top piece knocks out by its outline, each lower piece needs one soft mask containing the
+/// top triangle. The export warns and omits masks past the comparison limit. When every piece knocks
+/// out by its own alpha, the export needs no soft masks and gives no overlap warning.
 #[test]
 fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
-    for (count, warns) in [(8, false), (1100, true)] {
+    for (count, top_by_outline, warns) in [(8, true, false), (1100, true, true), (1100, false, false)] {
         let mut d = Document::new(100.0, 100.0);
         let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
-        // The pieces knock out by their own alpha, so none of them needs a mask.
         piece.knockout_shape = true;
-        let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(piece); count]);
+        let mut pieces = vec![std::sync::Arc::new(piece); count];
+        std::sync::Arc::make_mut(&mut pieces[count - 1]).knockout_shape = !top_by_outline;
+        let mut group = Node::group(NodeId(0), pieces);
         group.knockout = vectorcraft_doc::Knockout::On;
         add(&mut d, group);
         let r = export_with_report(&d, &PdfOptions::default()).unwrap();
         let warned = r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
-        assert_eq!(warned, warns, "{count} pieces: {:?}", r.warnings);
+        assert_eq!(warned, warns, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {:?}", r.warnings);
     }
 }
 
