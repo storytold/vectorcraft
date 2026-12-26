@@ -3,7 +3,8 @@
 //! - Art space has y up; the first artboard's top left corner is the document's origin.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed … colorIndex r g b
 //!   template dimPercent … Lb` (ten operands in the legacy format, without the one before the
-//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`.
+//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`. One in an opacity mask's
+//!   art, on `%_` lines, opens at its `Lb`.
 //! - Multi-layer masks `Mb` <path> `W n` `Md` … `MB`, whose objects can go on past `LB` into the
 //!   next layers: a clipping group in each layer, read by [`masks`].
 //! - Ruler guides: a straight `(N) *` guide path, directly on a layer, that runs across the whole
