@@ -6447,8 +6447,10 @@ through `$`:
   `removeAll()`. `add()` makes empty point type at the origin and `pointText(anchor, orientation?)` at `anchor`, both
   with `text.create`; `areaText(path, orientation?)` and `pathText(path, startTValue?, endTValue?, orientation?)` turn
   a `PathItem` into area type or type on a path with `text.createInPath`, the orientation being a `TextOrientation`
-  value; a `startTValue` or `endTValue` that is given throws an error that says it is not available yet, and
-  `baseFrame` and `postFix` thread the new frame as the threaded-type paragraph below describes. A `Layer` and a
+  value; `startTValue` and `endTValue` set where the type starts and ends, as the members of the same names do (an
+  `endTValue` of 0 or none is the end of an open path and once round a closed one; a value that is not on the path
+  throws and leaves the path as it was),
+  and `baseFrame` and `postFix` thread the new frame as the threaded-type paragraph below describes. A `Layer` and a
   `GroupItem` have `textFrames` with the same members. VectorCraft's own rules for
   them: they list the type objects directly in the layer or group, topmost first, and their `add()`, `pointText`,
   `areaText` and `pathText` put the new type on top of the layer's or group's contents, whatever the current layer.
@@ -6468,7 +6470,33 @@ through `$`:
   `AREATEXT` or `PATHTEXT`), `contents`, `orientation`, `textRange`, `characters`, `words`, `paragraphs`,
   `createOutline()` (Type › Create Outlines, giving the group of outlines, or `null` when the type has nothing to
   outline and the command removes it), `convertPointObjectToAreaObject()` and
-  `convertAreaObjectToPointObject()`. A `TextRange` (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
+  `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command
+  (except an `endTValue` that adds a bracket, and a `startTValue` of 0 for type that starts before an open path):
+  - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
+    rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
+  - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
+    the path's segments from 0, the one that closes a closed path last: its whole part is the segment and its fraction
+    the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
+    number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
+    end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
+    before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the path's
+    start.
+  - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
+    with `object.move`. Type in perspective gives the place it is drawn at.
+  - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
+    thread; when one of them is hidden or locked, it throws, unless every frame has the value already.
+  - `antialias` is the frame's anti-aliasing method, a `TextAntialias` value (`NONE`, `SHARP`, `CRISP`, `STRONG`), set
+    with `text.setFormat`.
+  - `matrix` is read-only: a `Matrix` record (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/) from the type's own
+    space to script coordinates. The Y axis of the type's space runs the way `app.coordinateSystem`'s does, so upright
+    type gives the `mValueA` to `mValueD` of the identity in both systems. Type in perspective has no such matrix, and
+    reading it throws.
+
+  The area members throw for a frame that is not area type, the path members for one that is not type on a path, and
+  `anchor` for one that is not point type, read or set. A bad value throws and changes nothing. These ranges, the meaning
+  of a T value and the errors are VectorCraft's own rules. A `TextRange`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
   `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
   `remove()`, `changeCaseTo(type)`, `duplicate(relativeObject?, insertionLocation?)` and
@@ -6492,8 +6520,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
   `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
   the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`, `UPPERCASE`) hold
-  strings such as `"Justification.CENTER"`.
+  `TextOrientation`, `TextAntialias`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`,
+  `UPPERCASE`) hold strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
   paragraph break as `\r` and a forced line break as `\u0003`, and takes `\r`, `\n` or `\r\n` for a paragraph break. A
@@ -6669,8 +6697,8 @@ through `$`:
   a frame links the last frame of one story to the first frame of another, whose text flows on after the first story's
   text, and `null` breaks that link, no text moving across it. `areaText(path, orientation?, baseFrame?,
   postFix?)` and `pathText(path, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)` thread the new frame
-  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
-  not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
+  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`.
+  `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
   `words`, `paragraphs`, `lines`, `insertionPoints`, `textRanges` and `textSelection`.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
