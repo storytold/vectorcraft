@@ -592,7 +592,10 @@ pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
         crate::cmd::threads::reflow(before, doc);
         return;
     }
+    // Copied without the images, which the flow leaves as they are.
+    let images = std::mem::take(&mut doc.images);
     let mut edited = doc.clone();
+    doc.images = images;
     reflow_in_file_fonts(before, doc, ThreadSource::Edit, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
 
     // Write each frame that the flow changed into `edited`, whose other nodes stay shared. The threads
@@ -616,6 +619,7 @@ pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
         doc.layers = edited.layers;
     } else {
         edited.text_threads = threads;
+        edited.images = std::mem::take(&mut doc.images);
         *doc = edited;
     }
 }
@@ -680,13 +684,10 @@ fn reflow_in_file_fonts(before: &Document, doc: &mut Document, source: ThreadSou
 /// that lacks a character of the type now set in it is given up for its thread, which takes the
 /// substitute.
 fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
-    if carried.is_empty() {
-        return;
-    }
-    let settled = doc.clone();
-    let mut changed = false;
+    // `doc` before the first thread is renamed. No frame is in two threads.
+    let mut settled = None;
     for (frames, fonts) in carried {
-        let texts: Vec<_> = frames.iter().filter_map(|f| crate::cmd::threads::text_of(&settled, f.id)).collect();
+        let texts: Vec<_> = frames.iter().filter_map(|f| crate::cmd::threads::text_of(doc, f.id)).collect();
         let mut unnamed = texts.iter().flat_map(|t| &t.runs).filter(|r| !r.text.is_empty() && r.style.file_font_id.is_none());
         let mut renamed = unnamed.any(|r| shared_face(fonts, &r.style).is_some());
         let chars = subset_chars_by_font(&texts);
@@ -700,7 +701,7 @@ fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
         if !renamed {
             continue;
         }
-        changed = true;
+        settled.get_or_insert_with(|| doc.clone());
         for frame in frames.iter() {
             let Some(NodeKind::Text(t)) = doc.node_mut(frame.id).map(|n| &mut n.kind) else { continue };
             name_story_fonts(&mut t.runs, fonts);
@@ -708,7 +709,7 @@ fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
             vectorcraft_text::edit::normalize(&mut t.runs);
         }
     }
-    if changed {
+    if let Some(settled) = settled {
         crate::cmd::threads::reflow(&settled, doc);
     }
 }
