@@ -12794,6 +12794,49 @@ fn type_that_nine_slice_guides_cut_stays_type_in_an_instances_art() {
     assert_eq!(clipped, drawn_type(&drawn).len(), "each piece is clipped to its cell");
 }
 
+/// The pieces that 9-slice guides cut type into are all moved by a random Transform as the canvas moves
+/// them, by the shares that the type's id in the symbol gives.
+#[test]
+fn pieces_of_type_with_a_random_transform_move_together_in_an_instances_art() {
+    // The type's outlines in the instance, and in the art the canvas draws for it, moved by up to `most`.
+    let outlines = |most: f64| {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        // The box that the guides cut is that of the frame, which holds the moved type.
+        let frame = square(&mut doc, Rect::new(0.0, 0.0, 160.0, 100.0), LEAF);
+        put(&mut doc, frame);
+        let mut n = label(&mut doc, 20.0, 50.0, "Moving");
+        n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": most, "moveV": most, "random": true}))];
+        put(&mut doc, n);
+        let mut doc = layer_as_symbol(doc, true);
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        let one = doc.node_mut(id).unwrap();
+        one.isolate = true;
+        one.kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf };
+        let art = Arc::new(doc.symbol_slice_map("Badge", xf).unwrap().place(&doc.symbols[0].art, &doc));
+        let pieces = drawn_type(std::slice::from_ref(&art)).len();
+        assert!(pieces > 1, "the type is cut into {pieces}");
+        let mut placed = doc.clone();
+        Arc::make_mut(&mut placed.layers[0]).children_mut().unwrap()[0] = art;
+        [&doc, &placed].map(|doc| {
+            let mut all = vec![];
+            paths(&read_back(doc).layers, &mut all);
+            // Neither the clipping paths of the cells nor the frame.
+            all.retain(|n| !matches!(n.kind, NodeKind::Path { clipping: true, .. }) && n.appearance.fill_paint() != solid(LEAF));
+            let bounds: Vec<Rect> = all.iter().filter_map(Node::geometric_bounds).collect();
+            assert!(bounds.len() >= pieces, "{all:?}");
+            bounds.iter().map(|b| format!("{} {} {} {}", r3(b.x0), r3(b.y0), r3(b.x1), r3(b.y1))).collect::<Vec<_>>()
+        })
+    };
+    let ([got, want], [_, nearer]) = (outlines(10.0), outlines(5.0));
+    same_lines(&got, &want);
+    assert_eq!(want.len(), nearer.len());
+    for (far, near) in want.iter().zip(&nearer) {
+        assert_ne!(far, near, "the Transform moves each outline");
+    }
+}
+
 /// Type with an Offset Path on a fill, a Transform and other fills, strokes and effects of its own is
 /// type in an instance written as its symbol's art, with the appearance the canvas draws: at the
 /// symbol's size, and in an instance that scales it, whose effects keep their distances.
@@ -30554,6 +30597,43 @@ fn a_fill_given_to_type_that_is_outlines_in_the_definition_is_written_as_the_ins
         let (fills, _) = dynamic_instance_as_art(&type_changed_by_an_instance(tag(), ap, filled));
         assert!(fills.contains(&red), "{what}: {fills:?}");
     }
+}
+
+/// An instance that gives another fill to type whose id another type object of the symbol's art has too
+/// is written as its art: the id doesn't tell which of the two its definition holds as type.
+#[test]
+fn a_fill_given_to_type_that_shares_its_id_is_written_as_the_instances_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let line = |paint: Paint| Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 1.0))], ..Appearance::default() };
+    let art = |doc: &mut Document| {
+        let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+        let mut graded = text_node(doc, tag());
+        graded.appearance = line(gradient_paint(sunset(), None, None)).into();
+        let mut plain = graded.clone();
+        plain.appearance = line(solid(SKY)).into();
+        plain.transform(Affine::translate((0.0, -7.0)), false);
+        group(doc, vec![frame, graded, plain], false)
+    };
+    let filled = vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(red.clone()), ..Default::default() };
+    let doc = dynamic_instance_doc(art, vec![filled]);
+    dynamic_instance_as_art(&doc);
+    // The type given the fill is red outlines on its line, at 24. The other, on the line at 17, is type
+    // that isn't red.
+    let mut all = vec![];
+    paths(&read_back(&doc).layers, &mut all);
+    let tops: Vec<f64> = all.iter().filter(|n| n.appearance.fill_paint() == red).map(|n| n.geometric_bounds().unwrap().y0).collect();
+    assert!(!tops.is_empty(), "{all:?}");
+    for top in tops {
+        assert!(top > 18.0, "{top}: {all:?}");
+    }
+    let mut types = vec![];
+    for n in &all {
+        if let NodeKind::Text(t) = &n.kind {
+            types.push(t.runs[0].style.fill.clone());
+        }
+    }
+    assert_eq!(types.len(), 1, "{all:?}");
+    assert_ne!(types[0], red);
 }
 
 /// A gradient with a place of its own that an instance gives scaled point type with an Offset Path runs

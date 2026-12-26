@@ -347,7 +347,9 @@ private editing data. VectorCraft:
   written as text count only the anchors of its frame or path, and the names of the objects in these copies don't
   count. In a copy of the art of a symbol, a brush or a pattern, the text and the names count as the rest of that art
   does. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art once.
-  In a copy of a symbol's art, it is left out with that copy. Later objects keep the room that is left.
+  In a copy of a symbol's art, it is left out with that copy, but for type whose own Transform makes the copies in an
+  instance on the layers: that type keeps the Transform, its drawn look is written without the copies, with a warning,
+  and the rest of the instance's art stays. Later objects keep the room that is left.
   Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
@@ -412,6 +414,8 @@ private editing data. VectorCraft:
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
   is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has
+  geometry effects in the art of an instance in perspective or with color adjustments, geometry effects or effects on
+  a fill or stroke of its own or in that of a symbol where another object has the type's id, that has
   effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live

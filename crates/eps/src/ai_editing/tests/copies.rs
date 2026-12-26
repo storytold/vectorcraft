@@ -1970,11 +1970,13 @@ fn tiles_of_type_are_soon_not_laid_out() {
     assert!((1..=20).contains(&cut) && left_out, "{cut} tiles laid out, left out: {left_out}");
 }
 
-/// Type whose Transform makes more copies than fit is written without them, with the warning, in each
-/// instance written as its symbol's art, and the art beside it and the instances after it are written.
+/// Type whose Transform makes more copies than fit keeps the Transform with all of them in each instance
+/// written as its symbol's art. Only its drawn look is written without them, with the warning, and the
+/// art beside it and the instances after it are written: the copies are tried in the first instance
+/// alone, so six of them leave room for the seventh.
 #[test]
 fn type_whose_copies_do_not_fit_leaves_the_rest_of_the_instances_art_in_place() {
-    let mut doc = Document::new(400.0, 100.0);
+    let mut doc = Document::new(800.0, 100.0);
     let mut copied = type_of(&mut doc, 12.0, "Hi");
     copied.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 1.0, "copies": 100}))];
     let beside = square(&mut doc, Rect::new(0.0, 20.0, 10.0, 30.0), SKY);
@@ -1982,8 +1984,8 @@ fn type_whose_copies_do_not_fit_leaves_the_rest_of_the_instances_art_in_place() 
     add_symbol(&mut doc, "Copied", art);
     let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
     add_symbol(&mut doc, "Plain", plain);
-    for (symbol, at) in [("Copied", 0.0), ("Copied", 100.0), ("Copied", 200.0), ("Plain", 300.0)] {
-        let n = isolated(&mut doc, symbol, at);
+    for i in 0..7 {
+        let n = isolated(&mut doc, if i < 6 { "Copied" } else { "Plain" }, f64::from(i) * 100.0);
         put(&mut doc, n);
     }
     let out = with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap());
@@ -1999,9 +2001,27 @@ fn type_whose_copies_do_not_fit_leaves_the_rest_of_the_instances_art_in_place() 
             all.len()
         })
         .collect();
-    assert_eq!(held.len(), 4, "{held:?}");
-    assert!(held[0] > 1 && held[1] == held[0] && held[2] == held[0], "the type and the square beside it: {held:?}");
-    assert_eq!(held[3], 1, "{held:?}");
+    assert_eq!(held, [2, 2, 2, 2, 2, 2, 1], "the type and the square beside it, then the plain square");
+    let copies: Vec<Option<f64>> = leaves(&out)
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Text(_)))
+        .map(|n| n.appearance.effects.iter().find(|e| e.id == "distort.transform").and_then(|e| e.params["copies"].as_f64()))
+        .collect();
+    assert_eq!(copies, [Some(100.0); 6], "the type keeps its Transform");
+
+    let drawn_subpaths = |out: &AiEditingOutput| {
+        let text = String::from_utf8_lossy(&out.program);
+        // Symbol definitions are in the setup, and the live objects in the layers' looks use `%_` lines.
+        let layers = text.split_once("%%EndSetup").unwrap().1;
+        layers.lines().filter(|line| !line.starts_with('%') && line.ends_with(" m")).count()
+    };
+    let art = Arc::make_mut(&mut doc.symbols[0].art);
+    let text = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+    text.appearance.effects[0].params["copies"] = serde_json::json!(0);
+    let no_copies = with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap());
+    let drawn = drawn_subpaths(&out);
+    assert!(drawn > 7, "outlines beside the seven squares: {drawn}");
+    assert_eq!(drawn, drawn_subpaths(&no_copies), "each instance draws one set of type outlines");
 }
 
 /// The pieces of a brush made of type count by their text: with room for one byte, no more than two of
