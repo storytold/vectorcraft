@@ -273,7 +273,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
         wrapped.push(path);
         let wrapped = d.paint_order(wrapped);
         let id = d.alloc_id();
-        d.wrap(&wrapped, |mut children| {
+        super::textwrap::wrap_objects(d, &wrapped, |mut children| {
             // The path at the bottom: the objects are drawn over it.
             if let Some(i) = children.iter().position(|c| c.id == path) {
                 let p = children.remove(i);

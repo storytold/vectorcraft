@@ -22861,8 +22861,7 @@ For other unusually complex groups, the layout can leave less room for text to s
 
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
-outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
-wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+outlines. The outermost object made has the options once. The art of a symbol
 instance that has wrap objects with different options inside it, or one beside objects without any, but no text wrap
 itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
 objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
@@ -22894,6 +22893,11 @@ or redefined symbol, have the options that all the objects they are made of have
 live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break Link to
 Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has none.
 These commands and Make Compound Path also look in groups that have no text wrap of their own.
+
+The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
+the same rule as a Pathfinder result. The originals that Stencil Bridges can keep in a hidden layer have their options
+there. The objects in an Objects on Path group keep theirs. An opacity mask leaves the options of the masked object as
+they are; those of the mask's art do nothing while it is the mask, and Release Opacity Mask gives them back with it.
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
