@@ -196,7 +196,10 @@ fn the_text_follows_edits_of_its_path() {
     is(&s, Rect::new(380.0, 240.0, 500.0, 360.0));
     let before = origins(&s, id);
     s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 80})).unwrap();
-    assert!(origins(&s, id).iter().zip(&before).all(|(a, b)| a.distance(*b) < 0.05));
+    let after = origins(&s, id);
+    assert!(!before.is_empty());
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().zip(&before).all(|(a, b)| a.distance(*b) < 0.05));
     // The group moves whole.
     s.execute("object.move", &json!({"ids": [group.0], "dx": -80, "dy": 0})).unwrap();
     is(&s, Rect::new(300.0, 240.0, 420.0, 360.0));
