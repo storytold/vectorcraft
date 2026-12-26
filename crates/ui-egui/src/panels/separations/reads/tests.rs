@@ -187,6 +187,39 @@ fn added_plates_are_those_of_a_read_or_of_the_same_revision() {
     assert!(reads.added(2, 5, &doc, &catalog(&["Label Teal"])).is_empty(), "no file is read any more");
 }
 
+#[test]
+fn lookup_counts_spot_changes_when_collect_counted_no_redraw() {
+    let catalog = |names: &[&str], gray| {
+        let mut doc = Document::new(100.0, 50.0);
+        doc.swatches.extend(names.iter().map(|name| Swatch {
+            name: (*name).into(),
+            paint: Paint::solid(Color::gray(gray)),
+            global: true,
+            spot: true,
+        }));
+        let mut plates = proof::placed_plates(&doc, proof::PlacedFiles::Held);
+        plates.unread.push(10);
+        Rc::new(plates)
+    };
+    let original = catalog(&["Label Red"], 0.5);
+    let expanded = catalog(&["Label Red", "Label Blue"], 0.5);
+    let recolored = catalog(&["Label Red", "Label Blue"], 0.25);
+    let mut reads = PlateReads::default();
+
+    assert!(!reads.count_newly_read(1, 1, &original, false));
+    assert!(reads.count_newly_read(1, 1, &expanded, false), "new spot plate with the same unread files");
+    assert!(!reads.count_newly_read(1, 1, &expanded, false), "same catalog");
+    assert_eq!(reads.redraws, 1);
+
+    assert!(reads.count_newly_read(1, 1, &recolored, false), "the plate colors changed");
+    assert_eq!(reads.redraws, 2);
+
+    assert!(!reads.count_newly_read(1, 1, &expanded, true), "collect counted a redraw");
+    assert!(!reads.count_newly_read(1, 1, &expanded, false), "the lookup kept the catalog");
+    assert!(!reads.count_newly_read(1, 2, &original, false), "another revision");
+    assert_eq!(reads.redraws, 2);
+}
+
 /// A plate's command from the panel reads no file: the plates it lists are those of the files read
 /// already. An ink found after a plate was hidden is hidden too, until every plate is shown again.
 #[test]
@@ -315,6 +348,30 @@ fn a_missing_file_is_tried_again_only_when_the_preview_is_turned_on_again() {
     assert!(!panel.is_live(WARNING));
 }
 
+#[test]
+fn a_command_that_reads_a_restored_file_redraws_the_canvas_once() {
+    if !in_own_process("panels::separations::reads::tests::a_command_that_reads_a_restored_file_redraws_the_canvas_once") {
+        return;
+    }
+    let (mut panel, jobs, file, bytes) = window("ui-plate-reads-command", Some(INK));
+    std::fs::remove_file(&file).unwrap();
+    panel.click(PREVIEW);
+    assert!(jobs.run_next());
+    panel.frame();
+    assert!(!panel.shows(PLATE));
+    assert!(panel.is_live(WARNING));
+    let before = panel.app().plate_reads.redraws;
+
+    std::fs::write(&file, bytes).unwrap();
+    let reply = panel.app().session.execute("color.plates", &json!({})).unwrap();
+    assert!(reply["plates"].as_array().unwrap().iter().any(|plate| plate["name"] == INK));
+    panel.frame();
+    assert!(panel.shows(PLATE));
+    assert_eq!(panel.app().plate_reads.redraws, before + 1);
+    panel.frame();
+    assert_eq!(panel.app().plate_reads.redraws, before + 1);
+}
+
 /// The ink readout samples again once a file can be drawn from its full bytes, also when the file adds
 /// no plate.
 #[cfg(not(target_arch = "wasm32"))]
@@ -351,22 +408,22 @@ fn collect_counts_one_redraw_per_reading_with_new_files() {
 
     tx.send((Some(10), true)).unwrap();
     tx.send((None, true)).unwrap();
-    reads.collect();
+    assert!(reads.collect());
     assert_eq!(reads.redraws, 1);
     assert_eq!(reads.running.len(), 1);
 
     tx.send((Some(20), false)).unwrap();
-    reads.collect();
+    assert!(!reads.collect());
     assert_eq!(reads.redraws, 1);
     assert_eq!(reads.running.len(), 1);
 
     tx.send((Some(30), true)).unwrap();
-    reads.collect();
+    assert!(reads.collect());
     assert_eq!(reads.redraws, 2);
     assert_eq!(reads.running.len(), 1);
 
     drop(tx);
-    reads.collect();
+    assert!(!reads.collect());
     assert_eq!(reads.redraws, 2);
     assert!(reads.running.is_empty());
     assert_eq!(reads.seen, None);

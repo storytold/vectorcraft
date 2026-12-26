@@ -33,8 +33,9 @@ pub(crate) struct PlateReads {
     front: Option<u64>,
     /// The spot plates shown in the last full pass while the preview was on.
     shown: Option<ShownPlates>,
-    /// Counts one redraw per reading that brings at least one file between calls to `collect`
-    /// ([`crate::CacheKey::placed_inks`]).
+    /// The last plate lookup.
+    last_lookup: Option<PlateLookup>,
+    /// Counts redraws for placed-file reads ([`crate::CacheKey::placed_inks`]).
     pub(crate) redraws: u64,
 }
 
@@ -45,6 +46,12 @@ struct ShownPlates {
     names: HashSet<String>,
     /// Whether files were being read for the document then.
     reading: bool,
+}
+
+struct PlateLookup {
+    document: u64,
+    revision: u64,
+    catalog: Rc<proof::PlacedPlates>,
 }
 
 struct Reading {
@@ -59,6 +66,34 @@ struct Reading {
 impl PlateReads {
     pub(super) fn clear_shown(&mut self) {
         self.shown = None;
+        self.last_lookup = None;
+    }
+
+    /// Keeps the latest lookup and counts a redraw for newly available file data or changed spot plates
+    /// when this poll has yet to count a redraw.
+    fn count_newly_read(&mut self, document: u64, revision: u64, catalog: &Rc<proof::PlacedPlates>, counted: bool) -> bool {
+        fn spots(catalog: &proof::PlacedPlates) -> impl Iterator<Item = (&str, [f32; 3])> {
+            catalog.plates.iter().filter(|plate| plate.spot).map(|plate| (plate.name.as_str(), plate.rgb))
+        }
+
+        let redraw = if !counted
+            && let Some(last) = &self.last_lookup
+            && last.document == document
+            && last.revision == revision
+            && !Rc::ptr_eq(&last.catalog, catalog)
+        {
+            spots(&last.catalog).ne(spots(catalog))
+                || (last.catalog.unread != catalog.unread && {
+                    let unread: HashSet<_> = catalog.unread.iter().collect();
+                    last.catalog.unread.iter().any(|file| !unread.contains(file))
+                })
+                || last.catalog.read_state().1.into_iter().zip(catalog.read_state().1).any(|(before, after)| !before && after)
+        } else {
+            false
+        };
+        self.redraws += u64::from(redraw);
+        self.last_lookup = Some(PlateLookup { document, revision, catalog: Rc::clone(catalog) });
+        redraw
     }
 
     /// Records the list `catalog` of `doc` and returns its new spot names in the displayed order. After an
@@ -95,7 +130,8 @@ impl PlateReads {
     }
 
     /// Records files read in full, counts redraws, and removes readings that have ended.
-    fn collect(&mut self) {
+    /// Returns whether it counted a redraw.
+    fn collect(&mut self) -> bool {
         let before = self.running.len();
         let mut redraws = 0;
         self.running.retain(|reading| {
@@ -122,6 +158,7 @@ impl PlateReads {
             // A file that waited for the read to end can be asked for now.
             self.seen = None;
         }
+        redraws != 0
     }
 
     /// Stops the reads of the documents that `keep` leaves out, and forgets what was asked for them.
@@ -172,7 +209,7 @@ impl PlateReads {
 /// them has not been read, and takes the reads that ended. Turning the preview off, or closing a
 /// document, stops its read after the file being read.
 pub(crate) fn poll(app: &mut VectorcraftApp) {
-    app.plate_reads.collect();
+    let counted = app.plate_reads.collect();
     if proof::view().separations.is_none() {
         app.plate_reads.clear_shown();
         app.plate_reads.keep(|_| false);
@@ -189,6 +226,11 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         return;
     }
     let plates = super::panel_plates(app, &doc, revision, true);
+    if app.plate_reads.count_newly_read(document, revision, &plates, counted)
+        && let Some(ctx) = &app.ui_ctx
+    {
+        ctx.request_repaint();
+    }
     app.plate_reads.seen = state;
     let shown_again = app.plate_reads.front != Some(document);
     if shown_again {
