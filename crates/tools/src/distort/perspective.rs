@@ -1964,6 +1964,51 @@ mod tests {
         assert!(all.width() > path.width() && all.height() > path.height(), "{all:?} holds more than {path:?}");
     }
 
+    /// An image and an Intertwine group are moved onto a plane as a whole, so all four corners of their
+    /// box have to be in front of the viewer. With one corner behind it, the plane cannot measure them
+    /// once they are projected, although two opposite corners of the box and every member of the
+    /// Intertwine group are in front.
+    #[test]
+    fn an_object_moved_as_a_whole_needs_its_whole_box_in_front_of_the_viewer() {
+        // The depth is 1 at the top left, the center and the bottom right of the 100 pt box, -1 at its
+        // top right and 3 at its bottom left. The derivative at the center takes the bottom left corner
+        // to (-100, 0), which `hi` puts at depth -1.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.02, 0.02, 1.0]]);
+        let hi = h.inverse().unwrap();
+        let place = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "image".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut d = Document::new(500.0, 500.0);
+        let members = [(0.0, 0.0), (0.0, 80.0), (80.0, 80.0)].map(|at| {
+            let member = craft_geom::shapes::rectangle(Rect::from_origin_size(at, (20.0, 20.0)));
+            Arc::new(Node::path(d.alloc_id(), member, vectorcraft_doc::Appearance::default_art()))
+        });
+        let mut on_members = vec![];
+        for member in &members {
+            super::super::collect_points_with(member, &d.symbol_boxes(), &mut on_members);
+        }
+        assert!(on_members.iter().all(|p| h.apply(*p).is_some()), "every member is in front of the viewer");
+        let kinds = [("an image", NodeKind::Image(Box::new(image))), ("an Intertwine group", NodeKind::Intertwine { children: members.to_vec() })];
+        for (what, kind) in kinds {
+            let mut n = Node::new(d.alloc_id(), kind);
+            let symbols = d.symbol_boxes();
+            let mut points = vec![];
+            super::super::collect_points_with(&n, &symbols, &mut points);
+            assert_eq!(points, super::super::rect_corners(place), "{what}");
+            let in_front: Vec<bool> = points.iter().map(|p| h.apply(*p).is_some()).collect();
+            assert_eq!(in_front, [true, false, true, true], "{what}");
+            assert!(super::super::project_node(&mut n, &h));
+            assert_eq!(mapped_bounds(&n, &hi, &symbols), None, "{what}: the plane cannot measure it");
+        }
+    }
+
     /// A blend's own spine goes onto the plane with its key objects, as the blend draws it, and each key
     /// object is on an anchor of it there. The points of that spine are among those that have to be in
     /// front of the viewer, and a stored end that the blend does not draw is not.
