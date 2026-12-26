@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, ArcPath, PathData, Point};
 use kurbo::{ParamCurveArclen, PathSeg};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions,
@@ -31,7 +31,10 @@ use vectorcraft_doc::{
     ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
-use crate::{ai_ops, ps};
+use super::paints::writable_gradient;
+use crate::ai_ops::{self, block_spaced};
+use crate::gradient_key::gradient_key;
+use crate::ps;
 
 mod char_sheets;
 mod para_sheets;
@@ -44,7 +47,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill, solid, pattern or gradient stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -242,8 +245,8 @@ fn set(resources: Vec<V>, display: bool) -> V {
 /// A paint: kind 0 gray (`[alpha, lightness]`), 1 RGB, 2 CMYK, as the reader's `paint` reads them.
 /// RGB values are an RGB color's own (in the working RGB space) and a Lab color's converted into
 /// the working RGB space ([`ai_ops::rgb_values`]). With `style`, the art style that links the color
-/// to its swatch or paints a pattern (key 5, [`TextDoc::link`]): the reader takes the style's
-/// color, at its tint, or its pattern in place of these values.
+/// to its swatch or paints a pattern or gradient (key 5, [`TextDoc::link`]): the reader takes the
+/// style's color, at its tint, its pattern or its gradient in place of these values.
 fn paint(c: &Color, style: Option<&str>) -> V {
     let (kind, values) = match *c {
         Color::Gray { k } => (0, vec![1.0 - f64::from(k.clamp(0.0, 1.0))]),
@@ -265,49 +268,89 @@ pub(super) enum LinkKey {
     Swatch(String, u32),
     /// A pattern: its name and the bits of its placement in the document or a symbol's space.
     Pattern(String, [u64; 6]),
+    /// A gradient, placed in the document.
+    Gradient(GradientLink),
 }
 
-/// The art style paint `p` (a pattern placed in the document) needs, if it needs one.
+/// A gradient of type as a key: equal to another with the same stops, place and swatch.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GradientLink(Box<GradientPaint>);
+
+impl Eq for GradientLink {}
+
+impl std::hash::Hash for GradientLink {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // 0 and -0 are equal, so they hash alike.
+        let bits = |v: f64| (v + 0.0).to_bits();
+        let GradientPaint { gradient, geom, angle, swatch, freeform, contour } = &*self.0;
+        (gradient_key(gradient), bits(*angle), swatch).hash(state);
+        let geom = geom.map(|g| ([g.start.x, g.start.y, g.end.x, g.end.y, g.aspect].map(bits), g.focal.map(|f| [f.x, f.y].map(bits))));
+        geom.hash(state);
+        contour.map(|c| (bits(c.distance), std::mem::discriminant(&c.direction))).hash(state);
+        // Freeform points a linear or radial gradient still has: their places tell them apart.
+        let points = freeform.as_ref().map(|f| f.points.iter().map(|p| [p.at.x, p.at.y].map(bits)).collect::<Vec<_>>());
+        points.hash(state);
+    }
+}
+
+/// The art style paint `p` (a pattern or gradient placed in the document) needs, if it needs one.
 fn link_key(p: &Paint) -> Option<LinkKey> {
     match p {
         Paint::Solid { swatch: Some(name), tint, .. } => Some(LinkKey::Swatch(name.clone(), tint.to_bits())),
         Paint::Pattern { pattern, xf } => Some(LinkKey::Pattern(pattern.clone(), xf.as_coeffs().map(f64::to_bits))),
+        Paint::Gradient(g) => Some(LinkKey::Gradient(GradientLink(g.clone()))),
         _ => None,
     }
 }
 
 /// The color the text document holds for paint `p`, when it can hold the paint: a solid color, none,
-/// or for a pattern black, which the pattern's art style replaces ([`TextDoc::link`]).
+/// or for a pattern or a gradient the data holds as one ([`writable_gradient`]) black, which the
+/// paint's art style replaces ([`TextDoc::link`]).
 fn held_color(p: &Paint) -> Option<Option<Color>> {
     match p {
         Paint::Solid { color, .. } => Some(Some(*color)),
         Paint::Pattern { .. } => Some(Some(Color::gray(1.0))),
+        Paint::Gradient(g) => writable_gradient(&g.gradient).then_some(Some(Color::gray(1.0))),
         Paint::None => Some(None),
-        Paint::Gradient(_) => None,
     }
 }
 
-/// Paint `p` of type whose matrix is `xf`, a pattern's placement taken from the type's own space
-/// into the document's.
-fn placed_paint(p: &Paint, xf: Affine) -> Cow<'_, Paint> {
+/// Is `p` a pattern or a gradient, which an art style has to hold with its place in the document?
+fn needs_place(p: &Paint) -> bool {
+    matches!(p, Paint::Pattern { .. } | Paint::Gradient(_))
+}
+
+/// Takes the place of `p`, a pattern's or a placed gradient's, from the space of type whose matrix
+/// is `xf` into the document's.
+fn place(p: &mut Paint, xf: Affine) {
     match p {
-        Paint::Pattern { pattern, xf: own } => Cow::Owned(Paint::Pattern { pattern: pattern.clone(), xf: xf * *own }),
-        p => Cow::Borrowed(p),
+        Paint::Pattern { xf: own, .. } => *own = xf * *own,
+        Paint::Gradient(g) => g.transform(xf),
+        _ => {}
     }
 }
 
-/// `run` of type whose matrix is `xf`, with its patterns placed in the document ([`placed_paint`]).
+/// Paint `p` of type whose matrix is `xf`, placed in the document ([`place`]).
+fn placed_paint(p: &Paint, xf: Affine) -> Cow<'_, Paint> {
+    if !needs_place(p) {
+        return Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    place(&mut p, xf);
+    Cow::Owned(p)
+}
+
+/// `run` of type whose matrix is `xf`, with its patterns and gradients placed in the document
+/// ([`place`]).
 fn placed_run(mut run: TextRun, xf: Affine) -> TextRun {
     for p in [&mut run.style.fill, &mut run.style.stroke] {
-        if let Paint::Pattern { xf: own, .. } = p {
-            *own = xf * *own;
-        }
+        place(p, xf);
     }
     run
 }
 
 /// Has type `t` a character, white space included?
-fn has_characters(t: &TextObject) -> bool {
+pub(super) fn has_characters(t: &TextObject) -> bool {
     t.runs.iter().any(|r| !r.text.is_empty())
 }
 
@@ -330,29 +373,37 @@ fn blank_frame(t: &TextObject) -> bool {
 }
 
 /// The fills and strokes of the runs of `texts`, one text object or the frames of a thread, patterns
-/// placed in the document ([`placed_paint`]). Runs without characters aren't written, so their
-/// patterns are left out, but for the first run where no text has a character: its style is the
-/// story's.
+/// and gradients placed in the document ([`placed_paint`]). Runs without characters aren't written,
+/// so their patterns and gradients are left out, but for the first run where no text has a
+/// character: its style is the story's.
 fn run_paints<'t>(texts: &[&'t TextObject]) -> impl Iterator<Item = Cow<'t, Paint>> {
     let characters = texts.iter().any(|t| has_characters(t));
     texts.iter().copied().enumerate().flat_map(move |(k, t)| {
         t.runs.iter().enumerate().flat_map(move |(i, r)| {
             let written = if characters { !r.text.is_empty() } else { (k, i) == (0, 0) };
-            [&r.style.fill, &r.style.stroke]
-                .into_iter()
-                .filter(move |p| written || !matches!(p, Paint::Pattern { .. }))
-                .map(move |p| placed_paint(p, t.xf))
+            [&r.style.fill, &r.style.stroke].into_iter().filter(move |p| written || !needs_place(p)).map(move |p| placed_paint(p, t.xf))
         })
     })
 }
 
-/// Has a character of type `t` a pattern fill or stroke, or its first run in type without
+/// Has a character of type `t` a fill or stroke that `is` tells, or its first run in type without
 /// characters?
-pub(super) fn patterned(t: &TextObject) -> bool {
-    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
+fn painted_with(t: &TextObject, is: fn(&Paint) -> bool) -> bool {
     let characters = has_characters(t);
     let written = |i: usize, r: &TextRun| if characters { !r.text.is_empty() } else { i == 0 };
-    t.runs.iter().enumerate().any(|(i, r)| written(i, r) && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
+    t.runs.iter().enumerate().any(|(i, r)| written(i, r) && (is(&r.style.fill) || is(&r.style.stroke)))
+}
+
+/// Has a character of type `t` a pattern or gradient fill or stroke, or its first run in type
+/// without characters?
+pub(super) fn placed_paints(t: &TextObject) -> bool {
+    painted_with(t, needs_place)
+}
+
+/// Has a character of type `t` a gradient fill or stroke, or its first run in type without
+/// characters?
+pub(super) fn graded(t: &TextObject) -> bool {
+    painted_with(t, |p| matches!(p, Paint::Gradient(_)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
@@ -363,9 +414,9 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
 
 /// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
 /// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
-/// inline graphics and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
-/// [`TextDoc::patterns_held`]); some text, or an empty frame or path that draws nothing
-/// ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
+/// inline graphics and ruby; solid, pattern or gradient fills and strokes (each pattern and gradient
+/// needs an art style too, [`TextDoc::places_held`]); some text, or an empty frame or path that draws
+/// nothing ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
@@ -458,20 +509,6 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
 fn stored_paras(t: &TextObject) -> &[ParaStyle] {
     let n = t.paras.len().min(t.paragraph_count());
     t.paras.get(..n).filter(|p| !p.is_empty()).unwrap_or(std::slice::from_ref(&t.para))
-}
-
-/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
-/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
-/// otherwise. The text document has no key for the setting.
-fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
-    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
-        return Cow::Borrowed(t);
-    }
-    let mut spaced = t.clone();
-    for p in spaced.para_styles_mut() {
-        p.justification = t.layout_justification(p);
-    }
-    Cow::Owned(spaced)
 }
 
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
@@ -570,8 +607,8 @@ pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObjec
 }
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
-/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
-/// nothing?
+/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns,
+/// gradients the data holds or nothing ([`held_color`])?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
         r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
@@ -584,8 +621,8 @@ fn runs_held(t: &TextObject) -> bool {
 /// whether a paragraph split between two frames has other attributes in the second (left out:
 /// the story keeps the first's). A thread without characters is one empty paragraph with the
 /// attributes of its first frame, and those of another frame that differ are left out too. Each
-/// frame's text has the word spacing its layout sets it in ([`block_spaced`]). Patterns are placed in
-/// the document, each by its own frame's matrix.
+/// frame's text has the word spacing its layout sets it in ([`block_spaced`]). Patterns and gradients
+/// are placed in the document, each by its own frame's matrix.
 fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let spaced: Vec<Cow<TextObject>> = texts.iter().map(|t| block_spaced(t)).collect();
     let texts: &[&TextObject] = &spaced.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -1564,6 +1601,7 @@ pub(in crate::ai_editing) struct TextMark {
     options: (usize, usize),
     options_dropped: bool,
     kept_tabs: usize,
+    paint_bytes: usize,
 }
 
 /// The text document being written.
@@ -1582,6 +1620,10 @@ pub(in crate::ai_editing) struct TextDoc {
     /// How many times the story of each thread (by its first frame) was taken out again, as the frame
     /// it was written for was left out ([`Self::thread_back`]).
     threads_cut: HashMap<NodeId, u32>,
+    /// The bytes that the paints of the type looked at take of those the reader reads
+    /// ([`crate::import::type_paint_limit`]), each run's counted: type taken out again gives its own
+    /// back ([`Self::take_back`]).
+    pub(super) paint_bytes: usize,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1611,12 +1653,12 @@ pub(in crate::ai_editing) struct TextDoc {
     block: HashSet<usize>,
     /// The fonts of the styles written so far, as they resolve.
     resolved: ResolvedFonts,
-    /// The swatch links of type's colors, by swatch and tint, and type's patterns, by name and
-    /// placement in the document, looked at so far: the art style that holds each (a style of one
-    /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
-    /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
-    /// Each symbol's art has its own while it is written, its patterns' placements in the symbol's
-    /// space ([`super::Writer::define_symbol`]).
+    /// The swatch links of type's colors, by swatch and tint, and type's patterns and gradients, by
+    /// name or stops and placement in the document, looked at so far: the art style that holds each
+    /// (a style of one paint, the color with its swatch, the pattern or the gradient, which key 5 of
+    /// a run's paint names), `None` for a color whose link and a gradient the editing data can't hold
+    /// ([`super::Writer::link_type_paints`]). Each symbol's art has its own while it is written, its
+    /// patterns' placements in the symbol's space ([`super::Writer::define_symbol`]).
     pub(super) links: HashMap<LinkKey, Option<String>>,
     /// The document's color mode, whose color model type's colors are written in
     /// ([`ai_ops::in_mode`]).
@@ -1629,7 +1671,7 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The character styles type is written in ([`Self::set_char_styles`]).
     char_sheets: CharSheets,
     /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
-    canvas_scale: f64,
+    pub(super) canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
@@ -1717,24 +1759,25 @@ impl TextDoc {
     }
 
     /// The paints of type whose art styles are still to be looked at: the fills and strokes of
-    /// `texts`' runs that are linked to a swatch or are patterns ([`run_paints`]) and not in
-    /// [`Self::links`] yet, each once.
+    /// `texts`' runs that are linked to a swatch or are patterns or gradients ([`run_paints`]) and
+    /// not in [`Self::links`] yet, each once.
     pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<Cow<'t, Paint>> {
         let mut seen = HashSet::new();
         run_paints(texts).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
     }
 
-    /// Has every pattern of `texts`' characters an art style that holds it ([`Self::links`])?
-    pub(in crate::ai_editing) fn patterns_held(&self, texts: &[&TextObject]) -> bool {
-        run_paints(texts).all(|p| !matches!(*p, Paint::Pattern { .. }) || self.link(&p).is_some())
+    /// Has every pattern and gradient of `texts`' characters an art style that holds it
+    /// ([`Self::links`])?
+    pub(in crate::ai_editing) fn places_held(&self, texts: &[&TextObject]) -> bool {
+        run_paints(texts).all(|p| !needs_place(&p) || self.link(&p).is_some())
     }
 
     /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or the
-    /// pattern `p` as placed, or `None` when none does ([`Self::links`]). A pattern without a style is
-    /// looked at again for the next type: whether it can be defined depends on how deep the type is
-    /// and on the room left for its tile's objects.
+    /// pattern or gradient `p` as placed, or `None` when none does ([`Self::links`]). A pattern
+    /// without a style is looked at again for the next type: whether it can be defined depends on how
+    /// deep the type is and on the room left for its tile's objects.
     pub(in crate::ai_editing) fn set_link(&mut self, p: &Paint, style: Option<String>) {
-        if let Some(k) = link_key(p).filter(|k| style.is_some() || matches!(k, LinkKey::Swatch(..))) {
+        if let Some(k) = link_key(p).filter(|k| style.is_some() || !matches!(k, LinkKey::Pattern(..))) {
             self.links.insert(k, style);
         }
     }
@@ -1793,8 +1836,8 @@ impl TextDoc {
         out
     }
 
-    /// The art style that holds the swatch link of `p`, or the pattern `p` as placed in the
-    /// document, if one does.
+    /// The art style that holds the swatch link of `p`, or the pattern or gradient `p` as placed in
+    /// the document, if one does.
     fn link(&self, p: &Paint) -> Option<&str> {
         self.links.get(&link_key(p)?)?.as_deref()
     }
@@ -1882,8 +1925,8 @@ impl TextDoc {
         let fill = held_color(&st.fill).flatten();
         // A stroke of no width keeps its paint.
         let stroke = held_color(&st.stroke).flatten();
-        // A color linked to a swatch and a pattern name the art style that holds them, the fill's
-        // for a stroke too (the reader's `Texts::with_paints`).
+        // A color linked to a swatch, a pattern and a gradient name the art style that holds them,
+        // the fill's for a stroke too (the reader's `Texts::with_paints`).
         if let Some(c) = &fill {
             d.push((53, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.fill))));
         }
@@ -2205,7 +2248,7 @@ impl TextDoc {
     /// frame's matrix, or put into its frame or path, and put into its lengths.
     pub(in crate::ai_editing) fn add(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
         let mut whole = block_spaced(t);
-        if patterned(t) {
+        if placed_paints(t) {
             whole.to_mut().runs = t.runs.iter().map(|r| placed_run(r.clone(), t.xf)).collect();
         }
         self.place(&whole, &[t], canvas, story_scale(t))
@@ -2407,6 +2450,7 @@ impl TextDoc {
             options: self.options,
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
+            paint_bytes: self.paint_bytes,
         }
     }
 
@@ -2443,6 +2487,7 @@ impl TextDoc {
         (self.options, self.options_dropped) = (m.options, m.options_dropped);
         self.kept.retain(|i| *i < stories);
         self.kept_tabs = m.kept_tabs;
+        self.paint_bytes = m.paint_bytes;
     }
 
     /// Whether the stories lose the attributes they can do without to make room for another.
@@ -2657,10 +2702,82 @@ mod tests {
         doc.set_link(&dots, None);
         doc.set_link(&brand, None);
         assert_eq!(unlooked(&doc), [link_key(&dots).unwrap()]);
-        assert!(!doc.patterns_held(&[&t]));
+        assert!(!doc.places_held(&[&t]));
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
-        assert!(doc.patterns_held(&[&t]));
+        assert!(doc.places_held(&[&t]));
+    }
+
+    /// Gradients that differ in one setting only hash apart, so many of them are found without
+    /// comparing each with the rest, and equal ones hash alike, a zero of either sign included.
+    #[test]
+    fn gradients_that_differ_in_one_setting_hash_apart() {
+        use std::hash::BuildHasher;
+        use vectorcraft_color::gradient::GradientGeom;
+        use vectorcraft_color::{ContourDirection, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+        let plain = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops)) };
+        let points = |x: f64| Freeform { points: vec![FreeformPoint::new(Point::new(x, 0.0), Color::BLACK)], ..Freeform::default() };
+        let contour = |direction| Some(ContourGradient { distance: 12.0, direction });
+        let at = |g: GradientGeom| GradientPaint { geom: Some(g), ..plain.clone() };
+        let paints = [
+            plain.clone(),
+            GradientPaint { geom: None, ..plain.clone() },
+            at(GradientGeom { start: Point::new(1.0, 0.0), ..geom }),
+            at(GradientGeom { end: Point::new(20.0, 0.0), ..geom }),
+            at(GradientGeom { aspect: 0.5, ..geom }),
+            at(GradientGeom { focal: Some(Point::ZERO), ..geom }),
+            at(GradientGeom { focal: Some(Point::new(2.0, 0.0)), ..geom }),
+            GradientPaint { angle: 45.0, ..plain.clone() },
+            GradientPaint { swatch: Some("Dawn".into()), ..plain.clone() },
+            GradientPaint { freeform: Some(points(1.0)), ..plain.clone() },
+            GradientPaint { freeform: Some(points(2.0)), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Inward), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Outward), ..plain.clone() },
+        ];
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        let hash = |p: &GradientPaint| hasher.hash_one(GradientLink(Box::new(p.clone())));
+        let hashes: HashSet<u64> = paints.iter().map(hash).collect();
+        assert_eq!(hashes.len(), paints.len());
+        let zero = GradientPaint { geom: Some(GradientGeom { focal: Some(Point::ZERO), ..geom }), ..plain.clone() };
+        let minus = Point::new(-0.0, -0.0);
+        let negative = GradientPaint { geom: Some(GradientGeom { start: minus, focal: Some(minus), ..geom }), angle: -0.0, ..plain };
+        assert_eq!(zero, negative);
+        assert_eq!(hash(&zero), hash(&negative));
+    }
+
+    /// Runs with the same gradient in the same place name one style, one with the gradient in
+    /// another place or with another stop another, and an empty run's gradient isn't looked at.
+    #[test]
+    fn a_gradients_style_is_found_by_its_stops_and_place() {
+        use vectorcraft_color::gradient::GradientGeom;
+        use vectorcraft_color::{Gradient, GradientKind, GradientStop};
+        let paint = |end: f64, color: Color| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, color)];
+            let geom = GradientGeom { start: Point::ZERO, end: Point::new(end, 0.0), aspect: 1.0, focal: None };
+            Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }))
+        };
+        let run = |text: &str, fill: Paint| TextRun::new(text, CharStyle { fill, ..CharStyle::default() });
+        let mut t = TextObject::point(Point::new(5.0, 0.0), "", CharStyle::default());
+        t.runs = vec![
+            run("a", paint(10.0, Color::BLACK)),
+            run("b", paint(10.0, Color::BLACK)),
+            run("c", paint(20.0, Color::BLACK)),
+            run("d", paint(10.0, Color::gray(0.5))),
+            run("", paint(30.0, Color::BLACK)),
+        ];
+        let mut doc = TextDoc::default();
+        let unlooked: Vec<Paint> = doc.unlooked_links(&[&t]).into_iter().map(Cow::into_owned).collect();
+        // Placed in the document: the type is 5 to the right.
+        let in_document = |end: f64, color: Color| placed_paint(&paint(end, color), Affine::translate((5.0, 0.0))).into_owned();
+        assert_eq!(unlooked, [in_document(10.0, Color::BLACK), in_document(20.0, Color::BLACK), in_document(10.0, Color::gray(0.5))]);
+        doc.set_link(&unlooked[0], Some("One".into()));
+        doc.set_link(&unlooked[1], None);
+        assert_eq!(doc.link(&unlooked[0]), Some("One"));
+        // A gradient that no style holds is looked at once.
+        assert_eq!(doc.unlooked_links(&[&t]).len(), 1);
+        assert!(!doc.places_held(&[&t]));
     }
 
     /// The path segments of area type's frame count towards the text limit with its text, and so do the
@@ -3286,8 +3403,8 @@ mod tests {
             ("the second of two empty runs", vec![filled("", &plain), filled("", &pattern)], false),
         ] {
             let t = area(0.0, runs, ParaStyle::default());
-            assert_eq!(patterned(&t), counted, "{what}");
-            assert_eq!(TextDoc::default().patterns_held(&[&t]), !counted, "{what}: no style holds the pattern yet");
+            assert_eq!(placed_paints(&t), counted, "{what}");
+            assert_eq!(TextDoc::default().places_held(&[&t]), !counted, "{what}: no style holds the pattern yet");
         }
     }
 

@@ -3033,6 +3033,15 @@ pub fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
     crate::import::ate::pattern_places(&xf).then_some(name.as_str())
 }
 
+/// The gradient paint type takes from art style `parsed` when a character's fill or stroke names it
+/// (key 5 of its paint, `ate`): a style of one paint whose paint is a gradient placed by a matrix of
+/// its own ([`crate::import::ai::style::ArtStyle::simple_gradient`]). `defs` holds the file's
+/// gradients by name, and `to_doc` maps art space to the document. `None` for any other style, and
+/// for a gradient `defs` doesn't have or that has no extent.
+pub fn parsed_type_gradient(parsed: &ParsedStyle, defs: &HashMap<String, Gradient>, to_doc: Affine) -> Option<Paint> {
+    parsed.style.simple_gradient.as_ref()?.paint(defs, &Default::default(), to_doc)
+}
+
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with the
 /// style's gradient fills as `own_gradients`, those of the object's fills, bottom first, as [`styled`]
 /// reads them on objects other than type: the only one as the object's, and each of several where the

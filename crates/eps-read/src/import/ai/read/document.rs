@@ -5,8 +5,8 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Tok, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
+    Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
@@ -565,7 +565,13 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
+    /// The note for the patterns left out because their tiles hold type.
+    pub note: Option<&'static str>,
 }
+
+/// The note for [`PaletteSwatches::note`].
+pub(crate) const TYPED_TILES_LEFT_OUT: &str =
+    "pattern swatches with type in their tiles are left out, as only a file whose layers are read gives them their type";
 
 /// The editing data's patterns `defined`, for a document that has the patterns `have` (those of a
 /// file's PDF part or page): each keeps its name, except one whose name a pattern of `have` already
@@ -722,7 +728,8 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         .chain(pattern_names_read(&added, &renamed))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(PaletteSwatches { swatches, groups, patterns: added, images })
+    let note = r.typed_tile_left_out.then_some(TYPED_TILES_LEFT_OUT);
+    Some(PaletteSwatches { swatches, groups, patterns: added, images, note })
 }
 
 /// The brushes of a `.ai` file's editing data, as [`brushes`] reads them.
@@ -2301,7 +2308,7 @@ impl<'a> Reader<'a> {
         // the document and type in a symbol into the symbol's space, each as its own place goes.
         // With them, those styles' swatch colors.
         let art = Affine::IDENTITY;
-        let text_paints = self
+        let type_paints: Vec<(String, Paint)> = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
@@ -2311,6 +2318,10 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        // With them, those styles' gradients, each read only for characters that name its style.
+        let file = Arc::new(FilePaints::new(self.gradients, self.global_names, renamed, art));
+        let type_gradients = self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
+        let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);

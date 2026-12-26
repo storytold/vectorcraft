@@ -167,6 +167,7 @@ use super::super::graphics::HAIRLINE;
 use super::lex::{Lexer, Tok};
 use super::obj::{self, NameEncoding, Obj, V};
 use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
+use super::type_paint::{FilePaints, TypePaint};
 use crate::ps;
 
 mod art;
@@ -205,8 +206,8 @@ pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub use ops::{
-    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style,
-    read_style_list,
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style,
+    read_parsed_style, read_style_list,
 };
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
@@ -229,6 +230,12 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
+// The version 7 `.ai` writer writes the tab stops and hyphenation languages this reader reads.
+pub(crate) use directives::cut_to_tile;
+pub use legacy_text::{
+    HYPHENATION_LANGUAGES, MAX_SIZE as MAX_LEGACY_SIZE, MAX_STORY_TABS as MAX_LEGACY_STORY_TABS, MAX_TAB_POSITION as MAX_LEGACY_TAB_POSITION,
+    MAX_TABS as MAX_LEGACY_TABS,
+};
 // The `.ai` writer defines symbols and patterns as this reader keeps them.
 pub use directives::symbol_art_member;
 pub use types::MAX_SYMBOLS;
@@ -261,7 +268,8 @@ pub struct Structure {
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
     /// ([`super::frames::object_frame`]), by their slot's id: in art space (y up), and in the symbol's
-    /// space (y down) for a text object of a symbol's art. `None` for one that can't be read.
+    /// space (y down) for a text object of a symbol's art or in the pattern's (y up) for one of a
+    /// pattern's. `None` for one that can't be read.
     pub slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
@@ -303,10 +311,10 @@ pub struct Structure {
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
-    /// of the art style that gives each: the styles that are one paint, a pattern this read,
-    /// placed in art space, or a color linked to its swatch at its tint (see
+    /// of the art style that gives each: the styles that are one paint, a pattern this read or a
+    /// gradient, placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
-    pub text_paints: HashMap<String, Paint>,
+    pub text_paints: HashMap<String, Arc<TypePaint>>,
     /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
     /// of a font apart for type whose font record keeps no version (see
     /// `ate::Texts::with_page_widths`): none until the importer sets them.
@@ -1064,6 +1072,9 @@ struct Reader<'a> {
     /// The color mode is that of another document, until the header gives one: reading stops at a
     /// header that gives the other mode ([`document::read_definitions`]).
     mode_assumed: bool,
+    /// Whether a pattern was left out because its tile holds type, which only the import of a file's
+    /// layers makes ([`Self::defs_only`]).
+    typed_tile_left_out: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The place of each of `warped_type`, by its slot's id.
@@ -1547,6 +1558,7 @@ impl<'a> Reader<'a> {
             copy_checks: super::CopyChecks::ALL,
             defs_only: false,
             mode_assumed: false,
+            typed_tile_left_out: false,
             warped_type: Vec::new(),
             warped_slots: HashMap::new(),
             dashed_type: Vec::new(),

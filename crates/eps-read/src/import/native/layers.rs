@@ -120,7 +120,7 @@ fn on_its_page(
     if let Some(data) = data {
         let mut read = ai::Names::new(names);
         let have = v.document.patterns.len();
-        let own_palette = use_palette(data, &mut v.document, &mut read);
+        let own_palette = use_palette(data, &mut v.document, &mut v.warnings, &mut read);
         use_brushes(data, &mut v.document, have, &mut v.warnings, &mut read);
         let page = LibraryPage::Eps(page_space);
         let style_inks = use_styles(data, &mut v.document, have, page, &mut v.warnings, &mut read);
@@ -267,7 +267,7 @@ pub fn layered_ai_with_mismatch(
         }
         let mut read = ai::Names::new(names);
         let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut read);
+        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
         let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
@@ -301,7 +301,7 @@ pub fn layered_ai_with_mismatch(
             }
         }
         let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut read);
+        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
         let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
@@ -727,6 +727,13 @@ pub fn ai_opened_artboard_decoded(data: &[u8], doc: &Document) -> Option<u32> {
     active_page(ai::active_artboard(data), doc)
 }
 
+/// The id of the artboard of `doc` at `active`, the index of the editing copy's active artboard
+/// that the document embedded beside that copy says ([`vectorcraft_pdf::Editing::active_artboard`]),
+/// as [`ai_opened_artboard`] gives it from the copy.
+pub fn ai_named_artboard(active: usize, doc: &Document) -> Option<u32> {
+    active_page(Some(active), doc)
+}
+
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the variables, data
 /// sets, active data set and lock of the variable library of its editing data `data`, as [`build`]
 /// gives a document read from the layers, and the note about what of the library wasn't read
@@ -749,11 +756,13 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// in for the palette's pattern swatches, with the images they show; one whose name a pattern of
 /// the PDF part already has takes a free variant of it ([`ai::palette`]). Left as
 /// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
-/// palette's names and keeps the notes on those the swatches take.
-fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
+/// palette's names and keeps the notes on those the swatches take; the note for the patterns left out
+/// is added to `warnings`.
+fn use_palette(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, names: &mut ai::Names) -> bool {
+    let Some(ai::PaletteSwatches { swatches, groups, patterns, images, note }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
         return false;
     };
+    add_notes(warnings, note.map(Into::into).into_iter().collect());
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }

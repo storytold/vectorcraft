@@ -888,7 +888,8 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
     );
     for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
         let r = read_ok(&format!("{model}{styles}{}", layer("")));
-        assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(ink), "{model}");
+        let taken = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY));
+        assert_eq!(taken.as_ref().and_then(Paint::color), Some(ink), "{model}");
     }
 }
 
@@ -1677,9 +1678,31 @@ fn a_pattern_it_cant_read_is_an_error_only_where_it_fills() {
         .unwrap();
         assert_unread(&r, "pattern fills");
     }
-    // Type in a pattern isn't read either.
-    let typed = "%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n%_0 /StoryIndex ,\n%_;\nE\n%AI3_EndPattern\n";
-    assert!(read_ok(&format!("{typed}{}", layer(""))).doc.patterns.is_empty());
+    // Nor is type in a pattern of a file without a template box, which places it.
+    assert!(read_ok(&format!("{}{}", typed_pattern("%_0 /StoryIndex ,\n"), layer(""))).doc.patterns.is_empty());
+}
+
+/// The definition of the pattern Words, whose art is a text object with the settings `settings`.
+fn typed_pattern(settings: &str) -> String {
+    format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n{settings}%_;\nE\n%AI3_EndPattern\n")
+}
+
+/// Type in a pattern's tile is kept as an empty text slot named after its story. A tile with type of no
+/// story, or in a later frame of a threaded one, isn't read.
+#[test]
+fn type_in_a_pattern_is_kept_as_a_slot_for_its_story() {
+    let read = |settings: &str| {
+        let body = format!("{}{}", typed_pattern(settings), layer(""));
+        read(stream_with_header("%AI3_TemplateBox: 100 50 100 50\n", &body).as_bytes()).unwrap()
+    };
+    let r = read("%_3 /StoryIndex ,\n");
+    let words = r.doc.pattern("Words").expect("the pattern");
+    let [slot] = words.art.as_slice() else { panic!("{:?}", words.art) };
+    assert_eq!(slot_of(slot.name.as_deref()), Some(Some(3)));
+    assert!(slot.children().is_some_and(|c| c.is_empty()), "{slot:?}");
+    for settings in ["", "%_3 /StoryIndex ,\n%_1 /FrameIndex ,\n"] {
+        assert!(read(settings).doc.patterns.is_empty(), "{settings:?}");
+    }
 }
 
 /// A pattern whose definition paints with a pattern it doesn't have isn't kept, on `%_` lines or
@@ -1740,6 +1763,38 @@ fn a_definitions_hidden_art_past_its_tile_is_cut_at_the_edge() {
         let members = if grouped { cut[0].children().unwrap().as_slice() } else { cut };
         assert_eq!(members.len(), 2);
         assert!(members[0].visible && !members[1].visible);
+    }
+}
+
+/// Art in one group clipped to its tile stays as it is, unless the clipping path has a stroke or the
+/// group an effect, which draw past the tile: then the tile clips the group.
+#[test]
+fn art_clipped_to_its_tile_is_cut_again_only_where_it_paints_past_the_tile() {
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = |width| vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    for (stroked, shadowed, cut) in [(false, false, false), (true, false, true), (false, true, true)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let kind = NodeKind::Path {
+            path: craft_geom::shapes::rectangle(tile),
+            rule: craft_geom::FillRule::NonZero,
+            live: None,
+            clipping: true,
+            guide: false,
+        };
+        let mut clip = Node::new(doc.alloc_id(), kind);
+        if stroked {
+            clip.appearance = black(10.0).into();
+        }
+        let line = Node::path(doc.alloc_id(), craft_geom::shapes::line(Point::new(-9.0, 5.0), Point::new(40.0, 5.0)), black(1.0));
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(line)], clip: true });
+        if shadowed {
+            let params = serde_json::json!({ "x": 7.0, "y": 7.0, "blur": 5.0 });
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        let group = Arc::new(group);
+        let (art, _) = cut_to_tile(&mut doc, vec![group.clone()], tile);
+        let [one] = art.as_slice() else { panic!("{art:?}") };
+        assert_eq!(!Arc::ptr_eq(one, &group), cut, "stroked {stroked}, shadowed {shadowed}");
     }
 }
 
@@ -3516,7 +3571,9 @@ fn gradients() {
     let Paint::Gradient(g) = fill(&a[0]) else { panic!("{:?}", fill(&a[0])) };
     assert_eq!(g.gradient.kind, GradientKind::Radial);
     assert_eq!(g.gradient.stops.len(), 2);
+    // The midpoint stays one that can be edited, on the smooth curve the format draws.
     assert!((g.gradient.stops[0].midpoint - 0.4).abs() < 1e-6);
+    assert_eq!(g.gradient.midpoints, vectorcraft_color::MidpointCurve::Smooth);
     assert_eq!(g.gradient.stops[1].opacity, 0.5);
     let geom = g.geom.unwrap();
     assert_eq!((geom.start, geom.end), (Point::new(100.0, 50.0), Point::new(150.0, 50.0)));
@@ -3544,6 +3601,7 @@ fn gradients() {
     let a = art(&doc);
     let Paint::Gradient(g) = fill(&a[0]) else { panic!("{:?}", fill(&a[0])) };
     assert_eq!(g.gradient.stops.len(), 3);
+    assert_eq!(g.gradient.midpoints, vectorcraft_color::MidpointCurve::Straight, "no midpoint is off center");
     // Art space has y up from the crop marks' bottom.
     let geom = g.geom.unwrap();
     assert!(geom.start.distance(Point::new(150.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(150.0, 100.0)) < 1e-9, "{geom:?}");
@@ -14171,7 +14229,12 @@ fn each_pathfinder_operation_on_a_group_draws_as_vectorcraft_draws_it() {
         assert_eq!(members.len(), 2, "{command}: the squares, not the look: {a:#?}");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{command}: {:?}", a[0].appearance) };
         assert_eq!((e.id.as_str(), e.visible), (id, true), "{command}");
-        let params = if command == 11 { serde_json::json!({"mixingRate": 30.0}) } else { serde_json::json!({}) };
+        let params = match command {
+            // `ExtractUnpainted` is on.
+            5 | 6 => serde_json::json!({"removeUnpainted": true}),
+            11 => serde_json::json!({"mixingRate": 30.0}),
+            _ => serde_json::json!({}),
+        };
         assert_eq!(e.params, params, "{command}");
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{command}: {:?}", r.warnings);
         // The same squares in a group made in VectorCraft, with the effect of that operation.
@@ -14204,11 +14267,32 @@ fn each_pathfinder_operation_on_a_group_draws_as_vectorcraft_draws_it() {
 }
 
 #[test]
+fn a_group_with_other_pathfinder_options_keeps_its_members_and_the_options() {
+    // GUARDS: any option at another value brought the group in as its drawn look, one path with no effect.
+    let styles = pathfinder_styles(5, 0.5).replace("10 /Real (Precision)", "352.7778 /Real (Precision)");
+    let points = styles.replace("0 /Bool (RemovePoints)", "1 /Bool (RemovePoints)");
+    let kept = points.replace("1 /Bool (ExtractUnpainted)", "0 /Bool (ExtractUnpainted)");
+    for (styles, params) in [
+        (styles, serde_json::json!({"precision": 1.0, "removeUnpainted": true})),
+        (points, serde_json::json!({"precision": 1.0, "removeRedundantPoints": true, "removeUnpainted": true})),
+        (kept, serde_json::json!({"precision": 1.0, "removeRedundantPoints": true})),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&pathfinder_group())));
+        let a = art(&r.doc);
+        let [g] = a.as_slice() else { panic!("{params}: {a:#?}") };
+        assert_eq!(g.children().map(Vec::len), Some(2), "{params}: the squares, not the look: {g:#?}");
+        let [e] = g.appearance.effects.as_slice() else { panic!("{params}: {:?}", g.appearance) };
+        assert_eq!((e.id.as_str(), &e.params), ("pathfinder.divide", &params));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{params}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn a_pathfinder_style_this_does_not_read_keeps_the_drawn_look() {
-    // Trap, and a Precision other than the one read.
-    let other = pathfinder_styles(0, 0.5).replace("10 /Real (Precision)", "5 /Real (Precision)");
-    let intersect = pathfinder_styles(1, 0.5).replace("10 /Real (Precision)", "5 /Real (Precision)");
-    for styles in [pathfinder_styles(12, 0.5), other, intersect] {
+    // Trap, a Precision past the effect's range, and another trap tint.
+    let precision = pathfinder_styles(0, 0.5).replace("10 /Real (Precision)", "3528 /Real (Precision)");
+    let tint = pathfinder_styles(1, 0.5).replace("0.4 /Real (TrapTint)", "0.25 /Real (TrapTint)");
+    for styles in [pathfinder_styles(12, 0.5), precision, tint] {
         let r = read_ok(&format!("{styles}{}", layer(&pathfinder_group())));
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{a:#?}");

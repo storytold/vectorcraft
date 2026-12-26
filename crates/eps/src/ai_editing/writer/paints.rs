@@ -15,9 +15,11 @@ use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::folds::{Fold, NestedForm, TileForm};
+use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
@@ -26,6 +28,7 @@ pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str = "the placement of patte
 pub(in crate::ai_editing) const GRADIENT_DITHER: &str = "gradients that dither are written without dither's noise in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_PERCEPTUAL: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_HUE: &str = "gradients mixed around the hue wheel are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
+pub(in crate::ai_editing) const GRADIENT_MIDPOINTS: &str = "Straight midpoints between a spot color and another ink, and those that would take a gradient past 256 stops, are written as midpoints, which the editing data for other apps mixes along a smooth curve";
 pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
@@ -296,6 +299,8 @@ pub(super) struct DefinitionsMark {
     assets: usize,
     checks_left: usize,
     styles: usize,
+    /// The stories of type written, and how many definitions hold some.
+    texts: (TextMark, usize),
     warnings: usize,
 }
 
@@ -313,12 +318,17 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// `g` as the data holds its colors: one mixed by the Perceptual method or around the hue wheel
 /// (the data's gradients mix their stops' colors directly) as a classic gradient of the stops on
 /// its curve in process colors ([`Gradient::as_classic_curve`]), no more than the `.ai` reader
-/// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one, and one the
-/// data can't hold as a gradient ([`writable_gradient`]), as it is.
-pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
+/// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one with the
+/// midpoints the data draws alike ([`written_midpoints`]; one that repeats or reflects gets them
+/// once its runs are written out, [`written_runs`]), and one the data can't hold as a
+/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to.
+pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow::Cow<'a, Gradient> {
     use std::borrow::Cow;
-    if g.method.is_classic() || !writable_gradient(g) {
+    if !writable_gradient(g) {
         return Cow::Borrowed(g);
+    }
+    if g.method.is_classic() {
+        return written_midpoints(g, doc);
     }
     let curve = g.as_classic_curve();
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
@@ -326,11 +336,22 @@ pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
 
 /// `g` as the definition of a paint without a placement of its own (a swatch's, a graphic style's
 /// fill) holds it: one mixed by the Perceptual method or around the hue wheel as the stops on its
-/// curve ([`curve_as_stops`]), and one that repeats or reflects with its stops repeated along its
-/// vector. `None` when the data can't hold it as a gradient ([`writable_gradient`]).
-pub(super) fn unplaced_gradient(g: &Gradient) -> Option<Gradient> {
-    let held = curve_as_stops(g).unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned();
+/// curve, and a classic one with the midpoints the data draws alike ([`curve_as_stops`]), and one
+/// that repeats or reflects with its stops repeated along its vector ([`written_runs`]). `None` when
+/// the data can't hold it as a gradient ([`writable_gradient`]). `doc` has the swatches its stops
+/// link to.
+pub(super) fn unplaced_gradient(g: &Gradient, doc: &Document) -> Option<Gradient> {
+    let held = written_runs(&curve_as_stops(g, doc), doc).into_owned();
     writable_gradient(&held).then_some(held)
+}
+
+/// `g` with its stops that mix a spot ink with process inks in process colors
+/// ([`ai_ops::without_mixed_inks`]) and then the midpoints the data draws alike
+/// ([`written_midpoints`]): beside a stop without its spot ink, a midpoint can be a stop of its own.
+/// The flag is that of the stops left out. `None` when it has no such stop.
+fn process_ramp(ramps: &mut ai_ops::MixedInkRamps, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
+    let (process, left_out) = ramps.get(doc, g)?;
+    Some((written_midpoints(&process, doc).into_owned(), left_out))
 }
 
 /// Is each midpoint of `g` between two of its stops one the reader keeps
@@ -351,7 +372,7 @@ pub(super) fn written_tile(tile: Rect) -> Rect {
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
 /// through its square's corners, [`DIAMOND`])?
-fn written_radial(kind: GradientKind) -> bool {
+pub(super) fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
 }
 
@@ -405,9 +426,9 @@ impl Writer<'_> {
             // stops that mix a spot ink with process inks in process colors.
             if let Paint::Gradient(g) = &sw.paint
                 && !self.gradients.has_name(&sw.name)
-                && let Some(gradient) = unplaced_gradient(&g.gradient)
+                && let Some(gradient) = unplaced_gradient(&g.gradient, doc)
             {
-                let gradient = self.mixed_ink_ramps.get(doc, &gradient).map_or(gradient, |(process, _)| process);
+                let gradient = process_ramp(&mut self.mixed_ink_ramps, doc, &gradient).map_or(gradient, |(process, _)| process);
                 self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
@@ -417,7 +438,11 @@ impl Writer<'_> {
     /// of the same gradient, else a definition of the same gradient that no swatch names, else a
     /// new one ([`free_gradient_name`]: `Gradient`, numbered when taken by another definition, a
     /// swatch, a pattern or the name a pattern definition is written under).
-    fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
+    /// Warns of one the data draws with other colors ([`rounds_midpoints`]).
+    pub(super) fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
+        if rounds_midpoints(g) {
+            self.warn(GRADIENT_MIDPOINTS);
+        }
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
         if let Some(name) = found.and_then(|i| self.gradients.name_at(i, used)) {
@@ -452,14 +477,15 @@ impl Writer<'_> {
             assets: self.asset_order.len(),
             checks_left: self.checks_left,
             styles: self.styles.written(),
+            texts: (self.texts.written(), self.typed_definitions),
             warnings: self.warnings.len(),
         }
     }
 
     /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
-    /// written since are taken back with the objects counted for them, the art styles their tiles'
-    /// masks name and the warnings given since, apart from those of the limits art was left out for
-    /// ([`SAVE_LIMITS`]).
+    /// written since are taken back with the objects counted for them, the stories of the type in
+    /// their tiles, the art styles their tiles' masks name and the warnings given since, apart from
+    /// those of the limits art was left out for ([`SAVE_LIMITS`]).
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
         let limits = SAVE_LIMITS.map(|limit| self.warnings.iter().skip(mark.warnings).any(|w| w == limit).then_some(limit));
         let removed = self.patterns.truncate(mark.patterns);
@@ -474,6 +500,8 @@ impl Writer<'_> {
         self.assets_back(mark.assets);
         self.checks_left = mark.checks_left;
         self.styles.truncate(mark.styles);
+        self.texts.take_back(mark.texts.0);
+        self.typed_definitions = mark.texts.1;
         self.gradient_rollback(mark.gradients);
         self.warnings.truncate(mark.warnings);
         for limit in limits.into_iter().flatten() {
@@ -490,7 +518,7 @@ impl Writer<'_> {
 
     /// [`Self::placed`] for paint that reaches `area`: a gradient that repeats or reflects is
     /// written with its stops repeated over `area`.
-    fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
+    pub(super) fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
         let Paint::Gradient(g) = p else { return p.clone() };
         let mut geom = g.resolve(bounds);
         // The data has no spread: a gradient that repeats or reflects is written with its stops
@@ -498,9 +526,11 @@ impl Writer<'_> {
         let mut g: GradientPaint = (**g).clone();
         // A gradient written as its average color (a freeform one, or one without stops or with
         // more than the reader reads) keeps its own stops.
-        if !g.gradient.method.is_classic() && writable_gradient(&g.gradient) {
-            self.warn_curve(&g.gradient);
-            g.gradient = curve_as_stops(&g.gradient).into_owned();
+        if writable_gradient(&g.gradient) {
+            if !g.gradient.method.is_classic() {
+                self.warn_curve(&g.gradient);
+            }
+            g.gradient = curve_as_stops(&g.gradient, self.doc).into_owned();
         }
         if g.gradient.is_spread() {
             self.warn(SPREAD);
@@ -511,6 +541,7 @@ impl Writer<'_> {
                 }
                 None => g.gradient = g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(),
             }
+            g.gradient = written_midpoints(&g.gradient, self.doc).into_owned();
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
@@ -533,10 +564,10 @@ impl Writer<'_> {
     }
 
     /// `g` with its stops that mix a spot ink with process inks in process colors
-    /// ([`ai_ops::without_mixed_inks`]), with a warning ([`STOP_MIXES`]), and another
+    /// ([`process_ramp`]), with a warning ([`STOP_MIXES`]), and another
     /// ([`MIXES_PAST_LIMIT`]) when the stops it needs don't all fit. `None` when it has no such stop.
     pub(super) fn without_mixed_inks(&mut self, g: &Gradient) -> Option<Gradient> {
-        let (process, left_out) = self.mixed_ink_ramps.get(self.doc, g)?;
+        let (process, left_out) = process_ramp(&mut self.mixed_ink_ramps, self.doc, g)?;
         self.warn(STOP_MIXES);
         if left_out {
             self.warn(MIXES_PAST_LIMIT);
@@ -689,7 +720,7 @@ impl Writer<'_> {
     /// unit vector onto its whole ramp), its cap before the first stop `… Bc`, a `… Bm` for each pair
     /// of stops next to each other (the unit vector onto the part between them) and its cap past the
     /// last stop; a radial one's `… Bm` (the unit circle onto its extent ellipse).
-    fn instance(&mut self, g: &GradientPaint, stroke: bool, clip: bool, path: &BezPath) {
+    pub(super) fn instance(&mut self, g: &GradientPaint, stroke: bool, clip: bool, path: &BezPath) {
         let Some(geom) = g.geom else { return };
         self.line(if stroke { "1 Bb" } else { "Bb" });
         self.instance_head(g, clip, path);
@@ -879,7 +910,7 @@ impl Writer<'_> {
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
     /// more room than there was for it, or another definition has been written since
     /// ([`Self::still_short`]).
-    fn define_pattern(&mut self, name: &str) -> bool {
+    pub(super) fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
         }
@@ -934,7 +965,11 @@ impl Writer<'_> {
             // The tile's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.pattern_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             (in_symbol, self.root_entries.take(), self.instance_entries.take(), self.block_start),
+            // Type in the tile isn't that of an envelope whose contents first use the pattern, nor is it
+            // the object painted with it.
+            (self.tile_level.replace(self.hidden + 1), self.contents_level.take(), std::mem::take(&mut self.typed), self.outlined),
         );
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         // `Bg` places a gradient in a pattern's tile as on the canvas, mirrored top to bottom: its
         // placement is worked out in the tile's space turned y up.
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (Affine::FLIP_Y, self.tile_grad_space, Affine::FLIP_Y, usize::MAX);
@@ -975,6 +1010,7 @@ impl Writer<'_> {
             self.block_end,
             (self.styled, self.mask_level),
             (self.in_symbol, self.root_entries, self.instance_entries, self.block_start),
+            (self.tile_level, self.contents_level, self.typed, self.outlined),
         ) = saved;
         let art = std::mem::replace(&mut self.body, art);
         self.defining.pop();
@@ -982,11 +1018,13 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.texts_back(texts, typed);
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         self.keep_since(before);
+        self.typed_definitions += usize::from(self.texts.added_since(texts));
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
         }
@@ -1095,7 +1133,7 @@ impl Writer<'_> {
     /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
     /// `0 BB`. `None` when the data can't hold it as a gradient.
     pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
-        let held = unplaced_gradient(g)?;
+        let held = unplaced_gradient(g, self.doc)?;
         if !g.method.is_classic() {
             self.warn_curve(g);
         }

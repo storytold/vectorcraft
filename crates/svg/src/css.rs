@@ -678,18 +678,19 @@ impl Rules<'_> {
         // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
         // one cycle (a run, or a run and its mirror) over that cycle's placement
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
-        // repeated around the turn.
+        // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let unrolled = g.gradient.unrolled();
-        let (gradient, geom, repeating) = match g.gradient.cycle() {
-            Some((cycle, runs)) if kind != GradientKind::Conic => {
+        let shown = g.gradient.without_links();
+        let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
+        let (gradient, geom, repeating) = match cycle {
+            Some((cycle, runs)) => {
                 // CSS radials start at their center: the cycle is scaled about it.
                 let centered = GradientGeom { focal: None, ..geom };
                 let cycle_geom = centered.period(kind, g.gradient.repeat_count()).levels_scaled(kind, f64::from(runs));
                 let geom = GradientGeom { focal: geom.focal, ..cycle_geom };
                 (std::borrow::Cow::Owned(cycle), geom, "repeating-")
             }
-            _ => (unrolled, geom, ""),
+            None => (shown.unrolled(), geom, ""),
         };
         // A repeating gradient's period is the span from its first stop to its last, repeated
         // across the box (from 0% to `reach`%): its positions get at least four decimals, and more

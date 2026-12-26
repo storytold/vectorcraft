@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, MidpointCurve, Paint};
 
 use super::lex::{Lexer, Tok};
 use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
@@ -256,6 +256,10 @@ impl GradientDef {
             self.gradient.stops.reverse();
         }
         self.gradient.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        // The format mixes along a smooth curve through a midpoint.
+        if self.gradient.moves_midpoints() {
+            self.gradient.midpoints = MidpointCurve::Smooth;
+        }
         Some((self.name, self.gradient))
     }
 }
@@ -645,7 +649,7 @@ impl ShownNames {
 }
 
 /// A gradient instance on an object, between `Bb` and `BB`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Instance {
     pub stroke: bool,
     pub name: Option<String>,
@@ -771,7 +775,9 @@ impl Instance {
         if !(start.is_finite() && end.is_finite()) || start.distance(end) < 1e-9 {
             return None;
         }
-        let aspect = aspect.clamp(0.01, 100.0);
+        // A narrow ellipse keeps its shape. One flattened to a line, which nothing could be drawn on, is
+        // given a hundredth of its length across: rounding can leave it up to about 1e-8 of its length.
+        let aspect = if aspect > 1e-6 { aspect } else { 0.01 };
         let focal = (self.hilight.hypot() > 1e-9).then_some(focal).filter(|p| p.is_finite());
         let geom = GradientGeom { start, end, aspect, focal: if radial { focal } else { None } };
         let angle = -(end - start).atan2().to_degrees();

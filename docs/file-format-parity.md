@@ -130,6 +130,9 @@ private editing data. VectorCraft:
   Type in an opacity mask opens as type from the text document, within the text limit of the whole file, with the
   fill and stroke of its frame or path (left out with a note where they need a group past the depth limit); a
   frame of threaded type there, and type the text document doesn't make, is left out with a note.
+  Type in a pattern's tile, and in the opacity masks there, opens the same way as type in the tile, clipped to the tile
+  where it reaches past it. A pattern whose tile holds a later frame of threaded type, or type with no story, isn't read.
+  When the layers aren't read, the palette's patterns with type in their tiles are left out with a note.
   Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
   as type; with no such art it is left out with a note. An opacity mask on text whose art stays as several objects that
   clip what is around them is left out, with a note when any of them draws and shows.
@@ -139,7 +142,11 @@ private editing data. VectorCraft:
   stroked with a pattern keeps its pattern, placed in the document as a path's pattern fill would be: a character's paint names
   an art style of one paint, and the pattern is in that style (its colour in the text document is black). In a symbol's
   art, the pattern is placed in the symbol's space, as the type itself is. A pattern the file
-  doesn't define, or a style that isn't a pattern, keeps the colour as before. Type set in a spot ink or a global process
+  doesn't define, or a style that isn't a pattern, keeps the colour as before. Type filled or stroked with a linear or
+  radial gradient opens the same way: the style holds the gradient as a path's fill would, with the matrix that places it
+  in the document, and type in a symbol, or whose style names a gradient the file doesn't define, keeps the color. The paints that styles give a file's type take up to
+  67,108,864 bytes in all, each text run's copy counted; type past that keeps the color, with a warning. When a thread's
+  frames are turned differently, its patterns and gradients keep their place in the document in each frame the story flows into. Type set in a spot ink or a global process
   colour keeps it, at its tint: that style holds the ink's name and tint (the text document keeps only its process values), and
   the type is linked to the document's swatch of that name, the one art in the same ink is linked to. Type keeps its manual kerning (key 8 of a story's text, thousandths of an em after a character). Characters without a manual value take their style's automatic kerning (key 11 of a character style): 0 opens with a Kerning of 0, 2 with Optical kerning, and 1, 3, no key or any other value with the font's own (the [scripting reference](https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf), page 255, numbers the methods 0 none, 1 automatic, 2 optical and 3 metrics for Roman type only, which VectorCraft doesn't have). Its font is an installed face of the PostScript name its font record gives: one of exactly that name, case and punctuation included (`SampleSans` isn't the face named `SAMPLESANS`, nor `SampleSerif-Bold` the one named `SampleSerifBold`), when one is installed, else one whose name differs only in them. The type takes that face's own family and style, not another family spelled alike (`SAMPLE INK` beside `Sample/Ink`, whose PostScript name is `SampleInk`). Among those faces the record's version (key 5, name ID 5) picks the one in that version when it is installed; a version that isn't installed gives the first, without a note. A record that keeps no version, in a `.ai` with a PDF part, takes among those faces the first that sets the characters the PDF part draws in that font (the first 512 in code-point order) each within 1/1000 em of the width the PDF part gives it (its `Widths` or `W`, each code's character from the font's `ToUnicode` map or, for a simple font without one, `WinAnsiEncoding`): two copies can share a name, family and style and set the type at other widths (two releases of one font). Without such widths, or with no face that sets them all, it takes the first, as before. The type names the face's version when its family and style alone resolve to another installed copy. Copies that share their family, style and version (an OpenType and a TrueType build of one release) can't be told apart: only the first of them loads. Type that a PostScript program sets, and legacy `.ai` type, take the face of their font's name the same way, with no version to read. Area type of one
   frame whose last lines the file sets but which don't fit here (the fallback font, or a descent
@@ -221,9 +228,9 @@ private editing data. VectorCraft:
   with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
-  other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
-  other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
-  stroke and no fill, or where one of these two follows an Outline. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
+  other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
+  Outline also keep Divide and Outline Will Remove Unpainted Artwork; the other operations don't use it, and the file doesn't
+  keep it for them. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
   live on the pieces, whatever members the operation cuts. They are left out with a warning when the group or an object in it
   is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
@@ -273,8 +280,8 @@ private editing data. VectorCraft:
   style's linear or radial gradient fill is written with its gradient and angle, fits each object the style is applied
   to, and comes back without its link to a gradient swatch. A pattern fill is written with its pattern and placement.
   An object linked to a style with a gradient or pattern fill comes back without that link, with a warning. Styles with
-  gradient or pattern strokes, with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks or has a midpoint
-  between two stops at different places below 13% or above 87%, with a pattern that isn't written as a pattern, lacks a symbol's art at the limit of 16,000,000 objects of symbol art or is past the 4,096 patterns the reader reads, with other fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
+  gradient or pattern strokes, with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks, has a Smooth midpoint
+  between two stops at different places below 13% or above 87% or a Straight midpoint that can't be written as a stop of its own, with a pattern that isn't written as a pattern, lacks a symbol's art at the limit of 16,000,000 objects of symbol art or is past the 4,096 patterns the reader reads, with other fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
   styles, with a warning. No art style is written on a large canvas. The Brushes panel's Calligraphic brushes, and its
   Scatter and Art brushes with their art, are written in its order: Scatter and Art brushes in Tints, in Tints and Shades or keeping their
@@ -374,7 +381,7 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning, language, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
+  kerning, language, scales, solid, pattern and gradient fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
   options, tab stops, direction and built-in Mojikumi set (Line-end Punctuation Half Width has no name there and reads
   back as None, without a warning), and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
@@ -387,10 +394,11 @@ private editing data. VectorCraft:
   language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
   warning, and the stories before it lose theirs too when it still doesn't fit. Type written with an art style doesn't
   lose them: when there is no room for them in its story, or stories before it have lost theirs, it is
-  written as its outlines. A pattern fill or stroke of type is written as black in the text document and names an art
-  style of one paint, which holds the pattern and its place on the page, in the form the reader above reads; in a
-  symbol's definition, the place is about the symbol's own axes, as those of the definition's
-  gradients and instances are. The document's named character and paragraph
+  written as its outlines. A pattern or gradient fill or stroke of type is written as black in the text document and names an art
+  style of one paint, which holds the pattern or gradient and its place on the page, in the form the reader above reads; in a
+  symbol's definition, a pattern's place is about the symbol's own axes, as those of the definition's
+  gradients and instances are. A gradient that fits the type is placed where it is drawn, on the box of the type's layout (a
+  stroke's on that box with its weight around it), each threaded frame's on its own type. The document's named character and paragraph
   styles are written as the text document's style sheets after `[Normal Character Style]` and
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
   names its style's sheet and writes only the attributes that differ from it. A character style's font, size, leading, scales,
@@ -417,14 +425,16 @@ private editing data. VectorCraft:
   document's defaults and the normal character style carry 1. A run with both Tate-chu-yoko and Standard Vertical Roman
   Alignment is written as Tate-chu-yoko, with the type attributes warning. Type in a symbol's art is written as type; an
   envelope of type in a symbol's art is written as its art, with a warning. Type in the opacity masks of objects on
-  the layers is written as type. Threaded type in opacity masks and type there with attributes the text document does
-  not hold, type in the opacity masks of symbols' art, type in pattern tiles, the symbols of a large canvas and art cut to a
+  the layers and in the tiles of patterns is written as type. Threaded type in opacity masks and pattern tiles and type
+  there with attributes the text document does
+  not hold, type in the opacity masks of symbols' art, type in the pattern tiles and symbols of a large canvas, in patterns that an envelope distorts and in art cut to a
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
-  type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby or gradient paint, type painted
-  with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
+  type with inline graphics or ruby, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
+  with a pattern that isn't written as a pattern or a gradient that isn't
+  written as a gradient (a freeform one, for example, or a radial one so narrow that the numbers written, to four decimals, don't keep its width), type with fills, strokes or effects of its own that
+  is in perspective, a graph, an envelope, an opacity mask, a symbol, a pattern's tile or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
@@ -512,7 +522,9 @@ private editing data. VectorCraft:
   under them, clipped to where they show, along a smooth outline traced at the image's own resolution; that art stays) or omitted (Transparent Images,
   `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
-  scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
+  scaling, the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`, word and letter spacing
+  as `TW` and `TC`, Roman Hanging Punctuation as `Tq`, hyphenation as `Th`, tab stops as `Xb`, `Xe` and `XB`, and
+  the hyphenation language as `XL`), which the reading
   app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
   §15.4.12), without its mojikumi, kinsoku and Regular burasagari settings (each paragraph's Force burasagari and
   Kurikaeshi Moji Shori are written as `Tg`, §15.3.4); an installed font must have kana and the type's

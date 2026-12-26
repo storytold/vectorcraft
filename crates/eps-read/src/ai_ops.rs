@@ -1,17 +1,32 @@
 //! Operators the legacy `.ai` writer and the editing data writer (`legacy_ai` and `ai_editing` of
 //! `vectorcraft-eps`) both write: path points, guides and line style (Adobe Illustrator File
-//! Format Specification, version 7.0, §5.3, §5.4 and §6), and the colors they write in place of
-//! the paint they can't hold.
+//! Format Specification, version 7.0, §5.3, §5.4 and §6), the colors they write in place of
+//! the paint they can't hold, and the word spacing they write type with.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 use vectorcraft_color::{Color, Gradient, GradientStop, Paint};
 use vectorcraft_doc::inks::shown_gradient;
-use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
+use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer, TextKind, TextObject};
 
 use crate::gradient_key::gradient_key;
 use crate::ps;
+
+/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
+/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
+/// otherwise. Neither writer's format has the setting.
+pub fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
+    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
+        return Cow::Borrowed(t);
+    }
+    let mut spaced = t.clone();
+    for p in spaced.para_styles_mut() {
+        p.justification = t.layout_justification(p);
+    }
+    Cow::Owned(spaced)
+}
 
 /// One subpath's points, taken into art space by `xf`: `m`, then a line or curve to each point
 /// (lower case: the point is smooth, upper case: a corner, §5.3.2), and for a closed one the
@@ -263,11 +278,12 @@ fn mixed_ink_ramp(doc: &Document, g: &Gradient, most: usize) -> (Gradient, bool)
 /// Adds the overlap stops to a sorted gradient, stopping at the first segment that exceeds the remaining room.
 fn stops_with_ink_overlap(doc: &Document, g: &Gradient, mut room: usize) -> Option<Vec<GradientStop>> {
     let mut stops = Vec::with_capacity(g.stops.len());
+    let midpoints = g.painted_midpoints();
     for (i, s) in g.stops.iter().enumerate() {
         let mut stop = s.clone();
         let next = g.stops.get(i + 1).filter(|next| mixes_inks(doc, s) || mixes_inks(doc, next));
         let pair = next.map(|next| vec![s.clone(), next.clone()]);
-        let shown = pair.and_then(|pair| shown_gradient(doc, &Gradient { method: g.method, ..Gradient::new(g.kind, pair) }));
+        let shown = pair.and_then(|pair| shown_gradient(doc, &Gradient { method: g.method, midpoints, ..Gradient::new(g.kind, pair) }));
         let between = match shown.as_ref().map(|shown| shown.stops.as_slice()) {
             Some([first, between @ .., _]) => {
                 if between.len() > room {

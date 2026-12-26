@@ -34,7 +34,8 @@
 //!
 //! A style with no filters is one paint (`/SimpleStyle :` … `/Paint ;` in place of `/ActiveStyle`):
 //! the fill's and stroke's colors and the stroke's style as an object's own paint operators write
-//! them, `stroke fill Xd` turning each on, and an `Xy` for its transparency.
+//! them, `stroke fill Xd` turning each on, and an `Xy` for its transparency. A gradient is a
+//! gradient instance as on an object: `Bb` … `flag (name) x y angle length … Bg` … `Xm` … `Bm` … `BB`.
 //!
 //! A stroke with a Calligraphic or Art brush is its own basic filter, `(Adobe Calligraphic Brush
 //! Tool)` or `(Adobe ArtOnPath Brush Tool)`, with its stroke's style and the brush's settings for
@@ -62,10 +63,10 @@
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
-use vectorcraft_effects::is_pathfinder;
+use vectorcraft_effects::{PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
 use super::lex::{Lexer, Tok};
@@ -166,25 +167,49 @@ pub fn pathfinder_command(id: &str) -> Option<i64> {
 }
 
 /// The keys of an Effect › Pathfinder filter's dictionary besides `Command` and `DisplayString`,
-/// each with the kind and the one value read: its Pathfinder Options, Soft Mix's mix and the Trap
-/// settings. Every operation needs each of them at this value, even where the operation doesn't use
-/// it, except that Soft Mix reads a `Mix` from 0.01 to 1 as its Mixing Rate (VectorCraft's own
-/// reader rule, learned from saved files: the rate is `Mix` times 100, within the effect's 1 to 100;
-/// a saved `Mix` outside that range keeps the drawn look).
-const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
-    ("ConvertCustom", Kind::Bool, 1.0),
-    ("ExtractUnpainted", Kind::Bool, 1.0),
-    ("Mix", Kind::Real, 0.5),
-    ("Precision", Kind::Real, 10.0),
-    ("RemovePoints", Kind::Bool, 0.0),
-    ("TrapAspect", Kind::Real, 1.0),
-    ("TrapConvertCustom", Kind::Bool, 0.0),
-    ("TrapMaxTint", Kind::Real, 1.0),
-    ("TrapReverse", Kind::Bool, 0.0),
-    ("TrapThickness", Kind::Real, 0.25),
-    ("TrapTint", Kind::Real, 0.4),
-    ("TrapTintTolerance", Kind::Real, 0.05),
+/// each with its kind and, but for the three Pathfinder Options, the one value read: Soft Mix's mix
+/// and the Trap settings. Every operation needs each of them at this value, even where the operation
+/// doesn't use it, except that Soft Mix reads a `Mix` from 0.01 to 1 as its Mixing Rate
+/// (VectorCraft's own reader rule, learned from saved files: the rate is `Mix` times 100, within the
+/// effect's 1 to 100; a saved `Mix` outside that range keeps the drawn look). The options are read
+/// by [`pathfinder_options`].
+const PATHFINDER_OPTIONS: [(&str, Kind, Option<f64>); 12] = [
+    ("ConvertCustom", Kind::Bool, Some(1.0)),
+    ("ExtractUnpainted", Kind::Bool, None),
+    ("Mix", Kind::Real, Some(0.5)),
+    ("Precision", Kind::Real, None),
+    ("RemovePoints", Kind::Bool, None),
+    ("TrapAspect", Kind::Real, Some(1.0)),
+    ("TrapConvertCustom", Kind::Bool, Some(0.0)),
+    ("TrapMaxTint", Kind::Real, Some(1.0)),
+    ("TrapReverse", Kind::Bool, Some(0.0)),
+    ("TrapThickness", Kind::Real, Some(0.25)),
+    ("TrapTint", Kind::Real, Some(0.4)),
+    ("TrapTintTolerance", Kind::Real, Some(0.05)),
 ];
+
+/// The `Precision` that stands for the default precision of a Pathfinder effect.
+const DEFAULT_PRECISION: f64 = 10.0;
+
+/// The micrometers in a point: the unit of `Precision`.
+const MICROMETERS: f64 = 25_400.0 / 72.0;
+
+/// `points` with at most 6 decimals: what the 4 decimals of a written `Precision` keep of a precision.
+fn precision_points(points: f64) -> f64 {
+    (points * 1e6).round() / 1e6
+}
+
+/// The `Precision` of a Pathfinder effect with a precision of `points`: its micrometers, or
+/// [`DEFAULT_PRECISION`] for the default precision.
+pub fn pathfinder_precision(points: f64) -> f64 {
+    let points = precision_points(points);
+    if points == PathfinderEffectOptions::default().precision { DEFAULT_PRECISION } else { points * MICROMETERS }
+}
+
+/// Does Effect › Pathfinder effect `id` use Divide and Outline Will Remove Unpainted Artwork?
+pub fn pathfinder_removes_unpainted(id: &str) -> bool {
+    matches!(id, "pathfinder.divide" | "pathfinder.outline")
+}
 
 /// A plain style's paint, as the object comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -248,6 +273,12 @@ pub(super) struct ArtStyle {
     /// document's characters name such styles for their fills and strokes (`ate`), and keep only
     /// the colour's process values themselves. `None` for any other paint or style.
     pub simple_color: Option<(Paint, Option<paint::Named>)>,
+    /// A style that is one paint, when that paint is a fill's gradient instance (`Bb` … `BB`) with a
+    /// matrix of its own (`Xm` or `Bm`), which places it in art space: the instance. Only when the
+    /// style's fill alone is on and it sets no stroke colour or pattern, as for
+    /// [`Self::simple_color`]. A text document's characters name such styles for their fills and
+    /// strokes (`ate`). `None` for any other paint or style.
+    pub simple_gradient: Option<paint::Instance>,
     /// A style that is one paint: its fill and stroke, bottom first, each there when its
     /// `stroke fill Xd` turns it on (none when neither is on). `Err` when it turns on a fill or
     /// stroke whose paint isn't read here (a gradient that names no swatch or isn't in a gradient
@@ -591,14 +622,15 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                     *blur *= blur_radius_per_unit(ppi);
                 }
             }
-            // Only a style that is one paint holds a pattern or a swatch colour for type: one with
-            // filters as well paints with more than that.
-            let SimplePaint { pattern, color, stroke_painted } = if filters.is_empty() { simple } else { SimplePaint::default() };
-            // The colour is the style's one paint: only its fill is on (`0 1 Xd`) and nothing sets a
-            // stroke's colour or pattern.
+            // Only a style that is one paint holds a pattern, a gradient or a swatch colour for
+            // type: one with filters as well paints with more than that.
+            let SimplePaint { pattern, color, gradient, stroke_painted, .. } = if filters.is_empty() { simple } else { SimplePaint::default() };
+            // The colour or gradient is the style's one paint: only its fill is on (`0 1 Xd`) and
+            // nothing sets a stroke's colour or pattern.
             let filled = one_paint.as_ref().is_some_and(|one| one.xd && one.paint.paints == (false, true));
             let color = color.filter(|_| filled && !stroke_painted);
-            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, ..style(filters) };
+            let gradient = gradient.filter(|i| filled && !stroke_painted && !i.stroke && i.has_matrix());
+            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters) };
             if let Some(one) = one_paint.filter(|_| filters.is_empty()) {
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
@@ -1161,34 +1193,59 @@ impl OnePaint {
 }
 
 /// What type takes from a style that is one paint ([`ArtStyle::simple_pattern`],
-/// [`ArtStyle::simple_color`]): one of them at most.
+/// [`ArtStyle::simple_color`], [`ArtStyle::simple_gradient`]): one of them at most.
 #[derive(Default)]
 struct SimplePaint {
     pattern: Option<StyleItem>,
     color: Option<(Paint, Option<paint::Named>)>,
+    gradient: Option<paint::Instance>,
+    /// The gradient instance being read (`Bb` … `BB`).
+    instance: Option<paint::Instance>,
     /// A stroke's colour or pattern was set, before or after the fill's: the style isn't one
-    /// colour, so it holds none for type (its pattern is kept as before).
+    /// colour or gradient, so it holds neither for type (its pattern is kept as before).
     stroke_painted: bool,
 }
 
 /// A paint operator of a style that is one paint: a pattern (`p`) is kept as its
-/// [`StyleItem::Pattern`] and a fill colour that has a swatch as its paint and named colour. Any
-/// other paint after one of them (a colour, a stroke's colour or pattern, a gradient) leaves the
-/// style without it, and a stroke's colour or pattern anywhere is remembered
-/// ([`SimplePaint::stroke_painted`]).
+/// [`StyleItem::Pattern`], a fill colour that has a swatch as its paint and named colour, and a
+/// gradient instance that names its gradient (`Bb` … `Bg` … `BB`) as itself. Any other paint after
+/// one of them (a colour, a stroke's colour or pattern, another gradient) leaves the style without
+/// it, and a stroke's colour or pattern anywhere is remembered ([`SimplePaint::stroke_painted`]).
 fn simple_paint_op(simple: &mut SimplePaint, op: &str, vals: &[V], names: &mut Names) {
     let stroke_painted = simple.stroke_painted;
     match op {
         "p" => {
             let pattern = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls });
-            *simple = SimplePaint { pattern, color: None, stroke_painted };
+            *simple = SimplePaint { pattern, stroke_painted, ..SimplePaint::default() };
         }
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
             let color = paint::color_op_in(op, vals, names).filter(|(p, _)| matches!(p, Paint::Solid { swatch: Some(_), .. }));
-            *simple = SimplePaint { pattern: None, color, stroke_painted };
+            *simple = SimplePaint { color, stroke_painted, ..SimplePaint::default() };
         }
         "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "P" => *simple = SimplePaint { stroke_painted: true, ..SimplePaint::default() },
-        "Bg" => *simple = SimplePaint { stroke_painted, ..SimplePaint::default() },
+        "Bb" => simple.instance = Some(paint::Instance::begin(vals)),
+        "Bg" => {
+            let mut instance = simple.instance.take();
+            if let Some(i) = &mut instance {
+                i.bg(vals, names);
+            }
+            *simple = SimplePaint { instance, stroke_painted, ..SimplePaint::default() };
+        }
+        "Bh" | "Bm" | "Xm" => {
+            if let Some(i) = &mut simple.instance {
+                match op {
+                    "Bh" => i.bh(vals),
+                    "Bm" => i.bm(vals),
+                    _ => i.xm(vals),
+                }
+            }
+        }
+        // One without a `Bg` paints nothing, so it leaves the paint before it.
+        "BB" => {
+            if let Some(i) = simple.instance.take().filter(|i| i.name.is_some()) {
+                simple.gradient = Some(i);
+            }
+        }
         _ => {}
     }
 }
@@ -1705,8 +1762,9 @@ fn descriptor(f: &Filter, data: &Result<Vec<u8>, ()>) -> Option<Vec<(adapter::Ke
 
 /// The Effect › Pathfinder effect of [`PATHFINDER_COMMANDS`] that an integer `Command` names, when
 /// every key of [`PATHFINDER_OPTIONS`] is there with its kind and value (Soft Mix's `Mix` from 0.01
-/// to 1, as its Mixing Rate in percent) and the only other key is the `DisplayString` text, each
-/// written once. `None` for anything else, which keeps the drawn look.
+/// to 1, as its Mixing Rate in percent, and the Pathfinder Options as [`pathfinder_options`] reads
+/// them) and the only other key is the `DisplayString` text, each written once. `None` for anything
+/// else, which keeps the drawn look.
 fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     let known = f
         .kinds
@@ -1729,20 +1787,40 @@ fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     let command = f.params.get("Command").copied().filter(|c| c.is_finite() && c.fract() == 0.0 && *c >= 0.0)?;
     let id = *PATHFINDER_COMMANDS.get(usize::try_from(command as i64).ok()?)?;
     let soft_mix = id == "pathfinder.softMix";
-    let options = PATHFINDER_OPTIONS
-        .iter()
-        .all(|(key, kind, value)| f.kinds.get(*key) == Some(kind) && ((soft_mix && *key == "Mix") || f.params.get(*key) == Some(value)));
-    if !options {
+    let fixed = PATHFINDER_OPTIONS.iter().all(|(key, kind, value)| {
+        f.kinds.get(*key) == Some(kind) && (value.is_none() || (soft_mix && *key == "Mix") || f.params.get(*key).copied() == *value)
+    });
+    if !fixed {
         return None;
     }
-    let params = if soft_mix {
+    let mut params = pathfinder_options(f, id)?;
+    if soft_mix {
         let mix = f.params.get("Mix").copied().filter(|m| (0.01..=1.0).contains(m))?;
         // Rounded to six decimals: a `Mix` of 0.3 is a rate of 30.
-        json!({"mixingRate": (mix * 100.0 * 1e6).round() / 1e6})
-    } else {
-        json!({})
-    };
-    Some(Effect { id: id.into(), params, visible: f.visible })
+        params.insert("mixingRate".into(), json!((mix * 100.0 * 1e6).round() / 1e6));
+    }
+    Some(Effect { id: id.into(), params: Value::Object(params), visible: f.visible })
+}
+
+/// The Pathfinder Options in the dictionary of filter `f`, as the parameters of effect `id` that
+/// differ from its defaults: `Precision` in micrometers, within the effect's range in points,
+/// `RemovePoints` as Remove Redundant Points, and `ExtractUnpainted` as Divide and Outline Will
+/// Remove Unpainted Artwork, which the other operations are read without, as they don't use it.
+/// `None` when one of them has another value.
+fn pathfinder_options(f: &Filter, id: &str) -> Option<Map<String, Value>> {
+    let mut params = Map::new();
+    let precision = f.params.get("Precision").copied()?;
+    if precision != DEFAULT_PRECISION {
+        let points = Some(precision_points(precision / MICROMETERS)).filter(|p| PATHFINDER_EFFECT_PRECISION.contains(p))?;
+        params.insert("precision".into(), json!(points));
+    }
+    if switch(f, "RemovePoints", Kind::Bool).ok()?? {
+        params.insert("removeRedundantPoints".into(), json!(true));
+    }
+    if switch(f, "ExtractUnpainted", Kind::Bool).ok()?? && pathfinder_removes_unpainted(id) {
+        params.insert("removeUnpainted".into(), json!(true));
+    }
+    Some(params)
 }
 
 /// The fill or stroke basic filter `f` paints, `Ok(None)` when it paints nothing, `Err` when it

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
+use super::super::program::{PAYLOAD, Payloads};
 use super::copies::link_text;
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
@@ -46,9 +47,6 @@ pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// The longer side of a placed file's preview at most (a smaller image's preview is its own
 /// pixels): the files users sent have previews 256 pixels wide.
 const PREVIEW_SIDE: u32 = 256;
-/// What marks a binary payload in the program text: `\u{1}`, its index, `\u{1}`
-/// ([`super::super::splice`] puts the bytes in its place). Strings never hold the byte unescaped.
-pub(in crate::ai_editing) const PAYLOAD: char = '\u{1}';
 /// What starts the line of an image's samples: `XI` and its payload, then `%%EndData`.
 pub(super) const SAMPLES_LINE: &str = "XI\u{1}";
 
@@ -57,6 +55,10 @@ pub(super) type Read = Arc<(Samples, bool)>;
 
 /// The most bytes of samples a save keeps read ([`SampleCache`]): color and alpha together.
 const KEPT_SAMPLE_BYTES: usize = 256 << 20;
+/// The part of [`KEPT_SAMPLE_BYTES`] past which an image is let go of once it is written whole in its
+/// own colors (64 MiB): most images are placed once, and the pixels of one that comes again are
+/// taken back from the program ([`Whole::read`]).
+const PLACED_ONCE_PART: usize = 4;
 /// The most images whose samples a save keeps read ([`SampleCache`]), those that can't be read
 /// included.
 const KEPT_IMAGES: usize = 256;
@@ -131,7 +133,7 @@ impl SampleCache {
     /// Keep `read`, the pixels of `blob`: with the others while both limits allow, else beside them
     /// in place of the image read last.
     fn keep(&mut self, blob: &ImageBlob, read: Option<Read>) {
-        let size = read.as_deref().map_or(0, |(s, _)| s.bytes());
+        let size = sample_bytes(&read);
         let (most_bytes, most_images) = sample_limits();
         match self.bytes.checked_add(size).filter(|b| *b <= most_bytes) {
             Some(bytes) if self.images < most_images => {
@@ -147,10 +149,76 @@ impl SampleCache {
             k.set((b.max(self.bytes), n.max(self.images), last || self.last.is_some()));
         });
     }
+
+    /// Drops the pixels of `blob`, which the program holds now, when much is kept
+    /// ([`PLACED_ONCE_PART`]). The image read last stays.
+    fn let_go(&mut self, blob: &ImageBlob) {
+        if self.bytes <= sample_limits().0 / PLACED_ONCE_PART {
+            return;
+        }
+        let Some(same_data) = self.kept.get_mut(&(Arc::as_ptr(&blob.bytes) as usize)) else { return };
+        let Some(i) = same_data.iter().position(|(b, _)| same_image(b, blob)) else { return };
+        let (_, read) = same_data.swap_remove(i);
+        self.bytes = self.bytes.saturating_sub(sample_bytes(&read));
+        self.images = self.images.saturating_sub(1);
+    }
 }
 
-/// Images written, by the address of their data: the data and the indices of their copies in
-/// [`Writer::payloads`].
+/// The bytes of samples `read` holds: color and alpha together.
+fn sample_bytes(read: &Option<Read>) -> usize {
+    read.as_deref().map_or(0, |(s, _)| s.bytes())
+}
+
+/// An image written whole ([`Writer::image`]).
+pub(super) struct Whole {
+    /// The image's data, kept so that no other data takes its address.
+    data: Arc<Vec<u8>>,
+    /// The indices of its copies' samples in [`Writer::payloads`].
+    copies: Vec<usize>,
+    /// A copy that holds the image's own colors.
+    own: Option<OwnColors>,
+}
+
+/// A copy of an image whose samples in the program are the image's own ([`Whole::own`]).
+struct OwnColors {
+    /// The index of its samples in [`Writer::payloads`].
+    payload: usize,
+    mime: String,
+    /// The image's pixels without their bytes, with an empty alpha channel when they have one.
+    like: Samples,
+    /// Whether the image had 16 bits a channel.
+    deep: bool,
+}
+
+impl Whole {
+    /// The pixels of `blob` as `payloads` holds them, when a copy is that image in its own colors.
+    fn read(&self, blob: &ImageBlob, payloads: &Payloads) -> Option<Read> {
+        let own = self.own.as_ref().filter(|own| Arc::ptr_eq(&self.data, &blob.bytes) && own.mime == blob.mime)?;
+        let like = &own.like;
+        let pixels = like.width as usize * like.height as usize;
+        let colors = pixels * usize::from(channels(like.kind));
+        // As `raster` lays them out: the lead, the colors, the alpha channel.
+        let lead = RASTER_LEAD.len();
+        let mut color = payloads.bytes(own.payload)?;
+        if color.len() != lead + colors + if like.alpha.is_some() { pixels } else { 0 } {
+            return None;
+        }
+        let alpha = color.split_off(lead + colors);
+        color.drain(..lead);
+        let samples = Samples { color, alpha: like.alpha.is_some().then_some(alpha), ..like.without_bytes() };
+        Some(Arc::new((samples, own.deep)))
+    }
+
+    /// Takes the copies whose samples are `emptied` out. Is one left?
+    pub(super) fn keeps_a_copy(&mut self, emptied: &HashSet<usize>) -> bool {
+        self.copies.retain(|i| !emptied.contains(i));
+        self.own = self.own.take().filter(|own| !emptied.contains(&own.payload));
+        !self.copies.is_empty()
+    }
+}
+
+/// Images written as placed files, by the address of their data: the data and the indices of their
+/// copies in [`Writer::payloads`].
 pub(super) type Written = HashMap<usize, (Arc<Vec<u8>>, Vec<usize>)>;
 
 /// A copy of an image written as the part of it that its regions show ([`Writer::image`]).
@@ -429,6 +497,21 @@ impl Samples {
         }
     }
 
+    /// These pixels without their bytes ([`Whole::own`]).
+    fn without_bytes(&self) -> Samples {
+        Samples {
+            space: self.space,
+            kind: self.kind,
+            width: self.width,
+            height: self.height,
+            color: vec![],
+            alpha: self.alpha.as_ref().map(|_| vec![]),
+            form: self.form.clone(),
+            profile: self.profile.clone(),
+            other_rgb: self.other_rgb,
+        }
+    }
+
     /// `XI`'s fourth flag as the files users sent have it: 0 gray, 1 RGB, 2 CMYK, 16 more with an
     /// alpha channel.
     fn reserved(&self) -> u8 {
@@ -500,6 +583,7 @@ impl Writer<'_> {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
         };
+        let own_colors = colorized.is_none();
         let read = colorized.or(read);
         let Some((samples, deep)) = read.as_deref() else {
             let bounds = PathData::from_bezpath(&(im.xf * Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)).to_path(0.1)));
@@ -588,10 +672,20 @@ impl Writer<'_> {
                             Some(Windowed { at: at..self.body.len(), payload: self.payloads.len() - 1, samples: read.clone(), xf: im.xf * fit });
                     }
                     _ => {
-                        if let Some(d) = data {
-                            // `raster` adds the samples as the next payload.
-                            let next = self.payloads.len();
-                            self.whole_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), vec![])).1.push(next);
+                        if let Some(b) = blob {
+                            // `raster` adds the samples as the next payload. Those converted from the
+                            // file's profile to sRGB aren't the image's own any more.
+                            let payload = self.payloads.len();
+                            let whole = self.whole_images.entry(Arc::as_ptr(&b.bytes) as usize).or_insert_with(|| Whole {
+                                data: b.bytes.clone(),
+                                copies: vec![],
+                                own: None,
+                            });
+                            whole.copies.push(payload);
+                            if own_colors && samples.profile.is_none() && whole.own.is_none() {
+                                whole.own = Some(OwnColors { payload, mime: b.mime.clone(), like: samples.without_bytes(), deep: *deep });
+                                self.read_samples.let_go(b);
+                            }
                         }
                         self.raster(samples, im.xf * fit);
                     }
@@ -796,7 +890,8 @@ impl Writer<'_> {
     }
 
     /// The pixels of `blob` ([`Samples::of`]), read once in a save for each image the
-    /// [`SampleCache`] has room for.
+    /// [`SampleCache`] has room for and each written whole in its own colors, whose samples the
+    /// payloads hold.
     pub(super) fn samples(&mut self, blob: &ImageBlob) -> Option<Read> {
         #[cfg(test)]
         if LAST_SAMPLES_ONLY.with(Cell::get) {
@@ -813,7 +908,8 @@ impl Writer<'_> {
         if let Some(read) = self.read_samples.get(blob) {
             return read;
         }
-        let read = Samples::of(blob).map(Arc::new);
+        let whole = self.whole_images.get(&(Arc::as_ptr(&blob.bytes) as usize)).and_then(|w| w.read(blob, &self.payloads));
+        let read = whole.or_else(|| Samples::of(blob).map(Arc::new));
         self.read_samples.keep(blob, read.clone());
         read
     }
@@ -821,8 +917,8 @@ impl Writer<'_> {
     /// Whether the image whose data is `data` is written already: whole ([`Writer::whole_images`]),
     /// or when `placed`, as a placed file ([`Writer::placed_images`]).
     pub(super) fn image_written(&self, data: Option<&Arc<Vec<u8>>>, placed: bool) -> bool {
-        let written = if placed { &self.placed_images } else { &self.whole_images };
-        data.is_some_and(|d| written.contains_key(&(Arc::as_ptr(d) as usize)))
+        data.map(|d| Arc::as_ptr(d) as usize)
+            .is_some_and(|at| if placed { self.placed_images.contains_key(&at) } else { self.whole_images.contains_key(&at) })
     }
 
     /// Whether one more copy of an image, of `bytes`, stays within [`MAX_IMAGE_DATA`] with the image
@@ -842,16 +938,15 @@ impl Writer<'_> {
     /// window's samples are emptied. False, changing nothing, where the whole copy would go past the
     /// limit on image data ([`Self::image_data_fits`]).
     pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
-        let window = self.payloads.get(w.payload).map_or(0, Vec::len);
+        let window = self.payloads.size(w.payload);
         let samples = &w.samples.0;
         if !self.image_data_fits(samples.raster_bytes(samples.width, samples.height).saturating_sub(window)) {
             return false;
         }
         let tail = self.body.split_off(w.at.end);
         self.body.truncate(w.at.start);
-        if let Some(p) = self.payloads.get_mut(w.payload) {
-            self.payload_bytes -= std::mem::take(p).len();
-        }
+        self.payload_bytes -= window;
+        self.payloads.empty(w.payload);
         self.raster(&w.samples.0, w.xf);
         self.body.push_str(&tail);
         true

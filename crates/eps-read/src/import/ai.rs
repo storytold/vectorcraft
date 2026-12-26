@@ -31,6 +31,7 @@ mod paint;
 mod palette;
 mod read;
 mod style;
+mod type_paint;
 
 use std::io::Read as _;
 
@@ -83,21 +84,29 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list,
-    symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style,
+    read_style_list, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
     Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
+pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
+pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, settle_label_styles, with_parts};
+pub use style::{
+    MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number,
+};
+#[cfg(test)]
+pub(crate) use type_paint::MAX_TYPE_PAINT;
+#[cfg(any(test, feature = "work-count"))]
+pub use type_paint::with_type_paint_limit;
+pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};
 
 #[cfg(test)]
 pub(super) mod tests;

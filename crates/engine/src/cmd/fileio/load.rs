@@ -442,6 +442,22 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
     reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
+/// The artboard that `doc`, restored from the document that `opened` carries, opens on: the one
+/// `named` by the carried document's description ([`vectorcraft_pdf::Editing::active_artboard`]). The
+/// editing copy beside it is unpacked only for a file without that note, written before there was
+/// one, whose document has artboards to choose from.
+fn restored_artboard(doc: &Document, named: Option<usize>, opened: &vectorcraft_pdf::Opened) -> Option<u32> {
+    if let Some(i) = named {
+        return vectorcraft_eps::ai_named_artboard(i, doc);
+    }
+    if doc.artboards.len() < 2 {
+        return None;
+    }
+    // Reading only the active artboard never warrants the large layer-import allowance.
+    let data = opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))?.ok()?;
+    vectorcraft_eps::ai_opened_artboard_decoded(&data, doc)
+}
+
 /// Refit the editing copy only when the PDF part supplied a subset its type can use.
 pub(super) fn refit_ai_layers(
     doc: &Document,
@@ -499,7 +515,9 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
+        let moved = crate::cmd::threads::frames_in_other_spaces(&doc);
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
+        crate::cmd::threads::keep_paint_places(&mut doc, &moved);
     }
     type_outlined(doc, warnings)
 }
@@ -558,7 +576,9 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
+        let moved = if imported { crate::cmd::threads::frames_in_other_spaces(doc) } else { vec![] };
         reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, imported, |_, _, _| true);
+        crate::cmd::threads::keep_paint_places(doc, &moved);
     }
 }
 
@@ -1174,6 +1194,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // Restore the preserved document when opening all pages at their original size.
             let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box;
             let native = restore_native.then(|| opened.as_ref().ok().and_then(|o| o.editing())).flatten();
+            let named_artboard = native.as_ref().and_then(|e| e.active_artboard);
             let fallback_to_pages =
                 format.id == "pdf" && restore_native && (native.is_some() || opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::has_editing_file));
             let editing = native
@@ -1357,10 +1378,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
                 && let Ok(o) = &opened
-                // Reading only the active artboard never warrants the large layer-import allowance.
-                && let Some(Ok(data)) = o.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
             {
-                read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
+                read.0.opened_artboard = restored_artboard(&read.0, named_artboard, o);
             }
             read
         }

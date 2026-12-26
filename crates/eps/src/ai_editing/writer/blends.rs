@@ -388,8 +388,8 @@ impl Writer<'_> {
 
     /// Is all the type in key object `k` type that the reader makes the same type of again: type the
     /// text document holds with all its attributes ([`texts::holds`]), not threaded or Dynamic Text,
-    /// without text wrap options, at one scale both ways, and in no Lab color or pattern (the reader
-    /// keeps the drawn steps of a blend of patterned type)?
+    /// without text wrap options, at one scale both ways, and in no Lab color, pattern or gradient (the
+    /// reader keeps the drawn steps of a blend of patterned type)?
     fn type_reads_back(&mut self, k: &Node) -> bool {
         let mut held = true;
         k.walk(&mut |n| {
@@ -404,7 +404,7 @@ impl Writer<'_> {
                     && near(a, d)
                     && near(b, -c)
                     && !t.runs.iter().any(|r| lab(&r.style.fill) || lab(&r.style.stroke))
-                    && !texts::patterned(t)
+                    && !texts::placed_paints(t)
                     && self.thread_of(n.id).is_none();
             }
         });
