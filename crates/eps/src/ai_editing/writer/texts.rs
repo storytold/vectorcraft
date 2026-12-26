@@ -764,6 +764,14 @@ fn spacing_held(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<(i64, f
     (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some((number as i64, share))
 }
 
+/// The share of `number` that the reader's `Story::space_on_path` spaces type `t` by, between the
+/// brackets it has: none where its path doesn't turn there.
+fn share_read(t: &TextObject, number: i64) -> f64 {
+    let (Some(path), Some((from, to))) = (shape(t), t.kind.path_span()) else { return 0.0 };
+    let turn = crate::import::turn_under(&path.to_bezpath(), from, to);
+    if turn.abs() <= crate::import::STRAIGHT_TURN { 0.0 } else { crate::import::spacing_share(turn * number as f64 > 0.0) }
+}
+
 /// Does `path` bend both ways between `from` and `to` (as [`TextKind::path_span`] gives them): one
 /// way by more than a twentieth of the other? A corner at either end doesn't count, as in
 /// [`crate::import::turn_under`], except once round a whole closed path.
@@ -1615,8 +1623,8 @@ impl TextDoc {
                 *end = end.map(|_| to);
             }
             let scale = story_scale(t);
-            if let Some((number, share)) = spacing_held(t, scale, self.canvas_scale) {
-                read.path_spacing = number as f64 * share * scale;
+            if let Some((number, _)) = spacing_held(t, scale, self.canvas_scale) {
+                read.path_spacing = number as f64 * share_read(&read, number) * scale;
             }
         }
         read
@@ -2573,6 +2581,16 @@ mod tests {
         let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
         let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
         assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
+        // Between brackets, the number is read by the way the path turns there.
+        let bent = |far: f64| {
+            let mut t = t.clone();
+            let curve = kurbo::PathEl::CurveTo((20.0, far).into(), (140.0, far).into(), (140.0, 50.0).into());
+            let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), curve]));
+            t.kind = TextKind::OnPath { path, start: 0.1, end: Some(0.9) };
+            share_read(&t, 10)
+        };
+        let (over, under, level) = (bent(10.0), bent(90.0), bent(50.0));
+        assert!((over - under).abs() > 0.1 && over > 0.0 && under > 0.0 && level == 0.0, "{over} {under} {level}");
         // A full turn round a closed path, its end bracket at its start, stays one.
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
         t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
