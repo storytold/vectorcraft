@@ -311,6 +311,9 @@ impl<'a> Writer<'a> {
             NodeKind::Group { .. } => is_warped_image(n) || n.is_compound_shape(),
             _ => false,
         };
+        // Live objects and the inline graphics of type are in the fallback only. The members of other
+        // groups are written with them.
+        let unwritten = own.iter().any(|f| [needs::LIVE_OBJECT, needs::INLINE_ART].contains(f));
         // A reader may fall back an entire story if any frame needs an unsupported feature.
         if matches!(mode, Mode::Full)
             && own.is_empty()
@@ -352,7 +355,7 @@ impl<'a> Writer<'a> {
             Mode::Full => {}
         }
         // Without a fallback, art that is not written would be missing from a paste.
-        let missing = undrawn || self.symbols.refusals() > refusals;
+        let missing = undrawn || unwritten && self.symbols.refusals() > refusals;
         if missing && mode == Mode::Full && !self.clipping && node.fallback.is_none() && self.drawn_bounds(&unshown(n)).is_some() {
             self.left_out = true;
         }

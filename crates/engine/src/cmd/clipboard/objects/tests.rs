@@ -2321,6 +2321,28 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     }
 }
 
+/// A group with a fill of its own, whose fallback has no room for the symbol art in it a second time and
+/// is too large for a PNG, keeps the members written with it, all of that art included.
+#[test]
+fn a_group_without_a_fallback_keeps_the_symbol_art_written_in_it() {
+    use super::budget::SymbolBudget;
+    use crate::tests_persp_select::images_and_paths;
+
+    let mut clip = doubling_symbols(3);
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
+    let member = clip.nodes.remove(0);
+    clip.nodes.push(painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![member]));
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+    w.symbols = SymbolBudget::with_room(S3_OBJECTS);
+
+    let payload = w.payload().expect("the art is complete");
+
+    assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty());
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    assert_eq!(images_and_paths(&back.nodes[0]), (0, 8));
+}
+
 /// The pieces of a warped image paste as one image. When that image is too large to make, the copy goes
 /// without this format.
 #[test]
