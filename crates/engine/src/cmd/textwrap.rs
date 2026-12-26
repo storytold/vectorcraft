@@ -1457,6 +1457,31 @@ mod tests {
         assert_eq!((ids, wraps), (vec![masked, art, group], vec![(art, WRAP), (group, WRAP)]));
     }
 
+    /// A group with text wrap options that has the name of the group a mask of several objects is kept
+    /// in stays one group with its options when it is released from the mask.
+    #[test]
+    fn a_mask_that_is_a_group_named_opacity_mask_keeps_its_text_wrap() {
+        let (mut s, t, _) = type_page();
+        let masked = ellipse(&mut s);
+        let members = [square(&mut s), square(&mut s)];
+        let group = apply(&mut s, &members, "object.group", &json!({})).unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+        s.edit("Rename", |d, _| {
+            d.node_mut(NodeId(group)).unwrap().name = Some("Opacity Mask".into());
+            Ok(())
+        })
+        .unwrap();
+        let around = lines(&s, t);
+
+        apply(&mut s, &[masked, group], "transparency.makeOpacityMask", &json!({}));
+        assert_eq!(above_type(&s), (vec![masked], vec![]));
+        run(&mut s, "transparency.releaseOpacityMask", json!({"id": masked}));
+        let (ids, wraps) = above_type(&s);
+        let [_, art] = ids[..] else { panic!("the object and the group, got {ids:?}") };
+        assert_eq!((ids, wraps, lines(&s, t)), (vec![masked, art], vec![(art, WRAP)], around));
+        assert_eq!(s.doc().unwrap().doc.node(NodeId(art)).unwrap().children().map(Vec::len), Some(2));
+    }
+
     /// Objects attached to a path keep their own text wrap options in the Objects on Path group, where
     /// type goes on wrapping around each. A path taken out of a Live Paint group has that group's.
     #[test]
