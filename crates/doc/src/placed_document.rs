@@ -500,7 +500,9 @@ impl Document {
             number(&mut blend, &mut steps.next_id);
             Some(blend)
         }
-        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool, steps: &mut Steps) {
+        // `clipping`: whether `n` is in a clipping path. `enclosing`: whether the objects around `n`
+        // knock each other out.
+        fn update(n: &mut Arc<Node>, doc: &Document, (clipping, enclosing): (bool, bool), steps: &mut Steps) {
             if !holds(n) {
                 return;
             }
@@ -511,6 +513,7 @@ impl Document {
                 *n = Arc::new(frame);
             } else if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
+                g.knockout = crate::live::group_knockout(n, enclosing);
                 g.appearance = n.appearance.clone();
                 g.appearance.effects = n.effects_as_group();
                 *n = Arc::new(g);
@@ -518,19 +521,19 @@ impl Document {
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc, false, steps);
+                update(&mut m.art, doc, (false, false), steps);
             }
-            let clips = n.clips();
+            let (clips, within) = (n.clips(), n.members_knock_out(enclosing));
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
                 // A clip group gives its clipping path to the region around it, and keeps the art it clips.
-                update(c, doc, if clips { i == 0 } else { clipping }, steps);
+                update(c, doc, (if clips { i == 0 } else { clipping }, within), steps);
             }
         }
         if self.has_placed() {
             let doc = self.clone();
             let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
-            for root in roots_mut(self) {
-                update(root, &doc, false, &mut steps);
+            for (root, enclosing) in roots_mut(self).zip(doc.roots_in_knockout_groups()) {
+                update(root, &doc, (false, enclosing), &mut steps);
             }
             self.drop_unshown_unsliced_copies();
             self.store_mounted_symbol_placement();
@@ -3200,6 +3203,37 @@ mod tests {
         let mut painted = false;
         inner[1].walk(&mut |n| painted |= matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.is_empty());
         assert!(painted, "the clipped placed document keeps its art");
+    }
+
+    /// For older apps, a neutral placed document in the art of a symbol or a graph design gets
+    /// Knockout Group Off, because an instance in a knockout group draws that art too. In a pattern's
+    /// tile and in opacity-mask art it stays neutral, and in the layers it follows Page Knockout Group.
+    #[test]
+    fn placed_documents_in_stored_art_get_the_knockout_they_need_for_older_apps() {
+        for page_knockout in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            d.page_knockout = page_knockout;
+            let art = |id: u64| Arc::new(small_art("stored-knockout", id, 0.0));
+            let mut plain = Node::group(NodeId(20), vec![art(12)]);
+            plain.knockout = crate::Knockout::Off;
+            d.symbols.push(Symbol { name: "Shared".into(), art: Arc::new(Node::group(NodeId(21), vec![art(11), Arc::new(plain)])), dynamic: false });
+            d.graph_designs.push(crate::GraphDesign { name: "Design".into(), art: art(13) });
+            d.patterns.push(crate::PatternDef::new("Tile", vec![art(14)]));
+            let owner = Node::path(NodeId(22), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, small_art("stored-knockout", 10, 0.0)).unwrap();
+            d.insert(Some(layer), 1, owner.with_mask(Some(Box::new(crate::OpacityMask::new(small_art("stored-knockout", 15, 0.0), true))))).unwrap();
+            d.placed_as_groups();
+            assert!(!d.has_placed());
+            let knockout = |id: u64| d.stored_node(NodeId(id)).unwrap().0.knockout;
+            use crate::Knockout::{Neutral, Off};
+            let in_layer = if page_knockout { Off } else { Neutral };
+            assert_eq!(
+                [10, 11, 12, 13, 14, 15].map(knockout),
+                [in_layer, Off, Neutral, Off, Neutral, Neutral],
+                "Page Knockout Group: {page_knockout}"
+            );
+        }
     }
 
     /// The steps of a blend turn a placed document from one key to the next, so in a clipping path

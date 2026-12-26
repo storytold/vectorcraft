@@ -104,7 +104,8 @@ pub struct Hooks<'a> {
     /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
     /// around the object knock each other out. Each live object then becomes one element of the group
     /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
-    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    /// the group of any other live object does not. `None` keeps the setting of a blend object, and
+    /// gives the group of any other live object the one of [`group_knockout`].
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
@@ -265,6 +266,8 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// Is the art being mapped a member of a knockout group in the envelope's contents?
+    pub(super) knocks_out: bool,
 }
 
 impl Warper<'_> {
@@ -453,6 +456,15 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
+    let settled;
+    let n = match group_knockout(n, w.knocks_out) {
+        knockout if knockout != n.knockout => {
+            settled = Node { knockout, ..n.clone() };
+            &settled
+        }
+        _ => n,
+    };
+    // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
@@ -598,7 +610,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, ..*w })? });
+        let w = &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, knocks_out: false, ..*w };
+        m.art = Arc::new(Node { visible, ..map_node(&art, w)? });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -628,12 +641,13 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // In a clipping path, a clip group gives only its first member's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let knocks_out = n.knocks_out(w.knocks_out);
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.members_of(n).member(index == 0 && clips);
                 let shown = shown.filter(|_| !has_effects(c));
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, ..*w })?);
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, knocks_out, ..*w })?);
             }
         }
         NodeKind::Mesh(m) => {
@@ -1103,6 +1117,21 @@ pub fn is_live(n: &Node) -> bool {
     )
 }
 
+/// Is this a live object whose parts never knock each other out, whatever its Knockout Group and
+/// the group around it: an envelope, a gradient mesh, a repeat, a placed document or an Intertwine
+/// group? The steps of a blend do as its setting says ([`Node::members_knock_out`]).
+pub fn draws_as_one_element(n: &Node) -> bool {
+    is_live(n) && !matches!(n.kind, NodeKind::Blend { .. })
+}
+
+/// The Knockout Group that a group taking the place of live object `n` needs to draw as `n` does.
+/// `enclosing` is whether the objects around `n` knock each other out. The parts of an object that
+/// [`draws_as_one_element`] never do, so On becomes Off, and so does Neutral when it would take on
+/// the setting of a knockout group around it. A blend keeps its setting.
+pub fn group_knockout(n: &Node, enclosing: bool) -> crate::Knockout {
+    if draws_as_one_element(n) && n.knockout.resolve(enclosing) { crate::Knockout::Off } else { n.knockout }
+}
+
 /// Is this drawn and written as evaluated art: a live object ([`is_live`]) or a distorted image
 /// ([`Node::image_quad`]), whose art is [`crate::image_quad::distorted_art`]. Effects and
 /// container paint treat a distorted image as an image, not as live art.
@@ -1470,7 +1499,8 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
 /// ([`crate::NodeExtras::graph_design_art`]) when `n` is one. Its effects and other extras are left
 /// to the caller. A Repeater that expands
 /// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
-/// the boundary's distortion effects it carries.
+/// the boundary's distortion effects it carries. The group has the Knockout Group that
+/// [`group_knockout`] gives outside a knockout group.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     let one_group = |r: &crate::RepeatSpec| r.expands_to_one_group() && (r.distorted() || expanded[0].clips());
     let mut g = if expanded.len() == 1 && matches!(&n.kind, NodeKind::Repeat(r) if one_group(r)) {
@@ -1486,7 +1516,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.isolate = n.isolate;
-    g.knockout = n.knockout;
+    g.knockout = group_knockout(n, false);
     // Knocking out opaque blend steps changes nothing: don't make the outputs work for it.
     if matches!(n.kind, NodeKind::Blend { .. }) && g.knockout == crate::Knockout::On && !crate::blend::knockout_shows(&g) {
         g.knockout = crate::Knockout::Off;
@@ -1530,17 +1560,21 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them.
+/// [`Hooks::live_member`] gives as the art they draw with them. When `n` itself
+/// [`draws_as_one_element`], its group has Knockout Group Off whatever its own setting, so its
+/// parts do not knock each other out in a knockout group either.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, false)
+    expand_deep_drawing(n, hooks, false, true)
 }
 
 /// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
 pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, true)
+    expand_deep_drawing(n, hooks, true, true)
 }
 
-fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+/// `enclosing` is whether the objects around `n` can knock each other out: true for the object
+/// being expanded, as nothing here tells what is around it.
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
@@ -1569,6 +1603,8 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         if let Some(enclosing) = hooks.in_knockout {
             let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
             g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
+        } else if draws_as_one_element(n) {
+            g.knockout = group_knockout(n, enclosing);
         }
         g
     } else {
@@ -1577,6 +1613,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
+    let knocks_out = !draws_as_one_element(n) && out.knocks_out(enclosing);
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
             if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
@@ -1591,11 +1628,14 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
+                if draws_as_one_element(c) && c.knockout != group_knockout(c, knocks_out) {
+                    Arc::make_mut(c).knockout = group_knockout(c, knocks_out);
+                }
                 let hooks = hooks.members_of(n).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
                 let art = live_member_art(c, hooks).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
-                    expand_deep_drawing(c, hooks, keep_mounted)
+                    expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
                 *c = Arc::new(art);
             }
@@ -2515,6 +2555,51 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// A repeat that becomes a group never knocks out its copies: On becomes Off, and so does
+    /// Neutral in a knockout group, in a plain group and in the contents of an envelope alike. The
+    /// groups around it keep their setting. A repeat expanded without what is around it gives a
+    /// group with Off, which draws the same in any group.
+    #[test]
+    fn a_repeat_in_other_art_never_knocks_out_its_copies() {
+        use crate::Knockout::{Neutral, Off, On};
+        let mark = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (own, around, want) in [(On, Off, Off), (Neutral, Off, Neutral), (Off, Off, Off), (On, On, Off), (Neutral, On, Off)] {
+            let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(mark.clone())], 2.0, 2.0)));
+            repeat.knockout = own;
+            assert_eq!(expand_deep(&repeat, None).knockout, Off, "a repeat with {own:?} expanded on its own");
+            let mut group = Node::group(NodeId(3), vec![Arc::new(repeat)]);
+            group.knockout = around;
+            let kind = crate::live::EnvelopeKind::Mesh {
+                rows: 1,
+                cols: 1,
+                points: crate::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1),
+                handles: vec![],
+            };
+            let envelope = Node::new(
+                NodeId(4),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(group.clone())],
+                    kind: Box::new(kind),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            );
+            for (what, art) in [("group", group), ("envelope", envelope)] {
+                let art = expand_deep(&art, None);
+                let mut found = vec![];
+                art.walk(&mut |n| {
+                    if n.id == NodeId(3) {
+                        assert_eq!(n.knockout, around, "{what}: the group keeps its setting");
+                        found.push(n.children().unwrap()[0].knockout);
+                    }
+                });
+                assert_eq!(found, [want], "{what}: the repeat has {own:?} in a group with {around:?}");
+            }
+        }
     }
 
     /// An attempt that ends in `Err` gives back the objects it charged and its refusals; one that ends in

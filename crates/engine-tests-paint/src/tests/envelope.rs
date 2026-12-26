@@ -231,8 +231,9 @@ fn release_groups_several_objects_under_the_transparency() {
     assert!(s.doc().unwrap().doc.node(e).is_none());
 }
 
+/// The pieces of an envelope never knock each other out, so Knockout Group On becomes Off.
 #[test]
-fn expand_keeps_name_transparency_knockout_and_mask() {
+fn expand_keeps_name_transparency_and_mask_and_turns_knockout_off() {
     let mut s = session();
     let (_, e) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "bulge", "bend": 40}));
     s.execute("transparency.set", &json!({"opacity": 70, "isolate": true, "knockout": "on"})).unwrap();
@@ -247,7 +248,7 @@ fn expand_keeps_name_transparency_knockout_and_mask() {
     s.execute("object.envelope.expand", &json!({})).unwrap();
     let g = node(&s, e);
     assert!(matches!(g.kind, NodeKind::Group { .. }));
-    assert_eq!((g.name.as_deref(), g.opacity, g.isolate, g.knockout, g.extras().mask.is_some()), (Some("Banner"), 0.7, true, Knockout::On, true));
+    assert_eq!((g.name.as_deref(), g.opacity, g.isolate, g.knockout, g.extras().mask.is_some()), (Some("Banner"), 0.7, true, Knockout::Off, true));
 }
 
 #[test]

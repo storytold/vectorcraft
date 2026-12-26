@@ -766,7 +766,9 @@ impl Writer<'_> {
             self.state.replace((false, false)),
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
-            (self.block_start, self.block_end),
+            // Every instance draws the one definition, also one in a knockout group, so the art's live
+            // objects get the setting they need there. It draws the same elsewhere.
+            (self.block_start, self.block_end, std::mem::replace(&mut self.knocks_out, true)),
             (std::mem::replace(&mut self.in_symbol, true), std::mem::take(&mut self.hidden), std::mem::take(&mut self.flat_gradients)),
             self.root_entries.take(),
             std::mem::take(&mut self.wrote_pattern),
@@ -855,7 +857,7 @@ impl Writer<'_> {
             self.state,
             self.gs,
             (self.clip, self.shown),
-            (self.block_start, self.block_end),
+            (self.block_start, self.block_end, self.knocks_out),
             (self.in_symbol, self.hidden, self.flat_gradients),
             self.root_entries,
             self.wrote_pattern,

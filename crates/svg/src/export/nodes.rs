@@ -721,9 +721,10 @@ struct Lifted {
 }
 
 /// Whether `n` is written as a knockout group, inside a knockout group when `enclosing`: it is one,
-/// or it is a live object whose expanded art is.
+/// or it is a blend whose steps are. The art of any other live object is not
+/// ([`Node::members_knock_out`]).
 fn written_as_knockout(n: &Node, enclosing: bool) -> bool {
-    n.knocks_out(enclosing) || (vectorcraft_doc::live::is_live(n) && n.knockout.resolve(enclosing))
+    n.members_knock_out(enclosing)
 }
 
 /// Whether SVG isolates `n` for its opacity, blend mode, clipping path or raster effects.
@@ -2980,7 +2981,10 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                let mut g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                if vectorcraft_doc::live::draws_as_one_element(n) {
+                    g.knockout = vectorcraft_doc::live::group_knockout(n, self.knockout);
+                }
                 self.wrapped = isolated;
                 self.node_body(&g);
             }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Knockout, Node, NodeId, NodeKind, OpacityMask, RepeatSpec, Symbol};
 
 use super::fx;
 use crate::draw_mask_art;
@@ -242,6 +242,25 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
         // The group of the fill and the stroke, the three copies in each, and the group of the rounded path.
         let made = 3 + 2 * 3 + 1;
         assert!(left <= 1000 - made, "{name}: {left} of 1000 left after the other effects made {made} objects");
+    }
+}
+
+/// The art of a mask that shows a repeat keeps its 3D effect on a group whose members do not knock
+/// each other out, whatever the Knockout Group of the repeat, with the effect visible or hidden.
+#[test]
+fn the_copies_of_a_repeat_in_a_mask_never_knock_each_other_out() {
+    let d = Document::new(100.0, 100.0);
+    for visible in [true, false] {
+        let mut repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(copied(2))], 5.0, 5.0)));
+        repeat.appearance.effects.push(Effect { visible, ..fx(crate::EXTRUDE, json!({})) });
+        repeat.knockout = Knockout::On;
+        let mut n = masked(1, repeat);
+        let mut left = 10_000;
+        assert!(draw_masks(&d, &mut n, &mut left));
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
+        assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
+        assert_eq!(art.knockout, Knockout::Off, "3D effect visible: {visible}");
     }
 }
 

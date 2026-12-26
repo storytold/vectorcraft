@@ -1820,9 +1820,75 @@ fn live_objects_in_a_group_keep_their_3d_effects() {
     }
 }
 
+/// In a group with a geometry effect, the solids of a live object with a 3D effect never knock each
+/// other out, as they do not outside the group. Without a visible 3D effect the steps of a blend
+/// knock each other out as its Knockout Group says, and the copies of a repeat never do.
+#[test]
+fn the_solids_of_a_live_member_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).opacity = 0.5;
+    }
+    let repeat = Node::new(NodeId(20), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0)));
+    for (what, live, flat) in [("blend", blend, Knockout::On), ("repeat", repeat, Knockout::Off)] {
+        for (visible, want) in [(true, Knockout::Off), (false, flat)] {
+            let mut solid = effect(crate::solids::EXTRUDE, serde_json::json!({}));
+            solid.visible = visible;
+            // A visible effect, so that the object's art is made with its effects either way.
+            let mut member = with_effect(with_effect(live.clone(), solid), effect("stylize.dropShadow", serde_json::json!({})));
+            member.knockout = Knockout::On;
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.children().unwrap()[0].knockout, want, "{what}, 3D effect visible: {visible}");
+        }
+    }
+}
+
+/// An envelope or a repeat without effects of its own never knocks out its parts in the art made of
+/// what is around it: a group with a geometry effect, or another repeat with a raster effect.
+#[test]
+fn a_live_member_without_effects_never_knocks_itself_out() {
+    use vectorcraft_doc::{Knockout, RepeatSpec};
+    let warp = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(warp),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0));
+    for (what, kind) in [("envelope", envelope), ("repeat", repeat)] {
+        for (own, around) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::On)] {
+            let member = Arc::new(Node { knockout: own, ..Node::new(NodeId(20), kind.clone()) });
+            let moved = effect("distort.transform", serde_json::json!({"moveH": 50}));
+            let g = with_effect(Node { knockout: around, ..Node::group(NodeId(10), vec![member]) }, moved);
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.knockout, around, "{what}: the group keeps its setting");
+            let drawn = &art.children().unwrap()[0];
+            assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{what}: {:?}", drawn.kind);
+            assert_eq!(drawn.knockout, Knockout::Off, "{what} with {own:?} in a group with {around:?}");
+        }
+        let member = Arc::new(Node { knockout: Knockout::On, ..Node::new(NodeId(20), kind) });
+        let outer = Node::new(NodeId(30), NodeKind::Repeat(RepeatSpec::grid(vec![member], 10.0, 10.0)));
+        let outer = with_effect(outer, effect("stylize.dropShadow", serde_json::json!({})));
+        let art = crate::outline_art(None, &outer, None).unwrap();
+        let copies = art.children().unwrap();
+        assert!(!copies.is_empty(), "{what}: the outer repeat has copies");
+        for copy in copies {
+            // A copy is a group of the art it places.
+            let drawn = &copy.children().unwrap()[0];
+            assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{what}: {:?}", drawn.kind);
+            assert_eq!(drawn.knockout, Knockout::Off, "{what} in a repeat with a shadow");
+        }
+    }
+}
+
 /// The solids of a live object in a group with a geometry effect show through each other whatever
-/// the Knockout Group of the object, as on the object alone. Without a 3D effect the art keeps the
-/// setting.
+/// the Knockout Group of the object, as on the object alone. So do the parts of an envelope or a
+/// repeat without a 3D effect.
 #[test]
 fn a_live_members_solids_never_knock_each_other_out() {
     use vectorcraft_doc::Knockout;
@@ -1861,7 +1927,7 @@ fn a_live_members_solids_never_knock_each_other_out() {
             }
         }
         if what != "blend" {
-            assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::On, "{what}");
+            assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::Off, "{what}");
         }
     }
 }

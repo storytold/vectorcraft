@@ -12973,9 +12973,10 @@ below. With `selectShapesOnly: true` it selects only the shapes, inside that gro
 unselected. Outside saved-step playback, the `repeaterReleaseSelectsShapes` preference sets the default for
 `selectShapesOnly`. The
 effects of the Repeat itself go on a
-group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation, knockout and opacity mask
-go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
-objects back as they are, without a group. `object.repeat.expand` keeps the
+group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation and opacity mask
+go on a single released object that has none of its own, or else on a new group. Knockout Group is off on what takes
+them where the Repeat's setting would make its shapes knock each other out, which the copies of a Repeat never do. A Repeat with none of these, a neutral Knockout Group and
+Opacity & Mask Define Knockout Shape off gives its objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
 stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
 dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the
@@ -26812,8 +26813,9 @@ New envelopes have no margins, and no command sets them.
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
 (a group around it carries them when there are several objects). An envelope with effects of its own gives the content
 back in a group that has the envelope's id, effects and transparency. `object.envelope.expand`, and `object.expand` with
-`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout,
-opacity mask and object attributes (text wrap included). `object.envelope.expand` keeps the envelope's effects live on
+`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, opacity mask and
+object attributes (text wrap included). The distorted content never knocks itself out, so the group has Knockout Group
+off when the envelope has it on, or neutral in a knockout group. `object.envelope.expand` keeps the envelope's effects live on
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
@@ -27314,8 +27316,8 @@ one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
-opacity mask and appearance (Release on a group around the keys and spine when the blend has any), and
-`object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
+Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)), and `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 

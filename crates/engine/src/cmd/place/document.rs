@@ -1047,6 +1047,8 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     out.appearance.contents_index = None;
     out.kind = art.kind;
     out.appearance.effects = n.effects_as_group();
+    // The parts of a placed document never knock each other out.
+    out.knockout = vectorcraft_doc::live::group_knockout(&n, super::super::live::in_knockout_group(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }
@@ -1157,6 +1159,8 @@ fn expand_copies(
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         out.appearance.effects = out.effects_as_group();
+        // The parts of a placed document never knock each other out.
+        out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));
         out.kind = art.kind;
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.

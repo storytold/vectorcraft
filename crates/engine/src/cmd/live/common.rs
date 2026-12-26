@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 
+use vectorcraft_doc::Knockout;
+use vectorcraft_render::effects::builds_solid;
+
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
-    bad, check_numbers, has_selection, json, named_ids, selected_roots, switch_or, text_param,
+    bad, check_numbers, has_selection, json, live, named_ids, selected_roots, switch_or, text_param,
 };
 
 pub(super) fn ids_json(ids: &[NodeId]) -> Value {
@@ -127,14 +130,45 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
 /// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
 /// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
 /// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
-/// fills or strokes of its own, so the group gets none.
-pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
+/// fills or strokes of its own, so the group gets none. The group's Knockout Group is Off when the
+/// parts of `n` never knock each other out but those of the group would, `enclosing` being whether
+/// the objects around `n` do ([`live::group_knockout`]), and with a visible 3D effect of `n`, so its
+/// solids draw as those of `n` ([`builds_solid`]).
+pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node, enclosing: bool) {
+    if builds_solid(n) || live::group_knockout(n, enclosing) == Knockout::Off {
+        g.knockout = Knockout::Off;
+    }
     g.extras = n.extras.clone();
     g.bbox_angle = n.bbox_angle;
     if !n.appearance.effects.is_empty() {
         let first = std::mem::take(&mut g.appearance.effects);
         g.take_effects_as_group(n);
         g.appearance.effects.splice(0..0, first);
+    }
+}
+
+/// Whether object `id` of `d` is in a knockout group: do the objects next to it knock each other out
+/// ([`Node::members_knock_out`])?
+pub(in super::super) fn in_knockout_group(d: &Document, id: NodeId) -> bool {
+    let around = d.ancestry(id).unwrap_or_default();
+    around.iter().filter(|a| **a != id).filter_map(|a| d.node(*a)).fold(d.page_knockout, |enclosing, n| n.members_knock_out(enclosing))
+}
+
+/// The Knockout Group that the groups replacing the live objects in `n` which `expands` picks need
+/// ([`live::group_knockout`]), set on those objects before they are replaced. `enclosing` is
+/// whether the objects around `n` knock each other out. Only what holds such an object is copied.
+/// The art of opacity masks is left as it is.
+pub(in super::super) fn settle_knockouts(n: &mut Node, enclosing: bool, expands: &dyn Fn(&Node) -> bool) {
+    if expands(n) {
+        n.knockout = live::group_knockout(n, enclosing);
+    }
+    let within = n.members_knock_out(enclosing);
+    for child in n.children_mut().into_iter().flatten() {
+        let mut holds = false;
+        child.walk(&mut |c| holds |= expands(c));
+        if holds {
+            settle_knockouts(Arc::make_mut(child), within, expands);
+        }
     }
 }
 

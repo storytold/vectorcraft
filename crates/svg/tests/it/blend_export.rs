@@ -2364,6 +2364,81 @@ fn assert_squares_show_through(d: &Document, y: u32) {
     }
 }
 
+/// The art of an envelope or a repeat never knocks itself out: with Knockout Group On, or neutral in
+/// a knockout group, translucent squares that overlap in it show through each other in the SVG, as
+/// on the canvas.
+#[test]
+fn an_envelope_or_a_repeat_with_a_knockout_group_shows_its_overlaps() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, grid_points};
+    use vectorcraft_doc::{Knockout, RepeatSpec};
+
+    for what in ["envelope", "repeat"] {
+        for grouped in [false, true] {
+            let mut d = Document::new(60.0, 60.0);
+            let squares: Vec<Arc<Node>> = [([5.0, 5.0], [230, 30, 30]), ([15.0, 15.0], [30, 30, 230])]
+                .into_iter()
+                .map(|([x, y], rgb)| {
+                    let mut square = rect(&mut d, Rect::new(x, y, x + 20.0, y + 20.0), rgb);
+                    square.opacity = 0.5;
+                    Arc::new(square)
+                })
+                .collect();
+            let kind = if what == "repeat" {
+                NodeKind::Repeat(RepeatSpec::grid(squares, 40.0, 40.0))
+            } else {
+                let points = grid_points(Rect::new(5.0, 5.0, 35.0, 35.0), 1, 1);
+                NodeKind::Envelope {
+                    content: squares,
+                    kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                    frame: Box::new(craft_geom::Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                }
+            };
+            let mut n = Node::new(d.alloc_id(), kind);
+            if grouped {
+                n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            }
+            n.knockout = Knockout::On;
+            add(&mut d, n);
+
+            let svg = export(&d, &ExportOptions::default());
+            let (file, canvas) = (resvg_render(&svg, 60, 60), render_artboard(&d));
+            assert!(!within(canvas.over_white(20, 20), canvas.over_white(30, 30), 40), "{what}, grouped {grouped}: the canvas shows the overlap");
+            for at in [10, 20, 30] {
+                let (got, want) = (file.over_white(at, at), canvas.over_white(at, at));
+                assert!(within(got, want, 3), "{what}, grouped {grouped}, at {at}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The art of a repeat with Knockout Group On is not written as a knockout group, so a blend mode in
+/// it gives no warning about one, also in a group that SVG isolates. A group with the setting does.
+#[test]
+fn a_repeat_with_a_knockout_group_is_not_reported_as_one() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for repeat in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+        top.blend = BlendMode::Multiply;
+        let members = vec![red.into(), top.into()];
+        let id = d.alloc_id();
+        let mut n =
+            if repeat { Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(members, 40.0, 40.0))) } else { Node::group(id, members) };
+        n.knockout = vectorcraft_doc::Knockout::On;
+        let mut around = Node::group(d.alloc_id(), vec![n.into()]);
+        around.opacity = 0.5;
+        add(&mut d, yellow);
+        add(&mut d, around);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings.iter().any(|w| w == warning), !repeat, "repeat {repeat}: {warnings:?}\n{svg}");
+    }
+}
+
 /// A pattern's tile is a picture of its own: a knockout group around the object that it paints
 /// doesn't knock out the art of a plain group in the tile.
 #[test]
