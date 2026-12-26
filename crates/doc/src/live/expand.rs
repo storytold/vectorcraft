@@ -7,7 +7,7 @@ use craft_geom::Homography;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
-use super::warp::{map_nonlinear, mapped_anchors};
+use super::warp::{map_bent, map_nonlinear, mapped_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
@@ -410,6 +410,9 @@ pub(super) struct Warper<'a> {
     pub(super) mask_plane: Option<Plane>,
     /// The plane of the masks of the object's members, when the members are on the page.
     pub(super) member_mask_plane: Option<Plane>,
+    /// Is the art being mapped what [`Hooks::appearance`] made of an object? The effects left on its
+    /// group, such as a Pathfinder effect that combines the faces of a solid, apply to the bent art.
+    pub(super) baked: bool,
 }
 
 /// How far Distort Pattern Fills is with the art being mapped: it evaluates a tile's art where the
@@ -777,8 +780,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
     }
+    let baked = w.baked && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     // The art generated from `n` below bends in the scope of `n`.
-    let w = &Warper { scope: w.scope.at(n), ..*w };
+    let w = &Warper { scope: w.scope.at(n), baked: false, ..*w };
     // Flat art that stands for an instance in perspective is on the instance's plane. The art made
     // from it below is on that plane too, without the mark.
     let flat = n.extras().flat_of.as_deref().map(|own| {
@@ -805,7 +809,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             // one, they all reshape the flat pieces.
             let solid = w.hooks.appearance.and_then(|h| h(&pieces));
             pieces = solid.or_else(|| bake(&pieces)).unwrap_or(pieces);
-            d = d.on_page();
+            d = Warper { baked: true, ..d.on_page() };
         }
         let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
         let _charging = RepeaterCharging::enter(n);
@@ -885,7 +889,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
     // baked when it was evaluated.
     let before = PlacementBudget::left();
+    // A solid whose group keeps geometry effects listed after the 3D effect is not all baked yet.
+    let last = if baked { n.appearance.effects.iter().rposition(|e| e.visible && crate::overprint::reshapes_only(&e.id)) } else { None };
     if w.options.distort_appearance
+        && (!baked || last.is_some())
         && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
         && let Some(bake) = w.hooks.appearance
@@ -894,6 +901,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         // makes of a group is flat and marked as the group is. What it makes of a path is on the plane,
         // as the path was above.
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        // The effects after those, such as a Pathfinder effect for the faces, stay on the bent art.
+        let mut after = vec![];
+        let unbaked = last.map(|last| {
+            let mut n = n.clone();
+            after = n.appearance.effects.split_off(last + 1);
+            n
+        });
+        let n = unbaked.as_ref().unwrap_or(n);
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
         let flat = w.plane.filter(|_| effects && container).map(|plane| {
             let mut n = n.clone();
@@ -901,10 +916,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             n
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
+            o.appearance.effects.append(&mut after);
             // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
             // are on it already.
             let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
-            let d = Warper { plane, member_mask_plane, shown, ..*d };
+            let d = Warper { plane, member_mask_plane, shown, baked: true, ..*d };
             // Baking a group or layer outlines the type in it, whose strokes keep their own weight
             // (#6644). Outlines already in its members are plain art.
             if !d.type_outlines && container {
@@ -1034,7 +1050,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 return None;
             }
             if in_tile.is_none() {
-                *path = map_nonlinear(path, w.piece, w.f);
+                *path = map_bent(path, w.piece, w.f);
             }
             // Placing the tile stretches the corners of a live shape too, which stay round while
             // the shape is live.

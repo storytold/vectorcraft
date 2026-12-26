@@ -519,6 +519,10 @@ const KEPT_SOURCES: usize = 4096;
 /// [`MAX_SYMBOL_NODES`].
 const MAX_APART_WORK: u64 = 1 << 16;
 
+/// The work [`Document::symbol_boxes_for`] gives its boxes, in the units of [`MAX_SYMBOL_NODES`].
+/// An evaluation makes such boxes several times for each object it reshapes.
+const MAX_ART_WORK: u64 = 1 << 18;
+
 type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
@@ -837,13 +841,18 @@ impl Document {
 
     /// The boxes to measure `art` by when it shows a symbol instance, its opacity masks left out, and
     /// `None` for any other art. They start with the measurements that the last such boxes made on this
-    /// thread for the same symbols kept, and keep theirs when dropped.
+    /// thread for the same symbols kept, and keep theirs when dropped. Past [`MAX_ART_WORK`], turned
+    /// and slanted instances are measured by their art's box as placed, which can be larger than the art.
     pub fn symbol_boxes_for<'a>(&'a self, art: &Node) -> Option<impl Deref<Target = SymbolBoxes<'a>> + use<'a>> {
         let instance = art.try_walk(&mut |n| match n.kind {
             NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         });
-        instance.is_break().then(|| self.kept_symbol_boxes())
+        instance.is_break().then(|| {
+            let kept = self.kept_symbol_boxes();
+            kept.geometric_work.set(Some(MAX_ART_WORK));
+            kept
+        })
     }
 
     /// [`Self::symbol_boxes`] that start with a copy of the measurements
