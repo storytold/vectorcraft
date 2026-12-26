@@ -5,7 +5,8 @@
 //! defines differently keeps its colour, unlinked. Text styles are left as they are: the art carries
 //! its own formatting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
@@ -1504,12 +1505,13 @@ pub(crate) fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [N
     for n in nodes {
         refs(n, &mut rename);
     }
-    let mut new_symbols = vec![];
+    let (mut new_symbols, mut new_options) = (vec![], vec![]);
     for (old, new) in copies(&symbols) {
         let Some(mut def) = symbol(old).cloned() else { continue };
         def.name = new.to_owned();
         refs(Arc::make_mut(&mut def.art), &mut rename);
-        new_symbols.push((def, SymbolOptions::of(src, old)));
+        new_symbols.push(def);
+        new_options.push((new, SymbolOptions::of(src, old)));
     }
     let mut new_patterns = vec![];
     for (old, new) in copies(&patterns) {
@@ -1537,35 +1539,51 @@ pub(crate) fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [N
     let new_images: Vec<_> = copies(&images).into_iter().filter_map(|(old, new)| Some((new.to_owned(), src.images.get(old)?.clone()))).collect();
 
     src.images.extend(new_images);
-    for (def, options) in new_symbols {
-        let name = def.name.clone();
-        match src.symbols.iter_mut().find(|s| s.name == name) {
-            Some(held) => *held = def,
-            None => src.symbols.push(def),
-        }
-        options.give(src, &name);
+    let added = replace_named(src.symbols.iter_mut(), new_symbols, |s| &s.name);
+    src.symbols.extend(added);
+    for (name, options) in new_options {
+        options.give(src, name);
     }
-    for def in new_patterns {
-        match src.pattern_mut(&def.name) {
-            Some(held) => *held = def,
-            None => src.patterns.push(def),
-        }
-    }
+    let added = replace_named(src.patterns.iter_mut(), new_patterns, |p| &p.name);
+    src.patterns.extend(added);
     if !new_brushes.is_empty() {
-        for def in new_brushes {
-            match library.iter_mut().find(|b| b.name == def.name) {
-                Some(held) => *held = def,
-                None => library.push(def),
-            }
-        }
+        let added = replace_named(library.iter_mut(), new_brushes, |b| &b.name);
+        library.extend(added);
         vectorcraft_brush::store(src, &library);
     }
-    for def in new_swatches {
-        match src.swatch_mut(&def.name) {
-            Some(held) => *held = def,
-            None => src.swatches.push(def),
+    if !new_swatches.is_empty() {
+        let added = replace_named(src.swatches_iter_mut(), new_swatches, |w| &w.name);
+        src.swatches.extend(added);
+    }
+}
+
+/// Put each of the `new` definitions in the place of the first one of `held` that has its name. →
+/// those whose name `held` does not have, in order, for the caller to add. Of several `new` ones with
+/// one name, the last counts, in the place of the first.
+fn replace_named<'a, T: 'a>(held: impl Iterator<Item = &'a mut T>, new: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut places: HashMap<String, usize> = HashMap::new();
+    let mut defs: Vec<Option<T>> = vec![];
+    for def in new {
+        match places.entry(name(&def).to_owned()) {
+            Entry::Occupied(at) => defs[*at.get()] = Some(def),
+            Entry::Vacant(at) => {
+                at.insert(defs.len());
+                defs.push(Some(def));
+            }
         }
     }
+    if places.is_empty() {
+        return vec![];
+    }
+    for old in held {
+        if let Some(def) = places.remove(name(old)).and_then(|at| defs[at].take()) {
+            *old = def;
+            if places.is_empty() {
+                break;
+            }
+        }
+    }
+    defs.into_iter().flatten().collect()
 }
 
 /// What each of the `used` resources from a placed file is called once it has the name it has in its
@@ -2506,6 +2524,31 @@ mod naming_tests {
         assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tiles"]);
         assert!(matches!(&art[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Holder"));
         assert!(matches!(&art[1].appearance.fill().unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Tiles"));
+    }
+
+    /// A new definition takes the place of the first held one with its name, and the others keep their
+    /// order. Of two new ones with one name, the last counts. Each name is read once at most, and none
+    /// of the held ones after the last match.
+    #[test]
+    fn new_definitions_take_the_place_of_the_first_with_their_name() {
+        /// The definitions left to add, and the number of names read.
+        fn put(held: &mut [(&'static str, i32)], new: &[(&'static str, i32)]) -> (Vec<(&'static str, i32)>, usize) {
+            let reads = std::cell::Cell::new(0);
+            let added = replace_named(held.iter_mut(), new.to_vec(), |def| {
+                reads.set(reads.get() + 1);
+                def.0
+            });
+            (added, reads.get())
+        }
+        let mut held = [("Star", 1), ("Moon", 2), ("Star", 3), ("Sun", 4)];
+        let new = [("Nova", 5), ("Star", 6), ("Comet", 7), ("Nova", 8), ("Sun", 9), ("Sun", 10)];
+        assert_eq!(put(&mut held, &new), (vec![("Nova", 8), ("Comet", 7)], 10));
+        assert_eq!(held, [("Star", 6), ("Moon", 2), ("Star", 3), ("Sun", 10)]);
+
+        assert_eq!(put(&mut held, &[("Moon", 11)]), (vec![], 3));
+        assert_eq!(held, [("Star", 6), ("Moon", 11), ("Star", 3), ("Sun", 10)]);
+
+        assert_eq!(put(&mut held, &[]), (vec![], 0));
     }
 
     /// The first definition with a name counts, the original goes before its variants, and those
