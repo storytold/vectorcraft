@@ -20142,8 +20142,13 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
-symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. A symbol, the mark of a note included, places as its character in the font it names, without
+all caps and small caps. In a font the file marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to
+U+F0FF. The type keeps that font and character when the font isn't installed or doesn't have the character
+(`text.missingFonts` lists fonts that aren't available).
+Text that names a symbol but that the file doesn't mark as one places as it is, with a warning. Hidden and deleted
+text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols whose font or character can't be read and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -20154,7 +20159,8 @@ position that holds no anchor; the text boxes of headers and footers have a list
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
 `warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
-group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
+group or filling a shape, floating pictures and shapes that can't be read, symbols that can't be read, text that
+names a symbol but isn't marked as one, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
