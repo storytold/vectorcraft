@@ -577,6 +577,13 @@ impl Places {
         open_fills::keeps_places(id).then_some(self)
     }
 
+    /// These places once an effect made `next`, whole copies, of `whole`: without the subpaths that have
+    /// no anchors when it left them out ([`places_without_empty`]).
+    pub(crate) fn drawn(self, whole: &PathData, next: &[PathData]) -> Self {
+        let drawn = places_without_empty(&self.at, whole).filter(|_| !next.iter().any(has_empty));
+        drawn.map_or(self, |(at, count)| Self { at, count })
+    }
+
     /// What `make`, the effect `id`, makes of `part`, the subpaths at these places or whole copies of
     /// them. An effect that goes by the places of the subpaths finds each at its own, with a single
     /// point at every other place.
@@ -693,9 +700,18 @@ pub(crate) fn start_parts(one: &mut Node) {
         return;
     }
     let Some((path, _)) = crate::reshape::leaf_geometry(one) else { return };
+    // Fills that paint the same subpaths share them.
+    let mut parts: Vec<(String, Arc<open_fills::FillPart>)> = vec![];
     for item in one.appearance.items.iter_mut().filter(|i| paints_part(i)) {
-        if let Some(part) = item.effects().first().map(|e| Part::of(&e.id, &path)) {
-            part.keep(item);
+        let Some(id) = item.effects().first().map(|e| e.id.clone()) else { continue };
+        let known = parts.iter().find(|(part, _)| *part == id).map(|(_, part)| part.clone());
+        let part = known.unwrap_or_else(|| {
+            let part: Arc<open_fills::FillPart> = Arc::new(Part::of(&id, &path).into());
+            parts.push((id, part.clone()));
+            part
+        });
+        if let AppearanceItem::Fill(f) = item {
+            f.part = Some(part);
         }
     }
 }
@@ -867,11 +883,13 @@ impl Link<'_> {
     /// What the effect makes of `whole`, and of the `part` of it that a fill paints. It measures
     /// `whole` for both, and is left out for both when it is for one.
     fn apply_part(&self, whole: &PathData, part: &Part, showing: &mut Option<Showing<'_>>) -> Option<Option<(PathData, Part)>> {
+        let refusals = vectorcraft_doc::live::generation_refusals();
         let Some(next) = self.apply(whole, (false, false), showing)? else { return Some(None) };
         // An effect can go by the place of a subpath in the path (the noise of Roughen).
         let part = match Part::followed(&self.e.id, (part.at.as_deref(), part.reclosed), whole, &next) {
             Some(part) => part,
-            None => match self.apply(&part.path, (true, true), showing)? {
+            // The whole path was charged for the copies the effect makes.
+            None => match vectorcraft_doc::live::without_second_charge(refusals, || self.apply(&part.path, (true, true), showing))? {
                 Some(path) => Part { path, at: None, reclosed: true },
                 None => return Some(None),
             },

@@ -4906,6 +4906,8 @@ fn own_image_group(n: &Node) -> Option<Node> {
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);
+        // The effects of the object are still to be applied: its fills find their subpaths after them.
+        piece.appearance.items.clone_from(&n.appearance.items);
         // A Transform effect with Transform Objects off can still scale the strokes and move the
         // patterns of the art.
         piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
@@ -7993,10 +7995,15 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 }
             }
         }
-        let whole = whole.map(|(path, places)| WholePath {
-            paths: moved_whole.flatten().filter(|_| moved).unwrap_or_else(|| vec![path]),
-            places,
-            effects: kept_before.iter().chain(&fx[at + 1..]).cloned().collect(),
+        let whole = whole.map(|(path, places)| {
+            let (paths, places) = match moved_whole.flatten().filter(|_| moved) {
+                Some(paths) => {
+                    let places = places.map(|places| places.drawn(&path, &paths));
+                    (paths, places)
+                }
+                None => (vec![path], places),
+            };
+            WholePath { paths, places, effects: kept_before.iter().chain(&fx[at + 1..]).cloned().collect() }
         });
         transform_piece(&mut p, (ctx.seed, i, &kept), (crate::raster::held_back(&fx[..=at]), whole), false, limit, used, doc);
         // Without Transform Patterns and Scale Strokes & Effects, the raster effects after the
@@ -8341,8 +8348,12 @@ fn transform_piece(
             && took
             && (moved || id != "distort.transform")
         {
-            whole.paths = next;
-            whole.places = whole.places.take().and_then(|places| places.after(&id));
+            let paths = std::mem::replace(&mut whole.paths, next);
+            let places = whole.places.take().and_then(|places| places.after(&id));
+            whole.places = places.map(|places| match paths.first() {
+                Some(path) => places.drawn(path, &whole.paths),
+                None => places,
+            });
         }
         // A Transform effect that no path took is left out of the reference points of the ones after
         // it. One that some paths took counts for all of them, so that they stay in place together.
@@ -8408,7 +8419,10 @@ fn measure_whole(
             } else {
                 let made = apply_one(&e.id, p, path, b, ctx, left, false)?;
                 if apart && e.id == "distort.transform" {
-                    made.subpaths.chunks(path.subpaths.len().max(1)).map(|copy| PathData::new(copy.to_vec())).collect()
+                    // Its copies leave out the subpaths without anchors.
+                    let drawn = |sp: &&craft_geom::SubPath| crate::geometry::has_empty(&made) || !sp.anchors.is_empty();
+                    let count = path.subpaths.iter().filter(drawn).count().max(1);
+                    made.subpaths.chunks(count).map(|copy| PathData::new(copy.to_vec())).collect()
                 } else {
                     vec![made]
                 }

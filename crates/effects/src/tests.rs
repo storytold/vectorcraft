@@ -256,6 +256,75 @@ fn the_closed_subpaths_are_found_in_the_copies_of_a_path_with_an_empty_subpath()
     assert_eq!(apply_geometry(&[fx(open_fills::CLOSED_PARTS, Value::Null), copies], &path, b).subpaths, want);
 }
 
+/// The same for a fill that Roughen moves by the place of each subpath, once a Transform effect that
+/// scales the strokes made each copy a path of its own.
+#[test]
+fn the_copies_of_a_path_with_an_empty_subpath_are_told_apart_in_art() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let fills = |empty: bool| {
+        let mut path = open_and_closed();
+        if empty {
+            path.subpaths.insert(0, SubPath::polyline(&[], false));
+        }
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        n.appearance.items[0].effects_mut().extend([
+            fx(open_fills::CLOSED_PARTS, Value::Null),
+            fx("distort.transform", json!({"moveH": 300, "copies": 1, "strokes": true})),
+            fx("distort.roughen", json!({"size": 10, "detail": 5})),
+        ]);
+        let mut out = vec![];
+        crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
+            out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+        });
+        out
+    };
+    let want = fills(false);
+    assert_eq!(want.len(), 2);
+    assert_eq!(fills(true), want);
+}
+
+/// The copies of an effect after one that joins subpaths are charged to the placement limit once, for
+/// the whole path, and not again for the fill of the closed subpaths.
+#[test]
+fn the_copies_of_the_closed_subpaths_are_charged_once() {
+    use vectorcraft_doc::{live::with_inner_placement_work, open_fills};
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let spent = |effects: &[Effect]| {
+        let mut left = 100;
+        with_inner_placement_work(&mut left, || (apply_geometry(effects, &path, b), 0)).expect("within the limit");
+        100 - left
+    };
+    let effects = [fx("path.offsetPath", json!({"offset": 5})), fx("distort.transform", json!({"moveH": 300, "copies": 2}))];
+    let whole = spent(&effects);
+    assert!(whole > 0);
+    let parted: Vec<_> = std::iter::once(fx(open_fills::CLOSED_PARTS, Value::Null)).chain(effects).collect();
+    assert_eq!(spent(&parted), whole);
+}
+
+/// The path that a moved Rasterize image is made of has the effects before the image still to be
+/// applied, so its fill does not hold the closed subpaths as they were before those.
+#[test]
+fn the_path_of_a_moved_image_finds_the_closed_subpaths_after_its_effects() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeId, open_fills};
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.effects = vec![
+        fx("distort.transform", json!({"moveH": 300})),
+        fx(crate::RASTERIZE, json!({})),
+        fx("distort.transform", json!({"scaleH": 200})),
+        fx("stylize.dropShadow", json!({})),
+    ];
+    let group = crate::placed_image_group(&n).expect("the image is moved");
+    let [piece] = group.children().unwrap() else { panic!("one path") };
+    assert_eq!(piece.appearance.effects.len(), 3);
+    let AppearanceItem::Fill(fill) = &piece.appearance.items[0] else { panic!("the fill comes first") };
+    assert_eq!(fill.effects, [fx(open_fills::CLOSED_PARTS, Value::Null)]);
+    assert!(fill.part.is_none());
+}
+
 /// The same for a fill with a Transform effect that scales its strokes and effects, which makes the
 /// fill a path of its own: Roughen and Tweak after it move the closed subpath by its place in the whole path.
 #[test]
