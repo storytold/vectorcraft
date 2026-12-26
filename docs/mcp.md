@@ -22997,10 +22997,9 @@ the new art would take too much work, so text wrap options were removed from it"
 `imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
 `object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
 `brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
-it apart from their other warnings in `warningDetails`. `effect.expandAppearance`, and `object.expand`
-where it expands the appearance, can still drop the options without the warning on a clip group that has an effect of
-its own, when its clipping path has a stroke and text wrap options and the expanded outline of that path passes this
-limit. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
+it apart from their other warnings in `warningDetails`. `imageTrace.expand` has it for
+the options that this limit left on the hidden image, and not for ones set on that image after tracing. On an Image
+Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
 an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
 Trace object and leaves those of the image. These rules are VectorCraft's own.
 

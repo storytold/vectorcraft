@@ -184,12 +184,24 @@ fn image_holds_wrap(n: &Node) -> bool {
 /// Set the text wrap options of `n`. The hidden image of an Image Trace object loses the ones it
 /// holds, so they do not come back after these.
 fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
-    if image_holds_wrap(n)
-        && let Some(image) = n.children_mut().and_then(|c| c.first_mut())
-    {
-        Arc::make_mut(image).extras_mut().wrap = None;
+    if image_holds_wrap(n) {
+        if let Some(image) = n.children_mut().and_then(|c| c.first_mut()) {
+            Arc::make_mut(image).extras_mut().wrap = None;
+        }
+        n.set_trace_wrap_left(false);
     }
     n.extras_mut().wrap = wrap;
+}
+
+/// Clear the Image Trace record when Make, Release, or Options changes its hidden image's wrap options.
+fn clear_source_wrap_record(d: &mut Document, id: NodeId) {
+    let traced = |g: &Node| g.extras().trace.is_some() && g.children().and_then(|c| c.first()).is_some_and(|image| image.id == id);
+    if let Some(tracing) = d.parent_of(id)
+        && d.node(tracing).is_some_and(traced)
+        && let Some(tracing) = d.node_mut(tracing)
+    {
+        tracing.set_trace_wrap_left(false);
+    }
 }
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
@@ -211,7 +223,12 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.edit("Make Text Wrap", |d, _| {
             for id in &objects {
-                set_wrap(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, Some(w));
+                let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+                let replaced = n.extras().wrap != Some(w);
+                set_wrap(n, Some(w));
+                if replaced {
+                    clear_source_wrap_record(d, *id);
+                }
             }
             for id in &text {
                 d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = None;
@@ -245,6 +262,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = d.node_mut(*id) {
                 set_wrap(n, None);
             }
+            clear_source_wrap_record(d, *id);
         }
         Ok(())
     })?;
@@ -278,7 +296,11 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = d.node_mut(*id)
                 && !matches!(n.kind, NodeKind::Layer { .. })
             {
+                let replaced = n.extras().wrap != Some(w);
                 set_wrap(n, Some(w));
+                if replaced {
+                    clear_source_wrap_record(d, *id);
+                }
             }
         }
         Ok(())

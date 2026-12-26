@@ -961,6 +961,52 @@ mod tests {
         }
     }
 
+    /// Expand Appearance puts the stroke of a clipping path in a group around the clip group, and an
+    /// effect of the clip group then gives the clip group in it another id. The clipping path keeps its
+    /// options within the limit, and past it Expand Appearance warns, with that effect or without it.
+    #[test]
+    fn expanded_clipping_path_with_a_stroke_warns_when_its_group_has_an_effect() {
+        let zig_zag = vectorcraft_doc::Effect {
+            id: "distort.zigZag".into(),
+            params: json!({"size": 0.2, "ridges": 3, "points": "corner"}),
+            visible: true,
+        };
+        let shift = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for effects in [vec![], vec![shift.clone()]] {
+                let case = format!("{count} triangles, {} effects", effects.len());
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let mut clip = filled(d, count);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1);
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    group.appearance.effects = effects;
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                    if n.clips() {
+                        regions.extend(n.children().and_then(|c| c.first()).cloned());
+                    }
+                });
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
     /// Break Link, Delete Symbol and Expand warn once when the art of both instances is past the
     /// limit. An instance deleted with its symbol loses no options, so there is no warning for it.
     #[test]
