@@ -151,7 +151,7 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| d.node(*id).is_some_and(releases)) {
         return ok();
     }
-    s.edit("Release Compound Path", |d, sel| {
+    s.edit_keeping_template_sources("Release Compound Path", &ids, |d, sel| {
         let mut out = vec![];
         let mut released = vec![];
         for id in &ids {
@@ -397,7 +397,7 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| releases_clipping_mask(d, *id)) {
         return ok();
     }
-    s.edit("Release Clipping Mask", |d, sel| {
+    s.edit_keeping_template_sources("Release Clipping Mask", &ids, |d, sel| {
         let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
