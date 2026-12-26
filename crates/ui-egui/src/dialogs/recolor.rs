@@ -1507,7 +1507,7 @@ impl Steps {
             };
         }
         // The rows hold no slider edit or drag, and the selection keeps to them.
-        for k in [COMPS, DRAG, CHANNEL_GESTURE, CHANNEL_CANCEL] {
+        for k in [COMPS, DRAG, DRAGGED, CHANNEL_GESTURE, CHANNEL_CANCEL] {
             d.fields.remove(k);
         }
         let n = rows(d).len();
@@ -1635,8 +1635,13 @@ impl Work {
         let d = &mut self.fields;
         if let Some(before) = filed.edited {
             let mut rs = rows(d);
+            // Rows read from the art again since the drag's move are not the drag's.
+            let dragged = d.fields.get(DRAGGED).and_then(Value::as_array) == Some(&rs);
             snap(app, d, &mut rs);
             keep_tints(&before, &mut rs);
+            if dragged {
+                d.fields.insert(DRAGGED.into(), Value::Array(rs.clone()));
+            }
             d.fields.insert("rows".into(), Value::Array(rs));
         }
         sync_weights(app, d);
@@ -3442,6 +3447,8 @@ fn move_color(rows: &mut [Value], i: usize, hsb: [f32; 3], linked: bool) {
 
 /// The rows when a drag on the Edit tab's wheel started.
 const DRAG: &str = "__drag";
+/// The rows as that drag's last move left them, limited to the library.
+const DRAGGED: &str = "__dragged";
 
 /// The field of the Edit tab's wheel tools: `add` (Add Color) or `remove` (Remove Color).
 const WHEEL_TOOL: &str = "wheelTool";
