@@ -1228,11 +1228,9 @@ impl Importer {
         let stored = self.doc.images.contains_key(&key);
         if !stored {
             let blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: missing.then(|| bytes.clone()), file_font: Default::default() };
-            let preview = link.is_some() && !missing;
-            let blob = match cmyk {
-                // Made from pixels that were read.
-                Some(_) if preview => blob.with_proxy(),
-                None if !missing => self.with_pixels_checked(blob, preview, (pw, ph)),
+            let blob = match (missing, self.files.converted(i.kind()), link.is_some()) {
+                (false, false, preview) => self.with_pixels_checked(blob, preview, (pw, ph)),
+                (false, true, true) => blob.with_proxy(),
                 _ => blob,
             };
             self.doc.images.insert(key.clone(), blob);
@@ -1263,6 +1261,8 @@ impl Importer {
         } else if !preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE {
             return blob;
         }
+        #[cfg(test)]
+        tests::PIXEL_CHECKS.set(tests::PIXEL_CHECKS.get() + 1);
         if let Some(read) = blob.clone().checked_with_proxy(preview) {
             return read;
         }
@@ -1449,6 +1449,8 @@ mod tests {
     thread_local! {
         /// How many times this thread's imports hashed an image's bytes for its key.
         pub(super) static IMAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many pixel checks this thread performs.
+        pub(super) static PIXEL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// When set, this thread's imports hash the bytes of every image for its key, without
         /// the keys kept for earlier images.
         pub(super) static UNKEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1495,6 +1497,39 @@ mod tests {
 
     fn data_url(mime: &str, bytes: &[u8]) -> String {
         format!("data:{mime};base64,{}", crate::base64_encode(bytes))
+    }
+
+    /// `svg` imported with `opts`, and how many images had their pixels read to check them.
+    fn import_counting_pixel_checks(svg: &str, opts: &crate::ImportOptions) -> (Document, Vec<String>, usize) {
+        PIXEL_CHECKS.set(0);
+        let (doc, warnings) = crate::import::import(svg, opts, crate::MAX_NODES).unwrap();
+        (doc, warnings, PIXEL_CHECKS.get())
+    }
+
+    /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again
+    /// to check them; the linked one has its preview. A PNG is checked.
+    #[test]
+    fn converted_images_skip_pixel_checks_and_linked_images_keep_previews() {
+        let width = vectorcraft_doc::links::PROXY_SIZE + 1;
+        let rgb = image::RgbImage::from_pixel(width, 2, image::Rgb([12, 34, 56]));
+        let mut tiff = Vec::new();
+        rgb.write_to(&mut std::io::Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        let read = |path: &str| path.ends_with("a.tiff").then(|| (tiff.clone(), vectorcraft_doc::LinkInfo::new(path)));
+        let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let cases = [(data_url("image/tiff", &tiff), 0, false), ("a.tiff".into(), 0, true), (data_url("image/png", &png(3, 2, 1)), 1, false)];
+        for (href, checks, linked) in cases {
+            let svg = svg_of(&format!(r#"<image href="{href}" width="100" height="100"/>"#));
+            let (doc, warnings, actual) = import_counting_pixel_checks(&svg, &opts);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(actual, checks, "linked: {linked}");
+            let objects = image_objects(&doc);
+            assert_eq!(objects.len(), 1);
+            let object = &objects[0];
+            let blob = &doc.images[&object.key];
+            assert_eq!(blob.mime, "image/png");
+            assert_eq!(object.link.is_some(), linked);
+            assert_eq!(blob.proxy.is_some(), linked);
+        }
     }
 
     /// A little-endian, uncompressed 1 × 1 CMYK TIFF of the inks `cmyk`.

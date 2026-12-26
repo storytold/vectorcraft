@@ -97,9 +97,9 @@ pub(in crate::import) struct Files {
     /// Images linked from linked SVG files were left out, their files not read, past the same
     /// limits for the files read for links.
     too_much_linked: AtomicBool,
-    /// The CMYK TIFF stored in place of a turned CMYK image, by the address of the PNG usvg got
-    /// (kept here too, so the address stays its own).
-    cmyk: Mutex<HashMap<usize, (Bytes, Bytes)>>,
+    /// The PNGs usvg got that were written here from pixels that were read, by address (kept here
+    /// too, so the address stays its own), each with the CMYK TIFF stored in its place, if any.
+    converted: Mutex<HashMap<usize, (Bytes, Option<Bytes>)>>,
     /// The data URLs changed to keys before usvg read them.
     data: Mutex<DataUrls>,
     /// The bytes the image data URLs decoded to so far, whether or not they are images.
@@ -174,6 +174,8 @@ type Bytes = Arc<Vec<u8>>;
 struct Shown {
     kind: RasterKind,
     bytes: Arc<Vec<u8>>,
+    /// Whether these bytes are a PNG written from decoded pixels.
+    converted: bool,
     /// The CMYK TIFF stored in their place: a turned CMYK image's inks, turned.
     cmyk: Option<Vec<u8>>,
 }
@@ -603,22 +605,27 @@ impl Files {
         None
     }
 
-    /// What usvg gets for `shown`, with its CMYK TIFF, when it has one, noted to store in its
-    /// place ([`Files::stored`]).
+    /// What usvg gets for `shown`, noted when it is a PNG written here ([`Files::converted`]), with
+    /// the CMYK TIFF to store in its place ([`Files::stored`]).
     fn keep(&self, shown: Shown) -> (RasterKind, Arc<Vec<u8>>) {
-        if let Some(cmyk) = shown.cmyk
-            && let Ok(mut stored) = self.cmyk.lock()
+        if shown.converted
+            && let Ok(mut converted) = self.converted.lock()
         {
-            stored.insert(key(&shown.bytes), (shown.bytes.clone(), Arc::new(cmyk)));
+            converted.insert(key(&shown.bytes), (shown.bytes.clone(), shown.cmyk.map(Arc::new)));
         }
         (shown.kind, shown.bytes)
+    }
+
+    /// Does `kind` hold a PNG written here, whose pixels need no check?
+    pub(in crate::import) fn converted(&self, kind: &ImageKind) -> bool {
+        matches!(kind, ImageKind::PNG(b) if self.converted.lock().is_ok_and(|images| images.contains_key(&key(b))))
     }
 
     /// The CMYK TIFF stored in place of the image whose data usvg got as `kind`: a CMYK JPEG or
     /// TIFF its orientation turns, which usvg got as PNG.
     pub(in crate::import) fn stored(&self, kind: &ImageKind) -> Option<Arc<Vec<u8>>> {
         let ImageKind::PNG(b) = kind else { return None };
-        self.cmyk.lock().ok()?.get(&key(b)).map(|(_, tiff)| tiff.clone())
+        self.converted.lock().ok()?.get(&key(b)).and_then(|(_, tiff)| tiff.clone())
     }
 
     /// Is `source` a placeholder?
@@ -1260,7 +1267,7 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown
     if let Some(kind) = raster(format)
         && orientation.is_none()
     {
-        return Ok(has_size(kind, &bytes).then_some(Shown { kind, bytes, cmyk: None }));
+        return Ok(has_size(kind, &bytes).then_some(Shown { kind, bytes, converted: false, cmyk: None }));
     }
     let tiff = image::guess_format(&bytes).ok() == Some(F::Tiff);
     let pixels = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format) };
@@ -1296,7 +1303,7 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown
     if let Some(ppi) = shown_ppi {
         png = vectorcraft_doc::ppi::with_png_resolution(&png, ppi);
     }
-    Ok(Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), cmyk }))
+    Ok(Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), converted: true, cmyk }))
 }
 
 /// Does usvg find a size above 0 in the header of raster `bytes`? It leaves out an image without one.
