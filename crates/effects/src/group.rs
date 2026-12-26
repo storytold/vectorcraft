@@ -2549,12 +2549,18 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
 
+/// Evaluate a container, charging for the nodes its paint rows make before creating them.
+/// Returns `None` if the rows exceed the generation budget or a Transform effect copies the container.
+pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluate_container_carrying(doc, n, paints, true).map(|(art, _)| art)
+}
+
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
 /// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
 /// effects measure like the other paths.
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
-    evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
+    evaluate_container_carrying(doc, n, keep, false).map(|(art, _)| art)
 }
 
 /// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
@@ -2588,12 +2594,17 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
 
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
-fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
+fn evaluate_container_carrying(
+    doc: Option<&Document>,
+    n: &Node,
+    keep: fn(&AppearanceItem) -> bool,
+    budget_paint: bool,
+) -> Option<(Node, crate::Carry)> {
     if !is_container(n) {
         return None;
     }
     let _refused = RefusedScope::enter_drawing(doc);
-    with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n, keep))
+    with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n, keep, budget_paint))
 }
 
 /// [`evaluate_container`] of `n`, a plain group that stands for a live object. As in the art of live objects
@@ -2601,13 +2612,22 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// those of the members of a group in it with geometry effects of its own.
 pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let _refused = RefusedScope::enter_drawing(doc);
-    evaluated_container(doc, n, paints).map(|(art, _)| art)
+    evaluated_container(doc, n, paints, false).map(|(art, _)| art)
+}
+
+/// Count each path and the group that holds the paths when a row paints more than one shape.
+fn charge_paint_rows(n: &Node, keep: fn(&AppearanceItem) -> bool, shapes: usize, closed: Option<usize>) -> bool {
+    let nodes = n.appearance.items.iter().filter(|i| keep(i)).fold(0usize, |total, i| {
+        let count = closed.filter(|_| open_fills::fills_only_closed(i)).unwrap_or(shapes);
+        total.saturating_add(count).saturating_add(usize::from(count > 1))
+    });
+    vectorcraft_doc::live::charge_generated(nodes)
 }
 
 /// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
-fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
+fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool, budget_paint: bool) -> Option<(Node, crate::Carry)> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        return Some(copied_container(doc, n, t, keep));
+        return (!budget_paint).then(|| copied_container(doc, n, t, keep));
     }
     let PreparedContainer { mut m, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
     if paint {
@@ -2623,6 +2643,9 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
         let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
+        if budget_paint && !charge_paint_rows(&m, keep, shapes.len(), closed.as_ref().map(Vec::len)) {
+            return None;
+        }
         let painted = |i: &AppearanceItem| match &closed {
             Some(closed) if open_fills::fills_only_closed(i) => {
                 // Settled before the effects, which can open a closed subpath too (Dashes).
@@ -2751,7 +2774,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
     // An Outline Stroke effect after the Transform effect is not among the effects of the source.
     let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
-    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
+    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep, false).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())

@@ -14218,6 +14218,10 @@ gradient and pattern fills as they were because a geometry effect could not be a
 no step changes the art, Expand returns the Expand Appearance error:
 "Expand Appearance: the stroke is too complex to outline" or
 "Expand Appearance: a geometry effect could not be applied in full".
+The fills and strokes of a group or layer can paint other shapes once Object expands a symbol instance, placed document
+or live object in it. Expand then makes paths of them among the members first. When it can't, because the group is not
+selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
+reason, which is the error when nothing else changes (VectorCraft's own rule).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -14558,8 +14562,8 @@ ruby character, underline or strikethrough, and for a fill of the type object it
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
 only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
-holds symbol instances that `object` expands, whether only their art holds it, which Fill and Stroke reach only with
-`object` on), and `object.mesh.create` on a gradient-filled object colours the
+holds symbol instances that `object` expands or a group whose own fills and strokes `object` turns into paths, whether
+only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::SubPath;
 use vectorcraft_doc::Knockout;
@@ -6,7 +6,9 @@ use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
-use super::super::expand::{discard_own_paint, paints_around_effects, paints_effects_under, refuse_painted};
+use super::super::expand::{
+    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+};
 use super::super::flatten::in_clipping_path;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
@@ -829,11 +831,13 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
 }
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
-/// ([`Node::take_effects_as_group`]). With a visible 3D effect the group's Knockout Group is Off, so
-/// its solids draw as the blend's do ([`builds_solid`]).
+/// ([`Node::take_effects_as_group`]), and without fills and strokes of its own that none of them
+/// reads: a blend does not draw those, and a group paints its members with them. With a visible 3D
+/// effect the group's Knockout Group is Off, so its solids draw as the blend's do ([`builds_solid`]).
 fn blend_group(n: &Node) -> Node {
     let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
     let mut g = n.clone();
+    drop_unused_paint(&mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
     if builds_solid(n) {
@@ -847,16 +851,18 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 
 /// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
 /// Only the outer blends that `pick` holds for are expanded, and their ids, which their groups keep, are returned.
-/// With `discard_paint`, each Blend discards its own unused paint as it becomes a group.
-/// The paint of its keys is available for interpolation. It is an error then when a group's own paint would
-/// lose the effects of what a blend in it holds ([`paints_around_effects`]).
+/// The paint of the keys is available for interpolation.
+/// Those in `kept` stay blends. In the art of the others, a group's own paint becomes art where it would
+/// lose the effects of a live object in it, and what has to stay live does ([`before_steps`]).
+/// Without `kept`, both are errors: when a blend's effects read its own paint, and when a group's own paint
+/// would lose the effects of what a blend in it holds ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
 pub(crate) fn expand_blends(
     d: &mut Document,
     roots: &[NodeId],
     left: &mut usize,
-    discard_paint: bool,
+    kept: Option<&HashSet<NodeId>>,
     pick: impl Fn(&Node) -> bool,
 ) -> Result<Vec<NodeId>> {
     fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
@@ -873,12 +879,13 @@ pub(crate) fn expand_blends(
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         blend_roots(n, &mut blends);
     }
-    blends.retain(|id| d.node(*id).is_some_and(&pick));
-    refuse_painted(discard_paint && !blends.is_empty() && paints_effects_under(d, roots))?;
+    blends.retain(|id| !kept.is_some_and(|kept| kept.contains(id)) && d.node(*id).is_some_and(&pick));
+    refuse_painted(kept.is_none() && !blends.is_empty() && paints_effects_under(d, roots))?;
     live::with_generation_budget(*left, || {
         for &id in &blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
-            expand_blend_tree(&mut n, left, discard_paint)?;
+            let scope = PaintScope::of(d, id);
+            expand_blend_tree(d, &mut n, left, kept, scope)?;
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
@@ -887,22 +894,33 @@ pub(crate) fn expand_blends(
     })
 }
 
-fn expand_blend_tree(n: &mut Node, left: &mut usize, discard_paint: bool) -> Result<()> {
+/// Replace `n` and the blends in it, but those in `kept`, by groups of their steps. `scope`: what the
+/// groups around `n` do to it.
+fn expand_blend_tree(d: &mut Document, n: &mut Node, left: &mut usize, kept: Option<&HashSet<NodeId>>, scope: PaintScope) -> Result<()> {
+    let in_steps;
+    let mut kept = kept;
     if is_blend(n) {
-        if discard_paint {
+        if kept.is_none() {
             discard_own_paint(n)?;
         }
         *n = blend_group(n);
         // The live objects in the steps become groups too, some before a group around them can paint.
-        refuse_painted(discard_paint && paints_around_effects(n, false))?;
+        refuse_painted(kept.is_none() && paints_around_effects(n, false))?;
+        if kept.is_some() {
+            in_steps = before_steps(d, n, scope);
+            kept = Some(&in_steps);
+        }
         let made = n.count_with_masks();
         if !live::charge_generated(made) {
             return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
         }
         *left = left.saturating_sub(made);
     }
-    for child in n.children_mut().into_iter().flatten() {
-        expand_blend_tree(Arc::make_mut(child), left, discard_paint)?;
+    let (first, rest) = (scope.child(n, 0), scope.child(n, 1));
+    for (i, child) in n.children_mut().into_iter().flatten().enumerate() {
+        if !kept.is_some_and(|kept| kept.contains(&child.id)) {
+            expand_blend_tree(d, Arc::make_mut(child), left, kept, if i == 0 { first } else { rest })?;
+        }
     }
     Ok(())
 }

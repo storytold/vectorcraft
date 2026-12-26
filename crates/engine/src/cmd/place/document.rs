@@ -28,7 +28,7 @@ use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocum
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_pdf::CropTo;
 
-use super::super::expand::discard_own_paint;
+use super::super::expand::{discard_own_paint, drop_unused_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -1057,8 +1057,9 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
-/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
-/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]), and for fills and
+/// strokes of its own that none of its effects reads, which a placed document does not draw: Break
+/// Link and Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
 /// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
@@ -1067,11 +1068,14 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
 }
 
 /// Symbol fitting limits used by one command's [`expand_all`] calls, keyed by [`file_id`], and
-/// whether to discard the placed documents' own paint.
+/// what to do about paint.
 #[derive(Default)]
 pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
+    /// Refuse a placed document whose effects read its own paint, instead of keeping that paint.
     pub(crate) discard_paint: bool,
+    /// The placed documents and blends that Object › Expand leaves as they are.
+    pub(crate) kept: HashSet<NodeId>,
 }
 
 impl Passes {
@@ -1170,6 +1174,8 @@ fn expand_copies(
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {
             discard_own_paint(&mut out)?;
+        } else {
+            drop_unused_paint(&mut out);
         }
         out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
