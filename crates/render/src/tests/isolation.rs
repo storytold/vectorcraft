@@ -433,7 +433,8 @@ fn brushed_line(d: &mut Document) -> Node {
 }
 
 /// An overprinting brushed stroke in a half-opaque group keeps the stronger ink of each channel on a
-/// print plate, also when the group is in a placed file or in the tile of a pattern in that file.
+/// print plate, also when the group is in a placed file, in the tile of a pattern in that file or in a
+/// file that a repeat in that file shows.
 #[test]
 fn an_overprinting_brushed_stroke_in_a_file_blends_on_the_plate_it_is_drawn_on() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -460,13 +461,19 @@ fn an_overprinting_brushed_stroke_in_a_file_blends_on_the_plate_it_is_drawn_on()
                 file.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(n)]) });
                 n = rect(&mut file, tile, B);
                 n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+            } else if how == "file in a repeat in a file" {
+                let mut outer = Document::new(100.0, 100.0);
+                let inner = placed_as(&mut outer, "isolation-brush-plate inner", file, n);
+                let repeat = vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(inner)], 45.0, 6.0);
+                n = Node::new(outer.alloc_id(), NodeKind::Repeat(repeat));
+                file = outer;
             }
             placed_as(d, &format!("isolation-brush-plate {how}"), file, n)
         });
         d.brush_plate = Some(BrushPlate::new(|_| {}, None));
         render(&d)
     };
-    for how in ["document", "file", "pattern in a file"] {
+    for how in ["document", "file", "pattern in a file", "file in a repeat in a file"] {
         let r = drawn(how);
         // The mark has less red than the art below and more blue: Darken takes its red alone.
         let count = |shows: fn(&[u8]) -> bool| r.pixels.chunks(4).filter(|p| shows(p)).count();

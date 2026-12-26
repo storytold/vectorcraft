@@ -130,7 +130,8 @@ impl SymbolBoxes<'_> {
     /// Makes these boxes count the overprinting fills and strokes in the files placed in the document
     /// as blending when `on`: Separations Preview draws them with Darken
     /// ([`crate::overprint::darken_overprints`]) as it draws each file, while the art of these boxes'
-    /// own document is in the blend modes it is drawn with.
+    /// own document, the symbols of the files mounted in it included, is in the blend modes it is drawn
+    /// with.
     pub fn with_darkened_files(mut self, on: bool) -> Self {
         self.darkens_files = on;
         self.blending.get_mut().clear();

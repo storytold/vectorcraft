@@ -969,7 +969,12 @@ impl Renderer {
                 proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
             }
         }
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(crate::proof::separates(f.opts)).with_brush_check(vectorcraft_brush::is_brush);
+        let symbols = doc
+            .symbol_boxes()
+            .quick()
+            .with_darkened_files(crate::proof::separates(f.opts))
+            .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
+            .with_brush_check(vectorcraft_brush::is_brush);
         let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
         let frame = Frame {
             doc: &doc,
