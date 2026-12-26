@@ -193,7 +193,12 @@ impl Writer<'_> {
                 _ => m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())),
             })
         });
-        let anchors = members.iter().filter_map(|m| m.path_data()).fold(0_usize, |n, p| n.saturating_add(anchor_count(&p.subpaths)));
+        let anchors = members.iter().fold(0_usize, |n, m| {
+            let own = m.path_data().map_or(0, |p| anchor_count(&p.subpaths));
+            // A piece that nothing is left of isn't written.
+            let look = if own == 0 { 0 } else { self.look_text(m.appearance.fill(), m.appearance.stroke()) };
+            n.saturating_add(own).saturating_add(look)
+        });
         if !self.has_art_room(count, anchors) {
             self.warn(super::OBJECT_LIMIT);
             return None;

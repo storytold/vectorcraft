@@ -1968,14 +1968,14 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 
 /// Type `n` in each place that Transform effects that only move ([`transform_moves`]) copy its
 /// glyph outlines to: `n` moved there, the original's place first, with the copies there is room for
-/// ([`vectorcraft_doc::live::EffectCopies`]), each of the anchors of `n`'s frame or path. `None` for
-/// other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
-/// mask or fills and strokes of its own (beyond its characters'), has characters painted with a
-/// gradient or pattern, underlined or struck through, has character strokes and is scaled or sheared, holds inline
-/// graphics or has no glyphs; when the effects would stop copies of its outlines early
-/// ([`transform_offsets`]); when the copies would pass [`MAX_TYPE_COPIES`] or
-/// [`MAX_TYPE_COPY_BYTES`]; and when the copies overlap: what one copy paints (its
-/// character strokes included) reaches into another's box.
+/// ([`vectorcraft_doc::live::EffectCopies`]), each of the anchors of `n`'s frame or path and the size of
+/// its text ([`vectorcraft_doc::live::own_anchors`]). `None` for other objects; for type that is
+/// hidden, in perspective, has effects, transparency, an opacity mask or fills and strokes of its own
+/// (beyond its characters'), has characters painted with a gradient or pattern, underlined or struck
+/// through, has character strokes and is scaled or sheared, holds inline graphics or has no glyphs;
+/// when the effects would stop copies of its outlines early ([`transform_offsets`]); when the copies
+/// would pass [`MAX_TYPE_COPIES`] or [`MAX_TYPE_COPY_BYTES`]; and when the copies overlap: what one
+/// copy paints (its character strokes included) reaches into another's box.
 fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let flat = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });

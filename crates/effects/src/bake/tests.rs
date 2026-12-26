@@ -4049,6 +4049,85 @@ fn a_groups_own_paint_counts_towards_the_anchors_written() {
     assert_eq!(written(&group), 16);
 }
 
+/// A gradient of 12 stops that fills a group counts the 10 lines past the second stop once for each of
+/// the 3 shapes it paints: two squares and a compound path of two squares.
+#[test]
+fn a_groups_own_gradient_counts_its_lines_for_each_shape() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let compound = Node::new(NodeId(73), NodeKind::Compound { children: vec![square(74), square(75)], rule: Default::default() });
+    let mut group = Node::group(NodeId(70), vec![square(71), square(72), Arc::new(compound)]);
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    group.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
+    // GUARDS: the lines of a group's gradient counted once, however many paths are painted with it.
+    assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2 * 4 * 4 + 3 * 10);
+}
+
+/// A group's own fill and stroke each count the glyph outlines of area or point type. The text
+/// bytes and any area frame count once.
+#[test]
+fn a_groups_own_paint_counts_the_outlines_of_type_for_each_paint() {
+    let text = "Café menu";
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let point = TextObject::point(Point::new(20.0, 60.0), text, style);
+    let mut area = point.clone();
+    area.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)) };
+    for (type_object, frame_anchors) in [(area, 4), (point, 0)] {
+        let member = Node::new(NodeId(71), NodeKind::Text(Box::new(type_object)));
+        let mut group = Node::group(NodeId(70), vec![Arc::new(member)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 1.0).into();
+        let doc = doc_with(group.clone());
+        let outlines = crate::group::member_shapes(Some(&doc), &group);
+        let anchors: usize = outlines.iter().map(|(path, _)| path.anchor_count()).sum();
+        assert!(anchors > 0);
+        let written = crate::written_anchors(&doc, &group, &HashSet::new(), usize::MAX);
+        // GUARDS: each paint row counts the glyph outlines, and the text bytes and frame count once.
+        assert_eq!(written, text.len() + frame_anchors + 2 * anchors);
+
+        let square = Node::path(NodeId(72), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+        group.children_mut().unwrap().push(Arc::new(square));
+        let doc = doc_with(group.clone());
+        let instances = HashSet::from([NodeId(72)]);
+        // GUARDS: the group's paint skips the shape of art that replaces an instance.
+        assert_eq!(crate::written_anchors(&doc, &group, &instances, usize::MAX), written);
+    }
+}
+
+/// A group's own gradient counts no lines for type without glyph outlines.
+#[test]
+fn a_groups_own_gradient_counts_no_lines_for_type_without_outlines() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let point = TextObject::point(Point::new(20.0, 60.0), "  ", CharStyle::default());
+    let member = Node::new(NodeId(71), NodeKind::Text(Box::new(point)));
+    let mut group = Node::group(NodeId(70), vec![Arc::new(member)]);
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    group.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
+    // GUARDS: only the two text bytes count for type without glyph outlines.
+    assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2);
+}
+
+/// A gradient that repeats across a group counts, for each shape of the group, the runs that cross it.
+#[test]
+fn a_groups_own_repeating_gradient_counts_the_runs_over_each_shape() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop};
+
+    let rectangle = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 4.0)), Appearance::default_art()));
+    let mut group = Node::group(NodeId(70), vec![rectangle(71, 0.0, 4.0), rectangle(72, 8.0, 16.0)]);
+    for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let ramp = Gradient { spread, repeats: 4, ..Gradient::new(GradientKind::Linear, stops) };
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(ramp)));
+        // A fill fits to x = 0 through 16, so the two shapes paint one and two runs.
+        group.appearance = Appearance::basic(ramp.clone(), Paint::None, 0.0).into();
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 18);
+        // The stroke fits to x = -2 through 18. Its two painted boxes cross two and three runs.
+        group.appearance = Appearance::basic(Paint::None, ramp, 4.0).into();
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 22);
+    }
+}
+
 /// A group's own fill paints the shapes of its members alone. A mask on a member, the fill of a group
 /// among the members, the art that a clip group cuts and a hidden member count once.
 #[test]
@@ -4071,6 +4150,63 @@ fn a_groups_own_paint_counts_only_the_shapes_it_paints() {
         let group = filled(70, vec![member]);
         assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), want, "{what}");
     }
+}
+
+/// A linear gradient of 12 black stops, which counts 10 lines.
+fn twelve_stops() -> Paint {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// A group's own gradient paints a clipping path made of two squares as one region, and paint separated
+/// from a clipping path not at all.
+#[test]
+fn a_groups_own_gradient_counts_the_regions_it_paints() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let clipping = |id, clip| Arc::new(Node::new(NodeId(id), NodeKind::Group { children: vec![clip], clip: true }));
+    let filled = |members| {
+        let mut group = Node::group(NodeId(70), members);
+        group.appearance = Appearance::basic(twelve_stops(), Paint::None, 0.0).into();
+        group
+    };
+    let written = |n: &Node| crate::written_anchors(&doc_with(n.clone()), n, &HashSet::new(), usize::MAX);
+    let apart = Node::path(NodeId(74), shapes::rectangle(Rect::new(10.0, 0.0, 15.0, 5.0)), Appearance::default_art());
+    let two = Arc::new(Node::group(NodeId(72), vec![square(73), Arc::new(apart)]));
+    // GUARDS: the lines counted once for each square of the clipping path.
+    assert_eq!(written(&filled(vec![clipping(71, two)])), 8 + 8 + 10);
+    let mut separated = filled(vec![clipping(71, square(72)), square(73)]);
+    separated.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: NodeId(71), paint: vec![NodeId(73)] }));
+    // GUARDS: the separated square counted as a shape that the group paints.
+    assert_eq!(written(&separated), 8 + 4 + 10);
+}
+
+/// Art in place of a symbol instance adds no lines to a group's repeating gradient, and in a compound
+/// path its opacity mask still counts.
+#[test]
+fn art_in_place_of_an_instance_leaves_the_other_counts_alone() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop};
+    let instances = HashSet::from([NodeId(72)]);
+    let rectangle = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 4.0)), Appearance::default_art()));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let ramp = Gradient { spread: GradientSpread::Repeat, repeats: 4, ..Gradient::new(GradientKind::Linear, stops) };
+    // The second rectangle, which two runs cross, lies alone in the group or in a group of its own.
+    for nested in [false, true] {
+        let second = rectangle(72, 8.0, 16.0);
+        let second = if nested { Arc::new(Node::group(NodeId(73), vec![second])) } else { second };
+        let mut group = Node::group(NodeId(70), vec![rectangle(71, 0.0, 4.0), second]);
+        group.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(ramp.clone()))), Paint::None, 0.0).into();
+        // GUARDS: the lines of the runs over the second rectangle were counted.
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &instances, usize::MAX), 4 + 4, "nested {nested}");
+    }
+
+    let mask = Node::path(NodeId(75), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let mut member = masked_square(72, mask, false);
+    member.appearance = Appearance::basic(twelve_stops(), Paint::None, 0.0).into();
+    let compound = Node::new(NodeId(74), NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() });
+    // GUARDS: the 10 lines of the member, which weren't counted, were taken off its mask's 4 anchors.
+    assert_eq!(crate::written_anchors(&doc_with(compound.clone()), &compound, &instances, usize::MAX), 4);
+    assert_eq!(vectorcraft_doc::live::drawn_anchors(&compound, &instances), 4);
 }
 
 /// An object baked both with and without its copies takes the room for the symbols placed in its mask
