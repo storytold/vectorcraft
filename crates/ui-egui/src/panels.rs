@@ -1053,7 +1053,7 @@ pub(crate) struct PaintInputs {
     may_hold_mesh: bool,
     mesh_points: Option<PaintMeshPoints>,
     characters: Option<(NodeId, usize, usize, bool)>,
-    defaults: (Paint, Paint),
+    defaults: (Paint, Paint, vectorcraft_tools::SwatchPlaces),
 }
 
 impl PaintInputs {
@@ -1072,7 +1072,7 @@ impl PaintInputs {
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
             characters: s.proxy_text_selection(),
-            defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
+            defaults: (s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.places),
         })
     }
 
@@ -1089,7 +1089,7 @@ impl PaintInputs {
             && self.selection.1 == st.selection.target
             && self.selection.2 == st.selection.symbol_part
             && self.selection.3 == st.selection.on_path_member
-            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
+            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke && self.defaults.2 == s.paint.places))
             // The revision and selection match, so `may_hold_mesh` still holds.
             && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
             && self.characters == s.proxy_text_selection()

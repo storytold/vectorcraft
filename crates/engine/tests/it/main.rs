@@ -20,6 +20,7 @@ mod color_contrast;
 mod compound_attributes;
 mod confined_folders;
 mod copy_direct_selection;
+mod current_paint_swatches;
 mod delete_path_pieces;
 mod dimensions;
 mod direct_handle_mirror;

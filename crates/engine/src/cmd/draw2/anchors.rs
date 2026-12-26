@@ -15,8 +15,10 @@ pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sp = vectorcraft_tools::draw2::curvature_spline(&pts, switch_or(p, "closed", false, C)?);
     if let Some(id) = crate::cmd::object_param(p, "id", C)? {
+        let fit = s.swatch_fit(id);
         s.edit("Curvature", |d, sel| {
             *path_mut(d, id)? = PathData::single(sp);
+            fit.refit(d);
             sel.set([id]);
             Ok(())
         })?;
@@ -69,6 +71,8 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(C, format!("unknown op {o:?}"))),
         None => return Err(bad(C, "missing op")),
     };
+    // The path is still being drawn.
+    let fit = matches!(op, CurvatureOp::Extend(_) | CurvatureOp::Close).then(|| s.swatch_fit(id));
     let anchor = s.edit("Curvature", |d, sel| {
         let live_shape = d.node(id).is_some_and(|node| matches!(&node.kind, NodeKind::Path { live: Some(_), .. }));
         let path = path_mut(d, id)?;
@@ -100,6 +104,9 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 if start { sp.anchors.len() - 1 } else { 0 }
             }
         };
+        if let Some(fit) = &fit {
+            fit.refit(d);
+        }
         sel.set([id]);
         sel.anchors.insert(id, [(si, ai)].into());
         Ok(ai)

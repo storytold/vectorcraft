@@ -1354,8 +1354,9 @@ fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed:
 }
 
 /// The Aspect Ratio field with its icon. The default gradient (with nothing selected, or the Live
-/// Paint Bucket's) fits each object and has no aspect: the field is dimmed for it, and for a
-/// gradient that is not centred or follows a stroke.
+/// Paint Bucket's) fits each object and has an aspect only when a gradient swatch gives it one: the
+/// field shows that one and is dimmed for the default gradient, and for a gradient that is not
+/// centred or follows a stroke.
 fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
     let kind = g.gradient.kind;
     let radial = kind.is_centered() && placed && app.session.gradient_edit_has_objects(!app.session.fill_active);

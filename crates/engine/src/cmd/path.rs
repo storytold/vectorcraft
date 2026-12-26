@@ -329,6 +329,7 @@ fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.appendAnchor")?.ok_or_else(|| bad("path.appendAnchor", "missing id"))?;
     let a = anchor_from_json(p, "path.appendAnchor")?;
     let subpath = index_opt(p, "subpath", "path.appendAnchor")?;
+    let fit = s.swatch_fit(id);
     s.edit("Pen", |d, sel| {
         let path = path_mut(d, id)?;
         let si = match subpath {
@@ -352,6 +353,7 @@ fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             },
         };
         let ai = path.subpaths[si].anchors.len() - 1;
+        fit.refit(d);
         let top = compound_or_self(d, id);
         sel.set([top]);
         sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
@@ -375,6 +377,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let h_in = handle("in")?;
     let h_out = handle("out")?;
     let independent = switch_or(p, "independent", false, "path.close")?;
+    let fit = s.swatch_fit(id);
     s.edit("Close Path", |d, sel| {
         let path = path_mut(d, id)?;
         let sp = match subpath {
@@ -394,6 +397,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
                 first.kind = AnchorKind::Corner;
             }
         }
+        fit.refit(d);
         let top = compound_or_self(d, id);
         sel.set([top]);
         Ok(())
@@ -1747,8 +1751,12 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(e) => e,
                 None => nearest_ends(spa, spb).unwrap_or((false, false)),
             };
+            let fit = ends.map(|_| s.swatch_fit(id));
             join_edit(s, &[id], |d, sel| {
                 join_subpaths_in_node(d, id, (sa, sb), (rx, ry), join_kind)?;
+                if let Some(fit) = fit {
+                    fit.refit(d);
+                }
                 sel.set([compound_or_self(d, id)]);
                 Ok(())
             })?;
@@ -1767,8 +1775,13 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(e) => e,
                 None => nearest_ends(spa, spb).unwrap_or((false, false)),
             };
+            // The Pen joins the path it draws to another one with `ends`.
+            let fit = ends.map(|_| s.swatch_fit(a));
             join_edit(s, &[a, b], |d, sel| {
                 join_two(d, a, b, (sa, sb), (rx, ry), join_kind)?;
+                if let Some(fit) = fit {
+                    fit.refit(d);
+                }
                 sel.set([compound_or_self(d, a)]);
                 Ok(())
             })?;

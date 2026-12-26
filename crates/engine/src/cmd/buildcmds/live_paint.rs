@@ -838,8 +838,8 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_param(p, C, pt, scope)?;
     crate::cmd::paint::check_tint(p, C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
-    let paint = paint_from(s, p)?.unwrap_or_else(|| s.paint.fill.clone());
-    let bucket = Bucket { fill: true, paint: &paint, params: p, width: 0.0 };
+    let (paint, swatch) = bucket_takes(s, paint_from(s, p)?, p, true);
+    let bucket = Bucket { fill: true, paint: &paint, swatch, params: p, width: 0.0 };
     let group = object_param(p, "group", C)?;
     let roots = if group.is_none() { root_ids(s, p)? } else { vec![] };
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
@@ -951,12 +951,12 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
     if crate::cmd::paint::gives_dither(given.as_ref(), p) {
         return Err(bad(C, "`dither` applies to gradient fills"));
     }
-    let paint = given.unwrap_or_else(|| s.paint.stroke.clone());
+    let (paint, swatch) = bucket_takes(s, given, p, false);
     let width = number_or(p, "width", s.paint.stroke_width.max(0.0), C)?;
     if !(0.0..=1000.0).contains(&width) {
         return Err(bad(C, "width out of range"));
     }
-    let bucket = Bucket { fill: false, paint: &paint, params: p, width };
+    let bucket = Bucket { fill: false, paint: &paint, swatch, params: p, width };
     let tol = number_or(p, "tolerance", 4.0, C)?.clamp(0.0, 1000.0);
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope != LpScope::One, "\"connected\" or \"samePaint\"")?;
@@ -1017,12 +1017,24 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "group": g.0, "edge": eid.0, "count": count }))
 }
 
+/// The paint a [`Bucket`] of fills (`fill`) or strokes paints with, and whether it lies on a face or
+/// an edge as a swatch does: `given`, which the params `p` give, else the current fill or stroke
+/// with the shape of the swatch it was chosen as.
+fn bucket_takes(s: &Session, given: Option<super::Paint>, p: &Value, fill: bool) -> (super::Paint, bool) {
+    match given {
+        Some(paint) => (paint, crate::cmd::paint::names_swatch(p)),
+        None => (s.paint.shown(fill), s.paint.swatch_place(fill).is_some()),
+    }
+}
+
 /// What `livePaint.fill` or `livePaint.strokeEdge` paints each face or edge it reaches with.
 struct Bucket<'a> {
     /// Paints fills (`livePaint.fill`), else strokes.
     fill: bool,
     /// The paint before it is placed on a face or an edge.
     paint: &'a super::Paint,
+    /// The paint is a swatch, given by the params or chosen as the current fill or stroke.
+    swatch: bool,
     /// The params of the command, which say how the paint is placed.
     params: &'a Value,
     /// The width of the strokes.
@@ -1035,12 +1047,12 @@ impl Bucket<'_> {
     /// with the placement of the pattern it replaces, the one of [`bucket_row`].
     fn placed_on(&self, n: &Node) -> super::Paint {
         let old = bucket_row(&n.appearance, self.fill).and_then(|i| n.appearance.items.get(i)).map(AppearanceItem::paint);
-        let paint = crate::cmd::paint::keep_pattern_xf(self.paint, self.params, old);
+        let paint = if self.swatch { crate::cmd::paint::keep_swatch_xf(self.paint, old) } else { self.paint.clone() };
         if !matches!(paint, super::Paint::Gradient(_)) {
             return paint;
         }
         let grown = |b| if self.fill { b } else { vectorcraft_doc::appearance::stroke_paint_bounds(b, self.width) };
-        crate::cmd::gradient::place_paint(&paint, self.params, n.geometric_bounds().map(grown))
+        crate::cmd::gradient::place_as(&paint, self.params, self.swatch, n.geometric_bounds().map(grown))
     }
 
     /// The faces or edges among `targets` that the bucket changes, each with its new appearance.

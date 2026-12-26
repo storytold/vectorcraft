@@ -186,7 +186,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             let paint = match swatch_paint(s, p, source, C)? {
                 Some(paint) => paint,
                 None if nested.is_some() => return Err(bad(C, "`paint` must give a color, swatch, gradient or pattern")),
-                None => s.paint.fill.clone(),
+                None => s.paint.shown(true),
             };
             // `tint` alone: that tint of the global colour the current fill links to.
             match (super::paint::tint_param(source, C)?, &paint) {

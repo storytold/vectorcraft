@@ -1541,10 +1541,22 @@ impl Session {
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
         // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
         // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
-            &self.paint;
+        let vectorcraft_tools::PaintDefaults {
+            fill,
+            stroke,
+            places,
+            stroke_width,
+            appearance,
+            opacity,
+            blend,
+            style,
+            style_doc,
+            inherited,
+            patterns,
+        } = &self.paint;
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
             start.patterns.take(patterns, &paint.patterns, *fill != paint.fill, *stroke != paint.stroke, *appearance != paint.appearance);
+            start.places.take(places, &paint.places, *fill != paint.fill, *stroke != paint.stroke);
             if *fill != paint.fill {
                 start.fill.clone_from(fill);
             }
@@ -2991,8 +3003,21 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
+    let vectorcraft_tools::PaintDefaults {
+        fill,
+        stroke,
+        places,
+        stroke_width,
+        appearance,
+        opacity,
+        blend,
+        style,
+        style_doc,
+        inherited,
+        patterns,
+    } = now;
     target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
+    target.places.take(places, &left.places, left.fill != *fill, left.stroke != *stroke);
     if left.fill != *fill {
         target.fill.clone_from(fill);
     }
