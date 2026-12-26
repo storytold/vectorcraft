@@ -220,8 +220,7 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form
     let edges = axis_edges(g, series);
     let step = columns_per_series(g.kind);
     (0..series).all(|s| kind_code(g.series_kind(s)).is_some()).then_some(())?;
-    let file_unit = to_art.determinant().abs().sqrt().recip();
-    let (tags, paint_left_out, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, file_unit)?;
+    let (tags, paint_left_out, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, to_art)?;
     if g.kind == GraphKind::Pie {
         let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
         (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
@@ -1134,7 +1133,8 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// paths [`as_drawn`] with one fill and one line alike, caps, joins, miter limit and dashes included
 /// ([`mark_paint`]), whose gradients are one the series keeps ([`SeriesInks`]) and whose paint a file in
 /// `form` holds, that all overprint or all don't ([`series_overprint`]), without a setting the
-/// series would lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
+/// series would lose ([`held_by_series`]) and whose gradients the marks still share with the numbers a file gives in the coordinates
+/// `to_art` takes the document to ([`SeriesInks::shared_in_file`]), every path filled unless the series is drawn as lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
 /// filled lines, a filled path outlined as [`band_outline`] and [`drawn_line_style`] say is a band, any other
 /// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
@@ -1150,8 +1150,9 @@ fn series_groups(
     (right, first_col): (&[bool], usize),
     cmyk: Option<&Document>,
     form: Option<&EditingForm>,
-    file_unit: f64,
+    to_art: Affine,
 ) -> Option<(HashMap<NodeId, String>, bool, bool)> {
+    let file_unit = to_art.determinant().abs().sqrt().recip();
     let mut left_out = false;
     let mut gradient_anchoring_changes = false;
     let step = columns_per_series(g.kind);
@@ -1209,7 +1210,8 @@ fn series_groups(
         let stroke = one_stroke(&lines, &marks);
         (default || stroke.is_some()).then_some(())?;
         let stroke = stroke.flatten().map(|(paint, ..)| paint);
-        inks.held(paths.iter().map(|p| &**p), fill.as_ref(), stroke.as_ref(), form).then_some(())?;
+        let drawn = || paths.iter().map(|p| &**p);
+        (inks.held(drawn(), fill.as_ref(), stroke.as_ref(), form) && inks.shared_in_file(drawn(), to_art, form)).then_some(())?;
         gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.reopen_differently(slot, paths.iter().map(|p| &**p)));
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }

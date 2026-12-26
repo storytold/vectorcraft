@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, PathData, PathEl, Rect};
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{AppearanceItem, GraphicStyle, MAX_GRAPH_SERIES, Node, NodeId, NodeKind, SeriesPaint};
 
 use super::{EDGE, drawn_items, draws};
@@ -167,6 +168,18 @@ impl SeriesInks {
         changes(slot.fill.as_ref(), slot.fill_unit_box, &self.fill) || changes(slot.stroke.as_ref(), slot.stroke_unit_box, &self.stroke)
     }
 
+    /// Whether `marks`, whose inks these are, still share a gradient on their fills and on their strokes, where they do
+    /// now, once a file in `form` (`None`: the version 7 form) has rounded their numbers. `to_art` takes the document to
+    /// the file's coordinates.
+    pub(super) fn shared_in_file<'a>(&self, marks: impl Iterator<Item = &'a Node>, to_art: Affine, form: Option<&EditingForm>) -> bool {
+        if self.fill.is_none() && self.stroke.is_none() {
+            return true;
+        }
+        let written: Vec<Node> = marks.filter_map(|p| as_printed(p, to_art, self.file_unit, form.is_none())).collect();
+        let read = Self::of(written.iter(), self.file_unit);
+        (self.fill.is_none() || read.fill.is_some()) && (self.stroke.is_none() || read.stroke.is_some())
+    }
+
     /// Whether `marks` painted with `fill` and `stroke`, which these gave, are read back with the same paint from a file
     /// in `form` (`None`: the version 7 form): a color, a pattern written as one, or a gradient the marks share and the
     /// form holds ([`holds_gradient`], [`placed`]).
@@ -255,6 +268,79 @@ fn gradients_on(p: &Node) -> impl Iterator<Item = (bool, &GradientPaint, Rect)> 
         };
         Some((item.is_fill(), &**g, on))
     })
+}
+
+/// Mark `p`, a path, with the numbers a file gives back for its points, its stroke widths and the places of its
+/// gradients: they are written with four decimals in the coordinates `to_art` takes the document to, a unit of which is
+/// `file_unit` document units. `by_angle`: as in [`printed_place`]. `None` for a mark without bounds.
+fn as_printed(p: &Node, to_art: Affine, file_unit: f64, by_angle: bool) -> Option<Node> {
+    let path = p.path_data()?;
+    let bounds = p.geometric_bounds()?;
+    let round = |q: kurbo::Point| kurbo::Point::new(crate::ps::written(q.x), crate::ps::written(q.y));
+    let mut look = (*p.appearance).clone();
+    for item in &mut look.items {
+        let on = match &*item {
+            AppearanceItem::Fill(_) => bounds,
+            AppearanceItem::Stroke(s) => s.paint_bounds(bounds),
+        };
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.geom = Some(printed_place(g.gradient.kind, &g.resolve(on), to_art, by_angle));
+        }
+        if let AppearanceItem::Stroke(s) = item
+            && s.width > 0.0
+        {
+            // A width written as 0 is read as a hairline.
+            let width = crate::ps::written(s.width / file_unit);
+            s.width = file_unit * if width > 0.0 { width } else { HAIRLINE };
+        }
+    }
+    let mut outline = path.to_bezpath();
+    outline.apply_affine(to_art);
+    let outline: kurbo::BezPath = outline
+        .iter()
+        .map(|el| match el {
+            PathEl::MoveTo(a) => PathEl::MoveTo(round(a)),
+            PathEl::LineTo(a) => PathEl::LineTo(round(a)),
+            PathEl::QuadTo(a, b) => PathEl::QuadTo(round(a), round(b)),
+            PathEl::CurveTo(a, b, c) => PathEl::CurveTo(round(a), round(b), round(c)),
+            PathEl::ClosePath => PathEl::ClosePath,
+        })
+        .collect();
+    Some(Node::path(p.id, PathData::from_bezpath(&(to_art.inverse() * outline)), look))
+}
+
+/// The place `geom` of a gradient of `kind` as a file gives it back, with numbers written with four decimals in the
+/// coordinates `to_art` takes the document to. The editing data has a matrix with the start, the vector and the one across
+/// it, and the version 7 form (`by_angle`) the start, the angle and the length of a circle or a ramp. Both have the way
+/// from the start to the focal point.
+fn printed_place(kind: GradientKind, geom: &GradientGeom, to_art: Affine, by_angle: bool) -> GradientGeom {
+    let written = crate::ps::written;
+    let (to_doc, radial) = (to_art.inverse(), kind == GradientKind::Radial);
+    let (u, aspect) = (geom.end - geom.start, if radial { geom.aspect } else { 1.0 });
+    let frame = to_art * Affine::new([u.x, u.y, -u.y * aspect, u.x * aspect, geom.start.x, geom.start.y]);
+    let [a, b, c, d, x, y] = frame.as_coeffs().map(written);
+    let numbers = if by_angle {
+        let [a, b, ..] = frame.as_coeffs();
+        let u = kurbo::Vec2::new(a, b);
+        let u = kurbo::Vec2::from_angle(written(u.atan2().to_degrees()).to_radians()) * written(u.hypot());
+        Affine::new([u.x, u.y, -u.y, u.x, x, y])
+    } else {
+        Affine::new([a, b, c, d, x, y])
+    };
+    let [a, b, c, d, x, y] = (to_doc * numbers).as_coeffs();
+    let (start, along, across) = (kurbo::Point::new(x, y), kurbo::Vec2::new(a, b), kurbo::Vec2::new(c, d));
+    if !radial {
+        // The reader runs a ramp square to its bands.
+        let square = kurbo::Vec2::new(-across.y, across.x).normalize();
+        return GradientGeom { start, end: start + square * along.dot(square), aspect: 1.0, focal: None };
+    }
+    let (major, minor) = crate::import::principal_axes(along, across);
+    let focal = geom.focal.and_then(|f| {
+        let way = to_art * f - to_art * geom.start;
+        let way = kurbo::Vec2::new(written(way.x), written(way.y));
+        (way.hypot() > 1e-9).then(|| to_doc * (to_art * start + way))
+    });
+    GradientGeom { start, end: start + major, aspect: (minor.hypot() / major.hypot()).clamp(0.01, 100.0), focal }
 }
 
 /// Whether the ellipse of radial placement `g` is a circle, whose axes don't show.
@@ -656,6 +742,60 @@ mod tests {
             let inks = SeriesInks::of(marks.iter(), file_unit);
             assert_eq!(inks.held(marks.iter(), Some(&paint), None, None), held, "height: {height}");
         }
+    }
+
+    /// Two columns whose fitted ramps are each just under the tolerance off the middle share the gradient until a file
+    /// rounds the second one past it. Ramps on the middle still share it then, in either direction of the file's y axis.
+    #[test]
+    fn a_shared_ramp_must_fit_the_numbers_a_file_gives() {
+        let column = |id, bounds: Rect, y: f64| {
+            let geom = Some(at((bounds.x0, y), (bounds.x1, y)));
+            let fill = Paint::Gradient(Box::new(GradientPaint { geom, ..gradient(GradientKind::Linear) }));
+            Node::path(NodeId(id), shapes::rectangle(bounds), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let (first, second) = (Rect::new(120.0, 200.0, 130.0, 210.0), Rect::new(140.0, 200.00002, 150.0, 210.0001));
+        for (ys, kept) in [((204.990001, 205.010059), false), ((205.0, 205.00006), true)] {
+            let marks = [column(1, first, ys.0), column(2, second, ys.1)];
+            let inks = SeriesInks::of(marks.iter(), 1.0);
+            assert!(shared(&marks, true).is_some(), "{ys:?}");
+            let editing = EditingForm::default();
+            for (to_art, form) in [(Affine::IDENTITY, Some(&editing)), (Affine::FLIP_Y, Some(&editing)), (Affine::FLIP_Y, None)] {
+                // GUARDS: the graph was kept, and a reader found no gradient that the two columns share.
+                assert_eq!(inks.shared_in_file(marks.iter(), to_art, form), kept, "{ys:?}, {form:?}");
+            }
+        }
+    }
+
+    /// Strokes so thin that a file gives them no width come back as hairlines, which still share their gradient.
+    #[test]
+    fn strokes_written_without_a_width_still_share_their_gradient() {
+        let column = |id, x: f64| {
+            let stroke = Paint::Gradient(Box::new(gradient(GradientKind::Linear)));
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 50.0)), Appearance::basic(Paint::None, stroke, 0.00001))
+        };
+        let marks = [column(1, 0.0), column(2, 20.0)];
+        let inks = SeriesInks::of(marks.iter(), 1.0);
+        assert!(shared(&marks, false).is_some());
+        // GUARDS: a stroke of no width had no gradient to share.
+        assert!(inks.shared_in_file(marks.iter(), Affine::IDENTITY, Some(&EditingForm::default())));
+    }
+
+    /// The version 7 form rounds a ramp's angle and length, and the editing data the numbers of its vector. An ellipse in
+    /// the editing data comes back with its vector on its longer axis, whichever one it had.
+    #[test]
+    fn a_printed_place_is_rounded_as_each_form_writes_it() {
+        let ramp = at((0.0, 0.0), (1000.0, 0.00004));
+        let end = |by_angle| printed_place(GradientKind::Linear, &ramp, Affine::IDENTITY, by_angle).end;
+        assert_eq!((end(true).y, end(false).y), (0.0, 0.0));
+        let ramp = at((0.0, 0.0), (1000.0, 0.0004));
+        let end = |by_angle| printed_place(GradientKind::Linear, &ramp, Affine::IDENTITY, by_angle).end;
+        // An angle of 0.00002 degrees is written as none.
+        assert_eq!(end(true).y, 0.0);
+        assert!((end(false).y - 0.0004).abs() < 1e-9, "{:?}", end(false));
+        let ellipse = GradientGeom { aspect: 2.0, ..at((50.0, 50.0), (50.0, 60.0)) };
+        let read = printed_place(GradientKind::Radial, &ellipse, Affine::FLIP_Y, false);
+        assert!((read.length() - 20.0).abs() < 1e-9 && (read.aspect - 0.5).abs() < 1e-9, "{read:?}");
+        assert!((read.end.y - 50.0).abs() < 1e-9, "{read:?}");
     }
 
     #[test]

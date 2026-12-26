@@ -117,6 +117,7 @@ pub use ai::blend_lays_turned;
 pub use ai::blend_work;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::objects_read;
+pub(crate) use ai::principal_axes;
 pub use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
     MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,

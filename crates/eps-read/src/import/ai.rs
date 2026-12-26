@@ -72,6 +72,7 @@ pub use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
+pub(crate) use paint::principal_axes;
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
 pub use read::MAX_AI_ART_COORD;
