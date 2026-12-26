@@ -479,7 +479,7 @@ fn read_opened(
     loop {
         reading = match reading {
             Reading::Done(report) => return Ok(*report),
-            Reading::Again(fonts) => read_pages(bytes, opts, reader, original, Some(fonts))?,
+            Reading::Again(fonts) => read_pages(bytes, opts, reader, original, Some(*fonts))?,
         };
     }
 }
@@ -489,7 +489,33 @@ enum Reading {
     Done(Box<ImportReport>),
     /// Type that came in as outlines draws as the file does in these fonts, which only every page
     /// together gives: the pages are to be read again with them.
-    Again(KeptFonts),
+    Again(Box<KeptFonts>),
+}
+
+/// Gives `doc` the color mode, the profile, the swatches and the patterns of the art that `b` read
+/// from `original`.
+fn take_colors(original: &craft::pdf::syntax::Pdf, doc: &mut Document, b: &mut Builder<'_>) {
+    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
+    if b.colors.cmyk_document() {
+        doc.color_mode = ColorMode::Cmyk;
+        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
+        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    }
+    // CMYK colors painted in `ICCBased` spaces of one profile: the document takes that profile.
+    if b.colors.icc_cmyk {
+        crate::import_profile::adopt_cmyk(original, || true, doc, &mut b.warnings);
+    }
+    doc.swatches.extend(b.colors.swatches());
+    // Tiling patterns are pattern swatches.
+    for p in b.patterns.drain(..) {
+        doc.swatches.push(Swatch {
+            name: p.name.clone(),
+            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
+            global: false,
+            spot: false,
+        });
+        doc.patterns.push(p);
+    }
 }
 
 /// One reading of the pages of [`read_opened`], with the `fonts` an earlier one kept. A reading with
@@ -756,28 +782,7 @@ fn read_pages(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
-    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
-    if b.colors.cmyk_document() {
-        doc.color_mode = ColorMode::Cmyk;
-        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
-        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
-    }
-    // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
-    let icc_cmyk = b.colors.icc_cmyk;
-    if icc_cmyk {
-        crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
-    }
-    doc.swatches.extend(b.colors.swatches());
-    // Tiling patterns are pattern swatches.
-    for p in b.patterns.drain(..) {
-        doc.swatches.push(Swatch {
-            name: p.name.clone(),
-            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
-            global: false,
-            spot: false,
-        });
-        doc.patterns.push(p);
-    }
+    take_colors(original, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.

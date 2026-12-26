@@ -130,7 +130,7 @@ impl Builder<'_> {
     /// Keep the fonts the file carries among the images, once every page is read. `Err`: a line that
     /// came in as outlines draws as the file does in them and there is enough budget to read the
     /// pages again with these fonts.
-    pub(super) fn keep_fonts(&mut self) -> Result<FontKeys, KeptFonts> {
+    pub(super) fn keep_fonts(&mut self) -> Result<FontKeys, Box<KeptFonts>> {
         if let Some(mut fonts) = self.carried.fonts.take() {
             fonts.release_unused();
             self.images.extend(fonts.blobs);
@@ -140,7 +140,7 @@ impl Builder<'_> {
         if !self.can_read_again() {
             return Ok(keys);
         }
-        self.fonts_to_read_with(&keys).map_or(Ok(keys), Err)
+        self.fonts_to_read_with(&keys).map_or(Ok(keys), |fonts| Err(Box::new(fonts)))
     }
 
     /// The fonts of `keys`, whose blobs are among the images, when a line held draws as the file does
