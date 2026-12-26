@@ -3138,3 +3138,46 @@ fn every_printer_option_shows_one_under_another() {
     assert!(media.x1 <= dialog.x1, "inside the dialog: {media:?} {dialog:?}");
     assert!(dialog.width() <= advanced.width() + 1.0, "no wider than Advanced: {} > {}", dialog.width(), advanced.width());
 }
+
+/// A service whose printer reports `verdict`, for the Send as PostScript row.
+struct Verdict(Rc<Cell<Option<Option<bool>>>>);
+
+impl PrintService for Verdict {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Cutter").is_default(true), Printer::new("Office")]
+    }
+    fn print(&mut self, _: &PrintJob) -> Result<String, String> {
+        Ok("Sent".into())
+    }
+    fn cached_postscript(&mut self, _: Option<&str>) -> Option<Option<bool>> {
+        self.0.get()
+    }
+}
+
+fn verdict_app(verdict: Rc<Cell<Option<Option<bool>>>>) -> VectorcraftApp {
+    let services = Services { print: Some(Box::new(Verdict(verdict))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({ "width": 120, "height": 90 })).unwrap();
+    app
+}
+
+/// Send as PostScript is offered for a printer whose driver reads PostScript, hidden for another
+/// while it is off, and stays visible while it is on so an unreadable driver can be turned off.
+#[test]
+fn send_as_postscript_is_offered_for_a_postscript_driver_and_stays_visible_while_on() {
+    let verdict = Rc::new(Cell::new(Some(Some(true))));
+    let mut app = verdict_app(verdict.clone());
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["__driver.postscript"], json!(true), "a PostScript driver offers the row");
+    set(&mut app, "sendAsPostscript", json!(true));
+    pump(&mut app);
+    verdict.set(None);
+    pump(&mut app);
+    assert_eq!(fields(&app)["__driver.postscript"], json!(true), "a kept setting keeps the row while the driver is unreadable");
+
+    let mut app = verdict_app(Rc::new(Cell::new(Some(Some(false)))));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["__driver.postscript"], json!(false), "another driver, with the setting off, hides the row");
+}

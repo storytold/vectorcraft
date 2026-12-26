@@ -1150,6 +1150,17 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         Ok(_) => Some(tl!("Nothing to print")),
         Err(_) => Some(tl!("Can't print these settings: see the Summary")),
     };
+    // The chosen printer's driver, from the verdict the dialog's printer list prefetched: Send as
+    // PostScript is offered only where the driver reads it — or while it is already on, so a kept
+    // setting can be turned off when the driver cannot be read.
+    let send_as_postscript = d.settings["sendAsPostscript"].as_bool() == Some(true);
+    let driver_postscript = send_as_postscript
+        || on(dialogs, |p| p.state().settings.destination.clone()).is_some_and(|destination| match destination {
+            Destination::Printer(name) if !is_file(&name) => {
+                app.services.print.as_mut().and_then(|service| service.cached_postscript(Some(&name))).flatten() == Some(true)
+            }
+            _ => false,
+        });
     on(dialogs, |p| {
         let pending = open.discovery.is_some() || p.state().discovering();
         p.set_sheet(sheet);
@@ -1158,6 +1169,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         for (key, on) in postscript_companions(open.mode, &p.state().settings.destination, level2) {
             p.set_field(key, on.into());
         }
+        p.set_field(DRIVER_POSTSCRIPT, driver_postscript.into());
         p.set_message(message.map(Into::into));
     });
     write_summary(ctx, dialogs, open, pv, &d.settings, has_doc, changed);
@@ -2074,6 +2086,8 @@ fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
 /// Set by the pump while the Printer is PostScript File (or a preset is edited, which keeps them for it): Graphics ›
 /// Data Format takes input.
 const POSTSCRIPT_ON: &str = "__postscript.on";
+/// Set by the pump when the chosen printer's driver reads PostScript: Send as PostScript is offered.
+const DRIVER_POSTSCRIPT: &str = "__driver.postscript";
 /// Set by the pump while Graphics › Language level takes input: PostScript File without a PPD below Level 3.
 const POSTSCRIPT_LEVEL: &str = "__postscript.level";
 
@@ -2118,6 +2132,9 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
             .enabled_when("artboards", PrintArtboards::Range.id())
             .under_option(PrintArtboards::Range.id()),
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
+        flag("sendAsPostscript", tl!("Send as PostScript"))
+            .visible_when(DRIVER_POSTSCRIPT, true)
+            .tooltip(tl!("Send the job to this printer as RAW PostScript, so spot inks such as CutContour reach its RIP by name. The printer's Setup… settings and Printer Options do not apply.")),
         Param::section(tl!("Media")),
         // The web build reads no files by path: it has no PPD row.
         Param::new("ppd.path", tl!("PPD:"), ParamKind::text(""))

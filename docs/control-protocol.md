@@ -1312,13 +1312,17 @@ document starts on `cmyk`), `layers` (true: Write Layers; false: Flat Image, who
 
 Print: File → Print… (`file.print` with no params, Ctrl/Cmd+P) opens the Print dialog on the document's print
 settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are the `print.setup` settings (`copies`,
-`artboards`, `range`, `media`, `orientation`, `placement`, `scaling`, `marks`, `bleed`, `output`, `graphics`,
+`artboards`, `range`, `sendAsPostscript`, `media`, `orientation`, `placement`, `scaling`, `marks`, `bleed`, `output`, `graphics`,
 `color`, `margin`…; a section is an object, as `{field: "marks", value: {"trim": true}}`) plus `printer` (a name from
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), `printerOptions` (the chosen printer's driver
 options, keyword → choice: `{field: "printerOptions", value: {"InputSlot": "Tray2"}}`), and the UI-only `section`
 (General, Marks and Bleed, Output, Graphics, Color Management, Advanced, Printer Options, Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them: to the printer through the system's print queue (the web:
-the browser's print dialog), else, with `PDF File` or no printing available, a save panel for the PDF. After
+document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them:
+through the system's print queue - on Windows as PostScript when Send as PostScript is on (it is offered only for a
+printer whose driver reads PostScript; off by default), so named inks such as `CutContour` reach its RIP, and as the
+PDF otherwise (a printer whose driver reads no PostScript always gets the PDF; macOS and Linux always send the PDF; a
+driver that could not be read stops a PostScript job with an error rather than guessing, while a PDF job prints) -
+through the browser's print dialog on the web, else, with `PDF File` or no printing available, a save panel for the PDF. After
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
 prints without the dialog (with `printerOptions?` for the driver options); `print.printers` lists the printers,
