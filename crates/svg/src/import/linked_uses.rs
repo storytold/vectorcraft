@@ -333,7 +333,8 @@ fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
         }
         let rest = value.get(at + 1..)?;
         let length = match quote {
-            Some(quote) => rest.split_once(quote)?.0.trim_end().len(),
+            // With the other quote in it, it is text of a longer string.
+            Some(quote) => rest.split_once(quote).filter(|(id, _)| !id.contains(['"', '\'']))?.0.trim_end().len(),
             None => rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')')).unwrap_or(rest.len()),
         };
         end = at + 1 + length;
@@ -381,15 +382,17 @@ struct Element {
     parent: Option<usize>,
     /// Is this an unchosen branch of a `<switch>` with no `<foreignObject>` descendants?
     unshown_branch: bool,
-    /// Does usvg leave it out ([`is_rejected`]), with no `<foreignObject>` in it? It is copied without what it
-    /// holds and links to.
+    /// Does usvg leave it out ([`is_rejected`])? It is copied without what it holds and links to.
     rejected: bool,
+    /// Is it copied with what it holds, though usvg doesn't show it there, for the warning about HTML content? It
+    /// is an unchosen branch of a `<switch>` with that content, or it has some and is `rejected`.
+    for_html: bool,
 }
 
 impl Element {
     /// Element `n` with its attributes, without what it holds. Event attributes and those of other
     /// applications are left out.
-    fn of(n: XNode, parent: Option<usize>, unshown_branch: bool, rejected: bool) -> Self {
+    fn of(n: XNode, parent: Option<usize>) -> Self {
         const SERIF: &str = "http://www.serif.com/";
         let id = n.attribute("id").filter(|id| !id.is_empty());
         let label = n.attribute("data-name").or_else(|| n.attribute((INKSCAPE, "label"))).or_else(|| n.attribute((SERIF, "id")));
@@ -416,9 +419,15 @@ impl Element {
             attributes,
             parts: vec![],
             parent,
-            unshown_branch,
-            rejected,
+            unshown_branch: false,
+            rejected: false,
+            for_html: false,
         }
+    }
+
+    /// Is it reached as a child of the element it is in?
+    fn is_reached_child(&self) -> bool {
+        self.namespace.is_some() || reached_child(&self.name)
     }
 
     /// Is `n`, a child of this element, copied with it? Of the elements that aren't SVG, only those in a
@@ -554,13 +563,17 @@ impl File {
                 parent.parts.push(Part::Element(next));
             }
             places.insert(n.id(), next);
-            // The HTML content warning compares the browser and import choices using all branches.
-            if svg_name(n) == Some("switch") && !with_html.contains(&n.id()) {
-                switches.insert(n.id(), switch_child(n));
+            let has_html = with_html.contains(&n.id());
+            if svg_name(n) == Some("switch") {
+                switches.insert(n.id(), (switch_child(n), has_html));
             }
-            let unshown_branch = parent_id.and_then(|id| switches.get(&id)).is_some_and(|selected| *selected != Some(n));
-            let rejected = !with_html.contains(&n.id()) && is_rejected(n);
-            let element = Element::of(n, at, unshown_branch, rejected);
+            // Whether the `<switch>` that doesn't choose it has HTML content.
+            let unchosen = parent_id.and_then(|id| switches.get(&id)).filter(|(selected, _)| *selected != Some(n)).map(|(_, html)| *html);
+            let mut element = Element::of(n, at);
+            element.unshown_branch = unchosen == Some(false);
+            element.rejected = is_rejected(n);
+            // The HTML content warning compares the browser and import choices using all branches.
+            element.for_html = if element.rejected { has_html } else { unchosen == Some(true) };
             bytes += element.bytes();
             prefixed_elements += usize::from(matches!(element.name.as_str(), "a" | "image" | "feImage"));
             if let Some(id) = &element.id {
@@ -752,12 +765,46 @@ impl<'o> Art<'o> {
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
-            if child.unshown_branch {
-                return None;
-            }
-            (child.namespace.is_some() || reached_child(&child.name)).then_some(*n)
+            (!child.unshown_branch && !child.for_html && child.is_reached_child()).then_some(*n)
         });
         held.chain(file.linked(element).into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
+    }
+
+    /// The element at `place`, or what it holds, that is copied only for the warning about HTML content.
+    fn for_html(&self, place: Place) -> Vec<Place> {
+        let Some((file, element)) = self.element(place) else { return vec![] };
+        if element.rejected {
+            return if element.for_html { vec![place] } else { vec![] };
+        }
+        let held = element.parts.iter().filter_map(|part| {
+            let Part::Element(n) = part else { return None };
+            let child = file.elements.get(*n)?;
+            (child.for_html && child.is_reached_child()).then_some((place.0, *n))
+        });
+        held.collect()
+    }
+
+    /// Take the elements `todo` with what they hold and link to in their own files. Their links to other files
+    /// aren't followed, as nothing shows them.
+    fn take_for_html(&mut self, mut todo: Vec<Place>, around: &mut HashSet<Place>) {
+        let mut seen = HashSet::new();
+        while let Some(place) = todo.pop() {
+            if !seen.insert(place) {
+                continue;
+            }
+            let Some(file) = self.files.get_mut(place.0) else { continue };
+            file.taken.insert(place.1);
+            self.take_around(place, around, &mut todo);
+            let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected || element.for_html) else { continue };
+            for part in &element.parts {
+                if let Part::Element(n) = part
+                    && file.elements.get(*n).is_some_and(Element::is_reached_child)
+                {
+                    todo.push((place.0, *n));
+                }
+            }
+            todo.extend(file.linked(element).into_iter().map(|(n, _)| (place.0, n)));
+        }
     }
 
     /// The name the element at `place` is written with.
@@ -800,6 +847,7 @@ impl<'o> Art<'o> {
         let mut todo = self.take_own(own.xml.root_element(), own);
         let mut seen = HashSet::new();
         let mut around = HashSet::new();
+        let mut for_html = vec![];
         for depth in 1..=MAX_FILE_DEPTH {
             // The last depth reads no more files. Its links to elements taken anyway are followed.
             self.stopped |= depth == MAX_FILE_DEPTH;
@@ -817,6 +865,7 @@ impl<'o> Art<'o> {
                 let Some(file) = self.files.get_mut(place.0) else { continue };
                 file.taken.insert(place.1);
                 todo.extend(self.near(place).into_iter().filter(|to| !seen.contains(to)));
+                for_html.extend(self.for_html(place));
                 self.take_around(place, &mut around, &mut todo);
                 if let Some(to) = self.follow(place) {
                     self.uses.insert(place, to);
@@ -831,6 +880,7 @@ impl<'o> Art<'o> {
         let mut links = std::mem::take(&mut own.links);
         links.retain(|link| self.is_taken(link.to, own));
         own.links = links;
+        self.take_for_html(for_html, &mut around);
     }
 
     /// Follow the external links shown by `start`, returning the elements to visit in other files.
@@ -1167,6 +1217,7 @@ mod tests {
         assert_eq!(ids("fill:url(#a);stroke:URL( '#b' ) #c"), ["a", "b"]);
         assert_eq!(ids(r##"fill:url('#a)b');stroke:url( "#c d " )"##), ["a)b", "c d"]);
         assert!(ids("url('#a)").is_empty(), "no closing quote");
+        assert_eq!(ids(r##"font-family:"url('#x";fill:url(#a);font-family:'serif'"##), ["a"]);
         assert_eq!(ids("url(#url(#a) url(#b)"), ["url(#a", "b"]);
         let nested = "url(#".repeat(1_000);
         assert_eq!(ids(&nested), [&nested[5..]]);

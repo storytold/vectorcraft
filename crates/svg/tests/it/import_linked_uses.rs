@@ -526,6 +526,22 @@ fn art_whose_conditions_fail_reads_no_files() {
         assert_eq!(paints(&opened.doc).len(), 1, "{asked:?}");
         assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
     }
+    // Art with HTML content is copied for the warning about that, but its files aren't read either.
+    let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+    let undrawn = format!(r#"<g requiredFeatures="unsupported">{html}{missing}</g>"#);
+    let drawn = r##"<g><use href="more.svg#a"/></g>"##;
+    // What a `<switch>` draws stands in for the HTML content.
+    for (art, warnings) in [
+        (format!("{undrawn}{drawn}"), &["1 object with HTML content (foreignObject) was left out"][..]),
+        (format!("<switch>{undrawn}{drawn}</switch>"), &[]),
+    ] {
+        let sheet = svg(&format!(r#"<g id="art">{art}</g>"#));
+        let more = svg(r#"<rect id="a" width="9" height="9"/>"#);
+        let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet), ("more.svg", more)]);
+        assert_eq!(opened.asked, ["art/sheet.svg", "art/more.svg"]);
+        assert_eq!(paints(&opened.doc).len(), 1, "{warnings:?}");
+        assert_eq!(left_out(&opened.warnings), warnings);
+    }
 }
 
 /// The text in a pattern of another file takes its underline and language from its own file.
