@@ -473,7 +473,13 @@ fn black_midpoints_are_black_ink_alone() {
     (g.stops[0].midpoint, g.stops[1].midpoint) = (0.3, 0.3);
     let inked = g.with_black_midpoints().expect("a moved black midpoint");
     assert_eq!(inked.stops.len(), 5);
-    assert_eq!(inked.stops[3].color, Color::lerp(&black, &cyan, 0.5));
+    let mid = &inked.stops[3];
+    assert_eq!((mid.color, mid.opacity), g.sample(mid.offset), "the midpoint is the gradient's own color at its offset");
+    // The offset is rounded to an `f32`, half an ulp (EPSILON / 4) at 0.65. Over a span of 0.5 and
+    // up to a midpoint of 0.3 that moves the mix position by up to 0.83 EPSILON, and rounding the
+    // steps after it adds less than 2 EPSILON. No channel moves further than the mix position.
+    let half = Color::lerp(&black, &cyan, 0.5).to_rgb();
+    assert!(apart(mid.color.to_rgb(), half) <= 4.0 * f32::EPSILON, "{:?} is not the half mix {half:?}", mid.color);
     let separated = g.in_inks(ink_amounts).expect("the other midpoint needs separation");
     assert!(apart(ink_amounts(&separated.stops[1].color), [0.0, 0.0, 0.0, 0.5]) < 1e-5, "{:?}", separated.stops[1].color);
 }
