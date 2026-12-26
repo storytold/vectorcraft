@@ -1741,13 +1741,17 @@ thread_local! {
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
+    /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
+    static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
-/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Offset Path
+/// effect among those effects ([`LATER_OFFSET`]) and an Outline Stroke effect
+/// ([`crate::reshape::OutlinedMembers`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
+    offset: bool,
     _outlined: crate::reshape::OutlinedMembers,
 }
 
@@ -1764,23 +1768,31 @@ impl LaterGroups {
     }
 
     fn enter_outlined(effects: &[Effect], seed: u64, outlined: crate::reshape::OutlinedMembers) -> Self {
-        let was = LATER_GROUPS.with(|l| l.get());
+        let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
+        LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, _outlined: outlined }
+        LaterGroups { was, offset, _outlined: outlined }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
+        let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
         Self::enter_effects(&counted, seed)
+    }
+
+    /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
+    pub(crate) fn offsets() -> bool {
+        LATER_OFFSET.with(|l| l.get())
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
         LATER_GROUPS.with(|l| l.set(self.was));
+        LATER_OFFSET.with(|l| l.set(self.offset));
     }
 }
 

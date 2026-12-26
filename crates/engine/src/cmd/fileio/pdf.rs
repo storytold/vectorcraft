@@ -671,11 +671,13 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     false
 }
 
-/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, leaving out
-/// the layers that don't print unless the PDF writes them.
+/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
+/// each draws the art (its bleed box: with printer's marks, the art is clipped there and type cut
+/// off short of the marks runs over the page's edge), leaving out the layers that don't print
+/// unless the PDF writes them.
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
-    let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
 }
 
