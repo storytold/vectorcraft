@@ -462,7 +462,9 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
 /// ([`vectorcraft_doc::setup::default_script`]) tries the same fallbacks without the script after
 /// the ones with it (`sa-deva-in`, `sa-deva`, `sa-in`, `sa`). A tag in another script keeps it
 /// (`ks-Deva-IN` tries `ks-deva-in` and `ks-deva`), and one without a script tries the default one
-/// last (`sr-cyrl` for `sr`). With no known default, the usual prefixes apply.
+/// last (`sr-cyrl` for `sr`). With no known default, the usual prefixes apply. An extended language
+/// before the script is left out after the prefixes with it (`zh-yue-Hant-HK` tries `zh-yue-hant-hk`,
+/// `zh-yue-hant`, `zh-hant-hk` and `zh-hant`).
 /// `None` for English and for a tag no pack with a dictionary is for.
 pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
     pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
@@ -482,10 +484,8 @@ fn pack_candidates(tag: &str) -> Vec<String> {
     if base.is_empty() || base == "en" {
         return Vec::new();
     }
-    let script = parts.get(1).copied().filter(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    let script = vectorcraft_doc::setup::script_index(&parts);
     let default_script = vectorcraft_doc::setup::default_script(base);
-    let known_script = script.zip(default_script);
-    let min_prefix_len = if known_script.is_some() { 2 } else { 1 };
     let mut out: Vec<String> = Vec::new();
     let mut add_prefixes = |parts: &[&str], min_len: usize| {
         for n in (min_len..=parts.len()).rev() {
@@ -499,15 +499,22 @@ fn pack_candidates(tag: &str) -> Vec<String> {
             }
         }
     };
-    add_prefixes(&parts, min_prefix_len);
-    if known_script.is_some_and(|(script, default)| script == default) {
-        parts.remove(1);
-        add_prefixes(&parts, 1);
-    }
-    if script.is_none()
-        && let Some(default) = default_script
-    {
-        out.push(format!("{base}-{default}"));
+    match (script, default_script) {
+        (Some(at), Some(default)) => {
+            add_prefixes(&parts, at + 1);
+            // The language and the script without the extended language between them.
+            let plain: Vec<&str> = std::iter::once(base).chain(parts.iter().skip(at).copied()).collect();
+            add_prefixes(&plain, 2);
+            if parts.get(at) == Some(&default) {
+                parts.remove(at);
+                add_prefixes(&parts, 1);
+            }
+        }
+        (None, Some(default)) => {
+            add_prefixes(&parts, 1);
+            out.push(format!("{base}-{default}"));
+        }
+        (_, None) => add_prefixes(&parts, 1),
     }
     out
 }

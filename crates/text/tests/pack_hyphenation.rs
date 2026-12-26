@@ -215,7 +215,8 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
             assert!(points(inside, tag).is_empty(), "{tag}: a mark inside an akshara");
             assert_eq!(points(other, tag), [2, 4], "{tag}: a word the pack doesn't list");
         }
-        packs.install(&region.to_ascii_lowercase().replace('_', "-"), Some(&lists("किकिकि-कि")));
+        let regional = region.to_ascii_lowercase().replace('_', "-");
+        packs.install(&regional, Some(&lists("किकिकि-कि")));
         assert_eq!(points(listed, region), [6], "{region}: its own pack");
         assert_eq!(points(listed, language), [4], "{language}: the language's pack");
         set_hyphenation_exceptions("कि-किकिकि");
@@ -223,6 +224,9 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
         set_hyphenation_exceptions("");
         packs.remove(language);
         assert_eq!(points(inside, language), [2, 4], "{language}: the pack removed");
+        assert_eq!(points(listed, language), [6], "{language}: the pack of the region serves the language");
+        packs.remove(&regional);
+        assert_eq!(points(listed, language), [2, 4, 6], "{language}: both packs removed");
     }
     // A pattern file with exceptions and no pattern isn't read.
     packs.install("sa", Some("\\hyphenation{किकि-किकि}\n"));
@@ -231,9 +235,10 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
     // Qa as one letter, which normalization writes as two.
     let qa = "\u{958}ि\u{958}ि\u{958}ि";
     assert_eq!(points(qa, "sa"), [2, 4], "no pack");
+    packs.install("sa-in", Some(&lists("किकिकि-कि")));
     packs.install("sa", Some(&lists("\u{958}ि\u{958}ि-\u{958}ि")));
     for tag in ["sa", "sa-IN"] {
-        assert_eq!(points(qa, tag), [4], "{tag}: the pack's exception, which no pack of the region has");
+        assert_eq!(points(qa, tag), [4], "{tag}: the pack's exception, which the region's pack doesn't list");
     }
     // A consonant whose virama a non-joiner shows starts no line by the rules, but where the pack marks it.
     let dead = "श्रीमान्\u{200c}को";
@@ -264,6 +269,13 @@ fn a_tag_with_the_default_script_goes_on_to_the_packs_without_one() {
     packs.install("ks-deva", Some(&lists(inside)));
     assert!(points(inside, "ks-Deva").is_empty(), "its own pack");
     assert_eq!(points(listed, "ks-Deva"), [2, 4, 6], "the pack for ks is not read");
+    // The script comes after an extended language.
+    packs.install("kok", Some(&lists("किकि-किकि")));
+    packs.install("kok-gom-deva", Some(&lists(inside)));
+    for tag in ["kok-gom-Deva", "kok-gom-Deva-IN"] {
+        assert!(points(inside, tag).is_empty(), "{tag}: an exception of the pack for the script");
+        assert_eq!(points(listed, tag), [4], "{tag}: an exception of the pack without the script");
+    }
     // Serbian breaks at a pack's patterns: letters that the first pack doesn't know go on to the next.
     packs.install("sr-cyrl", Some("бе1оград"));
     packs.install("sr", Some("нови1сад"));

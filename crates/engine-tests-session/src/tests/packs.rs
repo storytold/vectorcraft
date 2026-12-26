@@ -315,6 +315,13 @@ fn a_tag_in_another_script_does_not_find_the_languages_pack() {
     assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index[..2]).map(|p| p.locale.as_str()), Some("sa-in"));
     assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index).map(|p| p.locale.as_str()), Some("sa-deva"));
 
+    // The script comes after an extended language, which the packs may leave out.
+    let index = [pack("zh"), pack("zh-yue"), pack("zh-hans"), pack("zh-hant")];
+    for (tag, locale) in [("zh-yue-Hant-HK", "zh-hant"), ("zh-yue-Hans", "zh-hans"), ("zh-yue-HK", "zh-yue")] {
+        assert_eq!(packs::pack_for_tag(tag, &index).map(|p| p.locale.as_str()), Some(locale), "{tag}");
+    }
+    assert_eq!(packs::pack_for_tag("zh-yue-Hant-HK", &index[..3]), None, "no pack for the script");
+
     // A tag without a script finds the pack that names the default one.
     let index = [pack("sr-latn"), pack("sr-cyrl")];
     assert_eq!(packs::pack_for_tag("sr-RS", &index).map(|p| p.locale.as_str()), Some("sr-cyrl"));

@@ -23685,7 +23685,8 @@ a pack's exception words. The desktop app and `vectorcraft-cli` read the install
   lists as an exception: it breaks only where the pack marks it. A pack's exception words are read only when its
   pattern file has at least one pattern. A tag that names the script its language is written in by default goes on to
   the packs without that script (`sa-Deva` reads `sa` after `sa-deva`, and `sr-Cyrl` reads `sr` after `sr-cyrl`), but
-  `ks-Deva` never reads `ks`, which is for Arabic letters. The Preferences exceptions come first in every language:
+  `ks-Deva` never reads `ks`, which is for Arabic letters. The script may follow an extended language
+  (`kok-gom-Deva` reads `kok` after `kok-gom-deva`). The Preferences exceptions come first in every language:
   a word listed there breaks only where that list marks it, whatever the pack says, and in either Unicode spelling of its
   letters (precomposed or decomposed). `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text
   in linked frames flows between them again, and the

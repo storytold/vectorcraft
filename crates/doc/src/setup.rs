@@ -247,6 +247,15 @@ pub fn default_script(language: &str) -> Option<&'static str> {
     })
 }
 
+/// Where the script is among a language tag's `subtags`: after the language and up to three
+/// extended language subtags of three letters (`Hant` in `zh-yue-Hant-HK`). `None` for a tag
+/// without one.
+pub fn script_index(subtags: &[&str]) -> Option<usize> {
+    let letters = |subtag: &str, n: usize| subtag.len() == n && subtag.bytes().all(|b| b.is_ascii_alphabetic());
+    let at = 1 + subtags.iter().skip(1).take(3).take_while(|s| letters(s, 3)).count();
+    subtags.get(at).filter(|s| letters(s, 4)).map(|_| at)
+}
+
 /// The [`LANGUAGES`] entry named or tagged `language` (case-insensitive) as a character's
 /// language ([`crate::CharStyle::language`]) stores it: its tag, or `None` for the default (the
 /// first entry); `Err` for a language not in the list.

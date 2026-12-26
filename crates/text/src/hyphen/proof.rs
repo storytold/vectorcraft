@@ -20,7 +20,7 @@ use craft_proof::hyphen::{Patterns, ProofLang, Source, installed_run_breaks, wor
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::canonical_combining_class;
 use unicode_script::{Script, UnicodeScript};
-use vectorcraft_doc::setup::default_script;
+use vectorcraft_doc::setup::{default_script, script_index};
 
 /// `lang`, the language craft-proof reads `tag` as, with the region and script that craft-proof
 /// leaves out of Turkish, Bulgarian, Russian, Polish, Italian and the other languages it has a name
@@ -88,17 +88,18 @@ fn without_region(lang: ProofLang) -> Option<ProofLang> {
 
 /// `lang` without its script, when that is the one the language is written in by default
 /// ([`default_script`]), so that its packs without a script serve it too: `sa` for `sa-Deva`, `sa-IN`
-/// for `sa-Deva-IN` and `sr` for `sr-Cyrl`. `None` for another script (`ks-Deva`, as `ks` is Arabic
-/// letters) and a tag without one.
+/// for `sa-Deva-IN`, `sr` for `sr-Cyrl` and `kok-gom` for `kok-gom-Deva`. `None` for another script
+/// (`ks-Deva`, as `ks` is Arabic letters) and a tag without one.
 fn without_default_script(lang: ProofLang) -> Option<ProofLang> {
     let ProofLang::Pack(locale) = lang else { return None };
     let primary = locale.primary();
-    // The script comes right after the language.
-    let rest = locale.as_str().strip_prefix(primary)?.strip_prefix('-')?.strip_prefix(default_script(primary)?)?;
-    if !rest.is_empty() && !rest.starts_with('-') {
+    let mut subtags: Vec<&str> = locale.as_str().split('-').collect();
+    let at = script_index(&subtags)?;
+    if subtags.get(at).copied() != default_script(primary) {
         return None;
     }
-    PackLocale::new(&format!("{primary}{rest}")).map(ProofLang::Pack)
+    subtags.remove(at);
+    PackLocale::new(&subtags.join("-")).map(ProofLang::Pack)
 }
 
 /// The languages whose packs are read after `lang`'s own, in order: without the region, without the
