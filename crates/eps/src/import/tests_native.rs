@@ -2615,7 +2615,7 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
         }
         let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
         assert!(read, "{what}: {w:?}");
-        assert_eq!(symbol_names(&d).iter().any(|name| name == "Label"), stays, "{what}: {w:?}");
+        assert_eq!(symbol_names(&d).contains(&"Label"), stays, "{what}: {w:?}");
         assert_eq!(left_out_symbols(&w).len(), usize::from(!stays), "{what}: {w:?}");
         let objects = d.layers[0].children().unwrap();
         assert_eq!(objects.len(), 3, "{what}: {w:?}");
