@@ -14883,7 +14883,9 @@ pattern or a symbol counts as the isolated object. Width edits also require the 
 For the Live Paint Bucket, this scope applies to painting existing faces and edges. Without a group,
 `livePaint.fill` can convert selected artwork outside isolation into a Live Paint group.
 When Knife cuts a compound member with a supported bounds-fitted gradient, it may update the enclosing compound's
-stored gradient fit to preserve its appearance.
+stored gradient fit to preserve its appearance. The pieces of an isolated compound member that meet in a hole another
+member makes stay joined, so a straight drag through that hole can leave the whole member uncut. Other parts of the drag
+still cut the member where they split off a piece of their own.
 Splitting the isolated root path into sibling pieces ends that path’s isolation so all selected pieces remain editable.
 
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
