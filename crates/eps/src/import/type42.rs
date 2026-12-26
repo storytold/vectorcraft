@@ -87,6 +87,11 @@ impl Font {
         FontRef::new(&self.data).is_ok_and(|font| in_glyf(&font, gid))
     }
 
+    /// Whether glyph `gid` is past the last one of the font, as its `maxp` table counts them.
+    pub fn is_past_end(&self, gid: u32) -> bool {
+        FontRef::new(&self.data).is_ok_and(|font| font.maxp().is_ok_and(|maxp| gid >= u32::from(maxp.num_glyphs())))
+    }
+
     /// The work reading the character map did since last asked: one operation for each mapping
     /// visited, and one for each 16 of its subtables gone through to look a character up.
     pub fn take_char_map_work(&self) -> u64 {

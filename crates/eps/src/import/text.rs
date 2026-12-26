@@ -1854,19 +1854,17 @@ impl Interp<'_> {
                     Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, text: None, outer, vertical, value: c.value })
                 }
                 // A code without a character mapping in a base font takes its `.notdef` glyph.
-                (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => {
-                    Some(Mapped {
-                        font: d.clone(),
-                        pick: 0,
-                        code: 0,
-                        name: Some(notdef_name.clone()),
-                        cid: None,
-                        text: None,
-                        outer,
-                        vertical,
-                        value: c.value,
-                    })
-                }
+                (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => Some(Mapped {
+                    font: d.clone(),
+                    pick: 0,
+                    code: 0,
+                    name: Some(notdef_name.clone()),
+                    cid: None,
+                    text: None,
+                    outer,
+                    vertical,
+                    value: c.value,
+                }),
                 (Some(Obj::Dict(d)), None) => {
                     let notdef = c.notdef.and_then(|(number, cid)| Some((cid_descendant(fonts.get(number)?)?.clone(), cid)));
                     let cid = c.cid.unwrap_or(0);
@@ -2000,8 +1998,7 @@ impl Interp<'_> {
         }
         let glyphs = self.cid_chars(&font, s)?;
         let Some(first) = glyphs.first() else { return Ok(None) };
-        if !glyphs.iter().any(|g| g.text.is_some())
-            || !glyphs.iter().all(|g| g.cid.is_some() && g.font.same(&first.font) && !g.uses_fallback_text())
+        if !glyphs.iter().any(|g| g.text.is_some()) || !glyphs.iter().all(|g| g.cid.is_some() && g.font.same(&first.font) && !g.uses_fallback_text())
         {
             return Ok(None);
         }
@@ -2387,7 +2384,8 @@ impl Interp<'_> {
         let (outline, w) = match glyph {
             Some(g) => g,
             None => {
-                self.out.warn(MISSING_CID_FONT);
+                let carried = font.borrow().contains_key(&Key::name("sfnts"));
+                self.out.warn(if carried { NO_NOTDEF } else { MISSING_CID_FONT });
                 (craft_geom::BezPath::new(), em)
             }
         };

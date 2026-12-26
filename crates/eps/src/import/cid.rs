@@ -907,7 +907,7 @@ impl Interp<'_> {
             }
         };
         let Some(gid) = gid.and_then(|g| u32::try_from(g).ok()).filter(|g| *g <= u32::from(u16::MAX)) else { return Ok(None) };
-        if gid == 0 && cid != 0 {
+        if (gid == 0 && cid != 0) || data.is_past_end(gid) {
             return Ok(None);
         }
         self.carried_glyph(&Embedded::TrueType(data), gid, draw)

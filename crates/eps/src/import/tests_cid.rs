@@ -303,6 +303,30 @@ fn type2_cidfonts_draw_their_truetype_glyphs_through_cidmap() {
     }
 }
 
+/// A CID whose `CIDMap` entry is past the font's last glyph has no glyph: CID 0's is shown, or, when
+/// CID 0 has none either, nothing, an em wide, with a warning.
+#[test]
+fn cids_mapped_past_the_last_glyph_take_cid_0() {
+    let (h, _) = glyph('H');
+    let count = skrifa::raw::TableProvider::maxp(&skrifa::FontRef::new(FONT).unwrap()).unwrap().num_glyphs();
+    for past in [count, 0xffff] {
+        let shown = |cid_map: &str, codes: &str| {
+            let font = cid2_font(cid_map);
+            let r = super::tests::read(&format!("{font}/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont 10 20 moveto <{codes}> show"));
+            (paths(&r), super::tests::program_warnings(&r.warnings).into_iter().cloned().collect::<Vec<_>>())
+        };
+        let map = format!("<{h:04x}{past:04x}{h:04x}>");
+        let (missing, warnings) = shown(&map, "00010002");
+        assert_eq!(missing.len(), 2, "{past}: {missing:?}");
+        assert_eq!(missing, shown(&map, "00000002").0, "{past}");
+        assert_eq!(warnings, [""; 0], "{past}");
+        let (none, warnings) = shown(&format!("<{past:04x}{past:04x}{h:04x}>"), "00010002");
+        assert_eq!(warnings, [super::text::NO_NOTDEF], "{past}");
+        assert_eq!(none.len(), 1, "{past}: {none:?}");
+        assert!(none[0].x0 > 60.0 && none[0].x0 < 70.0, "{past}: {none:?}");
+    }
+}
+
 /// A glyph counts the elements of a `CIDMap` array it goes through, one operation for each 16, up to
 /// the string its CID is in: those after that string add nothing.
 #[test]
@@ -1895,20 +1919,15 @@ fn notdef_glyphs_take_the_characters_of_the_selected_descendant() {
     assert_eq!(paths(&r).len(), 1);
     let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop (A) show}} (A) cshow"));
     assert_eq!(plain_texts(&r), ["日"], "{:?}", r.warnings);
-    check(&format!(
-        "gsave nulldevice {set} 10 20 moveto (A) false charpath currentpoint pop 10 sub (A) stringwidth pop sub grestore abs 0.01 lt"
-    ));
+    check(&format!("gsave nulldevice {set} 10 20 moveto (A) false charpath currentpoint pop 10 sub (A) stringwidth pop sub grestore abs 0.01 lt"));
 }
 
 /// Text from a notdef descendant keeps the warning for a Unicode stand-in.
 #[test]
 fn unicode_cmap_stand_ins_warn_for_notdef_text() {
     let primary = String::from_utf8(cid_font(true)).unwrap();
-    let mappings = format!(
-        "/CIDSystemInfo [ {} {} ] def 1 usefont 1 beginnotdefchar <65e5> 3722 endnotdefchar",
-        system_info("Identity"),
-        system_info("Japan1")
-    );
+    let mappings =
+        format!("/CIDSystemInfo [ {} {} ] def 1 usefont 1 beginnotdefchar <65e5> 3722 endnotdefchar", system_info("Identity"), system_info("Japan1"));
     let cmap = extending_cmap("Own-H", "UniJIS2004-UTF16-H", &mappings);
     let set = format!("{primary}{cmap}/X /Own-H [/TestCID /NotInFile] composefont 20 scalefont setfont");
     let r = super::tests::read(&format!("{set} 10 20 moveto <65e5> show"));

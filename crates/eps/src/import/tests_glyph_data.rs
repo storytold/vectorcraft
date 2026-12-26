@@ -177,9 +177,8 @@ fn components_that_draw_nothing_count_against_the_budget_each_time() {
         ];
         for (font, set, code, operand, op) in cases {
             // The font is read once before, so that only showing the glyph is counted.
-            let shown = |parts: usize, times: usize| {
-                cost(&format!("{}<{code}> stringwidth pop pop <{}> {operand}", set(parts), code.repeat(times)), op)
-            };
+            let shown =
+                |parts: usize, times: usize| cost(&format!("{}<{code}> stringwidth pop pop <{}> {operand}", set(parts), code.repeat(times)), op);
             let once = shown(PARTS, 1) - shown(1, 1);
             assert!(once >= PARTS as u64 - 1, "{font} {op:?}, last component {last}: {once} more operations");
             let ten = shown(PARTS, 10) - shown(1, 10);
