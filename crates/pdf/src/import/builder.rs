@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED,
-    OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, MASK_HIDES_BELOW, MASK_SHARED,
+    MAX_NESTED, OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
     TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
@@ -1358,11 +1358,12 @@ impl<'p> Builder<'p> {
     }
 
     /// The element of a knockout group that `n` makes when it is an area filled with a pattern through
-    /// an image mask ([`Self::fill_stencil`]); any other object as it is. An image mask bounds the shape
-    /// of what it paints (ISO 32000-1, 8.9.6.2 and 11.4.6), and an object's own opacity mask does not
-    /// lessen what it knocks out. So the area goes in a group that does not knock out, one more object,
-    /// and the group takes its opacity and blend mode. A group with a soft mask round one such area is
-    /// that group already. Without room for the object, the area stays as it is.
+    /// an image mask ([`Self::fill_stencil`]) or an image with a color key or an explicit mask
+    /// ([`Self::alpha_mask`]); any other object as it is. Such a mask bounds the shape of what is painted
+    /// (ISO 32000-1, 8.9.6 and 11.4.6), and an object's own opacity mask does not lessen what it knocks
+    /// out. So the area goes in a group that does not knock out, one more object, and the group takes its
+    /// opacity and blend mode. A group with a soft mask round one such area is that group already. Without
+    /// room for the object, the area stays as it is, with a warning.
     fn stencil_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
         let stencil = |n: &Node, masks: &HashSet<NodeId>| n.extras().mask.as_ref().is_some_and(|m| masks.contains(&m.art.id));
         // Leaves the area opaque, and gives the opacity and the blend mode it had.
@@ -1377,7 +1378,10 @@ impl<'p> Builder<'p> {
             (std::mem::replace(&mut area.opacity, 1.0), std::mem::replace(&mut area.blend, BlendMode::Normal))
         };
         if stencil(&n, &self.stencil_masks) {
-            let Some(left) = self.objects_left.checked_sub(1) else { return n };
+            let Some(left) = self.objects_left.checked_sub(1) else {
+                self.warn(MASK_HIDES_BELOW);
+                return n;
+            };
             self.objects_left = left;
             let (opacity, blend) = take(Arc::make_mut(&mut n));
             let mut g = Node::group(self.id(), vec![n]);
@@ -2671,7 +2675,9 @@ impl<'p> Builder<'p> {
 
     /// This returns the image's alpha (its soft mask, stencil mask or color key, at its own resolution)
     /// as a grayscale image over the image's `w` × `h` pixels (`transform`). `Ok(None)` means the
-    /// decoded alpha is opaque. `Err(())` means the image or mask could not be decoded or stored.
+    /// decoded alpha is opaque. `Err(())` means the image or mask could not be decoded or stored. A mask
+    /// that bounds what the image paints ([`crate::import_image::mask_is_shape`]) goes in
+    /// [`Self::stencil_masks`].
     pub(super) fn alpha_mask(
         &mut self,
         key: u128,
@@ -2707,7 +2713,13 @@ impl<'p> Builder<'p> {
             self.images.insert(k.clone(), blob);
             self.image_keys.insert(mkey, (k, a.width, a.height));
         }
-        Ok(self.placed_alpha_mask(mkey, w, h, transform))
+        let mask = self.placed_alpha_mask(mkey, w, h, transform);
+        if let Some(m) = &mask
+            && crate::import_image::mask_is_shape(r.stream())
+        {
+            self.stencil_masks.insert(m.art.id);
+        }
+        Ok(mask)
     }
 
     fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
@@ -4435,8 +4447,9 @@ mod tests {
             let inside = group.children().unwrap();
             assert_eq!(inside.iter().map(|n| (n.id, n.opacity, n.blend)).collect::<Vec<_>>(), [(area.id, 1.0, BlendMode::Normal)]);
             assert_eq!(inside[0].extras().mask, area.extras().mask);
-            assert_eq!(b.objects_left, 0);
+            assert_eq!((b.objects_left, b.warnings.len()), (0, 0));
             assert_eq!(b.knockout_elements(vec![area.clone()], 0), std::slice::from_ref(&area), "no room");
+            assert_eq!(b.warnings, [MASK_HIDES_BELOW]);
             // The blend mode stays in an isolated group.
             for (isolate, blend, inside) in [(false, BlendMode::Multiply, BlendMode::Normal), (true, BlendMode::Normal, BlendMode::Multiply)] {
                 let mut round = Node::group(b.id(), vec![area.clone()]);

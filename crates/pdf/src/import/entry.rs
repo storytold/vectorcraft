@@ -70,6 +70,11 @@ pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the a
 pub(super) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
      the art below the group, which it should hide, may show through it";
 
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group that a color key,
+/// an explicit mask or an image mask bounds.
+pub(super) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, the art under the clear parts of some images and image masks is hidden";
+
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
 pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
