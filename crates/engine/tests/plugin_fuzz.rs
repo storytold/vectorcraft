@@ -568,6 +568,7 @@ const PANEL_COMMANDS: &[&str] = &[
     "dataset.export",
     "dataset.next",
     "text.addFontFiles",
+    "text.useDocumentFonts",
     "file.save",
     "plugin.remove",
     "command.batch",

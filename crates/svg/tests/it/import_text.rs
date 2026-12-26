@@ -222,6 +222,91 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
     assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255)));
 }
 
+/// The language of the run that holds `part`.
+fn language_of<'a>(t: &'a TextObject, part: &str) -> Option<&'a str> {
+    let run = t.runs.iter().find(|r| r.text.contains(part)).unwrap_or_else(|| panic!("no run holds {part}: {:?}", t.runs));
+    run.style.language.as_deref()
+}
+
+/// SVG 2 §5.11.3 (https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs): characters take the
+/// language of the nearest element that sets one, and `xml:lang` wins over `lang`.
+#[test]
+fn text_takes_the_nearest_language() {
+    let d = open(
+        r#"<g xml:lang="de"><text y="20">outer<tspan lang="fr">plain<tspan>nested</tspan></tspan><tspan lang="it" xml:lang="ES">both</tspan><tspan
+        xml:lang="">none</tspan><tspan xmlns:o="urn:other" o:lang="pl">foreign</tspan></text></g><text y="60">untagged</text>"#,
+    );
+    let t = texts(&d);
+    assert_eq!(t.len(), 2, "{t:?}");
+    for (part, language) in
+        [("outer", Some("de")), ("plain", Some("fr")), ("nested", Some("fr")), ("both", Some("es")), ("none", None), ("foreign", Some("de"))]
+    {
+        assert_eq!(language_of(t[0], part), language, "{part}");
+    }
+    assert_eq!(language_of(t[1], "untagged"), None);
+}
+
+/// The default language is stored as none, a tag the language list lacks stays as the file writes
+/// it, and a value that is no language tag gives no language, not the one around it.
+#[test]
+fn language_tags_are_read_as_type_stores_them() {
+    let longest = "de-Latn-DE-1996-x-aaaaaaaa-bbbbbbbb";
+    assert_eq!(longest.len(), 35);
+    let too_long = format!("{longest}-c");
+    for (tag, language) in [
+        ("en-us", None),
+        ("en", None),
+        ("en-AU", Some("en-AU")),
+        (" TR ", Some("tr")),
+        ("fr-CA", Some("fr-CA")),
+        ("x-unknown", Some("x-unknown")),
+        (longest, Some(longest)),
+        (too_long.as_str(), None),
+        ("not a tag", None),
+        ("de--CH", None),
+        ("1996", None),
+        ("abcdefghi", None),
+        // A name in the language list is not its tag.
+        ("English: UK", None),
+        ("German", None),
+        ("en-GB-oed", Some("en-GB-oed")),
+        // Extended language, script, region, variants, extensions and private use, in that order.
+        ("zh-yue-Hant-HK", Some("zh-yue-Hant-HK")),
+        ("es-419", Some("es-419")),
+        ("sl-rozaj-1994", Some("sl-rozaj-1994")),
+        ("de-a-ab-cd-u-co-phonebk-x-y", Some("de-a-ab-cd-u-co-phonebk-x-y")),
+        // Of the tags that start with `i-`, only the registered ones.
+        ("i-klingon", Some("i-klingon")),
+        ("I-Default", Some("I-Default")),
+        ("i-foo", None),
+        ("i-klingon-x", None),
+        ("i", None),
+        ("de-DE-Latn", None),
+        ("de-a", None),
+        ("de-a-b", None),
+        ("de-x", None),
+        ("x", None),
+    ] {
+        let d = open(&format!(r#"<text y="20" xml:lang="nl">Dutch <tspan xml:lang="{tag}">inner</tspan></text>"#));
+        let t = only_text(&d);
+        assert_eq!(language_of(t, "Dutch"), Some("nl"), "{tag}");
+        assert_eq!(language_of(t, "inner"), language, "{tag}");
+    }
+}
+
+/// A text shown by `<use>` takes the `<use>`'s language, also where two of them differ in nothing
+/// else.
+#[test]
+fn a_use_passes_its_language_on_to_the_text() {
+    for name in ["lang", "xml:lang"] {
+        let d = open(&format!(
+            r##"<defs xml:lang="nl"><text id="t" y="50">HI</text></defs><use href="#t" {name}="de"/><use href="#t" {name}="fr"/><use href="#t"/>"##
+        ));
+        let languages: Vec<_> = texts(&d).into_iter().map(|t| language_of(t, "HI")).collect();
+        assert_eq!(languages, [Some("de"), Some("fr"), None], "{name}");
+    }
+}
+
 /// A `<use>` inside the text it shows does not make the text inherit from itself.
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
@@ -691,6 +776,113 @@ fn rtl_letter_spaced_lines_stay_on_their_anchor() {
     assert!(close(e[1].0, 200.0 - a / 2.0, 1e-6), "the middle line is centered on 200 with its tracking: {e:?}");
 }
 
+/// The spaces at a line's end are part of the advance `text-anchor` aligns, tracked or not, on
+/// left-to-right and right-to-left lines and after a right-to-left character, and an exported
+/// line reads back where it was.
+#[test]
+fn anchored_lines_that_end_in_spaces_stay_where_a_reader_draws_them() {
+    // (attributes, text, share of the advance left of x = 200)
+    for (attributes, text, share) in [
+        (r#"text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"text-anchor="end" letter-spacing="8""#, "WAVE  ", 1.0),
+        (r#"text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  ", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  ", 1.0),
+        (r#"direction="rtl""#, "WAVE  ", 1.0),
+        (r#"direction="rtl" text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="end""#, "WAVE  ", 0.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="40" {attributes}>{text}</text>"#));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), text, "{attributes}: the spaces are kept");
+        let (left, right) = line_edges(t)[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes} {text:?}: the advance spans {left}..{right}, so it does not start at {want}");
+        // A right-to-left line with letter spacing is exported as outlines.
+        if attributes.contains("rtl") && attributes.contains("letter-spacing") {
+            continue;
+        }
+        let back = import(&vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default())).unwrap();
+        let (again, _) = line_edges(only_text(&back))[0];
+        assert!(close(again, left, 1e-3), "{attributes}: read back, the line starts at {again}, not {left}");
+    }
+}
+
+/// A space before a line's end counts on that line alone: lines that need different moves each
+/// sit on their own anchor, left-to-right and right-to-left.
+#[test]
+fn lines_that_end_in_a_space_keep_their_anchor_beside_lines_that_do_not() {
+    // (attributes of the `<text>`, share of the advance of an `end` line left of x = 200)
+    for (attributes, end) in [(r#"letter-spacing="4""#, 1.0), (r#"direction="rtl""#, 0.0)] {
+        let d = open(&format!(
+            r#"<text y="60" font-size="20" {attributes}><tspan x="200" text-anchor="middle">Wave </tspan><tspan x="200" dy="30" text-anchor="end">Long </tspan><tspan x="200" dy="30" text-anchor="end">Line</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Wave \nLong \nLine");
+        for ((left, right), share) in line_edges(t).into_iter().zip([0.5, end, end]) {
+            let want = 200.0 - share * (right - left);
+            assert!(close(left, want, 1e-6), "{attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+        }
+    }
+    // A line of absolutely placed characters: every line is placed by its glyphs' edges already.
+    let d = open(
+        r#"<text y="40" font-size="20" direction="rtl" text-anchor="end"><tspan x="200">Wave </tspan><tspan x="50 100" dy="30">ab</tspan></text>"#,
+    );
+    let e = line_edges(only_text(&d));
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert!(close(e[0].0, 200.0, 0.05) && close(e[1].0, 50.0, 0.05), "{e:?}");
+    // A line separator's lines share one paragraph: the spaces of the second don't move the first.
+    let d = open(r#"<text x="200" y="100" xml:space="preserve" font-size="20" direction="rtl" text-anchor="end">AB&#x2028;CD   </text>"#);
+    let e = line_edges(only_text(&d));
+    assert!(close(e[0].0, 200.0, 1e-6), "{e:?}");
+    // The spaces before the separator are at the end of the first line, and count on it.
+    for (attributes, text, share) in [
+        (r#"direction="rtl" text-anchor="end""#, "AB   &#x2028;CD", 0.0),
+        (r#"direction="rtl" text-anchor="middle""#, "AB   &#x2028;CD", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  &#x2028;CD", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  &#x2028;CD", 1.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="20" {attributes}>{text}</text>"#));
+        let e = line_edges(only_text(&d));
+        assert_eq!(e.len(), 2, "{attributes}: {e:?}");
+        let (left, right) = e[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes}: the first line spans {left}..{right}, so it does not start at {want}");
+    }
+    // A line of only spaces draws nothing: it gets no indent beside lines that move alike or not at all.
+    for spacing in ["", r#"letter-spacing="4""#] {
+        let d = open(&format!(
+            r#"<text font-size="20" text-anchor="middle" {spacing}><tspan x="200" y="40">Hello</tspan><tspan x="200" y="65"> </tspan><tspan x="200" y="90">World</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Hello\n \nWorld");
+        assert!(t.paras.is_empty(), "{spacing}: every line keeps the same paragraph style");
+        let (left, right) = line_edges(t)[0];
+        assert!(close((left + right) / 2.0, 200.0, 1e-6), "{spacing}: the first line spans {left}..{right}");
+    }
+}
+
+/// Lines at different x keep their places on type whose transform scales it, up or down: the
+/// scale goes into the type's size, and into the indents that place its lines.
+#[test]
+fn lines_of_scaled_type_keep_their_own_x() {
+    // (scale, font size, first x, second x, dy): 20 pt lines at 200 and 260 in the document
+    for (scale, size, a, b, dy) in [(2.0, 10.0, 100.0, 130.0, 15.0), (0.1, 200.0, 2000.0, 2600.0, 300.0)] {
+        for (attributes, share) in [("", 0.0), (r#"text-anchor="middle""#, 0.5), (r#"direction="rtl" text-anchor="end""#, 0.0)] {
+            let d = open(&format!(
+                r#"<text transform="scale({scale})" y="{dy}" font-size="{size}" {attributes}><tspan x="{a}">Wave </tspan><tspan x="{b}" dy="{dy}">Line</tspan></text>"#
+            ));
+            let t = only_text(&d);
+            assert!(!t.runs.is_empty() && t.runs.iter().all(|r| close(r.style.size, 20.0, 1e-4)), "the scale goes into the size");
+            for ((left, right), x) in line_edges(t).into_iter().zip([200.0, 260.0]) {
+                let want = x - share * (right - left);
+                assert!(close(left, want, 1e-3), "scale({scale}) {attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+            }
+        }
+    }
+}
+
 /// Each line is a chunk anchored by the `text-anchor` and `direction` of its first character.
 #[test]
 fn rtl_lines_use_each_chunk_first_character_direction_and_anchor() {
@@ -779,7 +971,7 @@ fn unicode_bidi_is_not_inherited_and_reads_from_the_cascade() {
     assert!(w.len() == 1 && w[0].contains("inside another"), "{w:?}");
     // A `unicode-bidi` on the `<text>` or a group is not passed on to the `<tspan>`.
     let (t, _) = read(r#"<g unicode-bidi="embed"><text y="40" unicode-bidi="embed">ab <tspan direction="rtl">12</tspan></text></g>"#);
-    assert!(t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
     // From a CSS rule and from `style`; `direction` inherits from the `<text>`.
     for body in [
         r#"<style>.e{unicode-bidi:embed}</style><text y="40" direction="rtl">ab <tspan class="e">12</tspan></text>"#,
@@ -1573,6 +1765,7 @@ fn plain_texts_among_siblings_stay_texts() {
 fn far_off_positions_stay_finite() {
     let d = open(r#"<text x="1e308 -1e308 1e308" y="1e308" dx="1e308 1e308" dy="1e308 1e308" rotate="inf 5" text-anchor="middle">abc</text>"#);
     let t = only_text(&d);
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(t.xf.as_coeffs().iter().all(|v| v.is_finite()), "{:?}", t.xf);
     for r in &t.runs {
         assert!(r.style.baseline_shift.is_finite() && r.style.kerning.is_none_or(f64::is_finite) && r.style.rotation.is_finite(), "{r:?}");
@@ -1804,6 +1997,32 @@ fn flowed_text_becomes_area_type() {
     assert!(close(b.x0, 20.0, 1e-6) && close(b.y0, 30.0, 1e-6) && close(b.x1, 120.0, 1e-6) && close(b.y1, 190.0, 1e-6), "{b:?}");
     assert!(close(t.runs[0].style.size * t.xf.determinant().abs().sqrt(), 16.0, 1e-6));
     assert!(w.iter().any(|w| w.contains("flowRoot")), "{w:?}");
+}
+
+/// Flowed text keeps the language of each paragraph and span, with white space collapsed across
+/// them, and stays one run where they share a language.
+#[test]
+fn flowed_text_keeps_its_languages() {
+    let flow = |paras: &str| {
+        let d = open(&format!(r#"<flowRoot lang="nl"><flowRegion><rect width="200" height="160"/></flowRegion>{paras}</flowRoot>"#));
+        let t = only_text(&d);
+        t.runs.iter().map(|r| (r.text.clone(), r.style.language.clone())).collect::<Vec<_>>()
+    };
+    let run = |text: &str, language: Option<&str>| (text.to_string(), language.map(str::to_string));
+    assert_eq!(
+        flow(
+            r#"<flowPara/><flowPara xml:lang="de">  Grün <flowSpan xml:lang="fr"> bleu </flowSpan> rot </flowPara><flowPara> geel  </flowPara><flowPara lang="">x</flowPara>"#
+        ),
+        [run("\nGrün ", Some("de")), run("bleu ", Some("fr")), run("rot\n", Some("de")), run("geel\n", Some("nl")), run("x", None)]
+    );
+    assert_eq!(flow("<flowPara>een <flowSpan>twee</flowSpan></flowPara><flowPara>drie</flowPara>"), [run("een twee\ndrie", Some("nl"))]);
+    // A space between two spans has the language of the first white space there, and white space at
+    // either end of a paragraph goes.
+    let space = r#"<flowSpan xml:lang="fr"> </flowSpan>"#;
+    assert_eq!(flow(&format!("<flowPara>a{space}b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a{space} b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a {space}b</flowPara>")), [run("a b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>{space}a{space}</flowPara><flowPara>{space}b</flowPara>")), [run("a\nb", Some("nl"))]);
 }
 
 /// Flowed text that can't be read is left out with a warning each, and never stops the import: no

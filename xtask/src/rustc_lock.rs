@@ -10,7 +10,8 @@
 //! such a harness starts only when no other compile is running, and nothing else starts until it
 //! ends; the other compiles still run in parallel up to Cargo's job count. A `RUSTC_WRAPPER` set
 //! before (sccache, say) still runs, inside the lock. Cargo's fingerprints leave the wrapper out,
-//! so the archive commands and later builds find the units fresh without it.
+//! so the archive commands and later builds find the units fresh without it. The harnesses of the
+//! vectorcraft-engine-tests crates, which hold most of the engine's tests, compile alone too.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -24,7 +25,14 @@ pub const LOCK_ENV: &str = "XTASK_RUSTC_LOCK";
 const INNER_ENV: &str = "XTASK_RUSTC_INNER_WRAPPER";
 
 /// The crates (rustc's `--crate-name`) whose library test harness compiles alone.
-pub const ALONE: [&str; 2] = ["vectorcraft_engine", "vectorcraft_ui_egui"];
+pub const ALONE: [&str; 6] = [
+    "vectorcraft_engine",
+    "vectorcraft_engine_tests_draw",
+    "vectorcraft_engine_tests_paint",
+    "vectorcraft_engine_tests_files",
+    "vectorcraft_engine_tests_session",
+    "vectorcraft_ui_egui",
+];
 
 /// Sets `cmd`, a cargo command of `ci archive`, to run its compiles through [`wrap`] with the lock
 /// file `lock`; a `RUSTC_WRAPPER` already in the environment runs inside it.
@@ -123,6 +131,7 @@ mod tests {
     #[test]
     fn only_the_test_harness_of_a_large_crate_compiles_alone() {
         assert!(alone(&args(&["--crate-name", "vectorcraft_engine", "--edition=2024", "--test", "src/lib.rs"])));
+        assert!(alone(&args(&["--crate-name", "vectorcraft_engine_tests_draw", "--edition=2024", "--test", "src/lib.rs"])));
         assert!(alone(&args(&["--crate-name", "vectorcraft_ui_egui", "--test", "src/lib.rs"])));
         // The library itself, another crate's harness, and a crate whose name only starts the same.
         assert!(!alone(&args(&["--crate-name", "vectorcraft_engine", "--crate-type", "lib", "src/lib.rs"])));

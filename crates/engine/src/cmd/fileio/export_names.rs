@@ -72,6 +72,53 @@ pub(super) fn distinct_names_by(names: impl IntoIterator<Item = String>, key: im
         .collect()
 }
 
+/// Bytes of files that are always kept, whatever the computer's memory.
+const REPLY_BYTES: u64 = 1 << 28;
+
+/// An error when a raster export's `files` don't fit in this computer's memory beside a reply that
+/// holds them as base64, and the first of several twice ([`write_encoded`]).
+pub(super) fn check_encoded_reply(enc: &Encoded) -> Result<()> {
+    let again = enc.files.first().filter(|_| enc.files.len() > 1).map_or(0, |(_, bytes)| bytes.len() as u64);
+    check_reply(enc.files.iter().map(|(_, bytes)| bytes.len() as u64).sum(), again)
+}
+
+/// An error when `files` bytes of files don't fit in this computer's memory beside a reply that
+/// holds them as base64, `again` bytes of them twice.
+pub(super) fn check_reply(files: u64, again: u64) -> Result<()> {
+    if files <= REPLY_BYTES {
+        return Ok(());
+    }
+    reply_fits(files, again, vectorcraft_render::installed_memory())
+}
+
+/// An error when `files` bytes kept to pack into one ZIP file, the largest of them `largest` bytes,
+/// don't fit in this computer's memory beside the ZIP.
+pub(super) fn check_zip(files: u64, largest: u64) -> Result<()> {
+    if files <= REPLY_BYTES {
+        return Ok(());
+    }
+    zip_fits(files, largest, vectorcraft_render::installed_memory())
+}
+
+/// [`check_zip`] on a computer with `memory` bytes, three quarters of which may be used. A file is
+/// packed on its own before it joins the ZIP. Where the memory isn't known, every size is allowed.
+fn zip_fits(files: u64, largest: u64, memory: Option<u64>) -> Result<()> {
+    if files <= REPLY_BYTES || memory.is_none_or(|m| 2 * files + largest <= m / 4 * 3) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!("the files are {} MB, too large to pack into a ZIP on this computer: export them without one", files / 1_000_000)))
+}
+
+/// [`check_reply`] on a computer with `memory` bytes, three quarters of which may be used. The reply
+/// is written out once more as text. Where the memory isn't known, every reply is allowed.
+fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
+    let base64 = (files + again).div_ceil(3) * 4;
+    if files <= REPLY_BYTES || memory.is_none_or(|m| files + 2 * base64 <= m / 4 * 3) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!("the export is {} MB, too large to return in a reply on this computer: export it to a file", files / 1_000_000)))
+}
+
 /// Write an export's files for the destination `path` → `{path, bytes, files?, linked?, …extra}`
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
@@ -94,15 +141,16 @@ pub(super) fn write_encoded(
         None => json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) }),
     };
     if path.is_some() {
-        // An image an SVG links to is named after its bytes: a file by its name that holds them
-        // already is left as it is.
+        // An image that an SVG, DXF or DWG file links to is named after its content: a file by its
+        // name that holds its bytes already is left as it is.
         let linked_at = enc.files.len()..enc.files.len() + enc.linked.len();
-        let writes: Vec<_> =
-            files.iter().enumerate().filter(|(i, (p, bytes))| !(linked_at.contains(i) && holds_bytes(p, bytes))).map(|(_, f)| f).collect();
+        let writes: Vec<_> = files.iter().enumerate().filter(|(i, (p, bytes))| !(linked_at.contains(i) && holds_bytes(p, bytes))).collect();
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (p, _) in &writes {
-                super::access::may_write_file(p)?;
+            for (i, (p, bytes)) in &writes {
+                let check = || super::access::may_write_file(p);
+                let checked = if linked_at.contains(i) { write_image_again(p, bytes, check) } else { check() };
+                checked?;
                 if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
                     return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
                 }
@@ -110,8 +158,14 @@ pub(super) fn write_encoded(
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
-        for (p, bytes) in writes {
-            super::access::write_export_file(p, bytes, None, lossy)?;
+        for (i, (p, bytes)) in writes {
+            let write = || super::access::write_export_file(p, bytes, None, lossy);
+            if linked_at.contains(&i) {
+                write_image_again(p, bytes, write)?;
+                note_image(p, bytes);
+            } else {
+                write()?;
+            }
         }
     }
     let Some((first, bytes)) = main.first() else { return Err(EngineError::Other("the export wrote no file".into())) };
@@ -142,6 +196,33 @@ pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn holds_bytes(_: &str, _: &[u8]) -> bool {
     false
+}
+
+/// Records the completed write of an image that an SVG, DXF or DWG file links to for
+/// [`write_image_again`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn note_image(path: &str, bytes: &[u8]) {
+    crate::file_access::note_contents(path, bytes);
+}
+
+/// Notes nothing on the web, which writes no files.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn note_image(_: &str, _: &[u8]) {}
+
+/// Runs `f` with the write-again flag set when the file at `path` has the size of `bytes`,
+/// cannot be read, and the batch's last noted write to it is of `bytes`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write_image_again<T>(path: &str, bytes: &[u8], f: impl FnOnce() -> T) -> T {
+    let again = std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+        && (super::may_read(path).is_err() || std::fs::File::open(path).is_err())
+        && crate::file_access::wrote_contents(path, bytes);
+    crate::file_access::writing_again(again, f)
+}
+
+/// Runs `f` on the web, which writes no files.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn write_image_again<T>(_: &str, _: &[u8], f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 /// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
@@ -306,11 +387,80 @@ pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) ->
 mod tests {
     use super::*;
 
+    #[test]
+    fn write_image_again_requires_an_unreadable_file_of_the_noted_bytes() {
+        use crate::file_access::{AutomationRoots, confine, is_writing_again, with_written_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("write-image-again");
+        let (file, other) = (dir.join("image.png"), dir.join("other.png"));
+        let (path, never_noted) = (file.to_str().unwrap(), other.to_str().unwrap());
+        let bytes = b"image";
+        let roots = AutomationRoots::new(&[], &[file.parent().unwrap()]).unwrap();
+        with_written_contents(|| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::write(never_noted, bytes).unwrap();
+            note_image(path, bytes);
+            confine(roots.as_ref(), || {
+                assert!(write_image_again(path, bytes, is_writing_again));
+                assert!(!write_image_again(path, b"other", is_writing_again), "other bytes of the same length");
+                assert!(!write_image_again(never_noted, bytes, is_writing_again), "a file the batch did not note");
+            });
+            assert!(!write_image_again(path, bytes, is_writing_again), "a file it can read");
+            std::fs::write(path, b"different length").unwrap();
+            confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again), "a file of another length"));
+        });
+    }
+
+    /// A file whose permissions let this process write it but not read it counts as unreadable
+    /// with no roots in force.
+    #[cfg(unix)]
+    #[test]
+    fn write_image_again_takes_a_file_the_system_does_not_let_it_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::file_access::{is_writing_again, with_written_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("write-image-again-mode");
+        let file = dir.join("image.png");
+        let path = file.to_str().unwrap();
+        let bytes = b"image";
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads any file.
+        if std::fs::File::open(path).is_ok() {
+            return;
+        }
+        with_written_contents(|| {
+            assert!(!write_image_again(path, bytes, is_writing_again), "not noted yet");
+            note_image(path, bytes);
+            assert!(write_image_again(path, bytes, is_writing_again));
+        });
+    }
+
     fn folder(tag: &str) -> std::io::Result<std::path::PathBuf> {
         let d = std::env::temp_dir().join(format!("vc-export-names-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d)?;
         Ok(d)
+    }
+
+    /// A reply holds base64 copies beside the files, so files that fit in the memory can be too
+    /// large to return.
+    #[test]
+    fn files_too_large_to_return_or_zip_are_refused() {
+        const GIB: u64 = 1 << 30;
+        let file = 3 * GIB / 2;
+        assert!(reply_fits(file, 0, Some(8 * GIB)).is_ok());
+        let e = reply_fits(file, file, Some(8 * GIB)).unwrap_err().to_string();
+        assert!(e.contains("export it to a file"), "{e}");
+        assert!(reply_fits(2 * file, file, Some(32 * GIB)).is_ok());
+        assert!(reply_fits(2 * file, file, None).is_ok(), "unknown memory");
+        assert!(reply_fits(1 << 20, 0, Some(1 << 20)).is_ok(), "a small file is always returned");
+        // The files, the ZIP and the packed copy of one file.
+        assert!(zip_fits(2 * GIB, GIB, Some(8 * GIB)).is_ok());
+        assert!(zip_fits(3 * GIB, GIB, Some(8 * GIB)).unwrap_err().to_string().contains("ZIP"));
+        assert!(zip_fits(3 * GIB, GIB, None).is_ok(), "unknown memory");
+        assert!(zip_fits(1 << 20, 1 << 20, Some(1 << 20)).is_ok(), "small files are always packed");
     }
 
     #[test]
@@ -350,57 +500,5 @@ pub fn export_destination_key(path: &str) -> std::path::PathBuf {
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
         (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
         _ => path,
-    }
-}
-
-#[cfg(all(test, unix))]
-mod destination_tests {
-    use super::export_destination_key;
-
-    #[test]
-    fn destination_keys_keep_non_utf8_targets_distinct() {
-        use std::os::unix::ffi::OsStringExt;
-        let dir = vectorcraft_testkit::TempDir::new("export-target-bytes");
-        let key = |name: &str| export_destination_key(dir.join(name).to_str().unwrap());
-        for (name, byte) in [("picture.png", 0xff), ("model.obj", 0xfe)] {
-            let target = std::ffi::OsString::from_vec(vec![b'x', byte]);
-            std::fs::write(dir.join(&target), b"original").unwrap();
-            std::os::unix::fs::symlink(&target, dir.join(name)).unwrap();
-        }
-        assert_ne!(key("picture.png"), key("model.obj"));
-        std::os::unix::fs::symlink("picture.png", dir.join("alias.png")).unwrap();
-        assert_eq!(key("picture.png"), key("alias.png"));
-        std::fs::remove_file(dir.join("picture.png")).unwrap();
-        assert_eq!(key("picture.png"), key("alias.png"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn destinations_keep_case_sensitive_parent_identity() {
-        let dir = vectorcraft_testkit::TempDir::new("export-parent-case");
-        for parent in ["A", "a"] {
-            std::fs::create_dir(dir.join(parent)).unwrap();
-        }
-        std::os::unix::fs::symlink("A/result", dir.join("picture.png")).unwrap();
-        std::os::unix::fs::symlink("a/result", dir.join("model.obj")).unwrap();
-        let key = |p: &str| export_destination_key(&dir.join(p).to_string_lossy());
-        assert_ne!(key("picture.png"), key("model.obj"));
-        assert_eq!(key("picture.png"), key("A/RESULT"));
-        std::os::unix::fs::symlink("A", dir.join("alias")).unwrap();
-        assert_eq!(key("alias/result"), key("A/result"));
-        assert_ne!(key("missing/result"), key("A/result"));
-    }
-
-    #[test]
-    fn destinations_resolve_aliases_above_missing_parents() {
-        let dir = vectorcraft_testkit::TempDir::new("export-destination");
-        std::os::unix::fs::symlink(".", dir.join("alias")).unwrap();
-        let key = |name: &str| export_destination_key(&dir.join(name).to_string_lossy());
-        assert_eq!(key("alias/new/nested/picture.png"), key("new/nested/picture.png"));
-        assert_ne!(key("alias/new/other.png"), key("new/nested/picture.png"));
-        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
-        assert_ne!(key("dangling/picture.png"), key("new/nested/picture.png"));
-        std::os::unix::fs::symlink("picture.png", dir.join("linked.png")).unwrap();
-        assert_eq!(key("linked.png"), key("picture.png"), "a file link is compared by the file its write creates");
     }
 }

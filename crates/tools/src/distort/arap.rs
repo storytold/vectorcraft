@@ -700,6 +700,7 @@ mod tests {
         let pins: Vec<Pin> =
             [(20.0, 50.0), (180.0, 50.0), (100.0, 20.0)].iter().map(|&(x, y)| Pin::new(Point::new(x, y), Point::new(x, y))).collect();
         let d = deform(&m, &pins);
+        assert!(!d.is_empty() && d.len() == m.verts.len(), "{} points for {} vertices", d.len(), m.verts.len());
         let err = m.verts.iter().zip(&d).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
         assert!(err < 1e-4, "{err}");
     }
@@ -714,6 +715,7 @@ mod tests {
         let pins: Vec<Pin> =
             [(20.0, 50.0), (180.0, 50.0), (100.0, 90.0)].iter().map(|&(x, y)| Pin::new(Point::new(x, y), rot(Point::new(x, y)))).collect();
         let d = deform(&m, &pins);
+        assert!(!d.is_empty() && d.len() == m.verts.len(), "{} points for {} vertices", d.len(), m.verts.len());
         let err = m.verts.iter().zip(&d).map(|(a, b)| rot(*a).distance(*b)).fold(0.0, f64::max);
         assert!(err < 1e-2, "{err}");
     }

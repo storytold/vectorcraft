@@ -1,6 +1,6 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
-    CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, drawn_after_tab, drawn_width, hangs,
+    CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width, hangs,
     leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
 };
 use super::region::Region;
@@ -35,6 +35,10 @@ pub(super) fn may_push_in(para: &ParaStyle, sg: &[SGlyph]) -> bool {
 /// Paragraphs longer than this (glyphs) are always broken line by line.
 const MAX_COMPOSE_GLYPHS: usize = 200_000;
 
+/// The share of an em the every-line composer counts as the room each CJK gap of a justified line
+/// takes, for a paragraph whose Mojikumi preset gives gaps a range: VectorCraft's own amount.
+const CJK_SPREAD: f64 = 0.25;
+
 /// The widths tried, halving the difference each time, for the longest break of a line placed again
 /// at its own metrics in more room than it was broken in ([`place_flow_line`]).
 const REFIT_STEPS: usize = 24;
@@ -54,22 +58,24 @@ fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool, vertical: bool
     if let Some(credit) = para.mojikumi_set.as_ref().and_then(|set| mojikumi::start_credit(set, glyph, vertical)) {
         return credit;
     }
-    let flush = MojikumiRules::of(para.mojikumi).flush_start && glyph.lead <= 0.0;
-    if flush { punct_half(glyph, Punct::Opening, vertical).unwrap_or(0.0) } else { 0.0 }
+    // What is left of the bracket's own space: the character before it can have taken some of it off.
+    let half = MojikumiRules::of(para.mojikumi).flush_start.then(|| punct_half(glyph, Punct::Opening, vertical)).flatten();
+    half.map_or(0.0, |half| (half - glyph.lead.max(0.0)).max(0.0))
 }
 
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
 /// in any frame shape, with or without text wrap); `None` falls back to the greedy single-line
 /// composer. With `continued`, the paragraph continues from the frame before,
 /// and its first composed line is not its first line. `line_end` is how much narrower a line
-/// ending with each glyph is set ([`ParagraphData::line_end`]).
+/// ending with each glyph is set ([`ParagraphData::line_end`]), and `full_line_end` the same on a
+/// line with room for its last mark at full width ([`ParagraphData::full_line_end`]).
 #[allow(clippy::too_many_arguments)]
 fn compose_para(
     cx: &Ctx<'_>,
     sg: &[SGlyph],
     flex: &[Flex],
     custom_pairs: Option<&[Option<mojikumi::PairSpacing>]>,
-    line_end: &[f64],
+    (line_end, full_line_end): (&[f64], &[f64]),
     para: &ParaStyle,
     pen: &Pen<'_>,
     rtl: bool,
@@ -158,19 +164,28 @@ fn compose_para(
     // default range (word spacing up to 133%) is narrow enough that most paragraphs would.
     // Balanced lines leave more than a rag zone on each line by design: they need only the second.
     let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
-    // A line's last character is set narrower, as the line loop sets it.
-    let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
-    let capacity = custom_pairs.zip(para.mojikumi_set.as_ref()).map(|(pairs, set)| {
+    // A line's last character is set narrower, as the line loop sets it. On a justified line a mark
+    // that is set full width where it fits starts at that width and can close to its narrow one.
+    let set_end = if !ragged && custom_pairs.is_some() && !full_line_end.is_empty() { full_line_end } else { line_end };
+    let end_credit = |end: usize| end.checked_sub(1).and_then(|k| set_end.get(k)).copied().unwrap_or(0.0);
+    let capacity = custom_pairs.map(|pairs| {
+        let set = para.mojikumi_set.as_deref();
+        // A justified line is spread over all its CJK gaps, a preset's past their ranges.
+        let spreads = !ragged && pairs.iter().flatten().any(|gap| gap.preset);
+        let spread = |j: usize| if spreads && closes(sg, j, sg.len()) { CJK_SPREAD * em_along(&sg[j], cx.vertical) } else { 0.0 };
         let mut values = Vec::with_capacity(sg.len());
         for (j, glyph) in sg.iter().enumerate() {
             let pair = pairs.get(j).copied().flatten();
-            let start = (!rtl).then(|| mojikumi::edge_spacing(set, glyph, true, glyph.adv - start_credit(j))).flatten();
-            let end = mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1));
+            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, glyph.adv - start_credit(j)));
+            let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1)));
             let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
+            let (end_stretch, end_shrink) = room(end);
+            let mark = (line_end.get(j).copied().unwrap_or(0.0) - end_credit(j + 1)).max(0.0);
             values.push(crate::composer::CustomSpacing {
                 pair: pair.map(|gap| (gap.stretch, gap.shrink)),
+                spread: if pair.is_none_or(|gap| gap.preset) { spread(j) } else { 0.0 },
                 start: room(start),
-                end: room(end),
+                end: (end_stretch, end_shrink + mark),
                 hyphen: pair.map_or(0.0, |gap| gap.change),
             });
         }
@@ -272,6 +287,11 @@ struct ParagraphData<'a, 'text> {
     /// None or YakumonoZenkaku, or right-to-left text with a set that adds no space between
     /// Japanese and Latin text).
     line_end: Vec<f64>,
+    /// `line_end` on a line with room for its last mark at full width; empty when the paragraph's
+    /// set has one width for a mark ending a line ([`MojikumiRules::with_full_end`]).
+    full_line_end: Vec<f64>,
+    /// The gaps the paragraph's custom set or preset controls ([`mojikumi::PairRules`]). `None`
+    /// without a custom set and without a gap that the preset controls.
     custom_pairs: Option<Vec<Option<mojikumi::PairSpacing>>>,
     flex: Vec<Flex>,
     marker: usize,
@@ -313,7 +333,7 @@ fn prepare_paragraph<'a, 'text>(
     pen.model = para.leading_model;
     let text = cx.text;
     let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(&pr));
-    let rtl = is_rtl(bidi.as_ref());
+    let rtl = is_rtl(bidi.as_ref(), para.direction);
     let mut sg = cx.shape_para(pr.clone(), bidi.as_ref(), para);
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
@@ -341,7 +361,7 @@ fn prepare_paragraph<'a, 'text>(
         vec![]
     };
     // The preset can also add space between Japanese and Latin text, with independent overrides on each side.
-    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg, before_roman, after_roman) } else { vec![] };
+    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg, para) } else { vec![] };
     // Justification…: the glyphs at Desired word and letter spacing and glyph scaling, and how
     // far a justified line may move each one from it (Dynamic Text's Block on area type sets the
     // Desired word spacing to its word gap).
@@ -350,7 +370,9 @@ fn prepare_paragraph<'a, 'text>(
     for (w, f) in wakan.iter_mut().zip(&flex) {
         *w *= f.scale;
     }
-    let mut custom_pairs = para.mojikumi_set.as_ref().map(|set| mojikumi::space_pairs(set, &mut sg, &compressed, &wakan, cx.vertical));
+    let mut custom_pairs = mojikumi::PairRules::of(para, cx.vertical)
+        .map(|rules| mojikumi::space_pairs(rules, &mut sg, &compressed, &wakan, &flex, rtl))
+        .filter(|pairs| para.mojikumi_set.is_some() || pairs.iter().any(Option::is_some));
     // Threaded text: a first paragraph that continues from the frame before has its first
     // line, first-line indent and list marker there.
     let continued = pi == 0 && t.first_para_continues;
@@ -392,24 +414,26 @@ fn prepare_paragraph<'a, 'text>(
     }
     // A line fits when it fits as it is set: with its last character narrowed by Mojikumi.
     let end_rules = rules.at_line_end(rtl);
-    let line_end = if let (Some(set), Some(pairs)) = (&para.mojikumi_set, &custom_pairs) {
-        sg.iter()
-            .zip(pairs)
-            .enumerate()
-            .map(|(k, (glyph, pair))| {
-                let lost = compressed.get(k).copied().unwrap_or(false);
-                let wakan = wakan.get(k).copied().unwrap_or(0.0);
-                let change = pair.map_or(0.0, |pair| pair.change);
-                let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change, cx.vertical);
-                mojikumi::end_credit(set, glyph, lost, wakan, trim, change, cx.vertical)
-            })
-            .collect()
-    } else if end_rules.trims_line_end() {
-        (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
-    } else {
-        vec![]
+    let line_ends = |end_rules: MojikumiRules| -> Vec<f64> {
+        if let Some(pairs) = &custom_pairs {
+            sg.iter()
+                .zip(pairs)
+                .enumerate()
+                .map(|(k, (glyph, pair))| {
+                    let lost = compressed.get(k).copied().unwrap_or(false);
+                    let wakan = wakan.get(k).copied().unwrap_or(0.0);
+                    let change = pair.map_or(0.0, |pair| pair.change);
+                    let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change, cx.vertical);
+                    mojikumi::end_credit(para.mojikumi_set.as_deref(), glyph, lost, wakan, trim, change, cx.vertical)
+                })
+                .collect()
+        } else {
+            (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
+        }
     };
-    let composed = compose_para(cx, &sg, &flex, custom_pairs.as_deref(), &line_end, para, pen, rtl, continued);
+    let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
+    let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
+    let composed = compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -429,6 +453,7 @@ fn prepare_paragraph<'a, 'text>(
         compressed,
         wakan,
         line_end,
+        full_line_end,
         custom_pairs,
         flex,
         marker,
@@ -842,8 +867,9 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     }
     let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
     let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
-    let end_trim = trimmed.checked_sub(1).filter(|&k| k >= index).map_or(0.0, |k| {
-        if para.mojikumi_set.is_some() {
+    let last = trimmed.checked_sub(1).filter(|&k| k >= index);
+    let mut end_trim = last.map_or(0.0, |k| {
+        if paragraph.custom_pairs.is_some() {
             line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphen.is_some())
         } else if rules.trims_line_end() {
             line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical)
@@ -865,9 +891,28 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         mojikumi::relocate_rtl_pairs(&mut paragraph.sg, &measured, pairs);
     }
     let sg = &paragraph.sg;
-    let trim_at = trimmed.checked_sub(1).filter(|&k| k >= index).map(|k| (k, end_trim));
-    let measured_width =
-        drawn_width(sg, &measured, &para.tabs, para.tab_interval(), position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
+    let width_with = |end_trim: f64| {
+        drawn_width(sg, &measured, &para.tabs, para.tab_interval(), position.ind_l, last.map(|k| (k, end_trim)))
+            + hyphen.as_ref().map_or(0.0, |g| g.adv)
+    };
+    let mut measured_width = width_with(end_trim);
+    // Optical Margin Alignment or Roman Hanging Punctuation: the share of a glyph that hangs.
+    let share = (t.optical_margin || para.roman_hanging).then_some(if t.optical_margin { optical_share } else { roman_share });
+    // A mark that keeps its full width where it fits, counting what hangs at the line's start as
+    // room: always on a line of point type.
+    if hyphen.is_none()
+        && let Some(&full) = last.and_then(|k| paragraph.full_line_end.get(k))
+        && full < end_trim
+    {
+        let full_width = width_with(full);
+        let room_at_start = share.map_or(0.0, |share| {
+            let line: Vec<_> = measured.iter().filter_map(|&j| sg.get(j).map(|g| (g, if j < paragraph.marker { 0.0 } else { g.adv }))).collect();
+            optical_hangs(&line, share).0
+        });
+        if paragraph.regions.is_none() || full_width <= width + room_at_start + EPS {
+            (end_trim, measured_width) = (full, full_width);
+        }
+    }
     // The glyphs before `stop` in visual order, each with the advance it is set with. A list
     // marker does not hang: it is counted with no width.
     let visible = |stop: usize| -> (Vec<usize>, Vec<(&SGlyph, f64)>) {
@@ -891,8 +936,6 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
             .collect();
         (indices, glyphs)
     };
-    // Optical Margin Alignment or Roman Hanging Punctuation: the share of a glyph that hangs.
-    let share = (t.optical_margin || para.roman_hanging).then_some(if t.optical_margin { optical_share } else { roman_share });
     // Burasagari: a comma or full stop ending an area type line hangs outside it (Standard:
     // when it doesn't fit, counting what hangs at the line's start as room; Forced:
     // always). The rest of the line is aligned and justified without it, and it follows
@@ -1312,7 +1355,9 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     };
     let width = natural + kashidas.iter().map(|k| k.1).sum::<f64>();
     let pushed_in = line.position.pushed_in && paragraph.regions.is_some() && width > room + EPS;
-    let (custom_gaps, custom_start, custom_end) = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
+    // Whether the preset gives the gap after each glyph its range.
+    let mut preset_gaps = vec![];
+    let (mut custom_gaps, custom_start, custom_end) = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
         let mut eligible: Vec<_> = (line.index..line.body)
             .map(|j| {
                 if !free(j) || held.contains(&j) {
@@ -1323,6 +1368,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
                 pairs.get(logical).copied().flatten()
             })
             .collect();
+        preset_gaps = eligible.iter().map(|gap| gap.is_some_and(|gap| gap.preset)).collect();
         let edges = para.mojikumi_set.as_ref().map_or([None, None], |set| {
             let start = (!paragraph.rtl && line.index < line.trimmed && free(line.index) && !held.contains(&line.index))
                 .then(|| mojikumi::edge_spacing(set, &sg[line.index], true, sg[line.index].adv))
@@ -1342,15 +1388,15 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     } else {
         (vec![], 0.0, 0.0)
     };
-    let controlled = |j: usize| custom_gaps.get(j - line.index).is_some_and(Option::is_some);
-    for (offset, gap) in custom_gaps.iter().enumerate() {
-        if gap.is_some() {
-            let j = line.index + offset;
-            spaces -= usize::from(is_space(j));
-            cjk_gaps -= usize::from(is_cjk(j));
-        }
-    }
+    let controlled_gaps: Vec<bool> = custom_gaps.iter().map(Option::is_some).collect();
+    let controlled = |j: usize| controlled_gaps.get(j - line.index).copied().unwrap_or(false);
+    // A line that is spread spreads a preset's gaps past their ranges like its other CJK gaps.
     let width = width + custom_gaps.iter().flatten().sum::<f64>() + custom_start + custom_end;
+    let spread = |j: usize| justify && room > width && preset_gaps.get(j - line.index).copied().unwrap_or(false) && is_cjk(j);
+    for j in (line.index..line.body).filter(|&j| controlled(j)) {
+        spaces -= usize::from(is_space(j));
+        cjk_gaps -= usize::from(is_cjk(j) && !spread(j));
+    }
     let (mut per_space, mut per_gap, mut per_cjk) = (0.0, 0.0, 0.0);
     let mut fit = LineFit::default();
     let mut squeeze = 0.0;
@@ -1377,6 +1423,11 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             // Spread over the CJK gaps and the word spaces alike.
             per_space = (room - width) / (cjk_gaps + spaces) as f64;
             per_cjk = per_space;
+            for (offset, gap) in custom_gaps.iter_mut().enumerate() {
+                if spread(line.index + offset) {
+                    *gap = gap.map(|gap| gap + per_cjk);
+                }
+            }
         } else if spaces > 0 {
             // Word spacing, letter spacing and glyph scaling within their ranges, then the
             // word spaces alone; composed lines may shrink word spaces (never below zero).
@@ -1736,6 +1787,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     }
     cx.out.lines.push(LineInfo {
         rtl: paragraph.rtl && !cx.vertical,
+        para_rtl: paragraph.rtl,
         baseline: position.baseline,
         x0: start_x,
         x1: x_end,

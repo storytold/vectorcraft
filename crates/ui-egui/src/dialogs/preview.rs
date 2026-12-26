@@ -316,7 +316,7 @@ mod tests {
                 preview.keep_outside_edits(&mut app);
             }
 
-            app.session.preview("paint.setStroke", &json!({"color": "#0000ff", "width": 3})).unwrap();
+            app.session.preview("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
             let other = app.session.doc().unwrap().doc.clone();
             let undo = app.session.doc().unwrap().history.undo.len();
             let left_alone = |app: &crate::VectorcraftApp, what: &str| {

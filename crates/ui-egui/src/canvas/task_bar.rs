@@ -538,18 +538,56 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
+/// The layer a press in this pass hit, found before the bar shows: a bar that returns covers its new place at once.
+pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let at = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    ctx.layer_id_at(at)
+}
+
+/// Places the bar's layer among the other layers of its order, in each pass that shows it. A bar whose canvas is drawn in
+/// one of them, the `host` (a floating document window), stays right above it, and a press on the bar brings both to the
+/// front. Any other bar goes below all of them in the pass it `appeared` in, for the first time or again. The other layers
+/// keep the order that presses and the app's own raises give them in this pass. The window in `pressed`
+/// ([`pressed_layer`]) goes to the front although the bar that appeared covers the press.
+pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
+    if appeared
+        && let Some(window) = pressed.filter(|&layer| layer.order == bar.order && layer != bar)
+        && pressed_layer(ctx) == Some(bar)
+    {
+        ctx.move_to_top(window);
+    }
+    // egui puts the sublayers set in a pass right above their parent once it has sorted that pass's raises. Raising the
+    // windows here instead would undo the raise of a single one, and would show one that closes in this pass again.
+    if host.order == bar.order {
+        if pressed == Some(bar) {
+            ctx.move_to_top(host);
+        }
+        ctx.set_sublayer(host, bar);
+        return;
+    }
+    if !appeared {
+        return;
+    }
+    let windows: Vec<_> =
+        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().parent_layer(layer).is_none()).collect());
+    for window in windows {
+        ctx.set_sublayer(bar, window);
+    }
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
-/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
-pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen, or `None`
+/// when the canvas has no room for the bar.
+pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
-    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space, appeared))
 }
 
 /// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
-fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -566,6 +604,9 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let members = members::Shown::of(app, ui.ctx(), &offer, paints);
     let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
+    // The layer the bar is drawn in. A bar without room for its rows only runs its body to measure it.
+    let mut layer = None;
+    let pressed = pressed_layer(ui.ctx());
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
@@ -573,8 +614,18 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
+            if !craft::ui::runtime::measure::active(ui.ctx()) {
+                layer = Some(ui.layer_id());
+            }
             members::show(app, ui, &offer, &members, &mut picked);
         });
+    // A bar that lost its room still runs its body while it fades out, at the size it had. The half point allows for the
+    // rounding of the bar's own rect.
+    let rect = shown.output.rect;
+    let layer = layer.filter(|_| area.is_positive() && rect.height() <= area.height() + 0.5);
+    if let Some(layer) = layer {
+        place_among_windows(ui.ctx(), layer, ui.layer_id(), appeared, pressed);
+    }
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
     let mut alt = false;
@@ -585,7 +636,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
             Picked::Swatches => show_swatches = true,
         }
     }
-    let (rect, hide) = (shown.output.rect, shown.output.hide);
+    let hide = shown.output.hide;
     if local != before {
         app.ui.task_bar_place.set(key, local);
     }
@@ -623,7 +674,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         Some((c, p)) => crate::menus::invoke(app, c, p),
         None => {}
     }
-    Some(rect)
+    layer.map(|_| rect)
 }
 
 /// The controls the Contextual Task Bar shows after its actions: the Fill and Stroke chips,

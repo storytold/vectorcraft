@@ -60,8 +60,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let test = file.test_at(at);
         let close = matching(m, open).unwrap_or(m.len());
         let flag = is_flag(&m[start..open]);
-        let waits = if flag && test.is_empty() { a_test_waits(file, &all, at) } else { None };
-        let gate = flag && (in_closure || test.is_empty() && waits.is_none());
+        let waits = if flag && test.is_empty() { tests_wait(file, &all, at) } else { vec![] };
+        let gate = flag && (in_closure || test.is_empty() && waits.is_empty());
         let span = (start, close);
         let callees = callees(file, &all, span);
         let limited = |span| reads_clock(m, span);
@@ -70,7 +70,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
         let mut hit = file.hit(start, Rule::UnboundedWait, test, format!("waits with `{name}` and no time limit"));
         hit.last = file.lines.of(close);
-        hit.gates.extend(waits.map(|call| file.lines.of(call)));
+        hit.gates.extend(waits.iter().map(|&call| file.lines.of(call)));
         hit.gates.extend(callees.iter().flat_map(|&(from, to)| file.lines.of(from)..=file.lines.of(to)));
         hits.push(hit);
     }
@@ -143,14 +143,17 @@ fn is_statement(m: &[u8], at: usize) -> bool {
     matches!(m[..at].trim_ascii_end().last(), Some(b';' | b'{' | b'}'))
 }
 
-/// Where a test calls the function that holds `at` as a statement of its own, on its own thread.
-fn a_test_waits(file: &File, all: &[Callable], at: usize) -> Option<usize> {
+/// Each place where a test calls the function that holds `at` as a statement of its own, on its own
+/// thread.
+fn tests_wait(file: &File, all: &[Callable], at: usize) -> Vec<usize> {
     let m = &file.m;
-    let helper = all.iter().filter(|c| c.scope.is_none() && (c.body.0..c.body.1).contains(&at)).max_by_key(|c| c.body.0)?;
+    let around = (0..all.len()).filter(|&i| all[i].scope.is_none() && (all[i].body.0..all[i].body.1).contains(&at));
+    let Some(helper) = around.max_by_key(|&i| all[i].body.0) else { return vec![] };
+    let runs_it = |name: &str, call: usize| name == all[helper].name && called(file, all, name, call).contains(&helper);
     let calls = calls_at(m, 0, m.len()).into_iter().filter(|(call, name, method)| {
-        !method && *name == helper.name && is_statement(m, *call) && !file.test_at(*call).is_empty() && !in_a_closure(m, *call)
+        !method && is_statement(m, *call) && !file.test_at(*call).is_empty() && !in_a_closure(m, *call) && runs_it(name, *call)
     });
-    calls.map(|(call, ..)| call).next()
+    calls.map(|(call, ..)| call).collect()
 }
 
 /// Whether a closure that another thread may run holds `at`.
@@ -365,6 +368,12 @@ mod tests {
         let helper = "fn held(go: &AtomicBool) {\n    while !go.load(SeqCst) {\n        std::thread::yield_now();\n    }\n}\n#[test]\nfn t() {\n    held(&go);\n}\n";
         let called = hits(helper);
         assert!(called.len() == 1 && touches(&called[0], Some(&[8].into())), "the test's call");
+        let again = hits(&format!("{helper}#[test]\nfn u() {{\n    held(&go);\n}}\n"));
+        assert!(again.len() == 1 && [8, 12].iter().all(|&line| touches(&again[0], Some(&[line].into()))), "each test's call");
+        let other = "mod other {\n    fn held(n: usize) {\n        check(n);\n    }\n    #[test]\n    fn v() {\n        held(1);\n    }\n}\n";
+        let beside = hits(&format!("{helper}{other}"));
+        assert!(beside.len() == 1 && touches(&beside[0], Some(&[8].into())), "the call of the function that waits");
+        assert!(!touches(&beside[0], Some(&[16].into())), "a call of another function with the name");
         let failed = finish(&found, 0, 1, "main").unwrap_err();
         assert!(failed.contains("unbounded-wait") && failed.contains("wait_until"), "{failed}");
         let allowed = src.replace("while busy", "// test-lint: allow unbounded-wait the job ends within its budget\nwhile busy");

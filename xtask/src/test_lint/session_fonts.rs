@@ -14,8 +14,8 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, source};
-use super::{File, Hit, Rule, TestFn, calls_at, contains, is_ident, norm, statement_start, words};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, source};
+use super::{File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, is_ident, norm, statement_start, words};
 
 /// Ways to name composite fonts.
 const COMPOSITE: &[&[u8]] = &[b"composite_fonts", b"CompositeFont", b"compositeFonts"];
@@ -54,11 +54,15 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         // The functions that lay out for the test: one that loses its loan is a change of the test.
         let mut through = vec![];
         for &at in &layouts {
-            let Some(own) = holder(&all, at) else { continue };
+            let Some(own) = holder(&all, at).filter(|_| !never_runs(file, &all, at)) else { continue };
             if all[own].body == body {
                 laid_out.push((at, arguments(m, at)));
             } else if !lends(all[own].span) {
-                let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| t.open < *call && *call < t.close);
+                // Not a call in a closure that the test never runs. `exec` also leaves out the functions
+                // in the test, which it can call.
+                let nested = |call: usize| all.iter().any(|c| c.scope.is_none() && t.open < c.span.0 && c.span.0 < call && call < c.span.1);
+                let runs = |call: usize| t.open < call && call < t.close && (file.exec[call] == m[call] || nested(call));
+                let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| runs(*call) && !never_runs(file, &all, *call));
                 let from = laid_out_params(m, &all, own, at);
                 // A closure can also lay out a local of the test around it.
                 let captured = if all[own].scope.is_some() { arguments(m, at) } else { vec![] };
@@ -70,7 +74,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         laid_out.sort_unstable();
         let mut sessions = BTreeSet::new();
         let second = laid_out.into_iter().find(|(_, given)| {
-            sessions.extend(given.iter().filter_map(|&span| session(file, &all, t, span, 0)));
+            sessions.extend(given.iter().filter_map(|&span| session(file, &all, t, span, false, 0)));
             sessions.len() > 1
         });
         if let Some((at, _)) = second {
@@ -121,16 +125,28 @@ fn laid_out_params(m: &[u8], all: &[Callable], own: usize, at: usize) -> BTreeSe
     traced().unwrap_or_else(named)
 }
 
-/// Where the session that the expression reads is made: the value of the `let` it goes back to.
-fn session(file: &File, all: &[Callable], t: &TestFn, span: Span, steps: usize) -> Option<usize> {
+/// Where the session that the expression reads is made: the value of the `let` it goes back to. `past`
+/// is set for an expression that stands after the parameter of a closure, where a local can give a
+/// number: `b.count()` in `text(s, b.count())`, or `count(&b)`.
+fn session(file: &File, all: &[Callable], t: &TestFn, span: Span, mut past: bool, steps: usize) -> Option<usize> {
     if steps > STEPS {
         return None;
     }
     let m = &file.m;
-    let sources = locals(m, span).into_iter().map(|(at, name)| source(m, all, &name, at));
-    // Past the parameter of a closure, a local can give a number: `text(s, b.count())`.
-    sources.take_while(|from| !matches!(from, Some(Source::Param(..)))).find_map(|from| {
-        let Some(Source::Let(value)) = from else { return None };
+    let mut param = None;
+    let whole = |at: usize, name: &str, param: Option<usize>| {
+        let after = m[at + name.len()..].trim_ascii_start();
+        // Not in a call of its own after the parameter.
+        let around = enclosing_open(m, at).filter(|&open| span.0 <= open);
+        let beside = around.is_none_or(|open| param.is_some_and(|param| open < param));
+        beside && !after.strip_prefix(b".clone()").map_or(after, <[u8]>::trim_ascii_start).starts_with(b".")
+    };
+    locals(m, span).into_iter().find_map(|(at, name)| {
+        let from = source(m, all, &name, at);
+        if matches!(from, Some(Source::Param(..))) {
+            (past, param) = (true, Some(at));
+        }
+        let Some(Source::Let(value)) = from.filter(|_| !past || whole(at, &name, param)) else { return None };
         if value.0 < t.open {
             return None;
         }
@@ -142,7 +158,7 @@ fn session(file: &File, all: &[Callable], t: &TestFn, span: Span, steps: usize) 
             });
             !method && (gives || name == "new" && norm(&m[value.0..*call]).ends_with("Session::"))
         });
-        if made { Some(value.0) } else { session(file, all, t, value, steps + 1) }
+        if made { Some(value.0) } else { session(file, all, t, value, past, steps + 1) }
     })
 }
 
@@ -243,12 +259,41 @@ mod tests {
             ("text_of_b", "", 0),
             ("text_of_a", "draw(1);", 0),
             ("{\nb.check(n);\ntext_of_a\n}", "draw(1);", 0),
+            ("text_of_b", "let unused = || {\ndraw(1);\n};", 0),
+            ("text_of_b", "let used = || {\ndraw(1);\n};\nused();", 1),
+            ("text_of_b", "let unused = Some(|| draw(1));", 0),
+            ("text_of_b", "let used = Some(|| draw(1));\nused.unwrap()();", 1),
         ] {
             assert_eq!(drawn(body, run), found, "{body} and {run:?}");
+        }
+        for (run, found) in [("let unused = Some(|| text_of_b);", 0), ("run(Some(|| text_of_b));", 1)] {
+            let run = run.replace("text_of_b", "vectorcraft_text::layout(FontDb::global(), &text(&b, 1))");
+            assert_eq!(drawn("n", &run), found, "{run}");
         }
         let given = |draw: &str| drawn(&format!("n;\nlet draw = |s: &Session| {draw}"), "draw(&a);");
         assert_eq!(given("vectorcraft_text::layout(FontDb::global(), &text(s, b.count()))"), 0, "`b` gives a number");
         assert_eq!(given("{\nlet own = text(s, b.count());\nvectorcraft_text::layout(FontDb::global(), &own)\n}"), 0);
+        for (own, found) in [("b.count()", 0), ("b.clone().count()", 0), ("count(&b)", 0), ("&b", 1), ("b.clone()", 1)] {
+            let draw = format!("{{\nlet own = {own};\nvectorcraft_text::layout(FontDb::global(), &text_at(s, &own))\n}}");
+            assert_eq!(given(&draw), found, "{own}");
+            assert_eq!(given(&format!("vectorcraft_text::layout(FontDb::global(), &text_at(s, {own}))")), found, "{own}");
+        }
+    }
+
+    /// `make` is another name of `destination`, which gives a session.
+    #[test]
+    fn a_session_from_a_renamed_function_counts() {
+        let two = |rename: &str| {
+            let layout = |of: &str| format!("vectorcraft_text::layout(FontDb::global(), &text(&{of}, 1));");
+            let fonts = "let fonts = CompositeFont::new(NAME, \"Mono\", \"Regular\");";
+            hits(&format!(
+                "fn destination() -> Session {{\nSession::new()\n}}\n#[test]\nfn t() {{\n{fonts}\n{rename}\nlet a = make();\nlet b = Session::new();\n{}\n{}\n}}\n",
+                layout("a"),
+                layout("b")
+            ))
+            .len()
+        };
+        assert_eq!([two("let make = destination;"), two("let make = other;")], [1, 0]);
     }
 
     /// Two sessions, one of them only used to copy from.
