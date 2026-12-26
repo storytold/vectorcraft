@@ -15,7 +15,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             let env = Env::of(ui);
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted @ (PaintedCursor::Tool { .. } | PaintedCursor::Drawn { pointer: None, .. })) = tool_cursor(c) else {
                     continue;
                 };
@@ -222,7 +222,7 @@ fn the_grabbing_hand_is_closed() {
 /// window, a frame behind the arrow, so no tool uses one.
 #[test]
 fn no_tool_cursor_paints_a_badge_beside_the_systems_arrow() {
-    let trails: Vec<_> = GLYPHS.into_iter().filter(|c| matches!(tool_cursor(*c), cb::Cursor::Painted(PaintedCursor::Badged { .. }))).collect();
+    let trails: Vec<_> = GLYPHS.iter().filter(|c| matches!(tool_cursor(**c), cb::Cursor::Painted(PaintedCursor::Badged { .. }))).collect();
     assert!(trails.is_empty(), "the badge trails the arrow: {trails:?}");
 }
 
@@ -471,7 +471,7 @@ fn a_tools_states_keep_its_point_and_change_its_badge() {
 fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
-    for c in GLYPHS {
+    for &c in GLYPHS {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. } | PaintedCursor::Drawn { icon, .. }) =
             tool_cursor(c)
         else {
@@ -598,7 +598,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
                 for scale in [1.0, 1.5, 2.0] {
                     let Some(bitmap) = painted_image(&env, &painted, scale) else { panic!("{c:?} has no image at {scale}") };

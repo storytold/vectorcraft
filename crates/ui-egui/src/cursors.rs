@@ -413,7 +413,7 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
 
 /// The cursors the tools show on the canvas.
 #[cfg(test)]
-const GLYPHS: [Cursor; 109] = [
+const GLYPHS: &[Cursor] = &[
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
