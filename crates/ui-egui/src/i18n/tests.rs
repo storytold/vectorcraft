@@ -1859,18 +1859,16 @@ fn text_item_loss_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet
 #[test]
 fn untranslated_report_checks_text_item_losses() {
     let reported = reported_messages();
-    for warning in TEXT_ITEM_LOSS_WARNINGS {
-        assert!(reported.contains(warning), "the report skips {warning:?}");
-    }
+    let reported_warnings = TEXT_ITEM_LOSS_WARNINGS.iter().filter(|warning| reported.contains(**warning)).count();
+    assert_eq!(reported_warnings, TEXT_ITEM_LOSS_WARNINGS.len(), "the report skips a warning");
     let rows = "text-item-loss\teffects\tEffekte\n\tfills\tFüllungen";
     let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
     assert!(problems.is_empty(), "{problems:?}");
     let de = catalog.from_code("de").unwrap();
     let gaps = text_item_loss_gaps(&catalog, de);
     assert!(!gaps.contains("effects"), "a translated setting is not listed");
-    for name in TEXT_ITEM_LOSSES.into_iter().filter(|n| *n != "effects") {
-        assert!(gaps.contains(name), "the report skips {name:?}");
-    }
+    assert!(gaps.contains("fills"), "a row of another context does not count");
+    assert_eq!(gaps.len() + 1, TEXT_ITEM_LOSSES.len(), "every other setting is listed: {gaps:?}");
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
