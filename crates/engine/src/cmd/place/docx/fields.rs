@@ -173,8 +173,9 @@ fn to_forget(steps: &[Step<'_>]) -> Vec<usize> {
 /// the fields `forgotten` are.
 fn give_back(steps: &[Step<'_>], forgotten: &[usize], gets: impl Fn(&Begun) -> bool, gives: impl Fn(usize) -> bool) -> Vec<usize> {
     let (open, mut ended) = pair(steps, forgotten);
-    // The fields that may be forgotten, in the order they begin.
-    let mut left_out: Vec<usize> = ended.iter().copied().chain(open.iter().filter(|f| f.left_out.is_some()).map(|f| f.step)).collect();
+    // The fields that may be forgotten, in the order they begin. One that ends and keeps its end is whole.
+    let without_end = open.iter().filter(|f| f.left_out.is_some() && !gets(f)).map(|f| f.step);
+    let mut left_out: Vec<usize> = ended.iter().copied().filter(|step| gives(*step)).chain(without_end).collect();
     left_out.sort_unstable();
     // The fields that get an end back, the last one first, each with the field that had it; and those that
     // end after the field and had the end of none in it, the first one last.

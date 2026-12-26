@@ -191,7 +191,15 @@ fn a_field_of_a_merged_cell_keeps_its_end_after_a_deleted_row() {
     let merged = row("", &[(r#"<w:hMerge w:val="restart"/>"#, &paragraph(&words("a"))), ("<w:hMerge/>", &left)]);
     let gone = row(r#"<w:del w:id="1" w:author="A"/>"#, &[("", &left)]);
     let after = paragraph(&[words("code"), result("result"), words(" after")].concat());
-    assert_places(&[table(&[merged, gone]), after].concat(), "a\nresult after");
+    assert_places(&[table(&[merged.clone(), gone.clone()]), after].concat(), "a\nresult after");
+
+    // A field of another merged cell that ends before the deleted row is whole.
+    let first = paragraph(&[words("code"), field("separate"), words("first")].concat());
+    let second = paragraph(&[words("code"), result(" second")].concat());
+    let last = paragraph(&[words("last"), field("end"), words(" after")].concat());
+    let rows = [row("", &[("", &paragraph(&words("b")))]), gone];
+    let body = [table(&[merged.clone()]), first, table(&[merged]), second, table(&rows), last].concat();
+    assert_places(&body, "a\nfirst\na\n second\nb\nlast after");
 }
 
 /// The fields that begin in deleted rows don't count for how deep a field is nested.
