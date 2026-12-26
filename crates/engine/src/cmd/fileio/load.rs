@@ -13,7 +13,7 @@ use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
-use super::imagepolicy::{ImageAnswer, ImageProfile};
+use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
 use super::pdfimport::LoadOptions;
 use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::dimension;
@@ -116,8 +116,9 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
-    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), the ink plates of a
+    /// Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]), or the ICC profile of a PSD or
+    /// PSB file that can't be used ([`psdread::samples_profile`], [`psdread::ink_profile_note`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -2452,7 +2453,7 @@ impl ReadFile {
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         let mut doc = self.loaded.doc.clone();
         let taken = left.images.as_ref().map_or(Ok((vec![], false)), |policies| policies.open(&mut doc, self.loaded.icc_left_out));
-        let (notes, changed) = match taken {
+        let (mut notes, changed) = match taken {
             Ok(taken) => taken,
             Err(e) => {
                 self.left = Some(left);
@@ -2475,6 +2476,7 @@ impl ReadFile {
             })
         });
         self.links = links;
+        notes.retain(|note| keep_policy_note(note, &self.loaded.warnings));
         self.loaded.warnings.extend(notes.iter().cloned());
         let notes = [left.shown_notes, notes].concat();
         self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
@@ -2499,9 +2501,11 @@ impl ReadFile {
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         let mut notes = show_embedded_cmyk_profiles(&now, &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
+        self.loaded.warnings.retain(|w| !taken.notes.contains(w));
         notes.extend(images);
+        notes.retain(|note| keep_policy_note(note, &self.loaded.warnings));
         self.loaded.doc = doc;
-        self.loaded.warnings.retain(|w| !taken.notes.contains(w) && !notes.contains(w));
+        self.loaded.warnings.retain(|w| !notes.contains(w));
         self.loaded.warnings.extend(notes.iter().cloned());
         self.policy_changed = taken.policy_changed || changed;
         (taken.policies, taken.notes) = (now, notes);
@@ -2565,7 +2569,8 @@ impl ReadFile {
         let mode = rest.color_mode.unwrap_or(self.loaded.doc.color_mode);
         let answer = ImageAnswer::of(question.as_ref(), self.choice.as_ref());
         let images = image_policies(&self.loaded, &working).map(|policies| policies.opening_in(mode).answered(answer));
-        let shown_notes = images.as_ref().map(|images| show_embedded_cmyk_profiles(images, &mut self.loaded.doc)).unwrap_or_default();
+        let mut shown_notes = images.as_ref().map(|images| show_embedded_cmyk_profiles(images, &mut self.loaded.doc)).unwrap_or_default();
+        shown_notes.retain(|note| keep_policy_note(note, &self.loaded.warnings));
         self.loaded.warnings.extend(shown_notes.iter().cloned());
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
@@ -3032,7 +3037,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     if psdread::is_psd(bytes) {
-        if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+        if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
             native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
             let clip = psdread::clipping_path(bytes).and_then(|path| {
                 let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
@@ -3043,11 +3048,12 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
                 craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
             let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
             img.clip = clip;
+            img.note = note;
             return Ok(img);
         }
-        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
         let mut img = samples_png(img, icc, ppi)?;
-        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
+        img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -3446,7 +3452,11 @@ fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
         Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
+        Err(e) => {
+            let (doc, note) = noted_raster_doc(name, bytes)?;
+            let merged = format!("the layers can't be read ({e}): the file opened as its merged image");
+            Ok((doc, std::iter::once(merged).chain(note).collect(), true))
+        }
     }
 }
 

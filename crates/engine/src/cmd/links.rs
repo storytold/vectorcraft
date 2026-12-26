@@ -120,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -2563,6 +2563,7 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?;
     let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(fileio::raster_image(&bytes)?)?;
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
+    let kept_colors = kept_colors.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
     let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
     s.edit("Replace Image", |d, _| install_with(d, &ids, None, img, Some(Preserve::Fit), None, false))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
@@ -3769,7 +3770,10 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
                 for (g, read) in reads {
-                    if let Some((path, note)) = refreshed_profile_note(d, &g, &read) {
+                    // What the reader noted of the profile is among the warnings already.
+                    let left_out = if let Read::Image((_, img)) = &read { img.note.as_slice() } else { &[] };
+                    let noted = refreshed_profile_note(d, &g, &read).filter(|(_, note)| fileio::keep_policy_note(note, left_out));
+                    if let Some((path, note)) = noted {
                         profile_notes.add(path, note);
                     }
                     install_read(d, &g.ids, read, None, Some(&g))?;
@@ -4047,7 +4051,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 bad(C, format!("{path}: {e}"))
             })?;
-            if let Some(note) = policies.choose_shown_profile(&mut img) {
+            let note = policies.choose_shown_profile(&mut img);
+            if let Some(note) = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice())) {
                 profile_notes.add(&path, note);
             }
             Some(img)
@@ -5118,8 +5123,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         if img.blob.is_separated() {
             return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
-        let (own_key, own) = (img.key.clone(), img.blob.clone());
+        // The reader's note is this file's own: another file with the same pixels can have none.
+        let (own_key, own, left_out) = (img.key.clone(), img.blob.clone(), img.note.clone());
         let (img, note) = take_in(img)?;
+        let note = note.filter(|note| fileio::keep_policy_note(note, left_out.as_slice()));
+        warnings.extend(left_out.filter(|note| !warnings.contains(note)));
         if shows_inks(&own) && img.key == own_key {
             if let Some(note) = note {
                 profile_notes.add(&link.path, note);

@@ -460,7 +460,9 @@ fn load_into(
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
-        let mut warnings: Vec<String> = unread.into_iter().chain(img.note.clone()).chain(fileio::size_note(&img.blob.bytes)).collect();
+        // The layers of a PSD or PSB file, read first, give the same note about its profile.
+        let note = img.note.clone().filter(|note| !unread.contains(note));
+        let mut warnings: Vec<String> = unread.into_iter().chain(note).chain(fileio::size_note(&img.blob.bytes)).collect();
         *slices_out = psd_slices(slices_from, natural, &mut warnings);
         let clip = img.clip.clone().map(|(path, _)| path);
         return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None });
@@ -1502,7 +1504,8 @@ impl PlaceRead {
         match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    policies.linked_note(&img.blob).or(policies.choose_shown_profile(img))
+                    let shown = policies.choose_shown_profile(img).filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
+                    policies.linked_note(&img.blob).or(shown)
                 } else {
                     let (made, note) = policies.embedded(img.clone())?;
                     if made.key != img.key {
@@ -1510,7 +1513,7 @@ impl PlaceRead {
                     } else {
                         img.embedded_profile = made.embedded_profile;
                     }
-                    note
+                    note.filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings))
                 };
                 self.loaded.warnings.extend(note);
                 let mut blob = img.blob.clone();
@@ -1529,7 +1532,8 @@ impl PlaceRead {
             }
             Art::Dcs(a) => a.img.blob = super::links::readable(a.img.blob.clone(), false, true)?,
             Art::Vector { src, nodes, .. } if matches!(self.loaded.format.id, "psd" | "psb") => {
-                let notes = layers_with_policies(policies, src, nodes, &mut self.before)?;
+                let mut notes = layers_with_policies(policies, src, nodes, &mut self.before)?;
+                notes.retain(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
                 self.loaded.warnings.extend(notes);
             }
             _ => {}
