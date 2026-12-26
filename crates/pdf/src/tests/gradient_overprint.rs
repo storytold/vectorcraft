@@ -1096,6 +1096,36 @@ fn a_screen_object_keeps_its_overprinting_gradient_in_cmyk() {
     }
 }
 
+/// A gradient that overprints on its own in brush art, or in tiles written one by one, blends in all its
+/// inks where the stroke or fill around it has a blend mode.
+#[test]
+fn a_gradient_in_a_screen_brush_stroke_or_inline_tiles_draws_in_cmyk() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let mut own = square(0.0, 5.0, paint(ramp(CYAN, TINT)));
+    own.appearance.fill_mut().unwrap().overprint = true;
+    for (brushed, mode) in [(true, BlendMode::Normal), (true, BlendMode::Screen), (false, BlendMode::Normal), (false, BlendMode::Screen)] {
+        let mut d = magenta(ColorMode::Cmyk);
+        if brushed {
+            store(&mut d, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art: own.clone(), ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            (stroke.brush, stroke.blend) = (Some("Art".into()), mode);
+            add(&mut d, Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look));
+        } else {
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(own.clone())]) });
+            let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+            n.appearance.fill_mut().unwrap().blend = mode;
+            add(&mut d, n);
+        }
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        let overprints = mode == BlendMode::Normal;
+        assert!(pdf.contains("/ShadingType 2"), "brushed: {brushed}, {mode:?}: {pdf}");
+        assert_eq!(pdf.contains(CYAN_ALONE), overprints, "brushed: {brushed}, {mode:?}: {pdf}");
+        assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), !overprints, "brushed: {brushed}, {mode:?}: {pdf}");
+    }
+}
+
 /// The Screen mode of an object that isolates blending applies to its finished group: a gradient in it
 /// overprints the fill below it.
 #[test]
