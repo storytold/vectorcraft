@@ -27,6 +27,9 @@ pub(super) struct FlattenReport {
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
+    /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
+    /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
+    pub groups_live: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -109,6 +112,7 @@ impl FlattenReport {
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
+            groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
         }

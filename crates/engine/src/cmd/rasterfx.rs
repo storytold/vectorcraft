@@ -1291,11 +1291,16 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// leave an empty group, as the canvas draws nothing. With shadows and outer glows after those
 /// Transform effects, it is a group of that with them as its effects
 /// ([`effects::placed_image_group`]), and with other raster effects there, one image. Inside groups,
-/// layers and opacity masks, the members are looked at the same way. `None` when nothing in `n`
-/// changes; hidden objects and template layers stay as they are.
+/// layers and opacity masks, the members are looked at the same way, after the effects, fills and
+/// strokes of the group or layer itself ([`drawn_before_images`]), which stay live in a symbol and in
+/// what draws nothing ([`FlattenReport::groups_live`]). `None` when nothing in `n` changes; hidden
+/// objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let checkpoint = report.checkpoint();
+    let live = report.groups_live;
+    report.groups_live |= n.opacity <= 0.0;
     let result = staged_inner(out, n, report);
+    report.groups_live = live;
     report.attribute_since(checkpoint, n);
     result
 }
@@ -1346,16 +1351,27 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         }
         return staged_image(out, n, v, report);
     }
-    let mut m = n.clone();
-    let mut changed = staged_mask(out, &mut m, report);
-    if is_container(n)
-        && let Some(ch) = staged_all(out, n.children()?, report)
+    let drawn = if report.groups_live { None } else { drawn_before_images(out, n) };
+    let mut changed = drawn.is_some();
+    let mut m = drawn.unwrap_or_else(|| n.clone());
+    changed |= staged_mask(out, &mut m, report);
+    if is_container(&m)
+        && let Some(ch) = staged_all(out, m.children()?, report)
         && let Some(slot) = m.children_mut()
     {
         *slot = ch;
         changed = true;
     }
     changed.then_some(m)
+}
+
+/// Group or layer `n` with its own geometry and Pathfinder effects, fills and strokes evaluated as the
+/// canvas draws them ([`effects::drawn_container_before_raster`]), when it holds a Rasterize image that
+/// Transform effects move ([`holds_stage`]): those effects reshape the path that the image is made of, and
+/// those fills and strokes paint its shape, which the image alone would lose. `None` for any other object.
+fn drawn_before_images(d: &Document, n: &Node) -> Option<Node> {
+    let holds = effects::draws_members(n) && n.children()?.iter().any(|c| holds_stage(c));
+    if holds { effects::drawn_container_before_raster(d, n) } else { None }
 }
 
 /// Give the members of `group`, the images and paths of several fills and strokes of one object
@@ -1448,6 +1464,9 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         out.layers = layers;
         changed = true;
     }
+    // Effects in a symbol apply to the art of each instance, at its size, and the overrides of an instance
+    // name the members of the symbol's groups by their place ([`vectorcraft_doc::SymbolOverride`]).
+    report.groups_live = true;
     for i in 0..out.symbols.len() {
         let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
         if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report)))
@@ -1457,6 +1476,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
             changed = true;
         }
     }
+    report.groups_live = false;
     for i in 0..out.patterns.len() {
         let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
         if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| staged_all(&mut out, &a, report)))
@@ -1567,7 +1587,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
-    let pre = staged_document(doc, report);
+    let pre = effects::before_raster(|| staged_document(doc, report));
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document_before_raster(doc, move |n| imaged(n, which));

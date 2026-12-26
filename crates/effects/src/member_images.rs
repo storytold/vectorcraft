@@ -144,9 +144,15 @@ pub(crate) fn without_places<T>(f: impl FnOnce() -> T) -> T {
 /// The whole container is evaluated without places if its effects prevent a placement, a place is
 /// missing, or any object ends up with more than [`MAX_IMAGES`] placed paths.
 pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    placing_images(|| crate::evaluate_container(doc, n))
+}
+
+/// The art that `evaluate` makes of a group or layer, with the images of its members placed as in
+/// [`drawn_container`]. `evaluate` runs a second time, without places, when they cannot be kept.
+pub(crate) fn placing_images(evaluate: impl Fn() -> Option<Node>) -> Option<Node> {
     let _places = Places::enter(Some(Placement::default()));
-    let evaluate = || {
-        let art = crate::evaluate_container(doc, n);
+    let placed = || {
+        let art = evaluate();
         if PLACES.with_borrow(|places| places.as_ref().is_some_and(|places| places.refused)) {
             return Err(());
         }
@@ -154,21 +160,23 @@ pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         if exceeds_image_limit(&art, &mut HashMap::new()) {
             return Err(());
         }
-        let mut placed = true;
-        each_named(&mut art, &mut |leaf| placed &= put_in_place(leaf));
-        if !placed {
+        let mut found = true;
+        each_named(&mut art, &mut |leaf| found &= put_in_place(leaf));
+        if !found {
             return Err(());
         }
         Ok(Some(art))
     };
-    try_placement(evaluate).unwrap_or_else(|()| without_places(|| crate::evaluate_container(doc, n)))
+    try_placement(placed).unwrap_or_else(|()| without_places(&evaluate))
 }
 
 /// Keep the work and image entries and report incomplete effects only when the placement succeeds.
 fn try_placement<T>(evaluate: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
     let entries = PLACES.with_borrow(|places| places.as_ref().map_or(0, |places| places.list.len()));
+    let nested = crate::bake::nested_counts();
     let (attempt, incomplete) = crate::trial_effects(|| undoing_failed_work(evaluate));
     if attempt.is_err() {
+        crate::bake::restore_nested(nested);
         PLACES.with_borrow_mut(|places| {
             if let Some(places) = places {
                 places.list.truncate(entries);

@@ -315,6 +315,190 @@ fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
     assert_written("a group's fill below its members", &d);
 }
 
+fn effect(id: &str, params: serde_json::Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+fn offset_path() -> Effect {
+    effect("path.offsetPath", json!({"offset": 10.0}))
+}
+
+/// A red rectangle, 40 by 20 pt around (80, 70), whose Rasterize image a Transform effect turns by 90°.
+fn turned_image(d: &mut Document) -> Node {
+    let n = rect(d, Rect::new(60.0, 60.0, 100.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let raster = effect(effects::RASTERIZE, json!({"useDocumentResolution": false, "resolution": 288, "background": "transparent"}));
+    with(with(n, raster), effect("distort.transform", json!({"rotate": 90})))
+}
+
+/// Where the images in the layers of `d` are.
+fn image_places(d: &Document) -> Vec<Affine> {
+    let mut places = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            places.push(im.xf);
+        }
+    });
+    places
+}
+
+/// The art that PDF and SVG get of `d`, and the PDF read back, look like the canvas, with nothing left
+/// out, and its objects have ids of their own. Returns the art for PDF.
+fn assert_exports_match_canvas(what: &str, d: &Document) -> Document {
+    let canvas = render(d);
+    let pdf = crate::flatten_raster_effects(d).unwrap();
+    let svg = crate::cmd::rasterfx::flatten_pixel_effects(d).unwrap();
+    let written = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
+    assert!(written.warnings.is_empty(), "{what}: {:?}", written.warnings);
+    let back = vectorcraft_pdf::import(&written.bytes).unwrap();
+    for (format, art) in [("PDF art", &pdf), ("SVG art", &svg), ("PDF read back", &back)] {
+        let diff = mean_diff(&canvas, &render(art));
+        assert!(diff < 0.004, "{what}, {format}: {:.2}% off", diff * 100.0);
+    }
+    for art in [&pdf, &svg] {
+        let mut seen = std::collections::HashSet::new();
+        art.walk(|n| assert!(seen.insert(n.id), "{what}: two objects have the id {}", n.id));
+    }
+    pdf
+}
+
+/// The geometry effects of a group or layer reshape the path that a member's image is made of in the
+/// exports too, and the member's Transform effect then turns the image.
+#[test]
+fn a_groups_effects_reshape_the_image_of_a_member_in_the_exports() {
+    let transform = |params| effect("distort.transform", params);
+    let grouped = |fx: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let member = turned_image(&mut d);
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        g.appearance.effects = fx;
+        (d, g)
+    };
+    let mut cases = vec![];
+
+    let (mut d, g) = grouped(vec![offset_path()]);
+    add(&mut d, g);
+    cases.push(("a group", d));
+
+    let (mut d, g) = grouped(vec![offset_path(), transform(json!({"moveH": 65, "copies": 1}))]);
+    add(&mut d, g);
+    cases.push(("a copied group", d));
+
+    let (mut d, inner) = grouped(vec![offset_path()]);
+    let mut outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+    outer.appearance.effects = vec![transform(json!({"moveV": 20}))];
+    add(&mut d, outer);
+    cases.push(("a nested group", d));
+
+    let (mut d, mut g) = grouped(vec![offset_path()]);
+    let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 85.0)), Appearance::default());
+    g.children_mut().unwrap().insert(0, Arc::new(clip));
+    g.set_clips(true);
+    add(&mut d, g);
+    cases.push(("a clip group", d));
+
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    add(&mut d, member);
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(offset_path());
+    cases.push(("a layer", d));
+
+    for (what, d) in cases {
+        let canvas = render(&d);
+        // Beside the turned rectangle, 70 to 90 pt across, inside the 10 pt that Offset Path adds.
+        assert_eq!(canvas.pixel(65, 75)[..3], [255, 0, 0], "{what}: the canvas");
+        let flat = assert_exports_match_canvas(what, &d);
+        let places = image_places(&flat);
+        assert!(!places.is_empty(), "{what}: an image");
+        for xf in places {
+            let [a, b, ..] = xf.as_coeffs();
+            assert!(a.abs() < 1e-6 && b.abs() > 0.01, "{what}: the image is turned: {xf:?}");
+        }
+    }
+}
+
+/// A group's own stroke goes around the shape that the image of a member is made of in the exports too.
+#[test]
+fn a_groups_own_stroke_paints_the_shape_of_a_members_image_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    g.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 16.0).into();
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("a stroke", &d);
+    assert_eq!(render(&flat).pixel(65, 70)[..3], [0, 0, 255], "the outer half of the stroke");
+    assert_eq!(image_places(&flat).len(), 1);
+}
+
+/// A member without a Rasterize effect stays a path beside the image of another member, and type that
+/// the group's effects only move stays type.
+#[test]
+fn members_without_an_image_stay_vector_beside_one_in_the_exports() {
+    let green = Color::rgb(0.0, 0.6, 0.0);
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(130.0, 60.0, 150.0, 80.0), green);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain)]);
+    g.appearance.effects = vec![offset_path()];
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("a path", &d);
+    assert_eq!(image_places(&flat).len(), 1);
+    let mut widths = vec![];
+    flat.walk(|n| widths.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.width().round())));
+    assert_eq!(widths, [40.0], "the path with its offset");
+
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let style = CharStyle { size: 40.0, fill: Paint::solid(green), ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 160.0), "Ab", style))));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(text)]);
+    g.appearance.effects = vec![effect("distort.transform", json!({"moveH": 15}))];
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("type", &d);
+    let mut type_objects = 0;
+    flat.walk(|n| type_objects += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!((type_objects, image_places(&flat).len()), (1, 1));
+}
+
+/// A group without effects, fills or strokes of its own leaves the image of a member as it is outside
+/// the group.
+#[test]
+fn a_plain_group_leaves_the_image_of_a_member_in_the_exports() {
+    let flat = |in_group: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let member = turned_image(&mut d);
+        let n = if in_group { Node::group(d.alloc_id(), vec![Arc::new(member)]) } else { member };
+        add(&mut d, n);
+        assert_exports_match_canvas("a plain group", &d)
+    };
+    let places = image_places(&flat(true));
+    assert_eq!(places.len(), 1);
+    assert_eq!(places, image_places(&flat(false)));
+}
+
+/// A group in a symbol keeps its effects, fills and members in the art for PDF and SVG: each instance
+/// applies the effects at its own size, and its overrides name the members by their place.
+#[test]
+fn a_symbols_group_with_a_members_image_stays_live_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(130.0, 60.0, 150.0, 80.0), Color::rgb(0.0, 0.6, 0.0));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain.clone())]);
+    g.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects = vec![offset_path()];
+    let appearance = g.appearance.clone();
+    d.symbols.push(Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(g) });
+    let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    add(&mut d, inst);
+    for flat in [crate::flatten_raster_effects(&d).unwrap(), crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap()] {
+        let art = &flat.symbols[0].art;
+        assert_eq!(art.appearance, appearance);
+        let [image, path] = art.children().unwrap().as_slice() else { panic!("the two members") };
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{image:?}");
+        assert_eq!(path.kind, plain.kind);
+    }
+}
+
 /// Checks that PDF export writes the shadow on a fill of type's own, below and above its characters
 /// and over a painted frame, and that the characters over the fill stay type.
 #[test]

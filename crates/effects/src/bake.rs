@@ -34,6 +34,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints};
+use crate::member_images::{placing_images, without_places};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
     outline_nested_text, paint_type_clip, reshape_leaves_carrying,
@@ -1527,7 +1528,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
     // fills' and strokes' art) get ids of their own.
-    match evaluated_container(d, n) {
+    match evaluated_container(d, n, false) {
         Ok(Some(m)) => return Some(bake_pieces(d, m)),
         Ok(None) => {}
         Err(RepeaterRefused) => {
@@ -1591,24 +1592,75 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 /// ([`container_keeping_type`], [`evaluate_container`]). Its geometry and Pathfinder effects take the
 /// distorted Repeaters in it into that art, so these are charged ([`with_repeaters_charged`]). Fills
 /// and strokes of its own alone leave them live: the copies made to measure what those paint
-/// ([`crate::group::member_shapes`]) are not charged.
-fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
+/// ([`crate::group::member_shapes`]) are not charged. With `placing`, the images of the members are
+/// placed as on the canvas ([`crate::drawn_container`]).
+fn evaluated_container(d: &Document, n: &Node, placing: bool) -> Result<Option<Node>, RepeaterRefused> {
+    let evaluated = |evaluate: &dyn Fn() -> Option<Node>| if placing { placing_images(evaluate) } else { evaluate() };
     let keeping_type = || {
-        // Without type that stays type, [`evaluate_container`] makes the copies again.
-        let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
-        if incomplete && art.is_some() {
-            crate::note_incomplete_effect();
-        }
-        art
+        evaluated(&|| {
+            // Without type that stays type, [`evaluate_container`] makes the copies again.
+            let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
+            if incomplete && art.is_some() {
+                crate::note_incomplete_effect();
+            }
+            art
+        })
     };
+    let whole = || evaluated(&|| evaluate_container(Some(d), n));
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if !container || !(has_pathfinder(n) || has_geometry(&n.appearance.effects)) {
-        return Ok(keeping_type().or_else(|| evaluate_container(Some(d), n)));
+        return Ok(keeping_type().or_else(whole));
     }
     if let Some(art) = with_repeaters_charged(d, n, None, keeping_type)? {
         return Ok(Some(art));
     }
-    with_repeaters_charged(d, n, None, || evaluate_container(Some(d), n))
+    with_repeaters_charged(d, n, None, whole)
+}
+
+/// Group or layer `n` of `d`, whose own geometry or Pathfinder effects, fills or strokes draw its members,
+/// as [`bake_document`] evaluates it, but with the images that its members' Transform effects move
+/// ([`crate::rasterize_stage`]) placed as on the canvas ([`crate::drawn_container`]): the paths they are
+/// made of, with those effects still on them. The members keep the ids they have on the canvas, so
+/// several can share one. One with Crop Marks is the group of `n` without them and the marks. `None` for
+/// any other object ([`draws_members`]), and when its distorted Repeaters don't fit in what the groups and
+/// layers of one export may generate here ([`before_raster`]); the bake then evaluates it.
+pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
+    if !draws_members(n) || vectorcraft_doc::cancel::is_cancelled() {
+        return None;
+    }
+    if has_crop_marks(n) {
+        return crop_marks_art(n);
+    }
+    let _place = AtPlace::enter(n);
+    let (left, nested, counting) = (REPEATER_LEFT.get(), nested_counts(), COUNTING.replace(true));
+    let evaluated = || evaluated_container(d, n, true).ok().flatten();
+    let art = baked_with_lobes(|| crate::drawing_three_d_members(false, evaluated));
+    COUNTING.set(counting);
+    if art.is_none() {
+        REPEATER_LEFT.set(left);
+        restore_nested(nested);
+    }
+    art
+}
+
+/// Is `n` a group or layer whose own geometry or Pathfinder effects, fills or strokes draw its members,
+/// without a 3D effect or Vector Halftone, which make art of another kind of them?
+pub fn draws_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && (has_pathfinder(n) || has_own_paint(n) || has_geometry(&n.appearance.effects))
+        && !(crate::has_solid(n) || crate::has_revolve(n) || crate::addons::halftone::has_halftone(n))
+}
+
+/// Run `f`, which evaluates groups and layers of one document with [`drawn_container_before_raster`]
+/// before an export bakes it: the distorted Repeaters in all of them share what one bake may generate, and
+/// so does the nested symbol art. What art that draws nothing takes there leaves the bake its own.
+pub fn before_raster<T>(f: impl FnOnce() -> T) -> T {
+    let _budget = RepeaterBudget::enter();
+    let before = nested_counts();
+    restore_nested((0, 0));
+    let out = f();
+    restore_nested(before);
+    out
 }
 
 /// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
@@ -2202,11 +2254,12 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
         let keeps_type = crate::reshape::KeepsType::enter();
-        let mut m = crate::reshape::evaluated(Some(d), n);
+        // Live objects and type place no images ([`crate::drawn_container`]).
+        let mut m = without_places(|| crate::reshape::evaluated(Some(d), n));
         drop(keeps_type);
         crate::group::drop_shaper_sources(&mut m);
         let mut kept = false;
-        keep(d, &mut m, &moves, false, &mut kept);
+        without_places(|| keep(d, &mut m, &moves, false, &mut kept));
         if !kept {
             // [`evaluate_container`] draws the instances in the live objects of `n` again.
             restore_nested(before);
