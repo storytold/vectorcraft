@@ -333,6 +333,26 @@ mod tests {
         assert_eq!(n.name.as_deref(), Some("Base"));
     }
 
+    /// An instance measured without its art keeps the name a Template Repeater matches it by: its own,
+    /// else its symbol's, which for a variant is the name of the base symbol.
+    #[test]
+    fn an_instance_without_its_art_keeps_its_template_name() {
+        use vectorcraft_doc::{Symbol, SymbolVariant};
+        let mut d = Document::new(100.0, 100.0);
+        for name in ["Card", "Card variant"] {
+            let art = Node::group(d.alloc_id(), vec![]);
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        d.set_symbol_variant("Card variant", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        for (symbol, own, want) in [("Card", None, "Card"), ("Card variant", None, "Card"), ("Card variant", Some("Ace"), "Ace")] {
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.name = own.map(str::to_string);
+            leave_out_art(&mut n, &|_| true, "?", &d);
+            assert_eq!(n.name.as_deref(), Some(want), "{symbol} {own:?}");
+            assert!(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "?"));
+        }
+    }
+
     #[test]
     fn warp_node_maps_all_points_and_drops_live_shape() {
         let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
