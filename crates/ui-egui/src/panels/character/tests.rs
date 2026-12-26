@@ -1665,6 +1665,24 @@ fn ruby_fields_load_the_ruby_under_the_selection() {
     assert_eq!(t.ruby_in(0, 6).count(), 2, "two readings under the selection");
 }
 
+/// The Overhang checkbox keeps its whole label in a narrow panel and in a wide one.
+#[test]
+fn ruby_overhang_label_is_whole_at_every_width() {
+    use crate::tests::panel_harness::Panel;
+    for width in [200.0, 300.0, 420.0] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.prefs.show_east_asian_options = true;
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(width, 1200.0));
+        panel.frame();
+        panel.frame();
+        panel.assert_whole(&["Overhang"], width);
+    }
+}
+
 /// The reading typed into the panel is applied to the selected text through `type.ruby`, shown
 /// as applied, and removable again; Undo brings it back (one step per action).
 #[test]

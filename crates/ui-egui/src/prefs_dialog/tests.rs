@@ -153,6 +153,37 @@ fn an_external_reset_keeps_rows_edited_in_preferences() {
     assert_eq!(a.ui.view.smart_guides, smart);
 }
 
+/// A command that turns a preference on or off changes its row in an open Preferences window. A row edited in the window
+/// keeps the edit, and OK saves it.
+#[test]
+fn a_toggle_command_changes_its_row_in_the_open_window() {
+    for (id, key) in [
+        ("ui.gradient.contourType", "showContourGradient"),
+        ("ui.align.outsideEdgeButtons", "alignOutsideEdges"),
+        ("ui.align.pushTogetherButtons", "alignPushTogether"),
+        ("type.eastAsianOptions", "showEastAsianOptions"),
+        ("type.indicOptions", "showIndicOptions"),
+        ("view.preciseCursors", "usePreciseCursors"),
+        ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+    ] {
+        let mut a = app();
+        open(&mut a, None);
+        assert_eq!(field(&a, key), json!(false), "{id}: off by default");
+        for on in [true, false] {
+            assert_eq!(a.run(id, json!({})), Ok(json!(on)), "{id}");
+            assert_eq!(field(&a, key), json!(on), "{id}: the open window shows the new value");
+            assert_eq!(a.ui.engine_prefs[key], json!(on), "{id}: saved with the UI state");
+        }
+        set_field(&mut a, key, json!(true)).unwrap();
+        for on in [true, false] {
+            assert_eq!(a.run(id, json!({})), Ok(json!(on)), "{id}");
+            assert_eq!(field(&a, key), json!(true), "{id}: the edited row keeps its value");
+        }
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{id}: OK saves the edit");
+    }
+}
+
 #[test]
 fn an_external_editor_reset_requests_a_settings_save() {
     let mut a = app();
