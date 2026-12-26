@@ -32,8 +32,7 @@ const MAX_ADDED: usize = 65_536;
 /// paint, whose places follow the facet's positions. At most 65,536 triangles are added, and none past the 2,000,000 of one
 /// asset: the facets are divided less where that runs short.
 pub fn divide_mapped<'a>(parts: &mut [SolidMesh], uvs: impl IntoIterator<Item = Option<&'a mut Vec<[f64; 2]>>>) {
-    let total: usize = parts.iter().map(|p| p.mesh.triangles.len()).sum();
-    let mut spare = MAX_MESH_TRIANGLES.saturating_sub(total).min(MAX_ADDED);
+    let mut spare = mapped_spare(parts);
     for (part, uv) in parts.iter_mut().zip(uvs) {
         let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && g.face == PlanarFace::Side) else { continue };
         let Some(uv) = uv else { continue };
@@ -41,6 +40,32 @@ pub fn divide_mapped<'a>(parts: &mut [SolidMesh], uvs: impl IntoIterator<Item = 
             (part.mesh, g.art, *uv) = (mesh, art, places);
         }
     }
+}
+
+/// How many triangles [`divide_mapped`] may add to `parts`, the meshes of one 3D asset.
+pub fn mapped_spare(parts: &[SolidMesh]) -> usize {
+    let total: usize = parts.iter().map(|p| p.mesh.triangles.len()).sum();
+    MAX_MESH_TRIANGLES.saturating_sub(total).min(MAX_ADDED)
+}
+
+/// Triangles, and for each of their corners its point of the surface laid out flat and the point of the
+/// art it is made from.
+pub type MappedFacets = (Vec<[u32; 3]>, Vec<Point>, Vec<Point>);
+
+/// The facets of `part` as [`divide_mapped`] divides them. `art` holds a point of the art for each
+/// position of the part. A point moves with its position, so a cell's corner has the one of its place on
+/// the facet. `spare` holds how many triangles may still be added: [`mapped_spare`] for the first part of
+/// an asset, and what one part that shows its Map Art leaves for the next. `None` for a part without Map
+/// Art on a wall or a bevel, and for one whose facets stay whole.
+pub fn mapped_facets(part: &SolidMesh, art: &[Point], spare: &mut usize) -> Option<MappedFacets> {
+    let g = part.graphics.as_ref().filter(|g| g.map.is_some() && g.face == PlanarFace::Side)?;
+    if art.len() != part.mesh.positions.len() {
+        return None;
+    }
+    // The texture coordinates of a corner move with its position too.
+    let mesh = Mesh { uvs: art.iter().map(|p| [p.x, p.y]).collect(), ..part.mesh.clone() };
+    let (mesh, on, _) = divided(&mesh, &g.art, &mesh.uvs, spare)?;
+    Some((mesh.triangles, on, mesh.uvs.into_iter().map(|[x, y]| Point::new(x, y)).collect()))
 }
 
 /// A corner of a facet: its position, normal, texture coordinates, point of the flat surface and place

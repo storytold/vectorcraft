@@ -458,12 +458,233 @@ fn side_picture(s: &Session, asset: u64) -> Vec<u8> {
     made[side].as_ref().unwrap().png.to_vec()
 }
 
+/// The size of PNG `png` in pixels.
+fn size_of(png: &[u8]) -> (u32, u32) {
+    image::load_from_memory(png).unwrap().to_rgba8().dimensions()
+}
+
 /// The colors at the two ends of the top of the side's picture ([`side_picture`]), away from the
 /// graphic.
 fn side_ends(s: &Session, asset: u64) -> [[u8; 4]; 2] {
     let picture = side_picture(s, asset);
-    let (w, _) = image::load_from_memory(&picture).unwrap().to_rgba8().dimensions();
+    let (w, _) = size_of(&picture);
     [pixel(&picture, 2, 1), pixel(&picture, w - 3, 1)]
+}
+
+/// What the side with graphics of the object of 3D asset `asset` shows of its paint, next to the
+/// same side exported without the graphics.
+#[derive(Debug)]
+struct Compared {
+    /// The places compared, spread over every triangle of the side and beside the red graphic.
+    places: usize,
+    /// The most that a channel, premultiplied, differs at one of them.
+    most: u8,
+    /// The least and the most of the green channel at them.
+    green: (u8, u8),
+    /// The pixels in which the graphic shows.
+    graphic: usize,
+}
+
+/// The values at `t`, the corners of a triangle, mixed by `weights`.
+fn mixed<const N: usize>(values: &[[f64; N]], t: &[u32; 3], weights: [f64; 3]) -> [f64; N] {
+    std::array::from_fn(|k| t.iter().zip(weights).map(|(i, w)| values[*i as usize][k] * w).sum())
+}
+
+/// The weights of the corners of the triangle with sides `u` and `v` from its first corner at the
+/// point `p` from that corner, and how far `p` lies past its edges, as a share of them, or off its
+/// plane, in points, whichever is more. `None` for a triangle without an area.
+fn weights_at(u: [f64; 3], v: [f64; 3], p: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let (uu, uv, vv, up, vp) = (dot(u, u), dot(u, v), dot(v, v), dot(u, p), dot(v, p));
+    let size = uu * vv - uv * uv;
+    if size < 1e-9 {
+        return None;
+    }
+    let (b, c) = ((vv * up - uv * vp) / size, (uu * vp - uv * up) / size);
+    let weights = [1.0 - b - c, b, c];
+    let off: [f64; 3] = std::array::from_fn(|k| p[k] - b * u[k] - c * v[k]);
+    let past = -weights.iter().copied().fold(0.0, f64::min);
+    Some((weights, past.max(dot(off, off).sqrt())))
+}
+
+/// [`Compared`] for a side whose paint has no red. The meshes are those the files hold, with the
+/// facets of a bevel under Map Art divided.
+fn compared(s: &Session, asset: u64) -> Compared {
+    let parts = meshes_of(s, asset);
+    let side = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    let mut plain = parts.clone();
+    plain[side].graphics = None;
+    let written = |mut parts: Vec<vectorcraft_render::effects::SolidMesh>| {
+        let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
+        let mut made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 512, budget, reads).unwrap();
+        let mapped = made.iter_mut().map(|t| t.as_mut().filter(|t| t.map_art).map(|t| &mut t.uv));
+        vectorcraft_render::effects::divide_mapped(&mut parts, mapped);
+        let made = made[side].clone().unwrap();
+        (image::load_from_memory(&made.png).unwrap().to_rgba8(), made.uv, parts.swap_remove(side).mesh)
+    };
+    let ((image, uv, mesh), (own_image, own_uv, own_mesh)) = (written(parts), written(plain));
+    // The premultiplied color at a place of a picture.
+    let at = |image: &image::RgbaImage, [u, v]: [f64; 2]| {
+        let pixel = |v: f64, side: u32| ((v * f64::from(side)) as u32).min(side - 1);
+        let [r, g, b, a] = image.get_pixel(pixel(u, image.width()), pixel(v, image.height())).0;
+        [r, g, b, 255].map(|v| (u32::from(v) * u32::from(a) / 255) as u8)
+    };
+    // The triangle of the whole mesh at a position of a divided one, and the weights of its corners.
+    let whole = |p: [f64; 3]| {
+        let found = own_mesh.triangles.iter().filter_map(|t| {
+            let [a, b, c] = t.map(|i| own_mesh.positions[i as usize]);
+            let from = |q: [f64; 3]| [q[0] - a[0], q[1] - a[1], q[2] - a[2]];
+            Some((weights_at(from(b), from(c), from(p))?, t))
+        });
+        let ((weights, past), t) = found.min_by(|((_, a), _), ((_, b), _)| a.total_cmp(b)).unwrap();
+        assert!(past < 1e-3, "{p:?} is not on the side");
+        (t, weights)
+    };
+    let divided = mesh.triangles.len() != own_mesh.triangles.len();
+    let graphic = image.pixels().filter(|p| p.0[0] > 200 && p.0[1] < 50 && p.0[2] < 50).count();
+    let mut out = Compared { places: 0, most: 0, green: (255, 0), graphic };
+    for (k, t) in mesh.triangles.iter().enumerate() {
+        for (i, j) in (1..8).flat_map(|i| (1..9 - i).map(move |j| (i, j))) {
+            let (a, b) = (f64::from(i) / 9.0, f64::from(j) / 9.0);
+            let weights = [a, b, 1.0 - a - b];
+            let (own, own_weights) = if divided { whole(mixed(&mesh.positions, t, weights)) } else { (&own_mesh.triangles[k], weights) };
+            let (found, own) = (at(&image, mixed(&uv, t, weights)), at(&own_image, mixed(&own_uv, own, own_weights)));
+            if found[0] > 8 {
+                continue;
+            }
+            out.places += 1;
+            out.most = found.iter().zip(own).map(|(a, b)| a.abs_diff(b)).fold(out.most, u8::max);
+            out.green = (out.green.0.min(found[1]), out.green.1.max(found[1]));
+        }
+    }
+    out
+}
+
+/// The gradient of a side lies under its graphics where it lies without them: on the walls and the
+/// bevels of an extrusion, on a twisted and tapered one, on Revolve's side and under Map Art, for
+/// each kind of gradient, transparent stops included.
+#[test]
+fn the_gradient_under_a_sides_graphics_lies_as_it_does_without_them() {
+    let across = json!({"kind": "linear", "angle": 45, "stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]});
+    let faded = json!({"kind": "linear", "angle": 45, "stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff", "opacity": 0}]});
+    let radial = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#00ff00"}]});
+    // From one color to the other over 20 pt in the middle of the art.
+    let steep = json!({"kind": "linear", "stops": [{"offset": 0.4, "color": "#00ff00"}, {"offset": 0.6, "color": "#0000ff"}]});
+    let contour = contour_from("#00ff00");
+    let extrude = |params: Value| {
+        let (mut s, asset) = wrapped("usda", 0.0);
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
+        (s, asset)
+    };
+    let bevel = json!({"bevel": "classic", "bevelWidth": 10, "bevelHeight": 10});
+    let on = |surface: u32| json!({"bevel": "classic", "bevelHeight": 10, "mapArt": [{"surface": surface, "symbol": "Mark"}]});
+    for (what, (mut s, asset)) in [
+        ("walls", wrapped("usda", 0.0)),
+        ("walls and bevels", extrude(bevel)),
+        ("twisted and tapered", extrude(json!({"twist": 60, "taper": 50}))),
+        ("revolved", revolved("usda", json!({}), 0.0)),
+        ("mapped wall", classic("usda", on(3))),
+        ("mapped bevel", classic("usda", on(7))),
+    ] {
+        for (kind, gradient) in [("across", &across), ("steep", &steep), ("faded", &faded), ("radial", &radial), ("contour", &contour)] {
+            fill_with_gradient(&mut s, asset, gradient.clone());
+            let found = compared(&s, asset);
+            // The steep gradient changes by 13 levels a point.
+            let most = if kind == "steep" { 40 } else { 24 };
+            assert!(found.places >= 28 && found.most <= most, "{what} {kind}: {found:?}");
+            // The graphic shows, and under a gradient across the art more than one color does.
+            assert!(kind == "faded" || found.graphic > 50, "{what} {kind}: {found:?}");
+            assert!(kind != "across" || found.green.1 > found.green.0.saturating_add(60), "{what} {kind}: {found:?}");
+            let reply = run(&mut s, "assets.export3D", json!({"textureSize": 128}));
+            assert!(reply["warnings"].is_null(), "{what} {kind}: {}", reply["warnings"]);
+        }
+    }
+}
+
+/// A pattern lies under a side's graphics too, its gaps clear: bars from 120 to 140 pt and from 160
+/// to 180 pt across the art, which the side's top wall shows from 100 to 200 pt.
+#[test]
+fn the_pattern_under_a_sides_graphics_keeps_its_bars_and_gaps() {
+    let (mut s, asset) = wrapped("usda", 0.0);
+    fill_with_bars(&mut s, asset);
+    let picture = side_picture(&s, asset);
+    assert_eq!(size_of(&picture), (128, 13));
+    // The side is 400 pt around, from the middle of its bottom wall, so the top wall starts at 150 pt.
+    let at = |art: f64| pixel(&picture, ((art + 50.0) * 0.32) as u32, 1);
+    for (art, bar) in [(110.0, false), (130.0, true), (150.0, false), (170.0, true), (190.0, false)] {
+        let found = at(art);
+        assert!(if bar { is_red(found) } else { found[3] == 0 }, "{art}: {found:?}");
+    }
+    // The left wall is made of the art at 100 pt, where a bar ends, and the right wall of the art at
+    // 200 pt, where one starts: each shows the gap inside the art, and nothing of the bar past it.
+    let walls = [32, 96].map(|x| pixel(&picture, x, 1)[3]);
+    assert!(walls[0] < 40 && walls[1] < 40, "{walls:?}");
+    let graphic = pixel(&picture, 64, 6);
+    assert!(is_red(graphic), "{graphic:?}");
+    let reply = run(&mut s, "assets.export3D", json!({"textureSize": 128}));
+    assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
+}
+
+/// The paint under a side's graphics counts toward the limits of gradients and patterns: past the
+/// pixels or the steps, and in an export made again without them, the graphics lie over the side's
+/// one color, and the budget tells that a gradient went without a picture.
+#[test]
+fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
+    let (mut s, asset) = wrapped("usda", 0.0);
+    fill_with_gradient(&mut s, asset, red_to_blue());
+    let d = &s.doc().unwrap().doc;
+    // The side alone, without the caps' picture.
+    let parts: Vec<_> = meshes_of(&s, asset).into_iter().filter(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).collect();
+    let make = |mut budget: TextureBudget| {
+        let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
+        let picture = made[0].as_ref().unwrap().png.clone();
+        // Near the start and the end of the top wall, then on the graphic.
+        ([50, 77, 64].map(|x| pixel(&picture, x, if x == 64 { 6 } else { 1 })), budget)
+    };
+    let ([start, end, graphic], budget) = make(TextureBudget::default());
+    assert!(is_red(start) && is_blue(end) && is_red(graphic), "{start:?} {end:?} {graphic:?}");
+    assert!(!budget.plain && !budget.averaged && budget.steps > 0);
+    let side = 128 * 13;
+    assert!(budget.painted.0 > side, "the side laid out and the flat paint: {:?}", budget.painted);
+    assert_eq!(budget.pixels, budget.painted.0 + side);
+    let half = crate::cmd::fileio::MAX_TEXTURE_PIXELS / 2;
+    let fits = make(TextureBudget { painted: (half - budget.painted.0, 0), ..Default::default() }).1;
+    assert_eq!((fits.plain, fits.painted.0), (false, half));
+    let past = half - budget.painted.0 + 1;
+    for (what, limits) in [
+        ("pixels", TextureBudget { painted: (past, 0), ..Default::default() }),
+        ("steps", TextureBudget { steps: u64::MAX, ..Default::default() }),
+        ("made again", TextureBudget { colors_only: true, ..Default::default() }),
+    ] {
+        let ([start, end, graphic], budget) = make(limits);
+        assert!(start == end && !is_red(start) && !is_blue(start) && is_red(graphic), "{what}: {start:?} {end:?} {graphic:?}");
+        assert_eq!((budget.plain, budget.averaged, budget.pixels), (true, false, side), "{what}");
+    }
+}
+
+/// Walls of one size with the same map show different parts of a gradient, so each has a picture of
+/// its own. In an export made again without gradients they share one.
+#[test]
+fn equal_mapped_walls_in_a_gradient_have_their_own_pictures() {
+    let walls = json!([{"surface": 3, "symbol": "Mark"}, {"surface": 5, "symbol": "Mark"}]);
+    let (mut s, asset) = classic("usda", json!({"mapArt": walls}));
+    let mut gradient = red_to_blue();
+    gradient["angle"] = json!(45);
+    fill_with_gradient(&mut s, asset, gradient);
+    let parts = meshes_of(&s, asset);
+    let make = |colors_only: bool| {
+        let budget = &mut TextureBudget { colors_only, ..Default::default() };
+        let reads = &mut crate::cmd::fileio::TextureReads::default();
+        let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
+        let walls: Vec<_> = made.iter().flatten().filter(|t| t.map_art).map(|t| t.png.clone()).collect();
+        assert_eq!(walls.len(), 2);
+        let size = size_of(&walls[0]);
+        (walls[0] == walls[1], budget.plain, budget.pixels, u64::from(size.0) * u64::from(size.1))
+    };
+    let (equal, plain, ..) = make(false);
+    assert_eq!((equal, plain), (false, false));
+    let (equal, plain, pixels, one) = make(true);
+    assert_eq!((equal, plain, pixels), (true, true, one));
 }
 
 /// The canvas draws a side's graphics within its surface, which takes the opacity of the fill as
@@ -489,7 +710,8 @@ fn a_sides_picture_takes_the_opacity_of_the_fill_once() {
 }
 
 /// A graphic whose bounds overlap the side but whose filled area lies past its corner does not show
-/// on it, and the side keeps its gradient.
+/// on it: the side has the picture of its gradient alone, 100 × 100 pt of art, and not the one of the
+/// side laid out flat, 400 × 40 pt.
 #[test]
 fn a_side_keeps_its_gradient_beside_a_graphic_past_its_corner() {
     let (mut s, asset) = wrapped("usda", 0.0);
@@ -504,19 +726,20 @@ fn a_side_keeps_its_gradient_beside_a_graphic_past_its_corner() {
         let graphic = json!([{"symbol": "Half", "face": "side", "x": side.x1 + past, "y": side.y1 + past}]);
         run(&mut s, "select.set", json!({"ids": [id]}));
         run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": graphic}}));
-        let [a, b] = side_ends(&s, asset);
-        assert_eq!((is_red(a), is_blue(b), a == b), (!shows, !shows, shows), "{past}: {a:?} {b:?}");
+        assert_eq!(size_of(&side_picture(&s, asset)), if shows { (128, 13) } else { (128, 128) }, "{past}");
     }
 }
 
-/// The side of a solid with a gradient takes the average of its stops under the graphics it shows,
-/// and keeps the gradient when it shows none: each lies past the side, or its symbol is gone.
+/// The side of a solid with a gradient has a picture of its own, laid out flat, only under graphics
+/// that it shows. It has the picture of the gradient alone when it shows none: each lies past the
+/// side, or its symbol is gone. The ends of a side laid out flat meet, so their colors are close.
 #[test]
-fn a_side_takes_one_color_only_under_graphics_that_show_on_it() {
+fn a_side_is_laid_out_flat_only_under_graphics_that_show_on_it() {
     for ((mut s, asset), face) in [(wrapped("usda", 0.0), "side"), (revolved("usda", json!({}), 0.0), "front")] {
         fill_with_gradient(&mut s, asset, red_to_blue());
         let [a, b] = side_ends(&s, asset);
-        assert!(a == b && !is_red(a) && !is_blue(a), "{face}: {a:?} {b:?}");
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(apart.is_some_and(|apart| apart <= 60), "{face}: {a:?} {b:?}");
         let away = json!([{"symbol": "Mark", "face": face, "y": 5000.0}]);
         run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": away}}));
         let [a, b] = side_ends(&s, asset);
@@ -554,13 +777,19 @@ fn a_side_keeps_its_gradient_under_art_that_draws_nothing() {
         for (symbol, shows) in [("Mark", true), ("Faint", false), ("Clear", false)] {
             let params = if wall { on_wall(symbol) } else { on_side(symbol) };
             run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
-            // One color lies under art that shows. The gradient has a different one along the side.
-            // The picture of a wall in a gradient is one pixel high: the wall is a line in the art.
-            let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
-            let y = 1.min(picture.height() - 1);
-            let start = picture.get_pixel(2, y);
-            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, y) == start);
-            assert_eq!(one_color, shows, "{params}");
+            // Under art that shows, the picture is the side laid out flat: all four walls, 400 × 40 pt,
+            // or the one wall, 100 × 40 pt. The picture of the gradient alone is the square's, and a
+            // wall's is one pixel high: the wall is a line in the art.
+            let picture = side_picture(&s, asset);
+            let want = match (shows, wall) {
+                (true, false) => (128, 13),
+                (true, true) => (128, 52),
+                (false, false) => (128, 128),
+                (false, true) => (128, 1),
+            };
+            assert_eq!(size_of(&picture), want, "{params}");
+            let ends = [2, 125].map(|x| pixel(&picture, x, 0));
+            assert!(shows && !wall || ends[0] != ends[1], "{params}: {ends:?}");
         }
     }
 }

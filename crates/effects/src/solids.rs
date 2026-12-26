@@ -55,7 +55,7 @@ pub mod rendered;
 pub(crate) mod material;
 pub use material::MATERIAL;
 mod map_cells;
-pub use map_cells::divide_mapped;
+pub use map_cells::{MappedFacets, divide_mapped, mapped_facets, mapped_spare};
 mod material_textures;
 mod mesh_paint;
 pub use mesh_paint::MeshPaint;
@@ -3494,8 +3494,8 @@ pub struct SolidMesh {
     /// for a pattern.
     pub color: [f32; 4],
     /// The gradient or pattern the mesh is painted with, over the art it is built from; `None` for
-    /// a solid color or a library surface. A side that shows graphics takes one color instead
-    /// ([`MeshGraphics::unrolled`]).
+    /// a solid color or a library surface. On a side with graphics its points are of the art's plane,
+    /// and those of the graphics are of the side unrolled ([`MeshGraphics::unrolled`]).
     pub paint: Option<MeshPaint>,
     /// Is the mesh painted with a gradient or pattern that it shows as its [`Self::color`] because
     /// it has no place on the mesh ([`MeshPaint`])?
