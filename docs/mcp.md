@@ -265,11 +265,11 @@ where it does not fit. The guides follow the settings in the open Create Font
 window, the settings saved in the drawing while the window is closed, and the
 defaults when none are saved. They mark heights only. A glyph's side bearings
 and fitted margins have no guide. No guides show while the artboards
-are hidden, while **Trim View** is on, or when the font settings or the names of
-the glyph artboards cannot be used for a font. In the last case the status bar
-gives the reason.
-`view.fontMetricGuides {}` turns the guides on or off and returns the new state. It belongs to the view: it is
-not saved in the document and makes no undo step.
+are hidden, in **Trim View** or **Presentation Mode**, or when the font settings
+or the names of the glyph artboards cannot be used for a font. In the last case
+the status bar gives the reason. `view.fontMetricGuides {}` turns the guides on
+or off and returns the new state. It is a view setting: it is not saved in the
+document and makes no undo step.
 
 Automation accepts `features.fontMetrics` in `document.setFontSettings`,
 `document.suggestKerning` and `document.exportFont`, and each command rejects

@@ -504,6 +504,7 @@ pub struct MetricGuidesCache {
     pub doc: (u64, u64),
     /// The settings that Create Font showed for the document; `None` when its saved settings placed the guides.
     pub settings: Option<vectorcraft_engine::font_metric_guides::GuideSettings<'static>>,
+    /// The guides are empty when there is an error.
     pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
     /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
     pub error: Option<String>,

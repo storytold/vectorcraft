@@ -354,7 +354,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.fontMetricGuides",
         "Show Font Metric Guides",
         "",
-        "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none while Trim View is on or the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
+        "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "type.hiddenCharacters",

@@ -498,6 +498,7 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
     let settings = crate::font_studio::guide_settings(&app.ui, st);
     let doc = (st.uid, st.revision);
     let mut news = None;
+    let mut clear_error = false;
     let kept = app.canvas.metric_guides.take().filter(|kept| kept.doc.0 == st.uid);
     let kept = match kept {
         Some(kept) if kept.doc == doc && kept.settings == settings => kept,
@@ -506,6 +507,7 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
                 Ok(guides) => (guides, None),
                 Err(error) => (MetricGuides::default(), Some(error)),
             };
+            clear_error = error.is_none() && before.as_ref().and_then(|before| before.error.as_deref()) == Some(app.ui.status.as_str());
             if before.is_none_or(|before| before.error != error) {
                 news.clone_from(&error);
             }
@@ -516,6 +518,8 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
     app.canvas.metric_guides = Some(kept);
     if let Some(error) = news {
         app.status(error);
+    } else if clear_error {
+        app.status("");
     }
     shown
 }

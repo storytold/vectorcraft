@@ -113,6 +113,10 @@ fn canvas_accessibility_exposes_the_font_metric_guides() {
     app.run("view.fitAll", json!({})).unwrap();
     app.run("view.fontMetricGuides", json!({})).unwrap();
     assert_eq!(guides(&mut app), [true; 4]);
+    app.ui.screen_mode = 3;
+    assert_eq!(guides(&mut app), [false; 4], "Presentation Mode");
+    app.ui.screen_mode = 0;
+    assert_eq!(guides(&mut app), [true; 4]);
 }
 
 #[test]

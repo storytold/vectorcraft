@@ -658,6 +658,13 @@ fn font_metric_guides_follow_the_drawing() {
     assert_eq!(app.ui.status, "Another message", "a reason is given once");
     app.session.execute("artboard.rename", &json!({"index": 0, "name": "Sketch"})).unwrap();
     assert_eq!(baseline(&mut app), None, "not a glyph artboard");
+    assert_eq!(app.ui.status, "Another message");
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZ"})).unwrap();
+    assert_eq!(baseline(&mut app), None);
+    assert_eq!(app.ui.status, "Invalid Unicode artboard name.");
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+    assert_eq!(baseline(&mut app), Some(240.0));
+    assert!(app.ui.status.is_empty());
 }
 
 /// A pane of a document that is not current shows that document's guides, and keeps them from pass to pass.

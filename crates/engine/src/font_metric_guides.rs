@@ -2,19 +2,24 @@
 //! baseline and the descender, as heights in the document. Only the artboards and the font settings are read, not the
 //! artwork.
 
-use crate::font_export::{KEY, artboard_to_font, default_baseline, glyph_artboards, named_glyph_artboards};
+use crate::font_export::{KEY, default_baseline, glyph_artboards, named_glyph_artboards};
 use crate::font_opentype::FontMetrics;
-use craft_geom::{Point, Rect};
+use craft_geom::Rect;
 use std::borrow::Cow;
 use vectorcraft_doc::Document;
 
 /// A font metric that has a guide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetricLine {
+    /// The line that glyphs sit on.
     Baseline,
+    /// The height of the lowercase x.
     XHeight,
+    /// The height of flat-topped capitals.
     CapHeight,
+    /// The font's ascent above the baseline.
     Ascender,
+    /// The font's descent below the baseline.
     Descender,
 }
 
@@ -38,6 +43,7 @@ pub struct GuideSettings<'a> {
     pub sequence: Cow<'a, str>,
     /// The baseline's distance from the top of an artboard that is 1,000 units high.
     pub baseline: u16,
+    /// The metrics in font units. The ascender and descender default from the baseline.
     pub metrics: FontMetrics,
 }
 
@@ -61,11 +67,16 @@ impl GuideSettings<'_> {
         #[derive(Default, serde::Deserialize)]
         #[serde(default, rename_all = "camelCase")]
         struct SavedFeatures {
+            #[serde(deserialize_with = "FontMetrics::deserialize_object")]
             font_metrics: FontMetrics,
         }
         let Some(value) = doc.unknown.get(KEY) else {
             return Ok(GuideSettings { sequence: Cow::Borrowed(""), baseline: default_baseline(), metrics: FontMetrics::default() });
         };
+        let object = value.as_object().ok_or("Specify a font settings object.")?;
+        if object.get("features").is_some_and(|features| features.as_object().is_none()) {
+            return Err("Specify a font features object.".into());
+        }
         let saved = <Saved as serde::Deserialize>::deserialize(value).map_err(|error| error.to_string())?;
         Ok(GuideSettings { sequence: Cow::Owned(saved.sequence), baseline: saved.baseline, metrics: saved.features.font_metrics })
     }
@@ -95,7 +106,7 @@ impl MetricGuides {
         let nominal = glyph_artboards(doc, &sequence)?.into_iter().map(|(_, index)| index);
         let mut indices: Vec<usize> = nominal.chain(named_glyph_artboards(doc)?.into_values()).collect();
         indices.sort_unstable();
-        let boards = indices.into_iter().map(|index| (index, doc.artboards[index].rect)).filter(|(_, rect)| units_per_point(*rect).is_some());
+        let boards = indices.into_iter().map(|index| (index, doc.artboards[index].rect)).filter(|(_, rect)| usable_glyph_artboard(*rect));
         let (ascender, descender) = metrics.vertical(baseline as i16);
         let heights = [
             (MetricLine::Baseline, Some(0)),
@@ -114,16 +125,13 @@ impl MetricGuides {
 
     /// Each metric with its document y on the glyph artboard `rect`, the baseline first.
     pub fn lines(&self, rect: Rect) -> impl Iterator<Item = (MetricLine, f64)> + '_ {
-        let to_document = units_per_point(rect).map(|scale| artboard_to_font(rect, self.baseline, scale).inverse());
-        let placed = move |&(line, height): &(MetricLine, i16)| Some((line, (to_document? * Point::new(0., f64::from(height))).y));
-        self.heights.iter().filter_map(placed)
+        self.heights.iter().map(move |&(line, height)| (line, rect.y0 + rect.height() * ((f64::from(self.baseline) - f64::from(height)) / 1000.)))
     }
 }
 
-/// The font units in one document point of the glyph artboard `rect`, or `None` when no glyph can have its size.
-fn units_per_point(rect: Rect) -> Option<f64> {
-    let scale = 1000. / rect.height();
-    (rect.is_finite() && rect.width() > 0. && rect.height() > 0. && scale.is_finite()).then_some(scale)
+/// Whether a glyph artboard can have this size.
+fn usable_glyph_artboard(rect: Rect) -> bool {
+    rect.is_finite() && rect.width() > 0. && rect.height() > 0. && (1000. / rect.height()).is_finite()
 }
 
 #[cfg(test)]
@@ -185,11 +193,14 @@ mod tests {
     #[test]
     fn unsaved_settings_replace_the_saved_ones() {
         let mut session = session();
+        session.execute("artboard.rename", &json!({"index": 1, "name": "Sketches"})).unwrap();
         session.execute("document.setFontSettings", &json!({"family": "Guides", "baseline": 750})).unwrap();
+        assert_eq!(height(&guides(&session).unwrap(), 1, MetricLine::Baseline), None);
         let doc = &session.doc().unwrap().doc;
         let draft = GuideSettings { sequence: "gh".into(), baseline: 600, metrics: FontMetrics::default() };
         let shown = MetricGuides::of(doc, Some(draft.clone())).unwrap();
         assert!(near(height(&shown, 0, MetricLine::Baseline), 600.), "{shown:?}");
+        assert!(near(height(&shown, 1, MetricLine::Baseline), 400.), "{shown:?}");
         assert!(MetricGuides::of(doc, Some(GuideSettings { baseline: 1001, ..draft.clone() })).is_err());
         assert!(MetricGuides::of(doc, Some(GuideSettings { sequence: "g".into(), ..draft })).is_err(), "one character for two artboards");
     }
@@ -225,9 +236,26 @@ mod tests {
     }
 
     #[test]
+    fn the_baseline_is_inside_a_tiny_glyph_artboard() {
+        let mut doc = Document::new(600., 1000.);
+        let rect = Rect::new(0., 0., 100., 1e-160);
+        doc.artboards[0].name = "A".into();
+        doc.artboards[0].rect = rect;
+        let guides = MetricGuides::of(&doc, None).unwrap();
+        let y = height(&guides, 0, MetricLine::Baseline).unwrap();
+        assert!(rect.y0 < y && y < rect.y1, "baseline at {y}");
+    }
+
+    #[test]
     fn unusable_saved_settings_have_no_guides() {
         let session = session();
-        for settings in [json!({"baseline": "low"}), json!({"features": {"fontMetrics": {"ascent": 0, "descent": 0}}})] {
+        for settings in [
+            json!({"baseline": "low"}),
+            json!({"features": {"fontMetrics": {"ascent": 0, "descent": 0}}}),
+            json!(["A", 800, {}]),
+            json!({"features": [{}]}),
+            json!({"features": {"fontMetrics": [900, -250, 0, 700, 500, 300]}}),
+        ] {
             let mut doc = (*session.doc().unwrap().doc).clone();
             doc.unknown.insert(KEY.into(), settings.clone());
             assert!(MetricGuides::of(&doc, None).is_err(), "{settings}");
