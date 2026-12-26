@@ -15,7 +15,7 @@ use vectorcraft_doc::appearance::{Appearance, AppearanceItem, FillLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::{Node, NodeKind, PatternDef};
 
-use super::bitmaps::{image_kind, mono_colors};
+use super::bitmaps::{image_kind, mono_colors, shows_pixels};
 use super::shapes::{Builder, affine};
 
 /// The most pattern swatches made from one drawing: as many as the `.ai` importer makes.
@@ -50,7 +50,9 @@ impl Builder {
     /// paint. `None` when its picture shows no pixels, or, with the unsupported-fills warning, when
     /// it is past a limit or can't be stored.
     pub(super) fn tile_fill(&mut self, t: &cd::Tiles, to_doc: Affine, area: Rect) -> Option<Paint> {
-        mono_colors(&t.raster, t.mono.as_ref())?;
+        if !shows_pixels(&t.raster, t.mono.as_ref()) {
+            return None;
+        }
         let paint = self.pattern_fill(t, to_doc * affine(&t.matrix), area);
         if paint.is_none() {
             self.note(Warning::UnsupportedFills);

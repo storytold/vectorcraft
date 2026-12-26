@@ -130,6 +130,21 @@ fn an_images_embedded_profile_choice_is_saved_and_read_back() {
     assert!(!path.extras().embedded_profile && path.extras_box().is_none(), "kept for images only");
 }
 
+/// The marks that count the images around an object are not saved, and a file that holds them sets none.
+#[test]
+fn image_marks_are_not_saved_or_read() {
+    let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let saved = serde_json::to_value(&plain).unwrap();
+    let mut marked = plain.clone();
+    marked.extras_mut().image_marks = Some(Box::new(crate::ImageMarks { draws: 7, images: 2, moves_art: vec![0], items_stay: true }));
+    assert_ne!(marked, plain);
+    assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
+    let mut file = saved;
+    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "moves_art": [0], "items_stay": true});
+    let back: Node = serde_json::from_value(file).unwrap();
+    assert!(back.extras().image_marks.is_none());
+}
+
 #[test]
 fn rect_live_shape_roundtrip() {
     let l = LiveShape::Rectangle {
@@ -2454,6 +2469,32 @@ fn transformed_plates_keep_the_composites_step_counts() {
             assert_eq!(crate::blend::blend_steps(plate_keys, plate_spec), crate::blend::blend_steps(keys, spec));
         }
     }
+}
+
+/// Dropping a plain port frame makes a path transformed and back equal to the path it was. A frame that is not plain,
+/// or that a turned box does not stand for, stays.
+#[test]
+fn a_plain_port_frame_is_dropped_and_any_other_stays() {
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+    let mut scaled = path.clone();
+    scaled.transform(Affine::scale_non_uniform(2.0, 1.0), false);
+    let frame = scaled.extras().port_frame;
+    assert!(frame.is_some(), "the scale gives the path a frame");
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled.extras().port_frame, frame, "a scaled frame stays");
+    scaled.transform(Affine::scale_non_uniform(0.5, 1.0), false);
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled, path);
+
+    let mut reset = path.clone();
+    reset.transform(Affine::rotate(0.5), false);
+    reset.bbox_angle = 0.0;
+    reset.transform(Affine::rotate(-0.5), false);
+    assert_ne!(reset.bbox_angle, 0.0, "a box reset while the path was turned turns with it");
+    let frame = reset.extras().port_frame;
+    assert!(frame.is_some(), "the frame says where the path's sides are");
+    reset.drop_plain_port_frame();
+    assert_eq!(reset.extras().port_frame, frame, "a plain frame under a turned box stays");
 }
 
 /// A copy of a node is equal to it until any one field changes, and copies that share their
