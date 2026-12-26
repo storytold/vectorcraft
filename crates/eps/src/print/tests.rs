@@ -1557,6 +1557,29 @@ fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
     assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
 }
 
+/// A page that no output device separates writes a CMYK image's ink amounts too, whatever the job
+/// says of separating CMYK images again. An RGB document's page writes it in RGB.
+#[test]
+fn a_cmyk_image_on_a_composite_page_keeps_its_ink_amounts() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let samples = [[200, 30, 90, 40], [0, 0, 0, 255]];
+    let mut d = over(None, &[]);
+    d.images.insert("photo".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, samples.concat()).unwrap()).unwrap());
+    let xf = Affine::translate((10.0, 10.0)) * Affine::scale(10.0);
+    let im = ImageObject { key: "photo".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    for separate_cmyk_images in [false, true] {
+        let out = print(&[page(&d, None)], &[0], &PrintJob { separate_cmyk_images, ..PrintJob::default() }).unwrap();
+        assert_eq!(cmyk_pixels(&out), samples, "separate again: {separate_cmyk_images}");
+    }
+    d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    let ps = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(ps.contains("/DeviceRGB setcolorspace") && !ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
+}
+
 #[test]
 fn a_registration_gradient_stop_on_an_in_rip_page_prints_on_every_plate() {
     let registration = GradientStop {

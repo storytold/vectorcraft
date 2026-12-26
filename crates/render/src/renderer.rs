@@ -956,12 +956,27 @@ impl Renderer {
         opts: &RenderOptions,
         coverage_opacity: bool,
     ) -> RegionCoverage {
+        let (coverage, coverage_bands) = self.render_region_coverage(coverage_doc, region, scale, opts, coverage_opacity);
+        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
+        RegionCoverage { art, coverage, coverage_bands }
+    }
+
+    /// The coverage that [`Self::render_region_and_coverage`] draws first, and the
+    /// [`RenderOptions::coverage_bands`] to draw the art with after it, for callers that choose how to
+    /// draw the art by its coverage.
+    pub fn render_region_coverage(
+        &mut self,
+        coverage_doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        coverage_opacity: bool,
+    ) -> (Rendered, bool) {
         let coverage_opts = RenderOptions { background: None, coverage_opacity, ..opts.clone() };
         let fallbacks = fx::rasterize_band_fallbacks();
         let coverage = self.render_region_with(coverage_doc, region, scale, &coverage_opts);
         let coverage_bands = coverage_opacity && fx::rasterize_band_fallbacks() != fallbacks;
-        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
-        RegionCoverage { art, coverage, coverage_bands }
+        (coverage, coverage_bands)
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as

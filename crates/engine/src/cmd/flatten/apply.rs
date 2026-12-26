@@ -222,8 +222,8 @@ struct Raster {
     height: u32,
     xf: Affine,
     clip: Option<PathData>,
-    /// The outline of the pixels the art paints, when the image's [`Around::gapped`] is set.
-    /// `None` when that outline has too many corners.
+    /// The outline of the pixels the art paints, when the image's [`Around::gapped`] is set or it is
+    /// one of [`FlattenOptions::ink_images`]. `None` when that outline has too many corners.
     painted: Option<PathData>,
 }
 
@@ -445,7 +445,9 @@ fn plan_keeping(
             o
         };
         let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
-        let fading = tiles || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])));
+        let fading = tiles
+            || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
+            || (o.ink_images && g.iter().any(|&i| fades_by_image(&plain[i])));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -464,9 +466,10 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too.
+        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
+        // so does the raster effect that print makes such an image of.
         let fading_options;
-        let o = if fading && !o.anti_alias {
+        let o = if !o.anti_alias && (fading || (o.ink_images && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {
@@ -1178,9 +1181,10 @@ fn groups(
     see_through: &[bool],
     o: &FlattenOptions,
 ) -> Result<Vec<Vec<usize>>> {
-    // An image clipped to its regions, opaque over white, reaches a pixel past them; a group's
-    // image is no larger than the art it overlaps, so its pixels are no wider than this.
-    let opaque_edge = o.clips_opaque_images();
+    // An image clipped to its regions, or to the pixels its art covers, opaque over white, reaches a
+    // pixel past them; a group's image is no larger than the art it overlaps, so its pixels are no
+    // wider than this.
+    let opaque_edge = o.clips_opaque_images() || o.makes_ink_images(src);
     let ppi = o.line_art_ppi.min(o.gradient_ppi).max(1.0);
     let extent = |ids: &mut dyn Iterator<Item = usize>| ids.filter_map(|i| reaches[i].filter(finite)).reduce(|a, b| a.union(b)).unwrap_or_default();
     // Where the widest such pixel is wider than the margins of two reaches, objects that close
@@ -1338,6 +1342,29 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
     let mut a = d.ancestry(id).unwrap_or_default();
     a.pop();
     a.into_iter().rev().filter(|a| d.node(*a).is_some_and(Node::clips)).collect()
+}
+
+/// Whether `n` shows an image, itself or inside, that fades by an image as its opacity mask or that
+/// of a group around it. The images of raster effects do when they hold ink amounts or keep spot
+/// inks: they have no alpha of their own.
+fn fades_by_image(n: &Node) -> bool {
+    let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)));
+    n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+}
+
+/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
+/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
+fn fades_by_effect(n: &Node) -> bool {
+    let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
+    n.visible
+        && (raster(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
+            || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+}
+
+/// Whether `n` shows an image, itself or inside.
+fn shows_image(n: &Node) -> bool {
+    n.visible && (matches!(n.kind, NodeKind::Image(_)) || n.children().is_some_and(|children| children.iter().any(|c| shows_image(c))))
 }
 
 /// Whether `n` is a clip group or clipping layer whose clipping path has fills or strokes.
@@ -1919,7 +1946,8 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and its clip reach a pixel further, and the
 /// pixels on the edges it shares with the regions over it lose the paper that shows between the
 /// objects that meet there ([`SharedPixels::mend`](super::underlap::SharedPixels::mend)). An opaque image in a CMYK document holds the art's ink
-/// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
+/// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160). So does one
+/// of [`FlattenOptions::ink_images`], clipped to the pixels the art covers; other images are PNGs.
 /// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
 /// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Option<Around>, o: &FlattenOptions) -> Result<Raster> {
@@ -1955,6 +1983,14 @@ fn raster_region(rect: Rect, scale: f64) -> Rect {
     Rect::new(rect.x0, rect.y0, rect.x0 + (rect.width() * scale).ceil().max(1.0) / scale, rect.y0 + (rect.height() * scale).ceil().max(1.0) / scale)
 }
 
+/// The bounds of the pixels that the art can paint in `r`, within what the image is clipped to: all
+/// but the clear pixel that [`raster_region`] adds on each side.
+fn raster_bounds(r: &Raster) -> Rect {
+    let pixels = Rect::new(1.0, 1.0, f64::from(r.width.saturating_sub(1)), f64::from(r.height.saturating_sub(1)));
+    let image = r.xf.transform_rect_bbox(pixels);
+    [&r.painted, &r.clip].into_iter().flatten().filter_map(PathData::bounds).fold(image, |b, clip| b.intersect(clip))
+}
+
 /// The outline of the pixels `art` paints in its image of `rect` at `ppi` ([`painted_outline`]),
 /// `None` when it has too many corners. `coverage_bands` is how [`draw_image`] drew that image. Fails on
 /// cancellation.
@@ -1973,7 +2009,7 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, coverage_b
     Ok(outline)
 }
 
-/// [`draw_raster`] without the outline of its painted pixels, and whether the art was drawn with
+/// [`draw_raster`] without the outline of the painted pixels of a gapped image, and whether the art was drawn with
 /// [`vectorcraft_render::RenderOptions::coverage_bands`].
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
     let scale = raster_scale(rect, ppi);
@@ -1983,6 +2019,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let tmp = isolated_doc(doc, art.to_vec());
     let mut r = vectorcraft_render::Renderer::new();
     let no_alpha = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
+    let ink_amounts = o.makes_ink_images(doc);
     let opts = vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
@@ -2044,14 +2081,51 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
                 hook();
             }
         });
-        let drawn = r.render_region_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
+        #[cfg(test)]
+        note_draw("coverage");
+        let (mut cover, coverage_bands) = r.render_region_coverage(&coverage_doc, region, scale, &opts, coverage_opacity);
         vectorcraft_doc::cancel::check()?;
-        let vectorcraft_render::RegionCoverage { art: mut img, coverage: mut cover, coverage_bands } = drawn;
-        mend(&mut r, &mut img.pixels, paper, coverage_bands, fallbacks() != before)?;
         if let Some(shared) = &shared {
             let alpha = shared.alpha_in(&cover.pixels);
             shared.mend(&mut cover.pixels, 0, &alpha);
         }
+        let art_opts = vectorcraft_render::RenderOptions { coverage_bands, ..opts.clone() };
+        // The outline that an image of ink amounts is clipped to, made before the inks are drawn.
+        // Without one, for pixels scattered too far, the art is drawn in screen colors, below, which
+        // the output notes ([`OutputNotes::lost_inks`]).
+        let painted = if ink_amounts {
+            let covered: Vec<bool> = alphas(&cover.pixels).map(|k| if o.anti_alias { k > 0 } else { k >= 128 }).collect();
+            let painted = painted_outline(&covered, cover.width as usize, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
+            vectorcraft_doc::cancel::check()?;
+            painted
+        } else {
+            None
+        };
+        if let Some(painted) = painted {
+            // The file writes the image over the paper, so it is opaque here, in the inks the art
+            // puts down, and clipped to the pixels the art covers.
+            #[cfg(test)]
+            note_draw("inks");
+            let mut inks = r.render_region_inks(&tmp, region, scale, &art_opts);
+            vectorcraft_doc::cancel::check()?;
+            mend(&mut r, &mut inks, 0, coverage_bands, fallbacks() != before)?;
+            if !o.anti_alias {
+                // A pixel is the art's whole color or none of it.
+                for (px, k) in inks.as_chunks_mut::<4>().0.iter_mut().zip(alphas(&cover.pixels)) {
+                    *px = if k >= 128 { px.map(|v| ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8) } else { [0; 4] };
+                }
+            }
+            let (width, height) = (cover.width, cover.height);
+            // A CMYK image that can't be written is drawn in screen colors too.
+            if let Some(blob) = Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)) {
+                return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted) }, coverage_bands));
+            }
+        }
+        #[cfg(test)]
+        note_draw("colors");
+        let mut img = r.render_region_with(&tmp, region, scale, &art_opts);
+        vectorcraft_doc::cancel::check()?;
+        mend(&mut r, &mut img.pixels, paper, coverage_bands, fallbacks() != before)?;
         for (px, c) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover.pixels.as_chunks::<4>().0) {
             let k = c[3];
             let k2 = if o.anti_alias || k == 0 || k == 255 {
@@ -2563,7 +2637,7 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 }
 
 /// Notes on the images flattening makes, including decode failures on and off the output pages.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
     pub(crate) flattened: bool,
@@ -2578,6 +2652,19 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+    /// Where the images are that were to hold ink amounts ([`FlattenOptions::ink_images`]) and are
+    /// in RGB, on and off the output pages: their painted pixels have too many corners to clip to,
+    /// or they are past the size of a CMYK image.
+    pub(crate) lost_inks: Vec<Rect>,
+}
+
+impl OutputNotes {
+    /// The warning when an image of [`Self::lost_inks`] is on one of `pages` (`None`: anywhere).
+    pub(crate) fn lost_inks_warning(&self, pages: Option<&[Rect]>) -> Option<&'static str> {
+        // By its bounds: an outline this detailed can be too complex to intersect with a page.
+        let shows = |r: &Rect| pages.is_none_or(|ps| ps.iter().any(|p| r.intersect(*p).area() > 0.0));
+        self.lost_inks.iter().any(shows).then_some(super::INKS_IN_RGB)
+    }
 }
 
 /// The part of a page that the clipping around an object leaves visible.
@@ -3599,6 +3686,9 @@ fn flatten_expanded_with(
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
+    if o.makes_ink_images(&d) {
+        notes.lost_inks = plan.flat.iter().filter_map(|f| f.raster.as_ref()).filter(|r| r.blob.mime == "image/png").map(raster_bounds).collect();
+    }
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {
             if o.no_transparency.is_some() {
@@ -4650,6 +4740,13 @@ fn drop_overprints(n: &mut Node) {
 #[cfg(test)]
 thread_local! {
     static COVERAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// What [`draw_image`] drew of art with coverage, in order.
+    static DRAWS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_draw(what: &'static str) {
+    DRAWS.with(|draws| draws.borrow_mut().push(what));
 }
 
 #[cfg(test)]
@@ -7176,13 +7273,15 @@ mod tests {
 
     /// Where an object of an image meets one of its color that an opaque region is painted for,
     /// inside a pixel, the pixel holds that color and no paper: in an image over white, in one with
-    /// Preserve Alpha and in the inks of a CMYK document.
+    /// Preserve Alpha and in the inks of a CMYK document, for a file without transparency and for
+    /// print.
     #[test]
     fn an_image_holds_no_paper_on_the_edge_it_shares_with_a_region() {
         let (left, right) = (shapes::rectangle(Rect::new(0.0, 0.0, 50.3, 20.0)), shapes::rectangle(Rect::new(50.3, 0.0, 80.0, 20.0)));
         let opaque = FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
         let alpha = FlattenOptions { preserve_alpha: true, ..Default::default() };
-        let modes = [("over white", false, FlattenOptions::default()), ("alpha", false, alpha), ("inks", true, opaque)];
+        let printed = FlattenOptions { ink_images: true, ..Default::default() };
+        let modes = [("over white", false, FlattenOptions::default()), ("alpha", false, alpha), ("inks", true, opaque), ("printed", true, printed)];
         // Without and with a see-through object over both, whose coverage hides the edge.
         for ((what, cmyk, o), over) in modes.iter().flat_map(|mode| [(mode, false), (mode, true)]) {
             let cmyk = *cmyk;
@@ -7223,6 +7322,62 @@ mod tests {
         }
     }
 
+    /// The image that a CMYK document prints with is opaque, in the inks of its art,
+    /// and clipped to the pixels the art covers: without anti-aliasing, those it covers at least half
+    /// of, at the art's whole color. In an RGB document, and with Preserve Alpha, it is a PNG with
+    /// the art's transparency.
+    #[test]
+    fn an_image_for_print_holds_the_inks_of_the_pixels_its_art_covers() {
+        let raster = |mode: ColorMode, anti_alias: bool, preserve_alpha: bool| {
+            let mut d = Document::new(40.0, 20.0);
+            d.color_mode = mode;
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+            // It covers 0.7 of the pixels at x 10 and 0.3 of those at x 30.
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.3, 5.0, 30.3, 15.0)), look);
+            let o = FlattenOptions { ink_images: true, anti_alias, preserve_alpha, ..Default::default() };
+            render_raster(&d, &[art], Rect::new(0.0, 0.0, 40.0, 20.0), 72.0, None, &o).unwrap()
+        };
+        for (anti_alias, right, edge) in [(true, 31.0, 179u8), (false, 30.0, 255)] {
+            let r = raster(ColorMode::Cmyk, anti_alias, false);
+            assert_eq!(r.painted.as_ref().and_then(PathData::bounds), Some(Rect::new(10.0, 5.0, right, 15.0)), "anti-alias {anti_alias}");
+            let inks = r.blob.cmyk().unwrap();
+            // The image reaches a pixel past its area.
+            let at = |x: u32| inks.data.as_chunks::<4>().0[(11 * inks.width + x + 1) as usize];
+            assert_eq!((at(5), at(20), at(35)), ([0; 4], [0, 0, 0, 255], [0; 4]), "anti-alias {anti_alias}");
+            assert!(at(10)[..3] == [0; 3] && at(10)[3].abs_diff(edge) <= 2, "anti-alias {anti_alias}: {:?}", at(10));
+        }
+        for (mode, preserve_alpha) in [(ColorMode::Rgb, false), (ColorMode::Cmyk, true)] {
+            let r = raster(mode, true, preserve_alpha);
+            assert!(r.painted.is_none() && r.blob.mime == "image/png" && r.blob.has_transparency(), "{mode:?}, alpha {preserve_alpha}");
+        }
+    }
+
+    /// The art of an image for print is drawn once after its coverage: as ink amounts when the pixels it
+    /// covers have an outline to clip to. 160,000 separate squares have too many corners for one, so
+    /// their image is drawn in screen colors, with the coverage that was drawn for the outline.
+    #[test]
+    fn the_inks_of_art_with_too_many_corners_to_clip_to_are_not_drawn() {
+        for (rows, second) in [(10u32, "inks"), (400, "colors")] {
+            let mut d = Document::new(800.0, 800.0);
+            d.color_mode = ColorMode::Cmyk;
+            let square = |i: u32| Rect::from_origin_size((f64::from(i % rows) * 2.0, f64::from(i / rows) * 2.0), (1.0, 1.0));
+            let squares = PathData::new((0..rows * rows).flat_map(|i| shapes::rectangle(square(i)).subpaths).collect());
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), squares, look);
+            let o = FlattenOptions { ink_images: true, ..Default::default() };
+            DRAWS.take();
+            let r = render_raster(&d, &[art], Rect::new(0.0, 0.0, 800.0, 800.0), 72.0, None, &o).unwrap();
+            assert_eq!(DRAWS.take(), ["coverage", second], "{rows} rows");
+            assert_eq!((r.blob.is_cmyk(), r.painted.is_some()), (second == "inks", second == "inks"), "{rows} rows");
+            if second == "colors" {
+                let (width, _, pixels) = r.blob.rgba().unwrap();
+                // The image reaches a pixel past its area.
+                let alpha = |x: u32| pixels[((width + x + 1) * 4 + 3) as usize];
+                assert_eq!((alpha(0), alpha(1), alpha(2)), (255, 0, 255), "a square, a gap and a square");
+            }
+        }
+    }
+
     /// In a file without transparency with Clip Complex Regions on, art under a group's opaque
     /// image within one of its pixels joins the group, also where a long image is made at a lower
     /// resolution and its pixels are wider than at the preset's.
@@ -7259,6 +7414,117 @@ mod tests {
         let p = plan(doc, &[far, a, longer], &o, false, None).unwrap();
         assert!(p.kept.is_empty(), "{:?}", p.kept);
         assert_eq!(p.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![far, a, longer]]);
+    }
+
+    /// The opaque image that a CMYK document prints with covers what is under the edges of its art,
+    /// so art under them joins its group. An image with its own transparency, in an RGB document or
+    /// with Preserve Alpha, leaves that art as it is.
+    #[test]
+    fn art_under_the_edge_of_an_image_for_print_joins_its_group() {
+        for (mode, preserve_alpha, joins) in [("cmyk", false, true), ("cmyk", true, false), ("rgb", false, false)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+            let mut rect = |x: f64, y: f64, w: f64| {
+                let params = json!({"x": x, "y": y, "width": w, "height": 40});
+                let id = s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap();
+                s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+                NodeId(id)
+            };
+            // A lies over a corner of D, and the see-through T over the far side of A alone.
+            let (d, a, t) = (rect(40.0, 80.0, 25.0), rect(60.0, 50.0, 45.0), rect(100.0, 50.0, 40.0));
+            s.execute("transparency.set", &json!({"ids": [t.0], "opacity": 50})).unwrap();
+            let o = FlattenOptions { ink_images: true, preserve_alpha, ..Default::default() };
+            let p = plan(&s.doc().unwrap().doc, &[d, a, t], &o, false, None).unwrap();
+            let flat: Vec<Vec<NodeId>> = p.flat.iter().map(|f| f.roots.clone()).collect();
+            let want = if joins { (vec![], vec![vec![d, a, t]]) } else { (vec![d], vec![vec![a, t]]) };
+            assert_eq!((p.kept, flat), want, "{mode}, alpha {preserve_alpha}");
+        }
+    }
+
+    /// With Anti-alias off, an image that fades by an image as its opacity mask still fades, as one
+    /// with its own alpha does. A path with such a mask gets hard edges.
+    #[test]
+    fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
+        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+            let mut d = Document::new(100.0, 20.0);
+            d.color_mode = mode;
+            // An image over the whole page.
+            let placed = |d: &mut Document, key: &str, blob: ImageBlob, (width, height): (u32, u32)| {
+                d.images.insert(key.into(), blob);
+                let xf = Affine::scale_non_uniform(100.0 / f64::from(width), 20.0 / f64::from(height));
+                let object = ImageObject { key: key.into(), width, height, xf, link: None, placement: Default::default(), pixels: None };
+                Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)))
+            };
+            let mut mask = std::io::Cursor::new(vec![]);
+            let steps = image::GrayImage::from_raw(4, 1, vec![255, 170, 85, 0]).unwrap();
+            steps.write_to(&mut mask, image::ImageFormat::Png).unwrap();
+            let mask = placed(&mut d, "mask", ImageBlob::png(mask.into_inner()), (4, 1));
+            let mut art = if fades {
+                let inks = Inks::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+                placed(&mut d, "art", ImageBlob::cmyk_tiff(&inks).unwrap(), (1, 1))
+            } else {
+                let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), look)
+            };
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            // How much of each pixel the art covers.
+            let pixels = match blob.cmyk() {
+                Some(inks) => inks.data,
+                None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
+            };
+            let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+        }
+    }
+
+    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
+    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
+    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    #[test]
+    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+        let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
+        for (at, effect, visible, ink_images, fades) in [
+            ("object", feather, true, true, true),
+            ("fill", feather, true, true, true),
+            ("group", feather, true, true, true),
+            ("object", feather, false, true, false),
+            ("object", adjust, true, true, false),
+            ("object", feather, true, false, false),
+        ] {
+            let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
+            let mut d = Document::new(60.0, 50.0);
+            let look = |color: Color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let square = shapes::rectangle(Rect::new(10.3, 5.0, 50.3, 45.0));
+            let mut art = Node::path(d.alloc_id(), square, look(Color::BLACK));
+            let effect = Effect { id: effect.into(), params: json!({"radius": 4}), visible };
+            if at == "fill" {
+                art.appearance.items[0].effects_mut().push(effect);
+            } else {
+                art.appearance.effects.push(effect);
+            }
+            if at == "group" {
+                art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            }
+            // A mask that shows all of the art makes an image of it, with or without the effect.
+            let page = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 50.0));
+            let mask = Node::path(d.alloc_id(), page, look(Color::rgb(1.0, 1.0, 1.0)));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
+        }
     }
 }
 

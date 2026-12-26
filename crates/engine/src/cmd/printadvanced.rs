@@ -141,6 +141,7 @@ pub(crate) fn prepare_noting(
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
+    o.ink_images = true;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
@@ -157,6 +158,7 @@ pub(crate) fn prepare_noting(
                     || brush_art_shows_transparency(&printed, &o))));
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
+        output.losses.extend(output_notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
         match (pages.as_deref(), after.as_deref()) {
             (Some(before), Some(after))
                 if before.len() == after.len()
@@ -171,6 +173,7 @@ pub(crate) fn prepare_noting(
             _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
         }
     } else {
+        output.losses.extend(output_notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
         output_notes.undecoded
     };
     if undecoded {

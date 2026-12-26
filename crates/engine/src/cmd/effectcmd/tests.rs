@@ -282,6 +282,35 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
     }
 }
 
+/// In a CMYK document, an effect image and its opacity mask each take an image and its pixels from the
+/// raster budget, and an object with room for only one of them stays as it is. An image that a
+/// white background covers has no mask and takes one.
+#[test]
+fn the_opacity_mask_of_a_cmyk_image_counts_toward_the_raster_budget() {
+    let (mut s, id) = session_with_rect();
+    s.edit("Color Mode", |d, _| {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    for (background, needed) in [("transparent", 2u32), ("white", 1)] {
+        s.execute("document.rasterEffectsSettings", &json!({"background": background})).unwrap();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let n = d.node(id).cloned().unwrap();
+        let rows = n.appearance.items.len();
+        let pixels = super::rasterfx::raster_pixels(&d, &n, false, true) * u64::from(needed);
+        for (images, pixels) in [(needed - 1, pixels), (needed, pixels - 1)] {
+            let mut budget = super::RasterBudget { images, pixels, ..super::RasterBudget::new() };
+            assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "{background}: {images} images, {pixels} pixels");
+            assert_eq!((budget.images, budget.pixels, budget.left), (images, pixels, 1), "{background}: nothing is taken");
+        }
+        let mut budget = super::RasterBudget { images: needed, pixels, ..super::RasterBudget::new() };
+        assert!(super::raster_image(&mut d, &n, rows, &mut budget).unwrap().is_some());
+        assert_eq!((budget.images, budget.pixels, budget.left), (0, 0, 0), "{background}");
+    }
+}
+
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a
 /// symbol instance whose random Transform effect takes its seed from the instance's id and stays live
 /// for its mask, stays as it is when the raster budget has no image left for a copy's shadow, with none
