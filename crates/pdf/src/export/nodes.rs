@@ -14,13 +14,14 @@ use super::{
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, SymbolBoxes, WrittenShape, krilla, stroke,
 };
 
-/// Does `n`, or the art of a symbol it shows, paint a stroke?
+/// Does `n`, or the art of a symbol it shows as its instance colors it, paint a stroke?
 fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
     let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
     let (mut left, mut seen, mut strokes) = (vec![n], HashSet::new(), false);
-    while let Some(art) = left.pop() {
+    while !strokes && let Some(art) = left.pop() {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             strokes |= n.appearance.items.iter().any(shows);
+            strokes |= n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none()));
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && seen.insert(symbol.as_str())
             {
@@ -1458,6 +1459,8 @@ impl Exporter<'_> {
         // the instances stay, and `symbol_art` leaves out those that don't fit.
         let slices = vectorcraft_effects::TileSlices::new(self.doc, def, at);
         let mut cuts_fit = true;
+        // The objects looked at for strokes that get an even width, once for all the tiles.
+        let mut evened = HashSet::new();
         for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
             let instance = at * def.instance_xf(o);
             for run in &runs {
@@ -1485,12 +1488,15 @@ impl Exporter<'_> {
                         (self.mounted_origin, self.tile_placement) = (origin, placement);
                         // One copy at a time: art this large can reach the area from many tiles.
                         for (n, _) in art {
-                            let mut n = n.clone();
                             // The placement scales strokes and effects, as in the space of the tile. An
                             // uneven one scales them by its mean scale, as it scales any art.
-                            if vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() && shows_stroke(self.doc, &n) {
+                            if evened.insert(address(n))
+                                && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none()
+                                && shows_stroke(self.doc, n)
+                            {
                                 self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
                             }
+                            let mut n = n.clone();
                             let scaling = vectorcraft_doc::Scaling {
                                 strokes: true,
                                 effects: Some(vectorcraft_effects::scale_effect),

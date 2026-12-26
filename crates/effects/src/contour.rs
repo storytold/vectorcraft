@@ -196,6 +196,25 @@ fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: f64) -
     Ok(Some(CleanRegion { path: clean, grown }))
 }
 
+/// How far `points` reach across the direction they are spread along most, so a thin shape is as thin
+/// at any angle, or across an axis when that is less.
+fn thickness(points: &[Point]) -> f64 {
+    let count = points.len().max(1) as f64;
+    let middle = points.iter().map(|p| p.to_vec2()).sum::<Vec2>() / count;
+    let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+    for p in points {
+        let v = p.to_vec2() - middle;
+        (xx, yy, xy) = (xx + v.x * v.x, yy + v.y * v.y, xy + v.x * v.y);
+    }
+    let along = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let reach = |across: Vec2| {
+        let at = points.iter().map(|p| (p.to_vec2() - middle).dot(across));
+        let (low, high) = at.fold((0.0_f64, 0.0_f64), |(low, high), v| (low.min(v), high.max(v)));
+        high - low
+    };
+    reach(Vec2::new(1.0, 0.0)).min(reach(Vec2::new(0.0, 1.0))).min(reach(Vec2::new(-along.sin(), along.cos())))
+}
+
 /// How many times to enlarge `path` before its overlaps are resolved and it is grown by `contour`:
 /// both keep a fixed precision that a tiny path, such as a glyph of type drawn a thousandfold, is
 /// lost in. The thickest subpath decides, since a whole line of tiny type is one path: a path with
@@ -203,27 +222,21 @@ fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: f64) -
 /// the same at every zoom. A power of two, so scaling back is exact.
 fn enlargement(path: &BezPath, contour: ContourGradient) -> f64 {
     let mut thickest = 0.0_f64;
-    let mut subpath: Option<Rect> = None;
-    let thickness = |b: Option<Rect>| b.map_or(0.0, |b| b.width().min(b.height()));
+    let mut subpath: Vec<Point> = vec![];
     for el in path.elements() {
-        let mut add = |points: &[Point]| {
-            for p in points {
-                let at = Rect::from_points(*p, *p);
-                subpath = Some(subpath.map_or(at, |b| b.union(at)));
-            }
-        };
         match el {
             PathEl::MoveTo(p) => {
-                thickest = thickest.max(thickness(subpath));
-                subpath = Some(Rect::from_points(*p, *p));
+                thickest = thickest.max(thickness(&subpath));
+                subpath.clear();
+                subpath.push(*p);
             }
-            PathEl::LineTo(p) => add(&[*p]),
-            PathEl::QuadTo(a, p) => add(&[*a, *p]),
-            PathEl::CurveTo(a, b, p) => add(&[*a, *b, *p]),
+            PathEl::LineTo(p) => subpath.push(*p),
+            PathEl::QuadTo(a, p) => subpath.extend([*a, *p]),
+            PathEl::CurveTo(a, b, p) => subpath.extend([*a, *b, *p]),
             PathEl::ClosePath => {}
         }
     }
-    thickest = thickest.max(thickness(subpath));
+    thickest = thickest.max(thickness(&subpath));
     let grown = contour.bounds(path.control_box());
     let reach = grown.x0.abs().max(grown.x1.abs()).max(grown.y0.abs()).max(grown.y1.abs());
     let scale = (REGION_SIDE / thickest).log2().ceil().min((MAX_COORD / reach).log2().floor());
@@ -417,6 +430,20 @@ mod tests {
         let edge = image.hard_edge_path.expect("hard edges");
         assert_eq!(PathData::from_bezpath(&edge).subpaths.len(), 40);
         assert!((edge.bounding_box().width() - 19.504).abs() < 0.001, "{:?}", edge.bounding_box());
+    }
+
+    /// A thin shape stays in the image at any angle.
+    #[test]
+    fn a_thin_shape_that_is_shown_enlarged_is_kept_at_any_angle() {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        let bar = Rect::new(0.0, 0.0, 20.0, 0.004).to_path(0.1);
+        for degrees in [0.0_f64, 30.0, 45.0, 90.0] {
+            let path = Affine::rotate(degrees.to_radians()) * &bar;
+            let image = ContourRaster::sample(&g, &path, false, 100.0, true, true, &Color::to_rgb).unwrap();
+            let edge = image.unwrap_or_else(|| panic!("the bar at {degrees} degrees is kept")).hard_edge_path.expect("hard edges");
+            assert!((edge.area().abs() - 0.08).abs() < 0.001, "{degrees}: {}", edge.area());
+        }
     }
 
     #[test]
