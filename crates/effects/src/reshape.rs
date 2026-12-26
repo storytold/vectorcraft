@@ -821,7 +821,8 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
 
 /// [`outline_printed_type`] for `c`, a member of the art at the drawing level of `transfer`. Type becomes
 /// the art that [`as_art`] makes of print's outlines, so its own effects run before those of the live
-/// object. Hidden members and type past the drawing depth, which print does not draw, become empty groups.
+/// object. Symbol instances inside inline graphics become their placed art. Hidden members and artwork
+/// past the drawing depth become empty groups.
 fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool {
     let Some((_, reserve, outline)) = transfer.print else { return true };
     if !c.visible {
@@ -829,34 +830,44 @@ fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool 
         return true;
     }
     let NodeKind::Text(t) = &c.kind else {
+        if matches!(c.kind, NodeKind::SymbolInstance { .. }) && inline_graphics_held() > 0 {
+            let Some(mut art) = outline(c, transfer.level, transfer.slice_levels, false) else {
+                *c = Arc::new(Node::group(c.id, vec![]));
+                return reserve(0);
+            };
+            if holds_drawn_live(&art) {
+                let Some(evaluated) = evaluate_row_art(&art, transfer) else { return false };
+                art = evaluated;
+                if !outline_printed_type(&mut art, transfer) {
+                    return false;
+                }
+            }
+            *c = Arc::new(art);
+            return true;
+        }
         if c.children().is_none() {
             return true;
         }
         let _later = later_effects_of(c);
         return outline_printed_type(Arc::make_mut(c), transfer);
     };
-    // Held while the art of the type's inline graphics is evaluated, which can hold type of its own.
     let has_graphics = t.runs.iter().any(|r| r.inline.is_some());
-    let frame = if has_graphics { InlineFrame::enter() } else { None };
-    let outlines = if has_graphics && frame.is_none() {
-        // Past the nesting limit of inline graphics, the type draws its characters alone.
-        None
-    } else {
-        // [`as_art`] gives the outlines the type's effects, opacity mask and perspective.
-        let mut plain = unprojected(c).unwrap_or_else(|| Node::clone(c));
-        plain.appearance.effects.clear();
-        plain.extras_mut().mask = None;
-        let Some(mut art) = outline(&plain, transfer.level, transfer.slice_levels, false) else {
-            *c = Arc::new(Node::group(c.id, vec![]));
-            return reserve(0);
-        };
+    // as_art gives the outlines the type's effects, opacity mask and perspective.
+    let mut plain = unprojected(c).unwrap_or_else(|| Node::clone(c));
+    plain.appearance.effects.clear();
+    plain.extras_mut().mask = None;
+    let Some(mut outlines) = outline(&plain, transfer.level, transfer.slice_levels, false) else {
+        *c = Arc::new(Node::group(c.id, vec![]));
+        return reserve(0);
+    };
+    if has_graphics {
         let _later = later_effects_of(c);
-        if has_graphics && !printed_graphics_as_drawn(&mut art, c.id, transfer) {
+        let _frame = InlineFrame::enter();
+        if !printed_graphics_as_drawn(&mut outlines, c.id, transfer) {
             return false;
         }
-        Some(art)
-    };
-    let Some(mut art) = as_art(transfer.doc, c, outlines.as_ref()) else { return reserve(0) };
+    }
+    let Some(mut art) = as_art(transfer.doc, c, Some(&outlines)) else { return reserve(0) };
     {
         // The art of an object in an Intertwine group is raised where the object is.
         let mut extras = art.extras_mut();
@@ -864,7 +875,7 @@ fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool 
     }
     // The type's opacity mask was charged with the type.
     let mask = c.count_with_masks().saturating_sub(1);
-    let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(outlines.as_ref().map_or(0, Node::count_with_masks));
+    let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(outlines.count_with_masks());
     *c = Arc::new(art);
     reserve(growth)
 }
@@ -2403,6 +2414,11 @@ thread_local! {
     /// How many times the depth limit of nested symbols left a symbol instance in an inline graphic
     /// as it was ([`note_inline_instance_past_depth`]).
     static INSTANCES_PAST_DEPTH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of inline graphics frames held on this thread.
+pub fn inline_graphics_held() -> u32 {
+    INLINES.get().0
 }
 
 /// What [`INLINES`], [`INLINES_DROPPED`] and [`INSTANCES_PAST_DEPTH`] hold, for [`set_inline_counts`].

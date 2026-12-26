@@ -645,6 +645,7 @@ impl<'a> CharacterOutlines<'a> {
     ) -> Result<T> {
         let failure = RefCell::new(None);
         let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
+        let held = effects::inline_graphics_held();
         let outline = |node: &Node, levels, slice_levels, clipping| {
             // Symbol instances are placed before the warp, as ordinary evaluation places them.
             let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
@@ -652,6 +653,8 @@ impl<'a> CharacterOutlines<'a> {
                 return None;
             }
             let depth = depth.descend(levels, slice_levels);
+            // Count inline graphics entered since this outliner was created.
+            let inline_depth = inline_depth.saturating_add(effects::inline_graphics_held().saturating_sub(held));
             // Transfer the enclosing effects after warping. Outlining records which filled
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
