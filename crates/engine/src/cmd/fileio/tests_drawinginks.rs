@@ -235,15 +235,24 @@ fn only_a_drawing_read_into_the_front_document_takes_its_cmyk_profile() {
 }
 
 /// File › Place takes the images of an SVG, Word or EPS file whose inks can't be kept into a document
-/// through the CMYK profile the document is assigned, not through the working CMYK space.
+/// through the CMYK profile that document is assigned, also when another document is in front while the
+/// file is read.
 #[test]
 fn a_placed_file_s_images_take_the_cmyk_profile_of_the_document() {
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_drawinginks::a_placed_file_s_images_take_the_cmyk_profile_of_the_document") {
+        return;
+    }
     for (name, file) in [("picture.svg", svg(true)), ("picture.docx", docx(true)), ("line-art.eps", eps_1_bit())] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
         s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
         let data = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file)});
-        let read = s.prepare_place(&data).unwrap().read().unwrap();
+        let job = s.prepare_place(&data).unwrap();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        assert_eq!(cms::active_settings().cmyk, cms::GENERIC_CMYK, "{name}: the document in front has no profile");
+        let read = job.read().unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
         s.place_read(read).unwrap();
         assert_eq!(colors(&s.doc().unwrap().doc), BTreeSet::from([SHOWN]), "{name}");
     }
