@@ -3813,6 +3813,11 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
     sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
 }
 
+/// Whether a random effect on `n`, or on one of its fills or strokes, takes its seed from the id of `n`.
+fn seeds_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded)
+}
+
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
@@ -3854,8 +3859,8 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         } else {
             let sets = painted_apart(d, n, art);
             let mask = n.extras_mut().mask.take();
-            // A random effect takes its seed from the id of what it is on. Art with effects is one set.
-            let seeded = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded);
+            // Art with effects is one set, so one group takes the id.
+            let seeded = seeds_effects(n);
             let mut new_children = Vec::with_capacity(sets.len() + beside.len());
             for art in sets {
                 let fresh = d.alloc_id();
@@ -4108,7 +4113,7 @@ struct CoveredClips {
 }
 
 impl CoveredClips {
-    /// The layers below flat art that overlaps the paint of their clipping path. Fails when cancelled.
+    /// The layers below flat art that overlaps the paint of their clipping path. Fails when canceled.
     fn under_flat_art<'a>(&self, d: &Document, flat: impl Iterator<Item = &'a Flat>) -> Result<Vec<NodeId>> {
         let flat: Vec<_> = flat.filter_map(|f| Some((f, d.index_path(*f.roots.last()?)?))).collect();
         let mut hit = vec![];
@@ -4123,7 +4128,7 @@ impl CoveredClips {
     }
 }
 
-/// Whether flat art overlaps the paint of a layer's clipping path. Fails when cancelled.
+/// Whether flat art overlaps the paint of a layer's clipping path. Fails when canceled.
 fn clip_paint_under_flat_art<'a>(d: &Document, id: NodeId, shown: Rect, flat: impl Iterator<Item = &'a Flat>) -> Result<bool> {
     let mut paint = None;
     let mut hits = |path: &PathData, margin: f64| {
@@ -4203,8 +4208,9 @@ fn is_above(object: &[usize], layer: &[usize]) -> bool {
 /// objects that overlap, so a layer counts when one of the objects that overlap it, or that overlap
 /// those, is above it. A layer whose clipping path paints fills alone does not count when all such
 /// objects overlap art in the layer too: the plan draws the fills behind that art
-/// ([`clipped_by_ancestors`]). Nor does a layer with a random effect, which takes its seed from the id
-/// of the layer and would draw its art elsewhere in a clip group. Fails only when canceled.
+/// ([`clipped_by_ancestors`]). Nor does a layer with a random effect on it or on one of its fills or
+/// strokes ([`seeds_effects`]), which would draw its art elsewhere in a clip group. Fails only when
+/// canceled.
 fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &FlattenOptions) -> Result<Vec<CoveredClips>> {
     let clip = |l: &Node| l.children().and_then(|children| children.first()).cloned();
     let top = roots.last().and_then(|id| d.index_path(*id));
@@ -4213,7 +4219,7 @@ fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &Fl
         .filter(|id| top.as_deref().zip(d.index_path(**id)).is_some_and(|(top, l)| is_above(top, &l)))
         .filter_map(|id| d.node(*id))
         .filter(|l| l.visible && !l.is_template() && clip_paints(l) && clip(l).is_some_and(|c| c.visible))
-        .filter(|l| !l.appearance.effects.iter().any(effects::is_id_seeded))
+        .filter(|l| !seeds_effects(l))
         .collect();
     if painted_layers.is_empty() {
         return Ok(vec![]);

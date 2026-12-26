@@ -1858,6 +1858,77 @@ fn a_clipping_layer_keeps_its_clipping_path_when_flat_art_covers_only_its_empty_
     assert!(changed(&before, &picture(&s)) < 0.001, "the picture changed");
 }
 
+/// A clipping layer with a fill alone stays as it is when all flat art over the fill also overlaps art
+/// of the layer: the fill is drawn behind that art in the flat art.
+#[test]
+fn a_clipping_layer_keeps_its_filled_clipping_path_when_flat_art_overlaps_its_art() {
+    let _settings = settings_lock();
+    let (mut s, holder) = painted_clip_under_a_square("fill");
+    s.edit("Art under the square", |d, _| {
+        let blue = vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#0000ff").unwrap()), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(90.0, 70.0, 200.0, 90.0)), blue);
+        d.node_mut(holder).unwrap().children_mut().unwrap().push(Arc::new(art));
+        Ok(())
+    })
+    .unwrap();
+    let path = node(&s, holder.0).children().unwrap()[0].clone();
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (_, vector, _) = flatten(&mut s, json!({}));
+    assert!(vector > 0);
+    let layer = node(&s, holder.0);
+    assert!(layer.clips());
+    assert_eq!(layer.children().unwrap()[0], path);
+    let after = picture(&s);
+    // On the fill alone, on the fill under the square, and on the art under the square.
+    for (x, y) in [(80.0, 55.0), (110.0, 65.0), (110.0, 80.0)] {
+        let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// A clipping layer with a random Transform effect, on the layer or on a fill of the layer, stays a
+/// clipping layer under see-through art of a layer above, and its art stays where the effect drew it.
+#[test]
+fn a_clipping_layer_with_a_random_transform_keeps_its_clipping_path_and_its_art() {
+    let _settings = settings_lock();
+    for on_fill in [false, true] {
+        let (mut s, holder) = painted_clip_under_a_square("stroke");
+        s.edit("Random transform", |d, _| {
+            let layer = d.node_mut(holder).unwrap();
+            // The art now ends at x 60 pt, well before the square, which overlaps the stroke alone.
+            let art = Arc::make_mut(&mut layer.children_mut().unwrap()[1]);
+            let NodeKind::Path { path, .. } = &mut art.kind else { panic!("the art is a path") };
+            *path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 200.0));
+            let random =
+                vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 6, "moveV": 6, "random": true}), visible: true };
+            if on_fill {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::from_hex("#ffe000").unwrap()));
+                fill.effects.push(random);
+                layer.appearance.items.push(AppearanceItem::Fill(fill));
+            } else {
+                layer.appearance.effects.push(random);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let layer = node(&s, holder.0);
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, _) = flatten(&mut s, json!({}));
+        assert!(vector > 0, "on a fill {on_fill}: the see-through art was flattened");
+        assert_eq!(node(&s, holder.0), layer, "on a fill {on_fill}");
+        assert!(layer.clips(), "on a fill {on_fill}");
+        // The flat art starts at x 100 pt.
+        let after = picture(&s);
+        for (x, y) in (0..95).flat_map(|x| (0..200).map(move |y| (x, y))) {
+            assert_eq!(after.pixel(x, y), before.pixel(x, y), "on a fill {on_fill}, at {x}, {y}");
+        }
+    }
+}
+
 /// Flat art over the inner stroke of two concentric clipping layers leaves the outer layer editable.
 #[test]
 fn flattening_the_inner_clipping_layer_keeps_the_outer_clipping_layer() {
