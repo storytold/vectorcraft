@@ -269,6 +269,14 @@ impl Placer<'_> {
         let images = self.image_keys(d);
         let drawn = DrawMark::now();
         let (art, fallback) = with_lobe_fallback(|| self.expanded(d, inst, symbol, xf, nest));
+        let own = !inst.has_default_transparency();
+        let wrap = own && matches!(&art, Ok(Some(art)) if !art.has_default_transparency());
+        let art = art.and_then(|art| {
+            if wrap {
+                self.room = self.room.checked_sub(1).ok_or(Full)?;
+            }
+            Ok(art)
+        });
         if !matches!(art, Ok(Some(_))) {
             drawn.restore();
             self.room = room;
@@ -287,7 +295,7 @@ impl Placer<'_> {
             note_lobe_fallback();
         }
         let art = d.reid(&art);
-        Ok(Some(standing_for(d, inst, art)))
+        Ok(Some(standing_for(d, inst, art, own, wrap)))
     }
 
     /// The art of `symbol` as instance `inst` places it by `xf`, with its appearances and the
@@ -330,10 +338,10 @@ impl Placer<'_> {
         d.drop_lookup_cache();
         let Some(mut page) = page else { return Ok(None) };
         super::empty_guide_templates(&mut page, &templates);
-        // Effects can increase the object count. Charge for the page even if a random effect remains.
+        // Work includes the temporary page. Only its art takes room.
         let objects = page.count_with_masks();
         self.work = self.work.saturating_sub(objects);
-        self.room = self.room.checked_sub(objects).ok_or(Full)?;
+        self.room = self.room.checked_sub(objects - 1).ok_or(Full)?;
         if self.raster.render_refused() || has_seeded_frame(&page) {
             return Ok(None);
         }
@@ -343,6 +351,7 @@ impl Placer<'_> {
         Ok(match (children.pop(), children.is_empty()) {
             (Some(only), true) => Some(Arc::unwrap_or_clone(only)),
             (Some(last), false) => {
+                self.room = self.room.checked_sub(1).ok_or(Full)?;
                 children.push(last);
                 Some(Node::group(d.alloc_id(), children))
             }
@@ -387,9 +396,8 @@ impl Placer<'_> {
 
 /// `art` in the place of instance `inst`: with its id, name, visibility, lock, transparency and
 /// text wrap options, in a group when the art has transparency of its own.
-fn standing_for(d: &mut Document, inst: &Node, art: Node) -> Node {
-    let own = !inst.has_default_transparency();
-    let mut art = if own && !art.has_default_transparency() { Node::group(d.alloc_id(), vec![Arc::new(art)]) } else { art };
+fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool) -> Node {
+    let mut art = if wrap { Node::group(d.alloc_id(), vec![Arc::new(art)]) } else { art };
     if own {
         (art.opacity, art.blend, art.isolate) = (inst.opacity, inst.blend, inst.isolate);
         (art.knockout, art.knockout_shape) = (inst.knockout, inst.knockout_shape);

@@ -345,8 +345,8 @@ fn images_of_discarded_symbol_art_count_toward_the_render_limit() {
             let l = layer(&mut d, "Art", placed);
             d.layers = vec![Arc::new(l)];
 
-            // Room for the three objects of "S" as they are held, and for the page of "Outer" around them.
-            let mut limits = symbols::Limits { placed: if nested { 6 } else { 3 }, ..symbols::Limits::FILE };
+            // Room for three objects in "S" before expansion and two more in "Outer" when nested.
+            let mut limits = symbols::Limits { placed: if nested { 5 } else { 3 }, ..symbols::Limits::FILE };
             limits.renders.images = limit;
             let (raster, symbols) = place_within(&mut d, limits);
             assert_eq!((symbols.any, symbols.left), (false, true), "nested {nested}, limit {limit}");
@@ -670,6 +670,36 @@ fn symbols_too_deep_in_one_another_stay_instances() {
     let (_, symbols) = expand_appearances(&mut d, HiddenObjects::Layer);
     assert_eq!((symbols.any, symbols.left), (true, true));
     assert_eq!(count(&d, is_instance), 256);
+}
+
+#[test]
+fn instances_expand_when_their_art_exactly_fits() {
+    for (art_opacity, instance_opacity, objects_per_instance) in [(1.0, 1.0, 3), (0.5, 0.75, 4)] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut art = square(&mut d, 0.0, 0.0, two_fills(RED, GREEN));
+        art.opacity = art_opacity;
+        symbol(&mut d, "S", art);
+        let placed = (0..3)
+            .map(|_| {
+                let mut inst = instance(&mut d, "S", Affine::IDENTITY);
+                inst.opacity = instance_opacity;
+                inst
+            })
+            .collect();
+        d.layers = vec![Arc::new(layer(&mut d, "Art", placed))];
+
+        let mut expanded = d.clone();
+        let (_, symbols) = place_within(&mut expanded, symbols::Limits::FILE);
+        assert_eq!((symbols.any, symbols.left), (true, false));
+        let objects = expanded.layers[0].count_with_masks() - 1;
+        assert_eq!(objects, 3 * objects_per_instance);
+        for (placed, left) in [(objects, 0), (objects - 1, 1)] {
+            let mut d = d.clone();
+            let (_, symbols) = place_within(&mut d, symbols::Limits { placed, ..symbols::Limits::FILE });
+            assert_eq!((symbols.any, symbols.left), (true, left > 0));
+            assert_eq!(count(&d, is_instance), left);
+        }
+    }
 }
 
 /// Each square with two fills becomes a group of two, so the first expansion grows past the room

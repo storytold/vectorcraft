@@ -2262,6 +2262,14 @@ fn the_transparency_of_a_layer_is_warned_about() {
     let l = Arc::make_mut(&mut doc.layers[0]);
     (l.opacity, l.blend) = (1.0, vectorcraft_color::BlendMode::Multiply);
     assert!(warned(&doc), "blending mode");
+
+    let l = Arc::make_mut(&mut doc.layers[0]);
+    (l.opacity, l.blend) = (0.5, vectorcraft_color::BlendMode::Normal);
+    Arc::make_mut(&mut l.children_mut().unwrap()[0]).visible = false;
+    for (hidden, expected) in [(HiddenObjects::Omit, false), (HiddenObjects::Layer, true)] {
+        let out = write_with(&doc, LegacyAiOptions { hidden, ..LegacyAiOptions::default() });
+        assert_eq!(out.warnings.iter().any(|w| w == TRANSPARENCY), expected, "{hidden:?}");
+    }
 }
 
 /// A paint that isn't a color is written as a color, not black: a gradient as its stops' average

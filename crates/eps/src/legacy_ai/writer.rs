@@ -323,10 +323,9 @@ impl<'a> Writer<'a> {
             true => children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect(),
             false => vec![],
         };
-        if !art.is_empty() && has_transparency(n) {
-            self.warn(TRANSPARENCY);
-        }
+        let start = self.body.len();
         self.contents(&art, *clip, false);
+        self.warn_layer_transparency(n, start);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
         true
@@ -355,14 +354,23 @@ impl<'a> Writer<'a> {
         self.line("0 A");
         self.in_hidden = true;
         let to_art = self.to_art;
+        let start = self.body.len();
         for (node, locked, placed) in &art {
             self.to_art = *placed;
             self.node(node, *locked);
         }
+        self.warn_layer_transparency(n, start);
         self.to_art = to_art;
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
         true
+    }
+
+    /// Warn when a transparent layer writes art beyond lock state changes.
+    fn warn_layer_transparency(&mut self, n: &Node, start: usize) {
+        if has_transparency(n) && self.body[start..].lines().any(|line| !matches!(line, "0 A" | "1 A")) {
+            self.warn(TRANSPARENCY);
+        }
     }
 
     /// A container's members, the first clipping the others when `clip`; `locked`: the container is.
