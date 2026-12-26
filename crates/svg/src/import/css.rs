@@ -563,7 +563,8 @@ impl Size {
     }
 }
 
-/// The cascade over one parsed document.
+/// The cascade over one parsed document. The default has no rules.
+#[derive(Default)]
 pub(super) struct Styles {
     rules: Vec<Rule>,
     /// The [`Size`] of each of `rules`.
