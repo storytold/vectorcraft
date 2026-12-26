@@ -150,15 +150,34 @@ fn confirm_presses_the_button_the_action_names() {
     control(&p, "ui.dialog.confirm", json!({})).unwrap();
     assert_eq!((plain(&p, ids[0]), matched(&p)), ("dog dog cat".to_string(), Some((ids[0], 8, 11))));
 
-    control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "replaceAll", "action": "confirm"})).unwrap();
+    // A set and confirm in one request replies `{dialog, result}`: the dialog as the set left it, and as the button left it.
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "replaceAll", "action": "confirm"})).unwrap();
     assert_eq!((plain(&p, ids[0]), message(&p)), ("dog dog dog".to_string(), "Matches replaced: 1".to_string()));
     assert_eq!(undo_steps(&p), before + 3);
+    assert_eq!((&r["dialog"]["fields"]["action"], &r["result"]["fields"]["action"]), (&json!("replaceAll"), &json!("find")), "{r}");
+    assert_eq!(r["result"]["fields"]["message"], json!("Matches replaced: 1"), "{r}");
 
-    // A set and confirm in one request closes the dialog with done.
+    // The same request closes the dialog with done.
     let done = json!([{"field": "action", "value": "done"}]);
-    let closed = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": done, "action": "confirm"})).unwrap();
-    assert_eq!(closed, Value::Null);
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": done, "action": "confirm"})).unwrap();
+    assert_eq!((&r["dialog"]["fields"]["action"], r.get("result")), (&json!("done"), Some(&Value::Null)), "{r}");
     assert!(!is_open(&p));
+}
+
+/// A set with `action: "cancel"` closes the dialog, presses no button and replies `{dialog, result}` with a null
+/// `result`, whether or not it gives the `action` field.
+#[test]
+fn a_set_that_cancels_replies_with_the_dialog_it_set() {
+    let find = json!({"field": "find", "value": "cat"});
+    for fields in [json!([find]), json!([find, {"field": "action", "value": "replaceAll"}])] {
+        let (app, ids) = app_with(&["cat"]);
+        let mut p = Panel::new(app, draw);
+        choose(&p);
+        p.frame();
+        let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields, "action": "cancel"})).unwrap();
+        assert_eq!((&r["dialog"]["fields"]["find"], r.get("result")), (&json!("cat"), Some(&Value::Null)), "{fields}: {r}");
+        assert_eq!((plain(&p, ids[0]), is_open(&p)), ("cat".to_string(), false), "{fields}");
+    }
 }
 
 /// An `action` that names no button is refused when it is set, as are the fields set with it, and

@@ -106,7 +106,7 @@ fn example_desaturate_keeps_the_geometry_exactly() {
     let id = d.insert(Some(layer), usize::MAX, n).unwrap();
     let before = d.node(id).unwrap().kind.clone();
     let out = p.run(&objects::encode_input(&d, &[id]), b"{}").unwrap();
-    objects::apply_output(&mut d, &[id], objects::decode(&out).unwrap(), None, &|fx, _| Ok(fx.to_vec())).unwrap();
+    objects::apply_output(&mut d, &[id], objects::decode(&out).unwrap(), None, &|_, fx, _| Ok(fx.to_vec())).unwrap();
     let after = d.node(id).unwrap();
     assert!(after.kind == before, "the path or its live shape changed");
     assert!(after.appearance != red, "the fill was not desaturated");

@@ -69,6 +69,10 @@ pub struct HistoryEntry {
     pub(crate) transform_again: TransformAgain,
 }
 
+/// The [`crate::LastTransform::Matrix`] option that holds the `[dx, dy]` the selected ruler guides
+/// move by when it is not the matrix's own move (a nudge along a turned Constrain Angle).
+pub(crate) const GUIDE_STEP: &str = "guideStep";
+
 /// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
 /// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
 /// share one snapshot.

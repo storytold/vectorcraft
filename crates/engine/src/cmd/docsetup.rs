@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Document Setup",
         [],
         None,
-        "{units?: \"Points\"|\"Inches\"|\"Millimeters\"|…, bleed?: pt (all sides)|[top, bottom, left, right]|{top?, bottom?, left?, right?} (0–72 pt), outlineImages?: bool (show images in Outline mode; off: a linked image or placed document shows its box crossed from corner to corner), highlightSubstitutedGlyphs?: bool (Highlight Substituted Fonts is a preference: prefs.set highlightSubstitutedFonts; a highlightSubstitutedFonts key is ignored and the reply carries a warning),gridSize?: \"small\"|\"medium\"|\"large\", gridColors?: \"Light\"|\"Medium\"|\"Dark\"|\"Red\"|\"Orange\"|\"Green\"|\"Blue\"|\"Purple\"|[colour, colour] (transparency grid; the first is also the paper colour; #rrggbbaa and #rgba are refused), simulatePaper?: bool, flattenerPreset?: \"High Resolution\"|\"Medium Resolution\"|\"Low Resolution\"|a saved preset (flattener.presets.list), discardWhiteOverprint?: bool, language?: \"English: USA\"|\"German\"|\"French\"|… (also picks its quotes), quotes?: {double?: \"“”\", single?: \"‘’\"} (beside a language: only if they differ from the current ones), typographersQuotes?: bool (typed straight quotes become the document's quotes), superscript?: {size?: %, position?: %}, subscript?: {size?: %, position?: %}, smallCapsSize?: %, exportText?: \"editable\"|\"appearance\" (SVG text as text or as outlines), backgroundContents?: \"transparent\"|\"white\" (white: raster exports are white behind the art), alignNewObjectsToPixelGrid?: bool (Align New Objects to Pixel Grid: paths and compound paths drawn from then on are pixel-aligned, as object.setPixelAligned; art already in the document, pasted, duplicated or placed keeps its own setting), canvas?: \"standard\"|\"infinite\" (as file.new; any other value is an error; changing an infinite canvas to standard is an error when art, artboards, guides, slices, the ruler origin or an artboard's own ruler origin lie more than 4,000,000 pt from the origin, and nothing changes), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} change the document setup in one undo step; no params → the current setup",
+        "{units?: \"Points\"|\"Inches\"|\"Millimeters\"|…, bleed?: pt (all sides)|[top, bottom, left, right]|{top?, bottom?, left?, right?} (0–72 pt), outlineImages?: bool (show images in Outline mode; off: a linked image or placed document shows its box crossed from corner to corner), highlightSubstitutedGlyphs?: bool (Highlight Substituted Fonts is a preference: prefs.set highlightSubstitutedFonts; a highlightSubstitutedFonts key is ignored and the reply carries a warning),gridSize?: \"small\"|\"medium\"|\"large\", gridColors?: \"Light\"|\"Medium\"|\"Dark\"|\"Red\"|\"Orange\"|\"Green\"|\"Blue\"|\"Purple\"|[colour, colour] (transparency grid; the first is also the paper colour; #rrggbbaa and #rgba are refused), simulatePaper?: bool, flattenerPreset?: \"High Resolution\"|\"Medium Resolution\"|\"Low Resolution\"|a saved preset (flattener.presets.list), discardWhiteOverprint?: bool, language?: \"English: USA\"|\"German\"|\"French\"|… (also picks its quotes), quotes?: {double?: \"“”\", single?: \"‘’\"} (beside a language: only if they differ from the current ones), typographersQuotes?: bool (typed straight quotes become the document's quotes), superscript?: {size?: %, position?: %}, subscript?: {size?: %, position?: %}, smallCapsSize?: %, exportText?: \"editable\"|\"appearance\" (SVG text as text or as outlines), backgroundContents?: \"transparent\"|\"white\" (white: raster exports are white behind the art), alignNewObjectsToPixelGrid?: bool (Align New Objects to Pixel Grid: paths and compound paths drawn from then on are pixel-aligned, as object.setPixelAligned; art already in the document, pasted, duplicated or placed keeps its own setting), dontFillOpenPaths?: bool (Don't Fill Open Paths, off by default: a path that is not closed shows, prints and exports without its fills and keeps them in the document; a compound path fills only its closed subpaths; type, compound shapes and placed documents keep theirs), canvas?: \"standard\"|\"infinite\" (as file.new; any other value is an error; changing an infinite canvas to standard is an error when art, artboards, guides, slices, the ruler origin or an artboard's own ruler origin lie more than 4,000,000 pt from the origin, and nothing changes), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} change the document setup in one undo step; no params → the current setup",
         has_doc,
         setup
     )]
@@ -49,6 +49,7 @@ pub(crate) fn setup_json(d: &Document) -> Value {
         "exportText": s.export_text.id(),
         "backgroundContents": s.background.id(),
         "alignNewObjectsToPixelGrid": s.align_new_objects_to_pixel_grid,
+        "dontFillOpenPaths": s.dont_fill_open_paths,
         "canvas": d.canvas.key(),
     })
 }
@@ -145,7 +146,7 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
                 // On a canvas that becomes infinite, Auto Size frames reach as far as it does. One that
                 // becomes standard keeps the infinite limit, so the check below sees what ends past its own.
                 let _limit = vectorcraft_doc::canvas::CoordLimit::set(crate::coord_limit().max(d.coord_limit()));
-                restamp_scripts(d);
+                restamp_scripts(d)?;
             }
             Ok(())
         },
@@ -203,6 +204,7 @@ fn apply(s: &mut DocSetup, units: &mut vectorcraft_doc::Unit, k: &str, v: &Value
         "exportText" => s.export_text = v.as_str().and_then(ExportText::parse).ok_or_else(|| bad(C, "exportText must be editable or appearance"))?,
         "backgroundContents" => s.background = background_param(v, C)?,
         "alignNewObjectsToPixelGrid" => s.align_new_objects_to_pixel_grid = flag(k, v)?,
+        "dontFillOpenPaths" => s.dont_fill_open_paths = flag(k, v)?,
         // Read-only values `document.setup` reports.
         "gridColorsName" | "warnings" => {}
         _ => return Err(bad(C, format!("unknown setting `{k}`"))),
@@ -338,35 +340,50 @@ pub(crate) fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
     }
 }
 
-/// After the superscript, subscript or small caps proportions changed: every run (and character
-/// style) using them takes the new ones.
-fn restamp_scripts(d: &mut Document) {
-    let uses = |st: &CharStyle| st.position != CharPosition::Normal || st.small_caps.is_some();
-    let mut ids = vec![];
-    d.walk(|n| {
-        if let NodeKind::Text(t) = &n.kind
-            && t.runs.iter().any(|r| uses(&r.style))
-        {
-            ids.push(n.id);
-        }
-    });
+/// After the superscript, subscript or small caps proportions changed: every run (in the art, and in
+/// symbols, graph designs, patterns and brushes), graph label style, and character or paragraph
+/// style using them takes the new ones.
+fn restamp_scripts(d: &mut Document) -> Result<()> {
     let setup = d.setup.clone();
-    for id in ids {
-        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
-            for st in t.runs.iter_mut().map(|r| &mut r.style).filter(|st| uses(st)) {
-                st.position = position_in(&setup, st.position);
-                st.small_caps = st.small_caps.map(|_| setup.small_caps_size);
-            }
-            super::typecmd::refresh_bounds(t);
+    // Does `st` use one of them? It then has the new ones.
+    let restamp = |st: &mut CharStyle| {
+        let uses = st.position != CharPosition::Normal || st.small_caps.is_some();
+        if uses {
+            st.position = position_in(&setup, st.position);
+            st.small_caps = st.small_caps.map(|_| setup.small_caps_size);
         }
+        uses
+    };
+    super::textstyles::each_node_with_text_mut(d, &mut |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            let mut changed = false;
+            for r in &mut t.runs {
+                changed |= restamp(&mut r.style);
+            }
+            if changed {
+                super::typecmd::refresh_bounds(t);
+            }
+        }
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            let l = &mut g.label_styles;
+            for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
+                restamp(st);
+            }
+        }
+        Ok(())
+    })?;
+    // The paragraph styles stay shared with other copies of the document when none sets a character
+    // attribute.
+    let paras: &mut [vectorcraft_doc::TextStyleDef] =
+        if d.para_styles.iter().any(|def| !def.char_attrs.is_empty()) { &mut d.para_styles } else { &mut [] };
+    for attrs in d.char_styles.iter_mut().map(|def| &mut def.attrs).chain(paras.iter_mut().map(|def| &mut def.char_attrs)) {
+        restamp_attrs(&setup, attrs);
     }
-    for def in &mut d.char_styles {
-        restamp_attrs(&setup, &mut def.attrs);
-    }
+    Ok(())
 }
 
-/// The superscript, subscript and small caps in the character style attributes `attrs`, which are
-/// stored by their serialized names, take `setup`'s proportions.
+/// The superscript, subscript and small caps in the character attributes `attrs` of a style, which
+/// are stored by their serialized names, take `setup`'s proportions.
 pub(super) fn restamp_attrs(setup: &DocSetup, attrs: &mut Map<String, Value>) {
     if let Some(v) = attrs.get_mut("position")
         && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())

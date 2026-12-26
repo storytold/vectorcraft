@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
 
 use crate::bbox::{Handle as BoxHandle, scale_for_drag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -476,8 +476,10 @@ impl PerspectiveGrid {
     }
 
     /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
-    /// one: (that plane, the first one's depth, bounds).
+    /// one: (that plane, the first one's depth, bounds). Symbol instances are measured by their
+    /// symbols' art.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
+        let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
         for id in ids {
             let Some((pl, depth)) = self.attachment_of(doc, *id) else { continue };
@@ -485,7 +487,7 @@ impl PerspectiveGrid {
                 continue;
             }
             let hi = self.homography_at(pl, depth).and_then(|h| h.inverse());
-            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi)) else { continue };
+            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi, &symbols)) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
@@ -638,6 +640,7 @@ impl PerspectiveGrid {
         }
         let step = |len: f64| {
             let mut s = self.cell;
+            #[allow(clippy::while_float, reason = "a spacing above zero doubles at most about 2,100 times")]
             while len / s > 120.0 {
                 s *= 2.0;
             }
@@ -684,6 +687,8 @@ pub struct PlaneDrag {
     anchor: Point,
     press: Point,
     offset: f64,
+    /// The last preview copied the objects on the plane ([`ToolContext::drag_copies`]).
+    copies: bool,
 }
 
 impl PlaneDrag {
@@ -693,14 +698,15 @@ impl PlaneDrag {
             return None;
         }
         let (plane, anchor) = g.plane_widgets().into_iter().find(|(_, q)| q.distance(p) <= tol)?;
-        Some(Self { plane, anchor, press: p, offset: g.offset(plane) })
+        Some(Self { plane, anchor, press: p, offset: g.offset(plane), copies: false })
     }
 
     /// The preview for the pointer at `p`: Shift moves the objects on the plane with it, Alt copies
     /// them.
-    pub fn preview(&self, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
+    pub fn preview(&mut self, cx: &ToolContext, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
         let offset = g.depth_at(self.plane, self.offset, self.anchor, self.anchor + (p - self.press))?;
-        let objects = if m.alt {
+        self.copies = cx.drag_copies(m.alt, self.copies);
+        let objects = if self.copies {
             "copy"
         } else if m.shift {
             "move"
@@ -786,9 +792,11 @@ pub fn release(n: &mut Node) {
     }
 }
 
-/// The bounds of `n` mapped by `hi`: paths by their mapped curves, other objects by their boxes'
+/// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
+/// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
+/// when their projection puts part of that box behind the viewer, other objects by their boxes'
 /// corners. `None` when part of it maps beyond the horizon.
-fn mapped_bounds(n: &Node, hi: &Homography) -> Option<Rect> {
+fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
     n.walk(&mut |c| match &c.kind {
@@ -805,7 +813,16 @@ fn mapped_bounds(n: &Node, hi: &Homography) -> Option<Rect> {
             acc = craft_geom::union_opt(acc, path.bounds());
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        _ => match c.geometric_bounds().map(|b| hi.map_rect_bbox(b)) {
+        NodeKind::SymbolInstance { .. } => {
+            let square = || c.geometric_bounds().map(|b| [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
+            for q in c.projected_corners(symbols).or_else(square).into_iter().flatten() {
+                match hi.apply(q) {
+                    Some(v) => acc = craft_geom::union_opt(acc, Some(Rect::from_points(v, v))),
+                    None => ok = false,
+                }
+            }
+        }
+        _ => match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b)) {
             Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
             Some(None) => ok = false,
             None => {}
@@ -1227,7 +1244,38 @@ mod tests {
         assert_eq!(cmd, "perspective.grid.set");
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
+        assert_eq!((&v["visible"], v.get("plane")), (&json!(true), None), "the active plane is not the handle's to set");
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    /// A release where the last move was, with its keys, only commits the drag. One with another
+    /// Alt previews the drag again first, and one after no move at all is a click.
+    #[test]
+    fn a_release_previews_a_plane_drag_again_only_when_it_differs_from_the_last_move() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let (_, w) = PerspectiveGrid::effective(&d).plane_widgets().into_iter().find(|(pl, _)| *pl == Plane::Right).unwrap();
+        let to = w + Vec2::new(-12.0, 0.0);
+        let alt = Mods { alt: true, ..Default::default() };
+        let tools: [Box<dyn Tool>; 2] = [Box::new(PerspectiveGridTool::default()), Box::new(PerspectiveSelectionTool::default())];
+        for mut t in tools {
+            let mut send = |kind, at: Point, mods| t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(mods));
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            let acts = send(PointerKind::Up, to, alt);
+            let [Action::Preview(cmd, v), Action::Commit] = acts.as_slice() else { panic!("{acts:?}") };
+            assert_eq!((cmd.as_str(), &v["objects"]), ("perspective.plane.move", &json!("copy")));
+
+            // The next press starts afresh: its release elsewhere, with no move before it, moves nothing.
+            send(PointerKind::Down, w, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+        }
     }
 
     #[test]
@@ -1423,6 +1471,35 @@ mod tests {
         assert!(d2.node(id2).unwrap().extras().perspective.is_none());
     }
 
+    /// The perspective box of a symbol instance is the box of its art, as for a path that lies
+    /// there, also when the instance is turned.
+    #[test]
+    fn plane_bounds_measure_a_symbol_instance_by_its_art() {
+        let (mut d, path) = doc_with_rect();
+        let layer = d.layers[0].id;
+        // The art is 50 pt square with its corner at (300, 20).
+        let art =
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 20.0, 350.0, 70.0)), vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+        // Both put the art at (100, 100)–(200, 200), where the path is.
+        let flat = Affine::new([2.0, 0.0, 0.0, 2.0, -500.0, 60.0]);
+        let turned = Affine::new([0.0, 2.0, -2.0, 0.0, 240.0, -500.0]);
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
+        let g = PerspectiveGrid::current(&d);
+        let want = g.plane_bounds(&d, &[path]).unwrap().2;
+        for xf in [flat, turned] {
+            let id = d.alloc_id();
+            let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+            set_attachment(&mut n, Plane::Left, 0.0);
+            d.insert(Some(layer), 0, n).unwrap();
+            let got = g.plane_bounds(&d, &[id]).unwrap().2;
+            for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
+            }
+        }
+    }
+
     #[test]
     fn selection_tool_scales_with_handles_and_5_moves_perpendicular() {
         let (mut d, id) = doc_with_rect();
@@ -1595,6 +1672,44 @@ mod tests {
         let Some(Action::Preview(_, raw_again)) = released.last() else { panic!("{released:?}") };
         assert_eq!(raw_again["to"], raw["to"]);
         assert!(raw_again.get("constrain").is_none());
+    }
+
+    /// A move on the plane and a drag of a plane widget, with either perspective tool, keep the
+    /// copy they have shown once Alt is let go only with [`ToolContext::alt_drag_keeps_copy`] on;
+    /// the next drag starts afresh. An Alt-press let go before the drag starts has shown no copy.
+    #[test]
+    fn perspective_drags_keep_their_copies_with_the_preference_on() {
+        let (mut d, id) = doc_with_rect();
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(id).unwrap(), Plane::Right, 0.0);
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mid = d.node(id).unwrap().geometric_bounds().unwrap().center();
+        let widget = PerspectiveGrid::current(&d).plane_widgets()[0].1;
+        let alt = Mods { alt: true, ..Default::default() };
+        for keeps in [false, true] {
+            let c = ToolContext { alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+            for (selection_tool, at) in [(true, mid), (true, widget), (false, widget)] {
+                let mut t: Box<dyn Tool> =
+                    if selection_tool { Box::<PerspectiveSelectionTool>::default() } else { Box::<PerspectiveGridTool>::default() };
+                let mut copied = |kind, dx: f64, m: Mods| {
+                    let a = t.pointer(&c, &PointerEvent::new(kind, at.x + dx, at.y).with_mods(m));
+                    a.iter().find_map(|a| match a {
+                        Action::Preview(_, v) => Some(v["copy"] == true || v["objects"] == "copy"),
+                        _ => None,
+                    })
+                };
+                let what = format!("keeps: {keeps}, Selection tool: {selection_tool}, from {at:?}");
+                copied(PointerKind::Down, 0.0, alt);
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: let go before the drag");
+                assert_eq!(copied(PointerKind::Drag, 12.0, alt), Some(true), "{what}");
+                assert_eq!(copied(PointerKind::Drag, 14.0, Mods::default()), Some(keeps), "{what}: Alt let go");
+                copied(PointerKind::Up, 14.0, Mods::default());
+                copied(PointerKind::Down, 0.0, Mods::default());
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: the next drag");
+            }
+        }
     }
 
     #[test]
