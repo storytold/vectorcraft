@@ -655,11 +655,11 @@ fn insert_anchor_splits_the_segments_listed_with_it() {
 fn insert_anchor_keeps_the_shape_of_a_listed_curve_elsewhere() {
     let mut s = session();
     let line = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}]));
-    let bent = json!([{"x": 400, "y": 100, "out": [400, 100.009]}, {"x": 500, "y": 100, "in": [500, 100.009]}, {"x": 500, "y": 200}]);
+    let bent = json!([{"x": 400, "y": 100, "out": [400, 100.0018]}, {"x": 500, "y": 100, "in": [500, 100.0018]}, {"x": 500, "y": 200}]);
     let curve = shape(&mut s, bent);
     run(&mut s, "path.insertAnchor", json!({"id": line, "segment": 0, "with": [{"id": curve, "segment": 0}]}));
     let y = anchor(&s, curve, 1).p.y;
-    assert!((y - 100.00675).abs() < 1e-6, "the middle of the curve, not of the line between its ends: {y}");
+    assert!((y - 100.00135).abs() < 1e-6, "the middle of the curve, not of the line between its ends: {y}");
 }
 
 /// On a selected path without `selectAnchor`, each path keeps its own selection: a new anchor is selected only where
