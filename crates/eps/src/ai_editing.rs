@@ -521,9 +521,10 @@ fn export_held(
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
 /// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image was
-/// left out for the limit on image data ([`Writer::image_effects_cut`]), or other art or a panel's
-/// symbol, pattern or brush for the object limit ([`Writer::image_effects_crowd`],
-/// [`Writer::image_effects_crowd_panels`]). At the object limit the graphs are written as their art
+/// left out for the limit on image data ([`Writer::image_effects_cut`]), or other art, a panel's
+/// symbol, pattern or brush or the effects of another image had no room
+/// ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`],
+/// [`Writer::image_effects_tried`]). At the object limit the graphs are written as their art
 /// first, which looks the same.
 fn export_held_inner(
     source: &Document,
@@ -700,7 +701,8 @@ fn export_held_inner(
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
     }
-    if let Some(fewer) = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels()) {
+    let fewer = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels());
+    if let Some(fewer) = fewer.or_else(|| w.image_effects_tried()) {
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }

@@ -23,7 +23,7 @@ use vectorcraft_doc::{
 };
 
 use super::copies::{MAX_TRIES, long_text};
-use super::{ImageEffects, Writer, Xy, blend_code, compound_path, hide, texts};
+use super::{ImageEffects, ImageRoom, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
@@ -372,9 +372,11 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
 /// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
-/// image that can't be compared takes none, as in the reader.
+/// image that can't be compared, or whose blur draws in another order
+/// ([`crate::import::blurs_follow`]), takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None));
+    let read = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance));
     let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
     if alike == Some(false) {
         *checks_left = checks_left.saturating_sub(1);
@@ -1407,13 +1409,17 @@ impl Writer<'_> {
             if shaped_image(orig) {
                 return self.shape_check_left(n, orig, &shown);
             }
-            if self.image_effects == ImageEffects::None || !self.has_room(3) {
+            if self.image_effects == ImageEffects::None {
                 return false;
             }
             let Some(bytes) = self.style_image_bytes(orig, &shown) else { return false };
-            let (twice, limit) = (self.payload_bytes.saturating_add(bytes.saturating_mul(2)), super::images::max_image_data());
-            self.image_effects_short += usize::from(twice > limit && twice.saturating_sub(self.image_shape_bytes) <= limit);
-            return twice <= limit;
+            let twice = ImageRoom { objects: 3, bytes: bytes.saturating_mul(2) };
+            if self.has_room(twice.objects) && self.payload_bytes.saturating_add(twice.bytes) <= super::images::max_image_data() {
+                return true;
+            }
+            // Its opacity mask may have no room then ([`Self::image_effects_tried`]).
+            self.image_effects_short += usize::from(self.room_without_shapes(twice) && self.style_holds(n, orig));
+            return false;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
         if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
@@ -1430,13 +1436,26 @@ impl Writer<'_> {
         false
     }
 
+    /// Whether `orig`, a [`raster_effects_image`] (`n` as baking left it), has an art style that holds
+    /// its effects where it is written ([`Self::with_style`]). The style isn't kept.
+    fn style_holds(&mut self, n: &Node, orig: &Node) -> bool {
+        if self.in_graph && self.hidden == 0 {
+            return false;
+        }
+        let (known, next_anon, warned) = (self.styles.known.len(), self.styles.next_anon, self.warnings.len());
+        let held = self.object_style(n, orig).is_some();
+        self.styles.forget(known, next_anon);
+        self.warnings.truncate(warned);
+        held
+    }
+
     /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: one of the
     /// reader's checks is left for it, and the data has room for the objects and the images of its
     /// drawn look `n` ([`look_size`]), one for each copy a Transform makes, and for the image itself.
     /// Without that room it is written as its drawn look, where what doesn't fit is left out as in
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
-        if self.image_effects != ImageEffects::All || (self.in_graph && self.hidden == 0) {
+        if !self.image_effects.shapes() || (self.in_graph && self.hidden == 0) {
             return false;
         }
         let Some((objects, images)) = look_size(n) else { return false };
@@ -1868,9 +1887,15 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         if !cut && !(copied && past) {
-            self.image_shape_bytes += own_bytes * usize::from(shaped);
+            if shaped {
+                // Written as its drawn look, one that isn't a group has no group either.
+                let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
+                self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
+                self.shaped_effects += usize::from(orig.appearance.effects.iter().any(|e| e.visible && raster_effect(e)));
+            }
             return Styling::Written;
         }
+        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(self.missing_since(charges));
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
@@ -1891,6 +1916,7 @@ impl Writer<'_> {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
             self.image_effects_back(orig, charges, images, shortfalls);
+            self.image_effects_short += usize::from(crowded);
             return Styling::Cut;
         }
         self.forget_left_out(charges);
@@ -1902,10 +1928,9 @@ impl Writer<'_> {
 
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
-    /// then no longer count, nor do the images written without their shadows since
-    /// ([`Self::image_effects_short`]) and the objects written without their effects
+    /// then no longer count, nor do the objects written without their effects
     /// ([`Self::effects_left_out`]), and the warnings about them go. A definition written since stays,
-    /// and has all of its art, but the images and objects in it still count. Not when one fell short,
+    /// and has all of its art, but the objects in it still count. Not when one fell short,
     /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out, and
     /// `shortfalls` how often definitions fell short.
     fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
@@ -1913,7 +1938,6 @@ impl Writer<'_> {
             return;
         }
         self.forget_left_out(c);
-        self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
         self.effects_left_out = c.effects_left_out + (self.definition_effects_left_out - c.kept_effects_left_out);
         if self.effects_left_out == 0 {
             self.warnings.retain(|w| w != super::EFFECTS);
@@ -1966,7 +1990,8 @@ impl Writer<'_> {
         let named = self.texts.named_styles();
         // A group or an image with effects written without its style leaves nothing counted
         // ([`Self::with_applied_style`], [`Self::styled_object`]).
-        let limited = self.left_out > 0 || self.image_effects_written || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        let images = self.image_effects_written || self.image_shapes_written;
+        let limited = self.left_out > 0 || images || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
         let used: Option<HashSet<&str>> = limited.then(|| {
             let lines = s.lines().chain(self.body.lines()).map(|l| l.trim_start_matches("%_"));
             lines.filter(|l| l.starts_with("1 (") && l.ends_with(") XW")).collect()
@@ -2472,22 +2497,25 @@ mod tests {
         assert_eq!(w.checks_left, 1);
     }
 
-    /// Art taken out gives back the image data counted for the images with Transforms in it, except
-    /// those in definitions.
+    /// Art taken out gives back the room counted for the images with Transforms in it, those of them with
+    /// effects of their own, and the objects written without their effects, except the ones in
+    /// definitions.
     #[test]
-    fn art_taken_out_gives_back_the_data_of_its_images() {
+    fn art_taken_out_gives_back_the_room_of_its_images() {
         let doc = Document::new(200.0, 100.0);
-        for (defined, bytes) in [(false, 5), (true, 15)] {
+        let room = |objects: usize, bytes: usize| ImageRoom { objects, bytes };
+        for (defined, left) in [(false, room(2, 5)), (true, room(5, 15))] {
             let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
-            w.image_shape_bytes = 5;
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(2, 5), 1, 1);
             let c = w.charges();
-            w.image_shape_bytes += 10;
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(5, 15), 2, 2);
             if defined {
                 w.keep_since(c);
             }
-            w.image_shape_bytes += 100;
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(9, 115), 4, 4);
             w.give_back(c, "");
-            assert_eq!(w.image_shape_bytes, bytes, "defined: {defined}");
+            let kept = 1 + usize::from(defined);
+            assert_eq!((w.image_shapes, w.shaped_effects, w.effects_left_out), (left, kept, kept), "defined: {defined}");
         }
     }
 }
