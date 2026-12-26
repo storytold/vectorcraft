@@ -613,6 +613,29 @@ pub(crate) fn followed_places(at: Option<&[usize]>, count: usize, made: usize) -
     Some((0..made / count).flat_map(|copy| at.iter().map(move |i| copy * count + i)).collect())
 }
 
+/// Does `path` hold a subpath without anchors?
+pub(crate) fn has_empty(path: &PathData) -> bool {
+    path.subpaths.iter().any(|sp| sp.anchors.is_empty())
+}
+
+/// The places `at` among the subpaths of `path` once those without anchors are left out of it, as a
+/// Transform effect that makes copies does ([`distort::drop_empty_subpaths`]), and how many subpaths are
+/// left. `None` when it has none without anchors.
+pub(crate) fn places_without_empty(at: &[usize], path: &PathData) -> Option<(Vec<usize>, usize)> {
+    if !has_empty(path) {
+        return None;
+    }
+    let mut left = 0;
+    let mut places = vec![];
+    for (i, _) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.anchors.is_empty()) {
+        if at.binary_search(&i).is_ok() {
+            places.push(left);
+        }
+        left += 1;
+    }
+    Some((places, left))
+}
+
 impl Part {
     /// The part of `path` that the effect `id` keeps. `at`: the places of the subpaths of `path`.
     fn kept(id: &str, path: &PathData, at: Option<Vec<usize>>, reclosed: bool) -> Self {
@@ -632,7 +655,9 @@ impl Part {
         if !open_fills::keeps_places(id) {
             return None;
         }
-        let at = followed_places(at, whole.subpaths.len(), next.subpaths.len())?;
+        let drawn = at.and_then(|at| places_without_empty(at, whole)).filter(|_| !has_empty(next));
+        let (at, count) = drawn.as_ref().map_or((at, whole.subpaths.len()), |(at, count)| (Some(at.as_slice()), *count));
+        let at = followed_places(at, count, next.subpaths.len())?;
         let subpaths = at.iter().filter_map(|&i| next.subpaths.get(i).cloned()).collect();
         Some(Self { path: PathData { subpaths }, at: Some(at), reclosed: reclosed || !open_fills::keeps_ends(id) })
     }
@@ -797,7 +822,9 @@ fn row_part(e: &Effect, path: &PathData, ctx: &GeomContext, budget: Budget, show
     // What the plug-ins of the object show is shown for the whole path.
     let mut shown = vec![];
     let showing = showing.map(|steps| (&mut shown, steps));
-    let (_, part) = run(&n.appearance.effects, &path, bounds, &object, budget, Some(start), (None, showing))?;
+    // The object's path was charged for the copies these effects make.
+    let again = || run(&n.appearance.effects, &path, bounds, &object, budget, Some(start), (None, showing));
+    let (_, part) = vectorcraft_doc::live::without_second_charge(vectorcraft_doc::live::generation_refusals(), again)?;
     Some(part.unwrap_or_default())
 }
 

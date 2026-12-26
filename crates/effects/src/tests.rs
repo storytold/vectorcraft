@@ -239,6 +239,23 @@ fn the_closed_subpaths_of_a_path_take_an_effect_as_in_the_whole_path() {
     }
 }
 
+/// A Transform effect that makes copies leaves the subpaths without anchors out, and the fill of the
+/// closed subpaths still finds its own in each copy.
+#[test]
+fn the_closed_subpaths_are_found_in_the_copies_of_a_path_with_an_empty_subpath() {
+    use vectorcraft_doc::open_fills;
+    let mut path = open_and_closed();
+    path.subpaths.insert(0, SubPath::polyline(&[], false));
+    let b = path.bounds().unwrap();
+    // Two copies make six subpaths of the two that are left, which is a multiple of the three before.
+    let copies = fx("distort.transform", json!({"moveH": 200, "copies": 2}));
+    let whole = apply_geometry(std::slice::from_ref(&copies), &path, b);
+    assert_eq!(whole.subpaths.len(), 6);
+    let want: Vec<_> = whole.subpaths.iter().filter(|sp| sp.closed).cloned().collect();
+    assert_eq!(want.len(), 3);
+    assert_eq!(apply_geometry(&[fx(open_fills::CLOSED_PARTS, Value::Null), copies], &path, b).subpaths, want);
+}
+
 /// The same for a fill with a Transform effect that scales its strokes and effects, which makes the
 /// fill a path of its own: Roughen and Tweak after it move the closed subpath by its place in the whole path.
 #[test]

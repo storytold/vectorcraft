@@ -2580,6 +2580,8 @@ struct Mixed {
     count: usize,
     /// The places of the closed ones.
     closed: Vec<usize>,
+    /// Both without the subpaths that have no anchors ([`crate::geometry::places_without_empty`]).
+    drawn: Option<(Vec<usize>, usize)>,
 }
 
 /// Is `c` named with a mark of [`mark_open_parts`]?
@@ -2636,7 +2638,8 @@ fn mark_open_parts(n: &mut Node, mixed: &mut Vec<Mixed>) {
         let mark = if closed.is_empty() {
             open_fills::OPEN_PARTS.to_string()
         } else {
-            mixed.push(Mixed { count, closed });
+            let drawn = crate::geometry::places_without_empty(&closed, &path);
+            mixed.push(Mixed { count, closed, drawn });
             format!("{}#{}", open_fills::OPEN_PARTS, mixed.len() - 1)
         };
         Arc::make_mut(c).name = Some(mark);
@@ -2669,7 +2672,9 @@ fn split_mixed_path(n: &mut Node, of: &Mixed) {
         return;
     };
     let mut is_closed: Vec<bool> = path.subpaths.iter().map(|sp| sp.closed).collect();
-    if let Some(places) = crate::geometry::followed_places(Some(&of.closed), of.count, is_closed.len()) {
+    let drawn = of.drawn.as_ref().filter(|_| !crate::geometry::has_empty(&path));
+    let (closed, count) = drawn.map_or((&of.closed, of.count), |(closed, count)| (closed, *count));
+    if let Some(places) = crate::geometry::followed_places(Some(closed), count, is_closed.len()) {
         is_closed.fill(false);
         for i in places {
             if let Some(closed) = is_closed.get_mut(i) {
