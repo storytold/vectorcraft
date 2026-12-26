@@ -1416,6 +1416,97 @@ fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
     assert_eq!(uids(&app), [saving, first, opened]);
 }
 
+/// The documents File › Reopen Closed Document lists.
+fn listed(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.closed_documents().iter().map(|c| c.uid()).collect()
+}
+
+/// A person's Close or Close All while the Save answer of a saved step's close is written counts too: the document can be
+/// reopened.
+#[test]
+fn a_persons_close_counts_during_the_save_of_a_saved_steps_close() {
+    for command in [None, Some("file.close"), Some("file.closeAll")] {
+        let (mut app, held, _, saving) = modified();
+        app.replay("file.close", json!({"index": 0})).unwrap();
+        answer(&mut app, CloseAnswer::Save);
+        assert!(app.background.busy_with(saving), "the file is being written: {}", app.ui.status);
+        if let Some(command) = command {
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"pending": "saving"}));
+        }
+        release(&mut app, &held);
+        assert!(uids(&app).is_empty(), "{command:?}: {}", app.ui.status);
+        assert_eq!(listed(&app), if command.is_some() { vec![saving] } else { vec![] }, "{command:?}");
+    }
+}
+
+/// While a saved step's Close All waits for a Save answer, a document that the person closes is listed, and the others are
+/// not.
+#[test]
+fn a_persons_close_counts_for_its_document_during_a_saved_steps_close_all() {
+    let (mut app, held, _, saving) = modified();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    app.replay("file.closeAll", json!({})).unwrap();
+    answer(&mut app, CloseAnswer::Save);
+    assert_eq!(uids(&app), [saving, other]);
+    assert_eq!(app.run("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    release(&mut app, &held);
+    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+    assert_eq!(listed(&app), [other]);
+}
+
+/// The same when the Close All then waits for that document's own file.
+#[test]
+fn a_persons_close_counts_when_a_saved_steps_close_all_waits_again() {
+    let (mut app, held, files, saving) = modified();
+    let second = Gate::default();
+    let (first, other_gate) = (held.clone(), second.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        let gate = if p == B { &other_gate } else { &first };
+        gate.wait();
+        files.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    app.replay("file.closeAll", json!({})).unwrap();
+    answer(&mut app, CloseAnswer::Save);
+    app.session.set_active(1);
+    rect(&mut app);
+    app.run("file.save", json!({"path": B})).unwrap();
+    assert_eq!(app.run("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    held.open();
+    background::wait_until(&mut app, |app| !app.background.writes_for(saving));
+    frame(&mut app);
+    assert_eq!(uids(&app), [other], "{}", app.ui.status);
+    release(&mut app, &second);
+    release(&mut app, &second);
+    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+    assert_eq!(listed(&app), [other]);
+}
+
+/// A Close All that waits for a Save answer takes the tabs as they are once the file is written, with a document opened
+/// meanwhile.
+#[test]
+fn a_close_all_takes_the_tabs_as_they_are_after_its_save_answer() {
+    let (mut app, held, _, saving) = modified();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    app.run("file.closeAll", json!({})).unwrap();
+    answer(&mut app, CloseAnswer::Save);
+    app.run("document.move", json!({"from": 0, "to": 1})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let opened = app.session.active().unwrap().uid;
+    assert_eq!(uids(&app), [other, saving, opened]);
+    release(&mut app, &held);
+    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+    assert_eq!(listed(&app), [opened, other, saving]);
+    for _ in 0..3 {
+        app.run("file.reopenClosed", json!({})).unwrap();
+    }
+    assert_eq!(uids(&app), [other, saving, opened]);
+}
+
 /// Cancel Save drops the save that waits, too, and the document can be saved again.
 #[test]
 fn cancel_save_drops_the_queued_save() {

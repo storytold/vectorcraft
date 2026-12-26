@@ -180,8 +180,28 @@ fn closes_no_person_asked_for_are_not_listed() {
 fn the_list_can_be_cleared() {
     let mut s = open(&["A"]);
     close(&mut s, "A");
-    s.clear_closed();
+    s.clear_closed(&[]);
     assert!(s.closed_documents().is_empty());
+}
+
+/// The document whose file is being read when the list is cleared still goes back to its tab place, unless the read ends
+/// without it.
+#[test]
+fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
+    for read_ends in [false, true] {
+        let mut s = open(&["A", "B", "C"]);
+        let b = s.documents()[1].uid;
+        close(&mut s, "B");
+        s.clear_closed(&[b]);
+        assert!(s.closed_documents().is_empty() && s.has_closed_place(b));
+        assert_eq!(s.reopen_closed(b), None, "its content is gone");
+        if read_ends {
+            s.closed_reads_left(&[]);
+        }
+        let index = s.add_document(vectorcraft_doc::Document::new(10.0, 10.0), None);
+        assert_eq!((index, s.place_reopened(b, index)), (2, if read_ends { 2 } else { 1 }));
+        assert!(!s.has_closed_place(b));
+    }
 }
 
 /// A font put in the document's Fonts folder while it was closed is used once it is open again, when documents that
