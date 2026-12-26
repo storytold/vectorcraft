@@ -5092,7 +5092,8 @@ mod tests {
 
     /// The fills and strokes of a layer, and those of a group in it, count for its Isolate Blending and
     /// Knockout Group where they paint art of the layer: a blend mode counts for both, see-through paint
-    /// for Knockout Group, and a pattern for both.
+    /// for Knockout Group, and a pattern for both. See-through paint counts also when it paints a single
+    /// object, which looks the same with and without Knockout Group.
     #[test]
     fn a_layers_settings_count_with_fills_and_strokes_of_layers_and_groups() {
         let square = Node::path(
