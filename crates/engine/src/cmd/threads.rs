@@ -111,6 +111,11 @@ thread_local! {
     static COUNT_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(crate) fn copied_stories() -> usize {
+    COPIED.with(std::cell::Cell::get)
+}
+
 /// A set of node ids, for the threaded-text commands to test whether a frame is selected, already
 /// listed or in a thread in the same time however many ids the set holds.
 #[derive(Clone, Default)]
