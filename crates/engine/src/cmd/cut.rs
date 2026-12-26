@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Cut",
             [],
             None,
-            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend stays one object with the pieces of this and earlier cuts as its subpaths; as one undo step → {ids, removed: 0}",
+            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend or a compound clipping path stays one object with the pieces of this and earlier cuts as its subpaths; a line along the edge of an earlier cut changes nothing; as one undo step → {ids, removed: 0}",
             has_selection,
             line_cut
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle Cut",
             [],
             None,
-            "{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} (opposite corners) crop the selected paths and compound paths to the rectangle as real geometry (not a clipping mask): filled shapes are intersected with it, open paths keep their parts inside, art wholly outside is deleted, and the pieces of an earlier cut in a key of a blend stay separate subpaths; as one undo step → {ids, removed}",
+            "{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} (opposite corners) crop the selected paths and compound paths to the rectangle as real geometry (not a clipping mask): filled shapes are intersected with it, open paths keep their parts inside, art wholly outside is deleted, and the pieces of an earlier cut in a key of a blend or a compound clipping path stay separate subpaths; as one undo step → {ids, removed}",
             has_selection,
             rect_cut
         ),
