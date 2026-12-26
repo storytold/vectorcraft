@@ -238,14 +238,19 @@ fn a_trace_shows_how_many_notes_it_has() {
     }
 }
 
+/// What places an image so wide that its trace has a note.
+fn wide_image() -> serde_json::Value {
+    let mut png = vec![];
+    let img = image::RgbaImage::from_fn(1501, 20, |x, _| image::Rgba(if x < 700 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    json!({"name": "wide.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})
+}
+
 /// The warnings of the place that put a traced image in show once the trace ends, before the trace's own notes. The
 /// reason a trace made nothing stays the message, and its hover lists the warnings too.
 #[test]
 fn a_trace_of_a_placed_image_also_shows_the_places_warnings() {
-    let mut png = vec![];
-    let img = image::RgbaImage::from_fn(1501, 20, |x, _| image::Rgba(if x < 700 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-    let wide = json!({"name": "wide.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false});
+    let wide = wide_image();
     let warning = || vec!["a warning".to_string()];
     for threaded in [false, true] {
         // Without notes of its own.
@@ -332,6 +337,53 @@ fn traces_canceled_in_the_same_frame_show_both_images_warnings() {
     let canceled = EngineError::Cancelled.to_string();
     assert_eq!(app.ui.status, canceled);
     assert_eq!(app.ui.status_notes, Some((canceled.clone(), vec![canceled, "second warning".into(), "first warning".into()])));
+}
+
+/// The notes of a trace that ends later in the same frame, on another image or as a new trace of the same one, do not
+/// replace the warnings.
+#[test]
+fn placement_warnings_stay_beside_the_notes_of_a_later_trace() {
+    for same_image in [false, true] {
+        let mut app = app();
+        if same_image {
+            app.run("file.place", wide_image()).unwrap();
+        }
+        trace_runs::start_placed(&mut app, "imageTrace.make", json!({"preset": "Default"}), vec!["a warning".into()]).unwrap();
+        if !same_image {
+            app.run("file.place", wide_image()).unwrap();
+        }
+        trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), false).unwrap();
+        assert_eq!(app.trace_runs.running.len(), 2);
+        assert!(trace_runs::wait_until_done(&mut app, WAIT));
+        trace_runs::poll(&mut app);
+        assert!(app.trace_runs.running.is_empty());
+        let (status, notes) = app.ui.status_notes.clone().unwrap();
+        assert_eq!((&app.ui.status, notes[0].as_str()), (&status, "a warning"), "same image {same_image}");
+        assert!(notes[1..].iter().any(|note| note.contains("1501 × 20 pixels")), "same image {same_image}: {notes:?}");
+    }
+
+    // A later trace without notes keeps the notes of the first one beside its warnings.
+    let mut app = app();
+    app.run("file.place", wide_image()).unwrap();
+    trace_runs::start_placed(&mut app, "imageTrace.make", json!({"preset": "Default"}), vec!["a warning".into()]).unwrap();
+    place_half_image(&mut app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), false).unwrap();
+    assert!(trace_runs::wait_until_done(&mut app, WAIT));
+    trace_runs::poll(&mut app);
+    let (_, notes) = app.ui.status_notes.clone().unwrap();
+    assert!(notes[0] == "a warning" && notes[1..].iter().any(|note| note.contains("1501 × 20 pixels")), "{notes:?}");
+
+    // Nor does the message of a later trace whose image is gone hide them.
+    let mut app = self::app();
+    trace_runs::start_placed(&mut app, "imageTrace.make", json!({"preset": "Default"}), vec!["a warning".into()]).unwrap();
+    place_half_image(&mut app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), false).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(trace_runs::wait_until_done(&mut app, WAIT));
+    trace_runs::poll(&mut app);
+    let (status, notes) = app.ui.status_notes.clone().unwrap();
+    assert!(status == app.ui.status && status.contains("changed meanwhile"), "{status}");
+    assert_eq!(notes, [status, "a warning".into()]);
 }
 
 /// A trace without notes clears the message an earlier trace's notes left, with its hover notes,

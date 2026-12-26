@@ -167,7 +167,7 @@ pub(crate) fn start_placed(app: &mut VectorcraftApp, command: &str, p: Value, pl
 
 /// Shows the warnings `placed` of the place that put a traced image in, once the trace has ended. The trace's notes are
 /// counted after them. Any other message that came since the place stays, with `placed` in its hover.
-/// Traces canceled in the same frame share a message with all their warnings.
+/// Traces that end in the same frame share a message with all their warnings.
 fn show_placed(app: &mut VectorcraftApp, mut placed: Vec<String>) {
     if placed.is_empty() {
         return;
@@ -192,7 +192,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
-    let mut i = 0;
+    let (mut i, mut placed) = (0, vec![]);
     while let Some(r) = app.trace_runs.running.get(i) {
         let done = match r.done.try_recv() {
             Ok(done) => Some(done),
@@ -202,7 +202,7 @@ pub fn poll(app: &mut VectorcraftApp) {
             }
             Err(TryRecvError::Disconnected) => None,
         };
-        land(app, i, done);
+        land(app, i, done, &mut placed);
     }
 }
 
@@ -234,12 +234,13 @@ pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> 
 pub(crate) fn finish_all(app: &mut VectorcraftApp) {
     while let Some(r) = app.trace_runs.running.first() {
         let done = r.done.recv().ok();
-        land(app, 0, done);
+        land(app, 0, done, &mut vec![]);
     }
 }
 
-/// Takes trace `i`, which has ended with `done`, off the list and applies it.
-fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
+/// Takes trace `i`, which has ended with `done`, off the list and applies it. `earlier` holds the warnings that the
+/// traces before it in this frame showed, and gets the ones of this trace.
+fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>, earlier: &mut Vec<String>) {
     let mut r = app.trace_runs.running.remove(i);
     // The status bar no longer says it is tracing.
     if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
@@ -248,7 +249,13 @@ fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
     forget_old_notes(app);
     let placed = std::mem::take(&mut r.placed);
     finish(app, r, done);
-    show_placed(app, placed);
+    // The message of this trace can have replaced the earlier warnings, which no frame has shown yet.
+    forget_old_notes(app);
+    let notes = app.ui.status_notes.as_ref().map(|(_, notes)| notes.as_slice()).unwrap_or_default();
+    let mut shown: Vec<String> = earlier.iter().filter(|warning| !notes.contains(warning)).cloned().collect();
+    shown.extend(placed.iter().cloned());
+    earlier.extend(placed);
+    show_placed(app, shown);
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command
