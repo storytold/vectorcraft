@@ -1559,6 +1559,26 @@ fn taking_a_paths_rows_apart_keeps_unpainted_open_outlines_and_effect_only_strok
     assert!(!makes_piece(&look.items[1]));
 }
 
+/// Only the last 16 visible Rasterize effects count, also beside an SVG filter that cannot be read:
+/// neither a white Rasterize before those nor that filter makes a stroke of no weight draw. A white
+/// Rasterize that clips to the outline of such a stroke leaves nothing either.
+#[test]
+fn a_white_rasterize_past_the_limit_beside_an_unreadable_filter_draws_nothing() {
+    let limit = vectorcraft_doc::appearance::MAX_RASTERIZE;
+    let white = |mask: bool| effect("rasterize", serde_json::json!({"background": "white", "clippingMask": mask}));
+    let unreadable = effect(crate::SVG_FILTER, serde_json::json!({"xml": "not a filter"}));
+    for (mask, after, draws) in [(false, limit - 1, true), (false, limit, false), (true, 0, false)] {
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let effects = &mut stroke.stroke_mut().unwrap().effects;
+        effects.extend([white(mask), unreadable.clone()]);
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), after));
+        let mut n = square_at_100();
+        n.appearance.items = vec![stroke.items.pop().unwrap(), AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        assert_eq!(crate::draws(&n.appearance.items[0]), draws, "clipping {mask}, {after} after the white one");
+        assert_eq!(crate::over_art_without_frame(&n), if draws { 1 } else { 2 }, "clipping {mask}, {after} after the white one");
+    }
+}
+
 /// A member inside a plain group inside the group takes its own effects first too.
 #[test]
 fn a_member_of_a_plain_nested_group_takes_its_own_effects_first() {

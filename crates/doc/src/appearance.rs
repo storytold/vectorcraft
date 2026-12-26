@@ -101,6 +101,11 @@ impl AppearanceItem {
     /// nothing, unless an earlier Rasterize on white drew an image for it to clip to. Only the last
     /// [`MAX_RASTERIZE`] visible Rasterize effects count.
     pub fn paints_without_input(&self) -> bool {
+        self.paints_without_input_with(|_| true)
+    }
+    /// [`Self::paints_without_input`], where an effect that `reads` refuses draws nothing, such as an
+    /// SVG filter that cannot be read.
+    pub fn paints_without_input_with(&self, reads: impl Fn(&Effect) -> bool) -> bool {
         if !self.visible() || self.paint().is_none() {
             return false;
         }
@@ -114,7 +119,7 @@ impl AppearanceItem {
             }
             if e.clips_to_outline() {
                 drawn &= image;
-            } else if e.paints_without_input() {
+            } else if e.paints_without_input() && reads(e) {
                 drawn = true;
                 image |= e.id == "rasterize";
             }
