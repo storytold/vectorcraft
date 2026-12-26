@@ -534,10 +534,10 @@ pub(crate) fn conform(doc: &mut Document) {
     }
 }
 
-/// Redraw the identified dimensions through the supplied color settings.
-pub(crate) fn conform_through(doc: &mut Document, stale: Vec<(NodeId, Dimension)>, cms: std::sync::Arc<vectorcraft_color::cms::Cms>) {
+/// Redraw the identified dimensions through the supplied color settings and report whether any were redrawn.
+pub(crate) fn conform_through(doc: &mut Document, stale: Vec<(NodeId, Dimension)>, cms: std::sync::Arc<vectorcraft_color::cms::Cms>) -> bool {
     if stale.is_empty() {
-        return;
+        return false;
     }
     // The document may not be open yet: the limit set is another document's then.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
@@ -545,11 +545,13 @@ pub(crate) fn conform_through(doc: &mut Document, stale: Vec<(NodeId, Dimension)
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     vectorcraft_color::cms::with_active(cms, || {
+        let mut redrawn = false;
         for (id, d) in stale {
-            // An error leaves this dimension as it was; the others are still redrawn.
-            let _ = replace(doc, id, d);
+            // An error leaves this dimension as it was.
+            redrawn |= doc.node(id).is_some() && replace(doc, id, d).is_ok();
         }
-    });
+        redrawn
+    })
 }
 
 /// The dimensions of `doc` whose art isn't in its color mode, which [`conform`] redraws.

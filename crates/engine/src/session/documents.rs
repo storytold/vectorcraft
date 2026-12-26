@@ -651,20 +651,31 @@ impl Session {
     }
 
     /// Resolve copied font names, carry their composite definitions, and refresh cached text bounds.
-    pub(crate) fn resolve_clipboard_fonts(doc: &Document, clip: Clipboard) -> Clipboard {
+    pub(crate) fn resolve_clipboard_fonts(doc: &Document, mut clip: Clipboard) -> Clipboard {
         if doc.unresolved_fonts.is_empty() {
             return clip;
         }
         let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
         let mut d = clip.measuring_document();
-        if !NamedFonts::of(&doc.unresolved_fonts).resolve_in(&mut d) {
+        let names = NamedFonts::of(&doc.unresolved_fonts);
+        let mut found = names.resolve_in_trees(&mut d);
+        // The type in brush art gets its fonts but, as in a document, no measured bounds.
+        for art in clip.brushes.iter_mut().flat_map(vectorcraft_brush::Brush::art_mut) {
+            let mut root = Arc::new(art.clone());
+            if names.resolve_tree(&mut root) {
+                *art = Arc::unwrap_or_clone(root);
+                found = true;
+            }
+        }
+        if !found {
             return clip;
         }
         // Measured at the coordinates `doc` allows.
+        let source_canvas = clip.source_canvas;
         let mut named = Clipboard { source_canvas: doc.canvas, ..clip.with_type_of(d) };
         named.refresh_composite_fonts_from(doc);
         let measured = clipboard_in_fonts_now(&named).unwrap_or(named);
-        Clipboard { source_canvas: clip.source_canvas, ..measured }
+        Clipboard { source_canvas, ..measured }
     }
 
     /// Text layout bounds are a cache (not saved): compute them after its fonts are registered, or
@@ -1380,22 +1391,75 @@ impl<'a> NamedFonts<'a> {
         }
     }
 
-    /// Give the type of `doc` that has one of the names its family and style → whether some had one.
-    fn resolve_in(&self, doc: &mut Document) -> bool {
+    /// Resolve the names in a tree and report whether it held any.
+    fn resolve_tree(&self, tree: &mut Arc<Node>) -> bool {
         let mut found = false;
-        let mut named = |t: &TextObject| t.runs.iter().any(|r| self.of_run(r).is_some());
-        let mut resolve = |t: &mut TextObject| {
+        each_text_where(tree, &mut |t| t.runs.iter().any(|r| self.of_run(r).is_some()), &mut |t| {
             self.resolve(&mut t.runs);
             found = true;
-        };
+        });
+        found
+    }
+
+    /// Resolve font names in the document's trees and in the original art of an edited pattern.
+    fn resolve_in_trees(&self, doc: &mut Document) -> bool {
+        let mut found = false;
         for tree in text_trees_mut(doc) {
-            each_text_where(tree, &mut named, &mut resolve);
+            found |= self.resolve_tree(tree);
         }
         let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
         for tree in art {
-            each_text_where(tree, &mut named, &mut resolve);
+            found |= self.resolve_tree(tree);
         }
         found
+    }
+
+    /// Resolve font names in the document's art, including brushes stored as JSON.
+    fn resolve_in(&self, doc: &mut Document) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.resolve_in_trees(doc);
+        if let Some(entries) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+            for entry in entries {
+                let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+                for (key, art) in cmd::repeater::brush_roots(&brush) {
+                    let mut root = Arc::new(art.clone());
+                    if self.resolve_tree(&mut root)
+                        && let Some(raw) = entry.get_mut(key)
+                        && let (Ok(before), Ok(after)) = (serde_json::to_value(art), serde_json::to_value(root))
+                    {
+                        write_font_changes(raw, &before, after);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write changed font fields into the original art JSON, preserving fields the decoder skips.
+fn write_font_changes(raw: &mut Value, before: &Value, after: Value) {
+    if *before == after {
+        return;
+    }
+    match (raw, before, after) {
+        (Value::Object(raw), Value::Object(before), Value::Object(after)) => {
+            for (key, value) in after {
+                match before.get(&key) {
+                    Some(old) if *old != value => write_font_changes(raw.entry(key).or_insert(Value::Null), old, value),
+                    None => {
+                        raw.insert(key, value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Value::Array(raw), Value::Array(before), Value::Array(after)) if raw.len() == before.len() && before.len() == after.len() => {
+            for ((raw, old), new) in raw.iter_mut().zip(before).zip(after) {
+                write_font_changes(raw, old, new);
+            }
+        }
+        (raw, _, after) => *raw = after,
     }
 }
 

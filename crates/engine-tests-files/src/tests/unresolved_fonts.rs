@@ -105,6 +105,55 @@ fn a_copied_symbol_has_the_fonts_of_its_type() {
 }
 
 #[test]
+fn a_copied_scatter_brush_has_the_fonts_of_its_type() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Lettering"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Lettering", "ids": [text]})).unwrap();
+    let stroke = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 80, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": "Lettering", "ids": [stroke]})).unwrap();
+    s.execute("select.set", &json!({"ids": [stroke]})).unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut brushes = vectorcraft_brush::library(doc);
+    let brush = brushes.iter_mut().find(|brush| brush.name == "Lettering").unwrap();
+    let vectorcraft_brush::BrushKind::Scatter(scatter) = &mut brush.kind else { panic!("not a scatter brush") };
+    let NodeKind::Text(t) = &mut scatter.art.kind else { panic!("not type") };
+    t.runs = vec![run("Lettering", SEMIBOLD.0, "Regular")];
+    vectorcraft_brush::store(doc, &brushes);
+    let stored = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    let entry = stored.iter_mut().find(|entry| entry["name"] == "Lettering").unwrap();
+    let future_art_data = json!({"enabled": true});
+    entry["art"]["futureArtData"] = future_art_data.clone();
+    doc.unresolved_fonts.insert((SEMIBOLD.0.into(), "Regular".into()));
+    let (family, _) = SEMIBOLD.1;
+    let mut font = CompositeFont::new(family, "JetBrains Mono", "Regular");
+    font.parts.roman.size = 200.0;
+    doc.composite_fonts.push(font.clone());
+
+    s.execute("edit.copy", &json!({})).unwrap();
+    let brush = s.clipboard.brushes.iter().find(|brush| brush.name == "Lettering").unwrap();
+    let vectorcraft_brush::BrushKind::Scatter(scatter) = &brush.kind else { panic!("not a scatter brush") };
+    let copied = type_in(&scatter.art.kind);
+    assert_eq!(fonts(&copied.runs), [SEMIBOLD.1]);
+    assert_eq!(s.clipboard.composite_fonts, [font]);
+    let brush = vectorcraft_brush::find(&s.doc().unwrap().doc, "Lettering").unwrap();
+    assert_eq!(fonts(&type_in(&brush.art()[0].kind).runs), [(SEMIBOLD.0, "Regular")]);
+
+    s.commit_interaction().unwrap();
+    vectorcraft_text::FontDb::global().wait_for_installed();
+    s.doc().unwrap().doc.type_measured.set(0);
+    s.poll_fonts();
+    let doc = &s.doc().unwrap().doc;
+    let brush = vectorcraft_brush::find(doc, "Lettering").unwrap();
+    assert!(doc.unresolved_fonts.is_empty());
+    assert_eq!(fonts(&type_in(&brush.art()[0].kind).runs), [SEMIBOLD.1]);
+    let stored = doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap();
+    let entry = stored.iter().find(|entry| entry["name"] == "Lettering").unwrap();
+    assert_eq!(entry["art"]["futureArtData"], future_art_data);
+}
+
+#[test]
 fn copied_symbols_pick_the_source_artboard_after_their_type_is_measured() {
     let (mut s, id) = held();
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);

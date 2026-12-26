@@ -18,7 +18,7 @@ use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
 use vectorcraft_text::{FontDb, FontWait};
-use vectorcraft_ui_egui::{Services, VectorcraftApp, background, opening, panels, recovery, ui_fonts};
+use vectorcraft_ui_egui::{Services, VectorcraftApp, background, opening, panels, placing, recovery, ui_fonts};
 
 const FAMILY: &str = "Late Scan Sans";
 /// A family that no installed font has until the test adds it.
@@ -127,15 +127,23 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     // An automation request can cancel a file that waits for the fonts too, while one that reads the
     // document waits for them.
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text y="20" font-family="Late Scan Sans">Type</text></svg>"#;
-    opening::start(&mut app, "/art/waits.svg", svg.as_bytes().to_vec());
-    let (cancel, canceled) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "file.cancelOpen"}));
-    requests.send(cancel).unwrap();
-    let reply = (0..10).find_map(|_| {
-        frame(&mut app, &ctx);
-        canceled.try_recv().ok()
-    });
-    assert_eq!(reply.map(|reply| reply["result"]["cancelled"].clone()), Some(json!(1)));
-    assert!(!opening::any_shown(&app));
+    for command in ["file.cancelOpen", "file.cancelPlace"] {
+        if command == "file.cancelOpen" {
+            opening::start(&mut app, "/art/waits.svg", svg.as_bytes().to_vec());
+        } else {
+            placing::start(&mut app, &json!({"name": "waits.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())}), false).unwrap();
+            assert!(placing::can_cancel(&app));
+        }
+        let (cancel, canceled) = craft::automation::ControlRequest::new("engine.execute", json!({"command": command}));
+        requests.send(cancel).unwrap();
+        let reply = (0..10).find_map(|_| {
+            frame(&mut app, &ctx);
+            canceled.try_recv().ok()
+        });
+        assert_eq!(reply.map(|reply| reply["result"]["cancelled"].clone()), Some(json!(1)), "{command}");
+        assert!(!opening::any_shown(&app));
+        assert!(!placing::can_cancel(&app));
+    }
     let (inspect, inspected) = craft::automation::ControlRequest::new("document.inspect", json!({}));
     requests.send(inspect).unwrap();
     for _ in 0..4 {

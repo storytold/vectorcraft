@@ -2331,7 +2331,11 @@ impl ReadFile {
         let stale = dimension::off_mode(&doc);
         let redrawn = (!stale.is_empty()).then(|| Box::new(RedrawnDimensions { through: through.clone(), doc: doc.clone() }));
         let fonts_loaded = self.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
-        dimension::conform_through(&mut doc, stale, through);
+        if !dimension::conform_through(&mut doc, stale, through) {
+            vectorcraft_doc::cancel::check()?;
+            self.redrawn = None;
+            return Ok(());
+        }
         let notes = Session::refresh_text_bounds_after_font_load(&mut doc, fonts_loaded);
         vectorcraft_doc::cancel::check()?;
         self.loaded.doc = doc;
@@ -2346,12 +2350,13 @@ impl ReadFile {
         let stale = dimension::off_mode(doc);
         // The settings noted are the ones used, also when they change while fonts load.
         let redrawn = (!stale.is_empty()).then(|| Box::new(RedrawnDimensions { through: crate::cmd::colormgmt::doc_cms(doc), doc: doc.clone() }));
+        let mut changed = false;
         self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts, |doc| {
             if let Some(before) = &redrawn {
-                dimension::conform_through(doc, stale, before.through.clone());
+                changed = dimension::conform_through(doc, stale, before.through.clone());
             }
         })?;
-        self.redrawn = redrawn;
+        self.redrawn = redrawn.filter(|_| changed);
         self.type_left = false;
         Ok(())
     }
@@ -3665,10 +3670,45 @@ mod document_font_tests {
         let now = crate::cmd::colormgmt::doc_cms(&loaded.doc);
         assert_ne!(inks(&noted), inks(&now));
         let stale = dimension::off_mode(&loaded.doc);
-        finish_type(&mut loaded, None, false, |doc| dimension::conform_through(doc, stale, noted.clone())).unwrap();
+        finish_type(&mut loaded, None, false, |doc| {
+            assert!(dimension::conform_through(doc, stale, noted.clone()));
+        })
+        .unwrap();
         let mut drawn = vec![];
         loaded.doc.node(dim).unwrap().walk(&mut |n| drawn.extend(n.appearance.stroke_paint().color()));
         assert!(drawn.contains(&inks(&noted)) && !drawn.contains(&inks(&now)), "{drawn:?}");
+    }
+
+    #[test]
+    fn an_undrawable_dimension_keeps_its_art_and_does_not_retry() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+        let made = s.execute("dimension.create", &json!({"a": [100, 100], "b": [172, 100], "options": {"lineColor": [255, 0, 0]}})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+        let mut file = read_for_open("dimension.vectorcraft", &bytes, None, &json!({"loadDocumentFonts": false}), false, false).unwrap();
+        let doc = &mut file.loaded.doc;
+        doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let node = doc.node_mut(id).unwrap();
+        {
+            let mut extras = node.extras_mut();
+            let recipe = extras.dimension.as_deref_mut().unwrap();
+            recipe.b = recipe.a;
+        }
+        let art = serde_json::to_value(node.children().unwrap()).unwrap();
+        assert!(dimension::off_mode(doc).iter().any(|(stale, _)| *stale == id));
+
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert_eq!(serde_json::to_value(file.document().node(id).unwrap().children().unwrap()).unwrap(), art);
+        // Simulate a settings change without changing the working settings of other tests.
+        if let Some(before) = &mut file.redrawn {
+            let mut settings = before.through.settings().clone();
+            settings.bpc = !settings.bpc;
+            before.through = std::sync::Arc::new(Cms::new(&settings).unwrap());
+        }
+        assert!(!file.read_left());
+        assert!(file.redrawn.is_none());
     }
 
     #[test]
