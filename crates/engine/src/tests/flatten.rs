@@ -624,6 +624,26 @@ fn a_preview_lists_the_pattern_of_a_layer_with_one_object_as_the_layers() {
     assert_eq!(previewed(&mut s, "allAffected", json!({})), [square]);
 }
 
+/// The Flattener Preview identifies the only transparent object in a transformed layer by its own ID
+/// when a guide path lies above or below it.
+#[test]
+fn a_preview_identifies_the_only_object_in_a_transformed_layer_with_a_guide() {
+    let _settings = settings_lock();
+    for guide_above in [false, true] {
+        let mut s = session();
+        let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+        let guide_path = rect(&mut s, 80.0, 20.0, 40.0, 30.0, "#0080ff");
+        run(&mut s, "transparency.set", json!({"ids": [square], "opacity": 50}));
+        let order = if guide_above { [square, guide_path] } else { [guide_path, square] };
+        let layer = move_to_layer_above(&mut s, &order);
+        run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { guide, .. } = &mut doc.node_mut(NodeId(guide_path)).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [square], "guide above: {guide_above}");
+    }
+}
+
 /// The Flattener Preview gives the id of a sublayer with a fill and a random effect of its own that stands
 /// apart in an isolated top layer.
 #[test]

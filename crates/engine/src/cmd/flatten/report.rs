@@ -170,7 +170,7 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
     // The clipping path of such a layer clips in the group.
     let moved_layers: HashSet<_> = moved.values().copied().collect();
     targets.clip_layers.retain(|id| !moved_layers.contains(id));
-    let mut paths = art.index_paths(objects);
+    let mut paths = art.index_paths(objects.iter().copied());
     let mut roots = vec![];
     for id in std::mem::take(&mut targets.roots) {
         let holder = paths.get(&id).filter(|p| p.len() > 2).and_then(|p| {
@@ -181,12 +181,17 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
             roots.push(id);
             continue;
         };
-        let whole = g.clips() || (!o.preserve_overprints && overprints(g));
-        let alone = !whole && g.children().is_some_and(|c| c.len() == 1);
         let group = groups.entry(g.id).or_insert_with(|| {
             roots.push(g.id);
             paths.insert(g.id, path);
-            LayerGroup { layer, alone, objects: vec![] }
+            let whole = g.clips() || (!o.preserve_overprints && overprints(g));
+            let only_member = if whole {
+                None
+            } else {
+                let mut members = g.children().into_iter().flatten().filter(|c| !c.is_guide()).map(|c| c.id);
+                members.next().filter(|id| members.next().is_none() && objects.contains(id))
+            };
+            LayerGroup { layer, only_member, objects: vec![] }
         });
         group.objects.push(id);
     }
@@ -199,9 +204,10 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
 pub(super) struct LayerGroup {
     /// The layer of the live document whose look it has.
     layer: NodeId,
-    /// Whether it counts as its only member: the group has one, has no clipping path and the options
-    /// change none of its own overprints. Otherwise it counts as the layer.
-    alone: bool,
+    /// The ID of the group's only non-guide child, if that child is flattened, the group has
+    /// no clipping path, and its overprints are preserved or absent. Otherwise the group is reported
+    /// under the layer's ID.
+    only_member: Option<NodeId>,
     /// The objects in it that are flattened, in paint order.
     pub(super) objects: Vec<NodeId>,
 }
@@ -409,7 +415,8 @@ pub struct FlattenReport {
     /// The groups of the scratch document that hold art of a layer ([`group_clip_layers`],
     /// [`group_layer_looks`]), each with that layer of the live document.
     layer_groups: HashMap<NodeId, NodeId>,
-    /// Those of `layer_groups` that count as their only member ([`LayerGroup::alone`]), with that object.
+    /// The entries in `layer_groups` that are reported under their only member's ID, mapped to that ID
+    /// ([`LayerGroup::only_member`]).
     only_members: HashMap<NodeId, NodeId>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
@@ -576,7 +583,7 @@ fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, Lay
         r
     };
     r.layer_groups.extend(groups.iter().map(|(id, g)| (*id, g.layer)));
-    r.only_members = groups.iter().filter(|(_, g)| g.alone).filter_map(|(id, g)| Some((*id, *g.objects.first()?))).collect();
+    r.only_members = groups.iter().filter_map(|(id, g)| g.only_member.map(|member| (*id, member))).collect();
     Ok(r)
 }
 
