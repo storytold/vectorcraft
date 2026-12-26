@@ -127,7 +127,8 @@ pub(crate) struct BrushCache {
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
-    /// How many times [`Renderer::brush_area`] measured brush art.
+    /// How many times [`Renderer::brush_area`] measured brush art, or [`Renderer::draw_shape_fx`] the
+    /// painted bounds of a path that it keeps with brush art in them.
     #[cfg(test)]
     pub(crate) measured: usize,
 }

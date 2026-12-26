@@ -1066,6 +1066,21 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
+    /// Drop a port frame that is back on the page's axes, within rounding, while the bounding box is square to the
+    /// page: the node has the same ports without it, so a transform and its inverse leave the node as it was. A frame
+    /// under a turned box stays. Call it once the box angle is final, since a node without a frame takes its ports from
+    /// its box.
+    pub fn drop_plain_port_frame(&mut self) {
+        const ROUNDING: f64 = 1e-12;
+        if self.bbox_angle != 0.0 || self.extras().port_segment_delta.is_some() {
+            return;
+        }
+        let Some(frame) = self.extras().port_frame else { return };
+        if frame.as_coeffs().into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(is, plain)| (is - plain).abs() <= ROUNDING) {
+            self.extras_mut().port_frame = None;
+        }
+    }
+
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     /// The source keys go first: they hold the source keys of the blends inside the live keys, which
     /// then take the transformed ones from `placed`.
