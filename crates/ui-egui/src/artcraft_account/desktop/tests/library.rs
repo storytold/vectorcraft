@@ -521,6 +521,7 @@ fn refresh_forgets_the_previous_accounts_folders_and_download() {
     rig.see("@noor's pictures");
     rig.see("Field");
     assert!(!rig.says("Lake 1") && !rig.says("Downloading..."));
+    assert!(rig.app.artcraft_account.shows("user_2"), "the sign-in of the account before is not used");
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
     rig.open_show_menu();
     assert!(rig.says("Meadow") && !rig.says("Foxes"));
@@ -623,6 +624,21 @@ fn refresh_goes_on_with_the_open_session_when_the_sign_in_cannot_be_read() {
     rig.click("Refresh");
     rig.see("Lake 2");
     assert!(rig.says("@mira's pictures") && !rig.says("Lake 1"));
+}
+
+#[test]
+fn a_password_storage_that_was_locked_for_a_moment_loses_nothing() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    rig.kept.locked.store(true, Ordering::SeqCst);
+    rig.click("Refresh");
+    rig.until(|rig| matches!(rig.app.artcraft_account.account, Some(Account::Locked(_))));
+    assert!(!rig.says("Lake 1"));
+    assert!(rig.kept.holds_session());
+    rig.kept.locked.store(false, Ordering::SeqCst);
+    rig.click("Try Again");
+    rig.see("Lake 1");
+    assert!(rig.says("@mira's pictures"));
 }
 
 #[test]
@@ -823,6 +839,63 @@ fn automation_neither_opens_the_panel_nor_uses_it() {
     }
     assert_eq!((rig.service.total(), rig.undo_steps()), (asked, steps));
     assert!(rig.sites.is_empty());
+}
+
+#[test]
+fn automation_does_not_change_which_picture_is_selected() {
+    let mut rig = Rig::library(2);
+    let selected = |rig: &Rig| rig.app.artcraft_account.library.selected_title().map(str::to_owned);
+    rig.agent_clicks_at("Lake 2");
+    assert_eq!(selected(&rig), None);
+    rig.click("Lake 1");
+    assert_eq!(selected(&rig).as_deref(), Some("Lake 1"));
+    rig.agent_clicks_at("Lake 2");
+    assert_eq!(selected(&rig).as_deref(), Some("Lake 1"));
+    // The person goes on where they were.
+    rig.click("Lake 2");
+    assert_eq!(selected(&rig).as_deref(), Some("Lake 2"));
+}
+
+#[test]
+fn automation_finds_a_control_elsewhere_that_has_the_account_in_its_name() {
+    let mut rig = Rig::with_docked_library();
+    rig.until(|rig| rig.app.artcraft_account.library.is_listed());
+    rig.app.run("file.new", json!({"width": 40, "height": 30, "name": "The @miramar map"})).unwrap();
+    let tab = rig.settle().nodes.into_iter().filter_map(|(_, node)| node.label().map(str::to_owned)).find(|name| name.contains("@miramar"));
+    let answered = rig.agent_asks_now("ui.find", json!({"name": tab.expect("the document's tab"), "index": 0}));
+    assert_eq!(answered["ok"], true, "{answered}");
+}
+
+#[test]
+fn automation_does_not_find_a_tooltip_of_the_panel_with_the_title_of_a_picture() {
+    let mut rig = Rig::library(1);
+    let role = |node: &egui::accesskit::Node, role: egui::accesskit::Role| node.role() == role;
+    let finds = |rig: &mut Rig, tip: &str| rig.agent_asks_now("ui.find", json!({"name": tip, "role": "Tooltip"}))["ok"] == true;
+    let hover = |rig: &mut Rig, at: Pos2| {
+        rig.frame(2.0, true, vec![Event::PointerMoved(at)]);
+        rig.frame(2.0, true, vec![]);
+        let tips = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, egui::accesskit::Role::Tooltip));
+        tips.filter_map(|(_, node)| node.label().map(str::to_owned)).next()
+    };
+    let buttons = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, egui::accesskit::Role::Button));
+    let places: Vec<Pos2> =
+        buttons.filter_map(|(_, node)| node.bounds()).map(|at| Pos2::new((at.x0 + at.x1) as f32 * 0.5, (at.y0 + at.y1) as f32 * 0.5)).collect();
+    let (at, tip) = places
+        .into_iter()
+        .find_map(|at| hover(&mut rig, at).filter(|tip| finds(&mut rig, tip)).map(|tip| (at, tip)))
+        .expect("a tooltip outside the panel");
+
+    rig.service.always(ALL, numbered(&[entry(&rig.service, &tip)], 0, 1));
+    let asked = rig.service.count(ALL);
+    rig.click("Refresh");
+    rig.until(|rig| rig.service.count(ALL) > asked && rig.app.artcraft_account.library.is_listed());
+    assert_eq!(hover(&mut rig, at).as_deref(), Some(&*tip));
+    assert!(finds(&mut rig, &tip), "{tip}: the tooltip of a control elsewhere");
+
+    // As when the pointer is over the panel and the tooltip reaches past its edge.
+    let layer = rig.app.ui_ctx.as_ref().and_then(|ctx| ctx.layer_id_at(at)).expect("the layer of the control");
+    rig.app.artcraft_account.library.stand_at(layer, Rect::from_center_size(at, egui::Vec2::splat(1.0)));
+    assert!(!finds(&mut rig, &tip), "{tip}");
 }
 
 #[test]
