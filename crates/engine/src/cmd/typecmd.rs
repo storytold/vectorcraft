@@ -1045,7 +1045,7 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
 /// including any hidden strokes that an Outline Stroke effect takes. Returns the replacement id.
 fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId, preserved: Option<Node>) -> Result<NodeId> {
     let runs = preserved.or_else(|| {
-        let outline = || vectorcraft_render::effects::unpainted_clipping_text_runs(n);
+        let outline = || vectorcraft_render::effects::unpainted_clipping_text_runs(n, true);
         vectorcraft_render::effects::outlining_clip_in(d, d.parent_of(n.id), outline)
     });
     let runs = runs.filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
@@ -1223,8 +1223,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 if !reshaped {
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
                 } else if !on_plane && n.projection().is_none() {
-                    // Outline the original strokes before the clipping type loses its paint.
-                    let outline = || vectorcraft_render::effects::unpainted_clipping_text_runs(&n);
+                    // The visible mask gives the group the contours its stroke follows, with the default stroke width.
+                    let outline = || vectorcraft_render::effects::unpainted_clipping_text_runs(&n, !n.visible);
                     runs = vectorcraft_render::effects::outlining_clip_in(d, holder, outline);
                     let mut clip = Node { id: parts.id, ..without_paint(&n) };
                     clip.appearance.effects = n.appearance.effects.clone();

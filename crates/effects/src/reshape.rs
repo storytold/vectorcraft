@@ -3530,12 +3530,15 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     outline_text_with_frame(&glyphs, false)
 }
 
-/// The run paths of clipping type with their paint removed. Outline Stroke takes the paths
-/// the strokes follow and their settings from hidden strokes, including under an ancestor effect.
-pub fn unpainted_clipping_text_runs(n: &Node) -> Option<Node> {
-    let mut runs = if OutlinedMembers::on() { clipping_text_runs(n) } else { clipping_text_runs(&n.only_fills()) }?;
+/// The run paths of clipping type with their paint removed. Outline Stroke takes the paths the
+/// strokes follow. The type's own effect takes its stroke settings, as does an ancestor effect
+/// when `keep_ancestor_strokes` is set.
+pub fn unpainted_clipping_text_runs(n: &Node, keep_ancestor_strokes: bool) -> Option<Node> {
+    let outlined_member = OutlinedMembers::on();
+    let outlines_own_stroke = outlines_stroke(&n.appearance.effects);
+    let mut runs = if outlined_member || outlines_own_stroke { clipping_text_runs(n) } else { clipping_text_runs(&n.only_fills()) }?;
     for_each_leaf(&mut runs, &mut |path| {
-        path.appearance.items.retain(|i| !i.is_fill());
+        path.appearance.items.retain(|i| (keep_ancestor_strokes || outlines_own_stroke) && !i.is_fill());
         hide_stroke_items(&mut path.appearance.items);
     });
     Some(runs)

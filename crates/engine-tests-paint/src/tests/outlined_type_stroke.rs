@@ -291,6 +291,42 @@ fn moved_crossed_type_clips_by_its_stroke_under_a_group_outline_stroke() {
     check(d, "outlined");
 }
 
+/// Outline Stroke on a clip group uses a 1 pt stroke for its painted type's clipping region.
+#[test]
+fn moved_painted_type_clips_at_the_default_width_under_a_group_outline_stroke() {
+    let _adding = adding_fonts();
+    let stroked = CharStyle { fill: Paint::None, stroke_width: 6.0, ..style(StrokeOf::Characters) };
+    let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    move_live(&mut s);
+    let open = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut open.doc);
+    let (group, art) = (d.alloc_id(), d.alloc_id());
+    let art = Node::path(art, shapes::rectangle(Rect::new(87.0, 70.0, 100.0, 95.0)), Appearance::basic(Paint::None, fill(), 8.0));
+    let text = d.node_mut(open.selection.objects[0]).unwrap();
+    // The black stroke paints over the clip. Its opacity lets the clipped orange stroke show through.
+    text.opacity = 0.5;
+    let mut holder = Node::new(group, NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(art)], clip: true });
+    holder.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+    *text = holder;
+    open.selection.objects = vec![group];
+
+    let check = |d: &Document, what: &str| {
+        let image = render_artboard(d);
+        // The moved stem ends at x = 85.2. Its black stroke covers x = 87.5, but the clip ends at x = 85.7.
+        let [red, _, blue] = image.over_white(87, 80);
+        assert!(red < 220 && red.abs_diff(blue) < 5, "{what}: the black stroke covers the page at x = 87.5: red {red}, blue {blue}");
+        // The clip crosses pixel 85, so some orange shows through the black stroke there.
+        let [red, _, blue] = image.over_white(85, 80);
+        assert!(red.saturating_sub(blue) > 20, "{what}: the clip reveals the orange stroke at x = 85.5: red {red}, blue {blue}");
+    };
+    check(&s.doc().unwrap().doc, "live");
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    check(d, "outlined");
+}
+
 /// A round cap draws a dot on a contour of one point, in a letter with contours that overlap too,
 /// on the canvas and in outlined type.
 #[test]
