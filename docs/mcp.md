@@ -3214,6 +3214,13 @@ one, and an instance with effects that holds one counts itself. The objects that
 blend, envelope or repeat twice. The art of a 3D effect on an object that can draw brush art counts with the copies that
 later Transform effects make of it. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
 it has an effect that reshapes it.
+`artboard.fitToArt` measures only the objects whose bounds overlap the artboard, each of them whole. A group counts as
+one object, and so does a clipping layer without a Pathfinder effect. An object entirely beside the artboard, in no
+such group or layer that overlaps it, makes the page of such an export larger, and not the fitted artboard.
+`artboard.fitToArt` measures the objects' strokes and effects as the export does, but not the fills, strokes and
+effects of a layer itself, unless the layer clips or has a Pathfinder effect. It measures brushed strokes as HP-GL,
+DXF and DWG do (below), and also leaves room for the brush art in a group that has a fill, a stroke or an effect of its
+own.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -3252,10 +3259,11 @@ around it, one that its boundary's effects distort, one that repeats a symbol wh
 the art of a dynamic symbol, of a symbol with 9-slice guides or of a symbol that such a Repeater or an effect uses, and one that would take the page past 100,000 copied objects are measured with the whole
 art of those symbols, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
-dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin;
-only with `useArtboards: true` do they omit the objects wholly outside the artboard. All three measure the art or
-selection by its plain paths and strokes, except that they hold the brush art of the brushed strokes in a blend,
-envelope or repeat.
+dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin.
+With `useArtboards: true` each drawing leaves out the objects whose bounds, with the type and brush art that paint past
+them, do not overlap its artboard; a single drawing leaves out no object for where it is. All three measure the art or selection with its
+strokes and effects, and a brushed stroke by the stroke's width. In a blend, envelope or repeat, and on the path of
+type, they also leave room for the brush art, so the page or crop can be larger than the strokes there.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
@@ -17263,8 +17271,10 @@ Fit to Artwork Bounds and the crop of Export Selection and exported assets measu
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width, and holds the brush art of the brushed strokes in a blend, envelope or repeat.
+their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds and
+the crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a blend, envelope or repeat, and on the path
+of type, they also leave room for its brush art. Fit to Artwork Bounds does so in a group that has a fill, a stroke or
+an effect of its own too.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -20737,7 +20747,8 @@ as a [binary DXF](http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-ref
 with the values of the ASCII file. It is refused when a curve written as a spline has more than 10,920 segments, whose
 counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
-artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
+artboard holding the art over it. Type whose bounds are off the artboard is still
+written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
 "mm"` and `scale: 1`, `colors: 256` (all version 2000 holds), `preserve: "editability"` with `alterPaths: false` (every
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
@@ -22644,9 +22655,9 @@ fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its str
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has
-`left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. For rasterized art
-these are the position and size of the picture, effects and brush art included; `left` and `top` start at the artboard
-that holds the center of the object's art, measured without brush art.
+`left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. A rule with such a
+picture is positioned and sized by the picture, effects and brush art included; its `left` and
+`top` start at the artboard that holds the center of the object's art, effects included, measured without brush art.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With

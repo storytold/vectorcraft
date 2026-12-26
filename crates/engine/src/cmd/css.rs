@@ -51,6 +51,7 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet
     let d = &s.doc()?.doc;
     let apart = d.with_read_symbols_apart();
     let drawn = apart.without_template_sublayers();
+    let drawn = drawn.with_open_fills_hidden();
     let crops = ObjectCrops::new(&apart, &drawn);
     Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id, opts.position)))
 }

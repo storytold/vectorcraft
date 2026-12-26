@@ -87,6 +87,7 @@ fn measured_with<'d>(
         estimated,
         reach: Cell::new(0.0),
         depth: 0,
+        mounted: false,
         inline_depth: Cell::new(0),
         in_step: Cell::new(false),
         nested_blends: Cell::new(PLACEMENTS),
@@ -123,6 +124,9 @@ struct Measure<'a, 'd> {
     reach: Cell<f64>,
     /// How many placed documents the measured art is in.
     depth: usize,
+    /// Whether the document of `symbols` holds the resources of its placed files
+    /// ([`Self::with_placed_resources`]).
+    mounted: bool,
     /// How many inline graphics enclose the measured art.
     inline_depth: Cell<u32>,
     /// Whether the measured art is a step of a blend.
@@ -157,6 +161,9 @@ impl Measure<'_, '_> {
             let mut shown = n.clone();
             show_templates(&mut shown);
             return self.object(&shown);
+        }
+        if let Some(b) = self.with_placed_resources(n) {
+            return b;
         }
         if let Some(art) = effects::crop_marks_art(n) {
             return self.object(&art);
@@ -341,6 +348,37 @@ impl Measure<'_, '_> {
         self.fallback(n, None, reach, scale * std::f64::consts::SQRT_2)
     }
 
+    /// Measures `n` with the resources of the placed files it shows, whose symbols have names of
+    /// their own in the art its effects or its evaluation make
+    /// ([`crate::placed_document::shown_resources`]). `None` when it makes no such art, or when this
+    /// measurement has those resources already.
+    fn with_placed_resources(&self, n: &Node) -> Option<Option<Rect>> {
+        // An object with children here is a live object or a group with effects.
+        if self.mounted || !(has_object_fx(n) || n.children().is_some()) {
+            return None;
+        }
+        let doc = crate::placed_document::shown_resources(self.symbols, n)?;
+        let symbols = doc.symbol_boxes();
+        let mounted = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            left: self.left,
+            estimated: self.estimated,
+            reach: Cell::new(self.reach.get()),
+            depth: self.depth,
+            mounted: true,
+            inline_depth: Cell::new(self.inline_depth.get()),
+            in_step: Cell::new(self.in_step.get()),
+            nested_blends: Cell::new(self.nested_blends.get()),
+            symbol_brushes: Default::default(),
+            file_brushes: self.file_brushes,
+        };
+        let b = mounted.object(n);
+        self.reach.set(mounted.reach.get());
+        self.nested_blends.set(mounted.nested_blends.get());
+        Some(b)
+    }
+
     /// Measures inline graphics with their layout transforms and the renderer's nesting limit.
     fn inlines(&self, n: &Node, t: &vectorcraft_doc::TextObject) -> Option<Rect> {
         let depth = self.inline_depth.get();
@@ -360,7 +398,8 @@ impl Measure<'_, '_> {
         b
     }
 
-    /// Measures a symbol placement: an instance, or an inline graphic whose strokes scale by `inline`.
+    /// Measures a symbol placement. `inline` is what an inline graphic scales the strokes in its art by
+    /// ([`vectorcraft_doc::InlinePlacement::stroke_scale`]), `None` for a symbol instance.
     fn symbol_instance(&self, n: &Node, symbol: &str, xf: Affine, inline: Option<f64>) -> Option<Rect> {
         if self.has_estimate() {
             return None;
@@ -472,6 +511,7 @@ impl Measure<'_, '_> {
             estimated: self.estimated,
             reach: Cell::new(0.0),
             depth: self.depth + 1,
+            mounted: false,
             inline_depth: Cell::new(self.inline_depth.get()),
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),

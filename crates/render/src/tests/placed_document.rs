@@ -43,8 +43,8 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
 /// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, one whose
 /// bytes start with `tall` also shows a black 10×40 rectangle at its top left that reaches 20
 /// points below the artboard, one whose bytes start with `nib` also shows a black vertical line on
-/// its left edge that its own brush paints 10 points either side, one whose bytes end with `clipped` has its art clipped to the
-/// artboard, and one whose bytes start with `bad` can't be read.
+/// its left edge that its own brush paints 10 points either side (in a symbol instance with
+/// `nib-symbol`), one whose bytes end with `clipped` has its art clipped to the artboard, and one whose bytes start with `bad` can't be read.
 /// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
 /// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
@@ -231,7 +231,12 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         vectorcraft_brush::store(&mut d, &lib);
         let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         look.stroke_mut()?.brush = Some("3 pt. Round".into());
-        children.push(Arc::new(Node::path(NodeId(11), shapes::line((0.0, 9.0).into(), (0.0, 11.0).into()), look)));
+        let mut line = Arc::new(Node::path(NodeId(11), shapes::line((0.0, 9.0).into(), (0.0, 11.0).into()), look));
+        if bytes.starts_with(b"nib-symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: line });
+            line = Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY }));
+        }
+        children.push(line);
     }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -1891,6 +1896,32 @@ fn a_rasterize_image_grows_once_a_file_placed_in_a_placed_file_is_read() {
     assert!(vectorcraft_doc::placed_document::read(p, &inner_bytes).is_some(), "the inner file is read");
     // The box starts at x 30, and the inner file's nib paints 20 pt left of it.
     assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(20, 30), [0, 0, 0, 255]);
+}
+
+/// The brush art of a placed file's own symbols counts in the art that an effect or an envelope
+/// makes of the placed document, with a brush that both documents have.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_placed_files_symbols_in_the_art_made_of_it() {
+    let _serial = serial();
+    for name in ["effect", "envelope"] {
+        let mut d = doc_with(&format!("nib-symbol-{name}"), format!("nib-symbol {name}").as_bytes());
+        let mut lib = vectorcraft_brush::library(&d);
+        let brush = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let vectorcraft_brush::BrushKind::Calligraphic(nib) = &mut brush.kind else { panic!("the 3 pt. Round brush") };
+        nib.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        if name == "effect" {
+            let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 4}), visible: true };
+            d.node_mut(NodeId(50)).unwrap().appearance.effects.push(moved);
+        } else {
+            let (placed, l) = (d.remove(NodeId(50)).unwrap(), d.layers[0].id);
+            d.insert(Some(l), 0, envelope(placed, Default::default())).unwrap();
+        }
+        d.with_placed_art();
+        // The box starts at x 10, and the nib paints at least 10 points left of it.
+        let left = encode::output_bounds(&d).unwrap().x0;
+        assert!(left < 1.0, "{name}: {left}");
+    }
 }
 
 /// Two placed files that each hold a file under the same key, placed after the first 4,096

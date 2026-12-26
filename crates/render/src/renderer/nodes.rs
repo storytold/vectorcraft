@@ -8,7 +8,9 @@ use super::{
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_three_d};
+use crate::node_checks::{
+    holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_symbol_art, measures_three_d,
+};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
 
@@ -481,12 +483,12 @@ impl Renderer {
         }
     }
 
-    /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
-    /// symbols are not those of the document last drawn (by name and art): those bounds measured
-    /// the instances by their symbol's art. The reach of the strokes in inline graphics follows the
-    /// symbols too, and both follow the symbols' 9-slice guides and natural sizes. Likewise drop
-    /// those of objects measured by a 3D effect's art, of brushed strokes, and of the objects that
-    /// hold them, when the brush library has changed.
+    /// Drop the cached bounds of symbol instances, of type with inline graphics and of the objects
+    /// that hold them when `doc`'s symbols are not those of the document last drawn (by name and
+    /// art): those bounds measured symbol art ([`measures_symbol_art`]). They follow the symbols'
+    /// 9-slice guides and natural sizes too. Likewise drop those of objects measured by a 3D
+    /// effect's art, of brushed strokes, and of the objects that hold them, when the brush library
+    /// has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
@@ -506,10 +508,9 @@ impl Renderer {
             self.symbol_scales = scales.map(Option::<&_>::cloned);
         }
         if !same || !same_scales {
-            let shows_symbols = |n: &Node| holds_instance(n) || holds_inline_graphic(n);
-            self.geom.retain(|_, e| !shows_symbols(&e.node));
-            self.fx_stages.retain(|_, e| !shows_symbols(&e.0));
-            self.forget_wide_layers(shows_symbols);
+            self.geom.retain(|_, e| !measures_symbol_art(&e.node));
+            self.fx_stages.retain(|_, e| !measures_symbol_art(&e.0));
+            self.forget_wide_layers(measures_symbol_art);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
         // 3D art is measured with the art its brushed strokes draw ([`Self::bounds_of`]), and the

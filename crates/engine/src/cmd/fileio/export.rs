@@ -808,7 +808,8 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
 /// artboard sized to its crop. Objects on template layers are not selected artwork. For `format`
 /// `txt`, the output holds the selected objects on one layer and omits enclosing clipping paths.
-/// HP-GL, DXF and DWG measure the selection by its plain paths and strokes ([`page_uses_paths`]).
+/// HP-GL, DXF and DWG measure the selection as they measure their pages ([`page_uses_paths`]):
+/// with its strokes and effects, and most brushed strokes by their width.
 /// `cmd` names the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
@@ -863,7 +864,7 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// that holds them are read once, not once per object.
 pub(crate) struct ObjectCrops<'a> {
     doc: &'a Document,
-    /// The boxes of the document without its template sublayers.
+    /// The boxes of the document as it is drawn, without its template sublayers.
     symbols: SymbolBoxes<'a>,
     /// The layers, groups and compound paths met, without the members a crop leaves out ([`holder_part`]).
     holders: RefCell<HashMap<NodeId, Node>>,
@@ -872,7 +873,8 @@ pub(crate) struct ObjectCrops<'a> {
 impl<'a> ObjectCrops<'a> {
     /// `doc` is the document with the symbols that appearances read apart
     /// ([`Document::with_read_symbols_apart`]), and `drawn` is `doc` without its template sublayers
-    /// ([`Document::without_template_sublayers`]).
+    /// ([`Document::without_template_sublayers`]) and with the open fills hidden that it does not
+    /// draw ([`Document::with_open_fills_hidden`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
@@ -923,6 +925,8 @@ fn isolated_art(
         restore_picked_clips(l, held, &keep);
     }
     let filtered = apart.without_template_sublayers();
+    // The file draws brush art without the fills that Don't Fill Open Paths leaves out.
+    let filtered = filtered.with_open_fills_hidden();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
     let layout = || drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));

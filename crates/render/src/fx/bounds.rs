@@ -3245,7 +3245,7 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
                     (None, Some(keys)) => keys.max(instances),
                     (None, None) => {
                         let place = TypePlace { stretched: true, ..place };
-                        let spikes = effects::blend_type_reach(n, true, joined);
+                        let spikes = effects::blend_type_reach(symbols, n, true, joined);
                         turned(children.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(spikes, f64::max)).max(instances)
                     }
                 }
@@ -3269,21 +3269,27 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
 /// symbol art in such an envelope are measured as Preview draws them ([`art_effects_reach_in`]).
 /// With `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as
 /// it can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too, and objects
-/// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
+/// with effects count with the room culling leaves them. Brush art along glyphs starts where they
+/// end, so the room of brushed type is the two together. `type_art` is how the art around `n` draws
 /// the type in it.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) {
         return 0.0;
     }
     let baking = Baking::of(n);
-    let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let type_reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let mut reach = type_reach;
     walk_shown_art(n, culls, baking, false, &mut |c, baked| {
+        let glyphs = if matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) { type_reach } else { 0.0 };
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
                 _ => 0.0,
             },
-            None => art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)) + crate::brush_fx::pad(symbols, c),
+            None => {
+                art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)).max(glyphs)
+                    + crate::brush_fx::pad(symbols, c)
+            }
         };
         reach = reach.max(own);
     });
