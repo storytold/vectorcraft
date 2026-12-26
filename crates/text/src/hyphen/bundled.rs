@@ -51,13 +51,20 @@ fn patterns(index: usize) -> Option<&'static Patterns> {
 /// The letters of `word` as the patterns spell them (lowercase, composed, `'` for `’` and `ʼ`), each
 /// with the index in `word` of the character it starts at. A letter is composed in lowercase, because
 /// some have no composed capital (`ὔ`). `İ` keeps the dot of its lowercase (`i` + U+0307), a letter
-/// none of these languages uses.
-fn letters(word: &str) -> (Vec<char>, Vec<usize>) {
-    let chars: Vec<char> = word.chars().collect();
-    let (mut letters, mut starts) = (Vec::with_capacity(chars.len()), Vec::with_capacity(chars.len()));
+/// none of these languages uses. The marks of a Greek letter compose in any order: Unicode has a
+/// character for a breathing or a diaeresis followed by an accent, and keeps the two in the order
+/// they are written in.
+pub(super) fn letters(word: &[char]) -> (Vec<char>, Vec<usize>) {
+    let (mut letters, mut starts) = (Vec::with_capacity(word.len()), Vec::with_capacity(word.len()));
+    let mut spelled: Vec<char> = vec![];
     let mut start = 0;
-    for group in chars.chunk_by(|_, c| is_combining_mark(*c)) {
-        for letter in group.iter().flat_map(|c| c.to_lowercase()).nfc() {
+    for group in word.chunk_by(|_, c| is_combining_mark(*c)) {
+        spelled.clear();
+        spelled.extend(group.iter().flat_map(|c| c.to_lowercase()).nfd());
+        if let Some(('\u{370}'..='\u{3ff}', marks)) = spelled.split_first_mut() {
+            marks.sort_by_key(|mark| !matches!(mark, '\u{308}' | '\u{313}' | '\u{314}'));
+        }
+        for letter in spelled.iter().copied().nfc() {
             letters.push(if super::is_apostrophe(letter) { '\'' } else { letter });
             starts.push(start);
         }
@@ -120,12 +127,12 @@ fn polytonic_points(word: &[char]) -> Option<Vec<usize>> {
 
 /// Character-index candidates for one language, before the paragraph's limits. French, Greek and
 /// Ukrainian patterns read an apostrophe as a letter (`au-jour-d'hui`, `бур'-ян`); in the other
-/// languages the letters on each side of one hyphenate by themselves (`pro-gram-ma's`).
-pub(super) fn points(word: &str, index: usize) -> Vec<usize> {
+/// languages the letters on each side of one hyphenate by themselves (`pro-gram-ma's`). `letters` and
+/// `starts` are the word's, from [`letters`].
+pub(super) fn points(letters: &[char], starts: &[usize], index: usize) -> Vec<usize> {
     let (Some(patterns), Some(&(_, _, sides))) = (patterns(index), SOURCES.get(index)) else { return vec![] };
-    let (letters, starts) = letters(word);
     let polytonic = TAGS.get(index) == Some(&"el") && letters.iter().copied().any(is_polytonic);
-    let mut points = if polytonic { polytonic_points(&letters) } else { run_points(patterns, &letters, sides) };
+    let mut points = if polytonic { polytonic_points(letters) } else { run_points(patterns, letters, sides) };
     if points.is_none() && !polytonic && letters.contains(&'\'') {
         let mut from = 0;
         points = letters

@@ -400,6 +400,32 @@ fn a_letter_typed_past_the_end_makes_the_quote_before_it_an_apostrophe() {
     assert_eq!(text(&s, id).plain_text(), "l’e");
 }
 
+/// A selection end inside a character counts as one before it: a letter typed inside a closing quote
+/// goes in before the quote and leaves it, and one typed inside the character after a quote makes the
+/// quote an apostrophe and leaves that character.
+#[test]
+fn a_letter_typed_inside_a_character_goes_in_before_it() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let v = ViewInfo::default();
+    for (before, start, end, after) in [
+        ("l›", 2, 2, "le›"),
+        ("l›", 3, 3, "le›"),
+        // The selection starts before the quote and ends inside it.
+        ("lx›", 1, 3, "le›"),
+        ("l›é", 5, 5, "l’eé"),
+        // `x` is selected, and half of `é`.
+        ("l›xé", 4, 6, "l’eé"),
+    ] {
+        let id = create_text(&mut s, before);
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": start, "end": end}));
+        s.tool_typed_text("e", v).unwrap();
+        s.keep_typing().unwrap();
+        assert_eq!(text(&s, id).plain_text(), after, "{before}, bytes {start} to {end}");
+    }
+}
+
 /// Ruby that ends with a closing quote stays on it when a letter typed after it makes the quote an
 /// apostrophe, whatever the quote's length in bytes, and one undo step takes the typing back.
 #[test]

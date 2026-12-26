@@ -263,8 +263,9 @@ pub fn language_has_patterns(language: Option<&str>) -> bool {
 }
 
 /// Language-specific break points as character indices. In every language but English, points and
-/// exceptions are filtered to whole graphemes; the paragraph's length options count Unicode
-/// characters.
+/// exceptions are filtered to whole graphemes. The paragraph's length options count a letter and the
+/// combining marks that compose with it as one letter, and every Unicode character in English and
+/// the Indian languages.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
     points_for(word, opts, Language::from_tag(language))
 }
@@ -351,6 +352,23 @@ fn is_capital(c: char) -> bool {
     c.is_uppercase() || matches!(get_general_category(c), GeneralCategory::TitlecaseLetter)
 }
 
+/// The index in `word` of the character each letter starts at, as the paragraph limits count letters.
+/// A letter and the combining marks that compose with it are one, so both spellings of a word have
+/// the same limits. The languages with bundled patterns take theirs from [`bundled::letters`], and
+/// English and the Indian languages count every character.
+fn letter_starts(chars: &[char]) -> Vec<usize> {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    let mut start = 0;
+    let mut starts = Vec::with_capacity(chars.len());
+    for group in chars.chunk_by(|_, c| is_combining_mark(*c)) {
+        // No more than the characters written: some composed ones only have a decomposed NFC.
+        let count = group.iter().copied().nfc().count().min(group.len());
+        starts.extend(std::iter::repeat_n(start, count));
+        start += group.len();
+    }
+    starts
+}
+
 /// The language rules' points within the paragraph limits, before any exception.
 fn language_points(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
     if matches!(language, Language::None) {
@@ -370,16 +388,32 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
     if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(is_capital)) {
         return vec![];
     }
+    let (letters, starts) = match language {
+        Language::Bundled(_) => {
+            let (letters, starts) = bundled::letters(&c);
+            (letters, Some(starts))
+        }
+        Language::Proof(_) => (vec![], Some(letter_starts(&c))),
+        Language::None | Language::English | Language::Indic(_) => (vec![], None),
+    };
+    let starts = starts.as_deref();
+    let length = starts.map_or(n, <[usize]>::len);
+    if length <= longer_than {
+        return vec![];
+    }
     let before = usize::try_from(opts.after_first).unwrap_or(usize::MAX).max(1);
     let after = usize::try_from(opts.before_last).unwrap_or(usize::MAX).max(1);
     let own = match language {
         Language::Indic(index) => Some(indic::points(word, usize::from(index))),
-        Language::Bundled(index) => Some(bundled::points(word, usize::from(index))),
+        Language::Bundled(index) => Some(bundled::points(&letters, starts.unwrap_or_default(), usize::from(index))),
         Language::Proof(lang) => Some(proof::points(word, lang)),
         Language::None | Language::English => None,
     };
     if let Some(mut points) = own {
-        points.retain(|p| *p >= before && n.saturating_sub(*p) >= after);
+        points.retain(|p| {
+            let first = starts.map_or(*p, |starts| starts.partition_point(|start| start < p));
+            first >= before && length.saturating_sub(first) >= after
+        });
         indic::retain_boundaries(word, &mut points);
         return points;
     }
@@ -620,6 +654,10 @@ mod tests {
             ("σχολει\u{342}ο", vec![3, 7]),
             ("ω\u{313}\u{345}δή", vec![3]),
             ("ω\u{345}\u{313}δή", vec![3]),
+            ("α\u{301}\u{313}νθρωπος", vec![4, 7]),
+            ("ά\u{313}νθρωπος", vec![3, 6]),
+            ("Α\u{301}\u{313}νθρωπος", vec![4, 7]),
+            ("τω\u{342}\u{314}δε", vec![4]),
             // Capitals that have no composed character.
             ("Υ\u{313}\u{301}μμες", vec![4]),
             ("Ω\u{342}τα", vec![2]),
@@ -641,6 +679,40 @@ mod tests {
         }
         // The paragraph's own limits still apply.
         assert_eq!(hyphen_points_for_language("ἄνθρωπος", &HyphenationOptions::default(), Some("el")), vec![5]);
+        // An acute written before a diaeresis is monotonic too.
+        assert_eq!(hyphen_points_for_language("προ\u{390}σταμαι", &open(), Some("el")), vec![3, 4, 7]);
+        for word in ["προι\u{301}\u{308}σταμαι", "προι\u{308}\u{301}σταμαι"] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some("el")), vec![3, 6, 9], "{word}");
+        }
+    }
+
+    /// The paragraph's limits count a letter with its combining marks as one, so a decomposed word
+    /// keeps the break points its composed spelling keeps.
+    #[test]
+    fn paragraph_limits_count_a_letter_with_its_marks_once() {
+        let d = HyphenationOptions::default();
+        let limits =
+            |longer: u32, first: u32, last: u32| HyphenationOptions { words_longer_than: longer, after_first: first, before_last: last, ..d.clone() };
+        for (tag, composed, marked, opts) in [
+            // Three letters are not longer than five.
+            ("el", "ᾠδή", "ω\u{313}\u{345}δη\u{301}", d.clone()),
+            // ἄν-θρω-πός leaves two letters before a break or three after it.
+            ("el", "ἄνθρωπός", "ἄνθρωπο\u{301}ς", limits(0, 3, 4)),
+            ("el", "ἄνθρωπός", "α\u{313}\u{301}νθρωπός", limits(0, 3, 4)),
+            // hy-phén has six letters.
+            ("fr", "hyphén", "hyphe\u{301}n", limits(6, 1, 1)),
+            // чай-ник has six letters, three on each side.
+            ("ru", "чайник", "чаи\u{306}ник", limits(6, 1, 1)),
+            ("ru", "чайник", "чаи\u{306}ник", limits(0, 4, 1)),
+        ] {
+            assert!(!hyphen_points_for_language(composed, &open(), Some(tag)).is_empty(), "{tag}: {composed} has break points");
+            for word in [composed, marked] {
+                assert_eq!(hyphen_points_for_language(word, &opts, Some(tag)), Vec::<usize>::new(), "{tag}: {word}");
+            }
+        }
+        // Points within the limits stay, at the character their letter starts at.
+        assert_eq!(hyphen_points_for_language("чаи\u{306}ник", &d, Some("ru")), vec![4]);
+        assert_eq!(hyphen_points_for_language("α\u{313}\u{301}νθρωπος", &d, Some("el")), vec![7]);
     }
 
     /// A polytonic word stays whole with a mark or a letter that no pattern names, a breve and a macron

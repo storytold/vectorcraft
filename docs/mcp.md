@@ -23563,6 +23563,9 @@ paragraphs a `start` / `end` range touches), which apply while `hyphenate` is on
 - `hyphenateCapitalized` (default `true`): `false` leaves words that start with a capital letter whole. Words in
   capitals only are never hyphenated.
 
+A letter and the combining marks that compose with it count as one letter. In English and the Indian languages each
+character counts.
+
 The letter and line counts are rounded, and every value is clamped to its range. Preferences › Hyphenation › Exceptions still decide the breaks of a
 listed word. The options are saved with the paragraph (`hyphenation` in `para`) only when they differ from the
 defaults, and paragraph styles carry them (`paraStyle.new {attrs: {hyphenation: {words_longer_than: 8}}}`). One undo

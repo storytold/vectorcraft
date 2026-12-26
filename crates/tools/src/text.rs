@@ -604,28 +604,29 @@ impl TypeTool {
             return None;
         }
         let t = self.current(cx)?;
-        // An edit from elsewhere can leave the selection past the end of a text that is now shorter.
-        let len = edit::runs_len(&t.runs);
+        // An edit from elsewhere can leave the selection past the end of a text that is now shorter,
+        // or inside a character.
         let (start, end) = self.sel();
-        let (start, end) = (start.min(len), end.min(len));
+        let (start, end) = (edit::floor_run_char(&t.runs, start), edit::floor_run_char(&t.runs, end));
         let at = start.checked_sub(quote.len_utf8())?;
         let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
         (look(at) == look(start)).then_some(at)
     }
 
     /// The two characters before the selection of the edited plain text and the one after it, read
-    /// run by run without copying the text.
+    /// run by run without copying the text. A selection end inside a character counts as one before
+    /// it, where the edit is made.
     fn chars_around(&self, cx: &ToolContext) -> ([Option<char>; 2], Option<char>) {
         let (start, end) = self.sel();
         let mut before = [None, None];
         let mut at = 0usize;
         for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
-            if at < start {
+            at += c.len_utf8();
+            if at <= start {
                 before = [before[1], Some(c)];
-            } else if at >= end {
+            } else if at > end {
                 return (before, Some(c));
             }
-            at += c.len_utf8();
         }
         (before, None)
     }
@@ -726,7 +727,8 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         let mut ty = self.typing.take().unwrap_or_else(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
-        let (mut a, mut b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
+        let (a, b) = self.sel();
+        let (mut a, mut b) = (edit::floor_run_char(&ty.cur, a), edit::floor_run_char(&ty.cur, b));
         ty.touch(quote.map_or(a, |q| q.min(a)), b, len);
         // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();

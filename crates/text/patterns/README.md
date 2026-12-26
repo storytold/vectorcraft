@@ -35,7 +35,7 @@ drops the diaeresis there (`coördinatie`, `co-ordinatie`) and a break only adds
 a hyphen. The Finnish patterns divide syllables as schools teach them and do not
 know where the parts of a compound word meet. A Greek word with a breathing, a
 grave, a circumflex or an iota subscript, composed or written with combining
-marks, uses the polytonic patterns, and any other Greek word the monotonic ones.
+marks in any order, uses the polytonic patterns, and any other Greek word the monotonic ones.
 In polytonic text a word whose only mark is an acute (`πάντων`) also uses the
 monotonic ones, and the two files divide some consonants differently
 (`παν-τὸς`, `πά-ντων`). In a word that uses the polytonic patterns there is no
