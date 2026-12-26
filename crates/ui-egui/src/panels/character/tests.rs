@@ -580,6 +580,29 @@ fn a_measured_panel_focuses_the_highlighted_field() {
     assert_eq!(panel.app().character_focus, None, "the request is taken");
 }
 
+/// Type opened from a file in a regional language shows that language's name in the Language menu.
+#[test]
+fn opened_type_shows_its_regional_language() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    for (tag, name) in [
+        ("en-CA", "English: Canadian"),
+        ("fr-CA", "French: Canadian"),
+        ("pt-BR", "Portuguese: Brazilian"),
+        ("nn", "Norwegian: Nynorsk"),
+        ("fr", "French"),
+    ] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><text x="20" y="50" font-size="12" xml:lang="{tag}">type</text></svg>"#
+        );
+        crate::io::open_bytes(&mut app, "type.svg", svg.as_bytes(), None).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let panel = Panel::new(app, show);
+        assert_eq!(panel.value_role("Language", Role::COMBO_BOX).as_deref(), Some(name), "{tag}");
+    }
+}
+
 /// A number field of the character controls, by name, and the attribute of a character it sets.
 type CharacterField = (&'static str, fn(&CharStyle) -> f64);
 

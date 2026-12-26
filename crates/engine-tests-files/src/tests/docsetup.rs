@@ -199,13 +199,18 @@ fn the_further_indian_languages_are_document_and_text_languages() {
 }
 
 /// Icelandic, Estonian, Latvian, Lithuanian, Slovak, Slovenian, Hungarian, Romanian, Greek and
-/// Ukrainian: each is a document language that types its own quotes, new type takes its tag, each can
-/// be set on a text by name or tag, and a saved document keeps both.
+/// Ukrainian, and Canadian English and French, Brazilian Portuguese and Nynorsk: each is a document
+/// language that types its own quotes, new type takes its tag, each can be set on a text by name or
+/// tag, and a saved document keeps both.
 #[test]
 fn the_further_european_languages_are_document_and_text_languages() {
     let mut s = session();
     let id = create_text(&mut s, "a");
     for (name, tag, quoted) in [
+        ("English: Canadian", "en-CA", "“a ‘b’”"),
+        ("French: Canadian", "fr-CA", "«a “b”»"),
+        ("Portuguese: Brazilian", "pt-BR", "“a ‘b’”"),
+        ("Norwegian: Nynorsk", "nn", "«a ‘b’»"),
         ("Icelandic", "is", "„a ‚b‘“"),
         ("Estonian", "et", "„a ‚b‘“"),
         ("Latvian", "lv", "“a ‘b’”"),
@@ -358,6 +363,19 @@ fn a_typed_quote_that_also_closes_double_quotes_stays_a_quote() {
     }
 }
 
+/// Three quotes typed in a row open, and the three after the letter close, as Smart Punctuation has
+/// them, also where the opening single quote is the character that closes double quotes.
+#[test]
+fn quotes_typed_in_a_row_open_and_close_as_smart_punctuation_has_them() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"quotes": {"double": "„“", "single": "“”"}})).unwrap();
+    let typed = type_at(&mut s, 50.0, 50.0, &["\"", "'", "\"", "a", "\"", "'", "\""]);
+    assert_eq!(text(&s, typed).plain_text(), "„“„a“”“");
+    let id = create_text(&mut s, "\"'\"a\"'\"");
+    s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
+    assert_eq!(text(&s, id).plain_text(), "„“„a“”“");
+}
+
 /// A letter typed after a closing quote makes it an apostrophe also when the tool holds copied type
 /// of that letter: only a paste takes the copied formatting.
 #[test]
@@ -398,6 +416,23 @@ fn a_letter_typed_past_the_end_makes_the_quote_before_it_an_apostrophe() {
     s.tool_typed_text("e", v).unwrap();
     s.keep_typing().unwrap();
     assert_eq!(text(&s, id).plain_text(), "l’e");
+}
+
+/// A letter typed at an offset inside the closing quote's bytes goes before the quote, and the text
+/// before it stays.
+#[test]
+fn a_letter_typed_inside_the_bytes_of_a_quote_goes_before_it() {
+    for inside in 1.."›".len() {
+        let mut s = session();
+        s.execute("document.setup", &json!({"language": "French"})).unwrap();
+        let id = create_text(&mut s, "al›");
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": "al".len() + inside, "end": "al".len() + inside}));
+        s.tool_typed_text("e", v).unwrap();
+        s.keep_typing().unwrap();
+        assert_eq!(text(&s, id).plain_text(), "ale›", "{inside} bytes into the quote");
+    }
 }
 
 /// Ruby that ends with a closing quote stays on it when a letter typed after it makes the quote an

@@ -23976,14 +23976,17 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
   straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
   the same rule: the closing quote becomes `’` when such a letter is typed after it. Where the closing single quote also
   closes double quotes, as in Bulgarian and Lithuanian, the typed one stays a quote: typing `a'b` gives `a“b`, and Smart
-  Punctuation makes `a'b` into `a’b`.
+  Punctuation makes `a'b` into `a’b`. A quote opens at the start of the text, after a space, an opening bracket, an en
+  dash or an em dash, and after another opening quote; anywhere else it closes. With the pairs the
+  Document Setup dialog lists, all the quotes in a row, typed or converted, open or close as the first one does.
 - `spaces` (default `false`): two or more spaces after a period become one.
 - `dashes` (default `true`): `--` becomes an en dash and `---` an em dash.
 - `ellipsis` (default `true`): `...` becomes an ellipsis.
 - `fractions` (default `false`): 1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character (thirds,
   fifths, sixths, sevenths, eighths, ninths and 1/10) become that character. A fraction with a digit of any script, a
   slash or a decimal point next to it, as in 1/25, 1/2/26 or 1/2.5, is left as it is, also when a change of style falls
-  inside it. An inline graphic separates the text before it from the text after it, for this option and for `spaces`.
+  inside it. An inline graphic separates the text before it from the text after it, for this option, for `spaces` and
+  for the apostrophes of `quotes`: a `'` after a graphic opens or closes by the character before the graphic.
 
 A ligature or a fraction is written only where the run's font has a glyph for it; elsewhere the letters stay. Ruby
 stays on the characters it was set on, and no replacement joins characters on both sides of a ruby span's end. A value

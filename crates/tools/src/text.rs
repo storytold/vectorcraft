@@ -43,7 +43,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -582,7 +582,7 @@ impl TypeTool {
                     && let Some(q) = Quotes::typed_as_straight(c)
                 {
                     let (mut before, next) = self.chars_around(cx);
-                    if setup.quotes.opens_after(before) {
+                    if before.opens {
                         return Some(setup.quotes.apply(&q.to_string(), &mut before, next));
                     }
                 }
@@ -599,8 +599,14 @@ impl TypeTool {
         if !cx.typed_from_keyboard || !setup.typographers_quotes {
             return None;
         }
-        let ([before, Some(quote)], _) = self.chars_around(cx) else { return None };
-        if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
+        let (quotes, typed) = (&setup.quotes, s.chars().next());
+        // With these quotes and this character no letter before the quote makes an apostrophe, so the
+        // text is not read.
+        if !quotes.closed_as_apostrophe(Some('a'), quotes.single[1], typed) {
+            return None;
+        }
+        let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
+        if !quotes.closed_as_apostrophe(before, quote, typed) {
             return None;
         }
         let t = self.current(cx)?;
@@ -608,20 +614,21 @@ impl TypeTool {
         let len = edit::runs_len(&t.runs);
         let (start, end) = self.sel();
         let (start, end) = (start.min(len), end.min(len));
-        let at = start.checked_sub(quote.len_utf8())?;
+        // A selection that starts inside the quote is edited from before it, so the quote stays.
+        let at = start.checked_sub(quote.len_utf8()).filter(|&at| t.plain_text().get(at..start).is_some_and(|c| c.starts_with(quote)))?;
         let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
         (look(at) == look(start)).then_some(at)
     }
 
-    /// The two characters before the selection of the edited plain text and the one after it, read
-    /// run by run without copying the text.
-    fn chars_around(&self, cx: &ToolContext) -> ([Option<char>; 2], Option<char>) {
+    /// The edited plain text before the selection, as a quote typed there sees it, and the character
+    /// after the selection, read run by run without copying the text.
+    fn chars_around(&self, cx: &ToolContext) -> (QuoteContext, Option<char>) {
         let (start, end) = self.sel();
-        let mut before = [None, None];
+        let mut before = QuoteContext::default();
         let mut at = 0usize;
         for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
             if at < start {
-                before = [before[1], Some(c)];
+                cx.doc.setup.quotes.read(c, &mut before);
             } else if at >= end {
                 return (before, Some(c));
             }
