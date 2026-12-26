@@ -667,13 +667,17 @@ fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node>
     Some(art)
 }
 
-/// Give the topmost visible path, compound path or compound shape in `art` the fills and strokes
-/// `items`. Returns whether there is one.
+/// Give the topmost visible path or compound path with points, or compound shape, in `art` the fills
+/// and strokes `items`. Returns whether there is one.
 fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
     if !art.visible || art.extras().raised_copy {
         return false;
     }
-    if matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || art.is_compound_shape() {
+    let path = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+    if path && crate::group::has_no_points(art) {
+        return false;
+    }
+    if path || art.is_compound_shape() {
         art.appearance.items = items.to_vec();
         return true;
     }
@@ -719,7 +723,7 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
     }
     let mut top = match &art.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
-            if !art.appearance.items.iter().any(crate::paints) {
+            if !shows_paint(art) {
                 return None;
             }
             let mut top = art.clone();
@@ -740,6 +744,11 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
     Some(top)
 }
 
+/// Does path or compound path `n` have points and a fill or stroke that paints?
+fn shows_paint(n: &Node) -> bool {
+    !crate::group::has_no_points(n) && n.appearance.items.iter().any(crate::paints)
+}
+
 /// Is the topmost visible object that paints in `n`, or in what it is made of, type? `None` when
 /// nothing in it paints.
 fn type_on_top(n: &Node) -> Option<bool> {
@@ -748,7 +757,7 @@ fn type_on_top(n: &Node) -> Option<bool> {
     }
     match &n.kind {
         NodeKind::Text(_) => topmost_paint(n, Default::default()).is_some().then_some(true),
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(crate::paints).then_some(false),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => shows_paint(n).then_some(false),
         NodeKind::Mesh(_) => Some(false),
         _ => n.children()?.iter().rev().find_map(|c| type_on_top(c)),
     }

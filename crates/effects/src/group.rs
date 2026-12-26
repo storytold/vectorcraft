@@ -224,7 +224,7 @@ fn empty_operand(n: &Node) -> Node {
 }
 
 /// Is `l`, one of [`leaves`], a path or compound path without points, or an [`empty_operand`]?
-fn has_no_points(l: &Node) -> bool {
+pub(crate) fn has_no_points(l: &Node) -> bool {
     match &l.kind {
         NodeKind::Path { path, .. } => path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().all(|c| has_no_points(c)),
