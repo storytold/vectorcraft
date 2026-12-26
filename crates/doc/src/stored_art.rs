@@ -193,8 +193,8 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
 /// opacity-mask art included, are numbered by their place, and what names them by id follows
 /// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
 /// group. A link to an object outside `art` keeps the id it names. Blends take the matches they draw
-/// with. Two things files do not keep are left out: the measurements of type and the session state
-/// of an expanded mesh.
+/// with. Two things files do not keep are left out: the measurements of type, with the sizes its
+/// inline graphics take from their symbols, and the session state of an expanded mesh.
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
@@ -213,6 +213,7 @@ fn settle(n: &mut Node) {
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|a| a.bounds = None);
     }
     if let Some(e) = n.extras_if_any() {
         e.mesh_ink_sources = None;
@@ -443,20 +444,28 @@ impl Document {
 
     /// Visit stored objects that pass `include` along with all their ancestors, in stored-art order.
     /// The predicate receives the mask at a mask root, and a flag at a symbol definition root.
-    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>, bool) -> bool, mut f: impl FnMut(&'a Node)) {
+    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>, bool) -> bool, mut f: impl FnMut(&'a Node, StoredPlace)) {
         for (root, r) in self.stored_roots() {
-            visit_where(root, StoredPlace { root: r, mask_of: None }, None, matches!(r, StoredRoot::Symbol(_)), &include, &mut |n, _| f(n));
+            let place = StoredPlace { root: r, mask_of: None };
+            visit_where(root, place, None, matches!(r, StoredRoot::Symbol(_)), &include, &mut |n, place| f(n, place));
         }
     }
 
-    /// Where object `id` is stored: the root, and the steps from it.
+    /// Is the art at `root` a symbol variant's ([`Document::variant_base`])? It is worked out from
+    /// its base symbol's art, so its objects are drawn but never listed or changed by their ids.
+    pub fn is_variant_art(&self, root: StoredRoot) -> bool {
+        matches!(root, StoredRoot::Symbol(i) if self.symbols.get(i).is_some_and(|s| self.variant_base(&s.name).is_some()))
+    }
+
+    /// Where object `id` is stored: the root, and the steps from it. The art of symbol variants is
+    /// passed over ([`Self::is_variant_art`]).
     fn stored_path(&self, id: NodeId) -> Option<(StoredPlace, Vec<Step>)> {
         if let Some(path) = self.index_path(id) {
             let (first, rest) = path.split_first()?;
             return Some((StoredPlace { root: StoredRoot::Layer(*first), mask_of: None }, rest.iter().map(|i| Step::Child(*i)).collect()));
         }
         // Not in the layer tree: in mask art (in the layers too) or in a definition's art.
-        for (root, r) in self.stored_roots() {
+        for (root, r) in self.stored_roots().filter(|(_, r)| !self.is_variant_art(*r)) {
             let (mut steps, mut mask_of) = (vec![], None);
             if find(root, id, &mut steps, &mut mask_of) {
                 return Some((StoredPlace { root: r, mask_of }, steps));
@@ -466,7 +475,8 @@ impl Document {
     }
 
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
-    /// [`Self::node`] finds it, else the first in visiting order.
+    /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
+    /// are not found ([`Self::is_variant_art`]).
     pub fn stored_node(&self, id: NodeId) -> Option<(&Arc<Node>, StoredPlace)> {
         let (place, steps) = self.stored_path(id)?;
         let root = self.stored_roots().find(|(_, r)| *r == place.root)?.0;
@@ -624,6 +634,23 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    /// The objects of a symbol variant's art are visited, but not found by their ids, which name
+    /// copies of its base symbol's objects.
+    #[test]
+    fn the_objects_of_a_variant_are_not_found_by_id() {
+        let mut d = doc([12, 13, 14]);
+        d.symbols[0].art = Arc::new(masked(12, rect(15)));
+        d.symbols.push(Symbol { name: "S variant".into(), art: Arc::new(masked(16, rect(17))), dynamic: true });
+        d.set_symbol_variant("S variant", Some(&crate::SymbolVariant { of: "S".into(), swaps: vec![] }));
+        let mut seen = vec![];
+        d.visit_stored(|n, _| seen.push(n.id.0));
+        assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 15, 16, 17, 13, 14]);
+        assert_eq!([0, 1].map(|i| d.is_variant_art(StoredRoot::Symbol(i))), [false, true]);
+        assert_eq!([12, 15, 16, 17].map(|id| d.stored_node(NodeId(id)).is_some()), [true, true, false, false]);
+        assert!(d.stored_node_mut(NodeId(16)).is_none());
+        assert_eq!([12, 16, 17].map(|id| d.variant_source(NodeId(id))), [None, Some(NodeId(12)), Some(NodeId(15))]);
     }
 
     /// A clip group's first object is its clipping path in every stored art, with what it holds. Its
@@ -887,6 +914,9 @@ mod tests {
     fn comparable_art_leaves_out_what_files_do_not_keep() {
         let type_in_mask = |id: u64, measured: bool| {
             let mut t = crate::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", crate::CharStyle::default());
+            let mut mark = crate::InlineArt::new("Mark");
+            mark.bounds = measured.then_some(Rect::new(0.0, 0.0, 5.0, 5.0));
+            t.runs.push(crate::TextRun::inline(mark, crate::CharStyle::default()));
             if measured {
                 t.cached_bounds = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
                 t.cached_baselines = vec![(craft_geom::Point::ZERO, craft_geom::Point::new(10.0, 0.0))];

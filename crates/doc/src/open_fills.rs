@@ -14,7 +14,10 @@
 //!   key without a fill, so a closed step beside it has the other key's fill.
 //! - The members of a compound shape, and of a group or layer with a Pathfinder effect, keep their
 //!   fills: what draws is the closed area the operation makes of them. A symbol instance among them
-//!   shows its symbol's art, which follows the rule.
+//!   shows its symbol's art, which follows the rule. On a blend, an envelope, a repeat, an
+//!   Intertwine group or a clip group, a Pathfinder effect joins nothing and the members follow the
+//!   rule, but on a blend, an envelope, a repeat or a clip group with a visible 3D effect it joins
+//!   the faces.
 //! - Type keeps its fills, its type path's included. A placed document follows its own setting.
 //!
 //! An open path left with no stroke to draw is marked [`OpenFill::Outline`], so that a vector file
@@ -379,9 +382,11 @@ impl Kept {
 }
 
 /// Does what `n` draws replace its members by the closed areas a Pathfinder operation makes of them:
-/// is it a compound shape, or does it have a visible Pathfinder effect other than Trap?
+/// is it a compound shape, or an object that a Pathfinder effect acts on ([`Node::runs_pathfinder`])
+/// with a visible one other than Trap?
 fn joins_members(n: &Node) -> bool {
-    n.is_compound_shape() || n.appearance.effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap")
+    let joins = |e: &Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
+    n.is_compound_shape() || (n.appearance.effects.iter().any(joins) && n.runs_pathfinder())
 }
 
 /// How many open and closed subpaths the path or compound path `n` has.
@@ -539,6 +544,12 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
     Some(ap)
 }
 
+/// Whether the symbol or pattern named `name` follows this document's Don't Fill Open Paths. The art
+/// a placed document brings follows its own file's setting.
+fn follows_setting(name: &str) -> bool {
+    !name.starts_with(crate::placed_document::RESOURCE_PREFIX)
+}
+
 impl Document {
     /// This document as it is drawn, printed and exported: with Document Setup › Don't Fill Open
     /// Paths on, its open paths without their fills (see [`crate::open_fills`]). The document
@@ -557,12 +568,10 @@ impl Document {
                 }
             };
             let object = Within::default();
-            // The art a placed document brings follows its own file's setting.
-            let own = |name: &str| !name.starts_with(crate::placed_document::RESOURCE_PREFIX);
             d.layers.iter_mut().for_each(|n| settle(n, object));
-            d.symbols.iter_mut().filter(|s| own(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
+            d.symbols.iter_mut().filter(|s| follows_setting(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
             d.graph_designs.iter_mut().for_each(|g| settle(&mut g.art, object));
-            let tiles = d.patterns.iter_mut().filter(|p| own(&p.name)).flat_map(|p| p.art.iter_mut());
+            let tiles = d.patterns.iter_mut().filter(|p| follows_setting(&p.name)).flat_map(|p| p.art.iter_mut());
             tiles.for_each(|n| settle(n, Within { piece: true, ..object }));
         }
         d.open_fills_hidden = true;
@@ -579,6 +588,21 @@ impl Document {
     /// the open paths in it that nothing paints.
     pub fn piece_with_open_fills_hidden<'a>(&self, n: &'a Node) -> Cow<'a, Node> {
         self.drawn_in(n, Within { piece: true, ..Within::default() })
+    }
+
+    /// `art`, the art of the symbol named `name` in this document, as instances draw it, before their
+    /// overrides: the art of the symbol in [`Self::with_open_fills_hidden`].
+    pub(crate) fn symbol_art_with_open_fills_hidden<'a>(&self, name: &str, art: &'a Node) -> Cow<'a, Node> {
+        if self.open_fills_hidden || !follows_setting(name) {
+            return Cow::Borrowed(art);
+        }
+        self.drawn_in(art, Within { symbol: true, ..Within::default() })
+    }
+
+    /// `n`, an object in the tile of the pattern named `name` in this document, as the pattern draws
+    /// it: the object in [`Self::with_open_fills_hidden`].
+    pub(crate) fn tile_with_open_fills_hidden<'a>(&self, name: &str, n: &'a Node) -> Cow<'a, Node> {
+        if follows_setting(name) { self.piece_with_open_fills_hidden(n) } else { Cow::Borrowed(n) }
     }
 
     fn drawn_in<'a>(&self, n: &'a Node, at: Within) -> Cow<'a, Node> {
@@ -718,6 +742,104 @@ mod tests {
         assert_eq!(fills(&drawn, 11).0, 0);
         assert_eq!(fills(&drawn, 20), (1, vec![OpenFill::Kept]));
         assert_eq!(fills(&drawn, 21), (1, vec![OpenFill::Kept]));
+    }
+
+    fn effect(id: &str, visible: bool) -> Effect {
+        Effect { id: id.into(), params: serde_json::json!({}), visible }
+    }
+
+    /// The members of an object `kind` with `effects`, as they are drawn.
+    fn drawn_members(kind: &NodeKind, effects: &[Effect]) -> Vec<Arc<Node>> {
+        let mut n = Node::new(NodeId(10), kind.clone());
+        n.appearance.effects = effects.to_vec();
+        doc(vec![]).with_open_fills_hidden_in(&n).children().unwrap().clone()
+    }
+
+    fn keeps_fill(n: &Node) -> bool {
+        n.appearance.items.iter().any(paints_fill)
+    }
+
+    /// A closed path and an open one, both filled.
+    fn closed_and_open() -> Vec<Arc<Node>> {
+        vec![Arc::new(path(11, &[true], filled())), Arc::new(path(12, &[false], filled()))]
+    }
+
+    /// An envelope of a closed path and an open one.
+    fn envelope() -> NodeKind {
+        let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        NodeKind::Envelope {
+            content: closed_and_open(),
+            kind: Box::new(warp),
+            fidelity: 100.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        }
+    }
+
+    #[test]
+    fn a_pathfinder_effect_on_a_live_object_or_clip_group_joins_no_members() {
+        let kinds = [
+            ("blend", NodeKind::Blend { children: closed_and_open(), spec: Default::default() }),
+            ("envelope", envelope()),
+            ("repeat", NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0))),
+            ("Intertwine group", NodeKind::Intertwine { children: closed_and_open() }),
+            ("clip group", NodeKind::Group { children: closed_and_open(), clip: true }),
+        ];
+        for (what, kind) in kinds {
+            let plain = drawn_members(&kind, &[]);
+            assert_eq!(plain.len(), 2, "{what}");
+            assert!(keeps_fill(&plain[0]) && !keeps_fill(&plain[1]), "{what}: the open path loses its fill");
+            for id in ["pathfinder.add", "pathfinder.divide"] {
+                assert_eq!(drawn_members(&kind, &[effect(id, true)]), plain, "{what} with {id}");
+            }
+            // A 3D effect builds no faces from an Intertwine group.
+            if matches!(kind, NodeKind::Intertwine { .. }) {
+                let solid = [effect("threeD.extrude", true), effect("pathfinder.add", true)];
+                assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
+            }
+            // The fill of a group around it paints the closed subpaths alone.
+            let mut inner = Node::new(NodeId(10), kind);
+            inner.appearance.effects = vec![effect("pathfinder.add", true)];
+            let mut g = Node::group(NodeId(20), vec![Arc::new(inner)]);
+            g.appearance = filled().into();
+            assert!(fills_closed_parts(&doc(vec![]).with_open_fills_hidden_in(&g).appearance), "{what} in a group with a fill");
+        }
+    }
+
+    #[test]
+    fn a_pathfinder_effect_joins_the_members_of_groups_layers_and_solids() {
+        let (add, extrude) = (effect("pathfinder.add", true), effect("threeD.extrude", true));
+        let mut layer = Node::layer(NodeId(10), "Layer", crate::LayerColor::Preset(0));
+        layer.children_mut().unwrap().extend(closed_and_open());
+        let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
+        let blend = NodeKind::Blend { children: closed_and_open(), spec: Default::default() };
+        // Whether the Pathfinder effect joins something only when a 3D effect gives the object faces.
+        let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0));
+        let kinds = [
+            ("group", group(false), false),
+            ("layer", layer.kind, false),
+            ("blend", blend, true),
+            ("envelope", envelope(), true),
+            ("repeat", repeat, true),
+            ("clip group", group(true), true),
+        ];
+        for (what, kind, solid) in kinds {
+            let open_keeps = |effects: &[Effect]| {
+                let members = drawn_members(&kind, effects);
+                assert_eq!(members.len(), 2, "{what}");
+                keeps_fill(&members[1])
+            };
+            assert!(open_keeps(&[extrude.clone(), add.clone()]), "{what}: with a 3D effect");
+            assert_eq!(open_keeps(std::slice::from_ref(&add)), !solid, "{what}: alone");
+            assert_eq!(open_keeps(&[effect("threeD.extrude", false), add.clone()]), !solid, "{what}: with a hidden 3D effect");
+            assert!(!open_keeps(&[extrude.clone(), effect("pathfinder.add", false)]), "{what}: hidden");
+            assert!(!open_keeps(&[extrude.clone(), effect("pathfinder.trap", true)]), "{what}: Trap");
+        }
+        let mut shape = Node::group(NodeId(10), closed_and_open());
+        shape.extras_mut().compound_shape = true;
+        let drawn = doc(vec![]).with_open_fills_hidden_in(&shape).into_owned();
+        assert!(keeps_fill(&drawn.children().unwrap()[1]), "a compound shape");
     }
 
     #[test]

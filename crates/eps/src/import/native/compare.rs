@@ -592,7 +592,7 @@ pub(super) struct PageView {
     /// The drawings of the last document [`Self::weigh_without`] weighed, with their shares.
     without: Vec<(usize, vectorcraft_render::Rendered, f64)>,
     /// How many times the layers were drawn.
-    draws: usize,
+    pub(super) draws: usize,
 }
 
 impl PageView {

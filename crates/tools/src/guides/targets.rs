@@ -149,6 +149,15 @@ pub struct Targets {
     pub(super) last_location: bool,
 }
 
+/// How near a whole pixel a target lies, and how near a target rounded art lies, for the two to
+/// count as aligned on the pixel grid (in points: the slack is rounding error only).
+pub(crate) const PIXEL_ALIGNED: f64 = 1e-6;
+
+/// Whether `v` is on a whole pixel, to within [`PIXEL_ALIGNED`].
+pub(crate) fn is_whole(v: f64) -> bool {
+    (v - v.round()).abs() <= PIXEL_ALIGNED
+}
+
 /// How many anchors, how many segments, and how many pieces of segments that clipping masks cut, the
 /// targets gather at most.
 pub(super) const BUDGET: usize = 20_000;
@@ -776,7 +785,7 @@ fn rect_corners(r: Rect) -> [Point; 4] {
 
 impl Targets {
     pub fn collect<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>) -> Self {
-        Self::collect_inner(art.into(), exclude, None, visible, Gather::Bounds)
+        Self::collect_inner(art.into(), exclude, &[], visible, Gather::Bounds)
     }
 
     /// Targets for moving the selection of `cx`: [`Self::collect`]'s but `exclude` (the selection,
@@ -798,7 +807,7 @@ impl Targets {
     }
 
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
-        let mut t = Self::collect_inner(cx.snap_art(), exclude, None, None, gather).styled(cx);
+        let mut t = Self::collect_inner(cx.snap_art(), exclude, &[], None, gather).styled(cx);
         if cx.spacing_guides {
             (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
         }
@@ -844,7 +853,7 @@ impl Targets {
     /// `glyphs` (Snap to Glyph on), live text gives the guides those options ask for.
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, exclude, None, visible, Gather::Drawing);
+        let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
         t.push_paths(art.doc, exclude, true);
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
@@ -856,7 +865,7 @@ impl Targets {
     /// view changes while the tool preview moves or copies objects in the shown document.
     pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         let fixed = SnapArt { doc: cx.interaction_doc.unwrap_or(cx.doc), ..cx.snap_art() };
-        Self::collect_inner(fixed, exclude, None, super::snap::visible(cx), Gather::AngleEdges).styled(cx)
+        Self::collect_inner(fixed, exclude, &[], super::snap::visible(cx), Gather::AngleEdges).styled(cx)
     }
 
     /// Mark the tested straight line and its nearest artwork edge with the same direction.
@@ -904,7 +913,7 @@ impl Targets {
     /// the Pen and moved objects.
     pub fn for_measure<'a>(art: impl Into<SnapArt<'a>>, visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[], None, None, Gather::Midpoints);
+        let mut t = Self::collect_inner(art, &[], &[], None, Gather::Midpoints);
         if let Some(o) = glyphs {
             t.push_glyphs(art, &[], visible, GlyphSnap { anchors: false, ..o });
         }
@@ -915,7 +924,7 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[id], None, None, Gather::Midpoints);
+        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
         t.push_paths(art.doc, &[id], false);
         t.index()
     }
@@ -1125,12 +1134,12 @@ impl Targets {
         self.style.labels.then(|| Overlay::Label { p, text: text.into(), color: self.style.color })
     }
 
-    /// Targets for dragging artboard `index`: everything except that artboard and `exclude` (the
-    /// art that moves along with it). The Snapping Scope preferences don't limit them: an artboard
-    /// lines up with the others.
-    pub fn for_artboard<'a>(art: impl Into<SnapArt<'a>>, index: usize, exclude: &[NodeId]) -> Self {
+    /// Targets for dragging the artboards `moving`: everything except those artboards and `exclude`
+    /// (the art that moves along with them). The Snapping Scope preferences don't limit them: an
+    /// artboard lines up with the others.
+    pub fn for_artboards<'a>(art: impl Into<SnapArt<'a>>, moving: &[usize], exclude: &[NodeId]) -> Self {
         let art = SnapArt { scope: SnapScope::default(), ..art.into() };
-        Self::collect_inner(art, exclude, Some(index), None, Gather::Bounds)
+        Self::collect_inner(art, exclude, moving, None, Gather::Bounds)
     }
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
@@ -1141,7 +1150,7 @@ impl Targets {
         let art = art.into();
         let doc = art.doc;
         let moving = sel.objects.iter().chain(sel.anchors.keys()).copied().collect();
-        let mut t = Self::collect_moving(art, &sel.objects, &moving, None, None, Gather::Segments);
+        let mut t = Self::collect_moving(art, &sel.objects, &moving, &[], None, Gather::Segments);
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
@@ -1347,7 +1356,7 @@ impl Targets {
     }
 
     /// [`Self::with_slices`] for a copied artboard: all the slices as drawn, since the Snapping Scope
-    /// preferences don't limit a dragged artboard ([`Self::for_artboard`]).
+    /// preferences don't limit a dragged artboard ([`Self::for_artboards`]).
     pub(crate) fn with_all_slices(self, cx: &ToolContext) -> Self {
         self.with_slice_rects(cx, cx.doc.user_slices_laid_out().map(|(_, r)| r))
     }
@@ -1369,8 +1378,8 @@ impl Targets {
         self.index()
     }
 
-    fn collect_inner(art: SnapArt, exclude: &[NodeId], skip_artboard: Option<usize>, visible: Option<Rect>, gather: Gather) -> Self {
-        Self::collect_moving(art, exclude, &exclude.iter().copied().collect(), skip_artboard, visible, gather)
+    fn collect_inner(art: SnapArt, exclude: &[NodeId], skip_artboards: &[usize], visible: Option<Rect>, gather: Gather) -> Self {
+        Self::collect_moving(art, exclude, &exclude.iter().copied().collect(), skip_artboards, visible, gather)
     }
 
     /// [`Self::collect_inner`] while the nodes in `moving` are dragged: `exclude`, and those that stay
@@ -1379,13 +1388,13 @@ impl Targets {
         art: SnapArt,
         exclude: &[NodeId],
         moving: &HashSet<NodeId>,
-        skip_artboard: Option<usize>,
+        skip_artboards: &[usize],
         visible: Option<Rect>,
         gather: Gather,
     ) -> Self {
         let doc = art.doc;
         let mut t = Targets::default();
-        for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| Some(*i) != skip_artboard && art.keeps_artboard(*i)) {
+        for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| !skip_artboards.contains(i) && art.keeps_artboard(*i)) {
             t.push_rect(ab.rect, Kind::Artboard);
             if doc.setup.has_bleed() {
                 t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
@@ -1537,6 +1546,29 @@ impl Targets {
         self.ruler_lines.clear();
     }
 
+    /// These targets' points, lines and ruler guides that lie on whole pixels, for the guides of
+    /// art Snap to Pixel has rounded: it lines up with them within [`PIXEL_ALIGNED`]. Paths and
+    /// even spacing are left out.
+    pub(crate) fn on_pixels(&self) -> Self {
+        self.on_pixels_or(|_| false, |_| false)
+    }
+
+    /// [`Self::on_pixels`] with the targets whose x satisfies `x` or whose y satisfies `y` as well:
+    /// with Use Preview Bounds on, art whose drawn edge is on a whole pixel has its geometric edge
+    /// beside it, half a stroke away.
+    pub(crate) fn on_pixels_or(&self, x: impl Fn(f64) -> bool, y: impl Fn(f64) -> bool) -> Self {
+        let x = |v: f64| is_whole(v) || x(v);
+        let y = |v: f64| is_whole(v) || y(v);
+        Self {
+            points: self.points.iter().filter(|(p, _)| x(p.x) && y(p.y)).copied().collect(),
+            xs: self.xs.iter().filter(|(v, ..)| x(*v)).copied().collect(),
+            ys: self.ys.iter().filter(|(v, ..)| y(*v)).copied().collect(),
+            rulers: self.rulers.iter().filter(|r| if r.vertical { x(r.pos) } else { y(r.pos) }).cloned().collect(),
+            style: self.style,
+            ..Self::default()
+        }
+    }
+
     /// Whether [`Self::forget_hidden_guides`] has anything to take out.
     fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
         let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
@@ -1620,7 +1652,7 @@ impl Targets {
             let left_out = |n: &Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
             walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(left_out(n).then_some(n.id)));
         }
-        Self::collect_inner(cx.snap_art(), &hidden, None, None, Gather::Segments).with_rulers(cx)
+        Self::collect_inner(cx.snap_art(), &hidden, &[], None, Gather::Segments).with_rulers(cx)
     }
 
     /// Anchors, box corners ([`box_corners`], turned or not) and centres of the visible leaves under
@@ -1729,17 +1761,25 @@ impl Targets {
     /// crossing, a midpoint, a segment, a construction guide or a target's line), whether or not its
     /// guides show. A point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
-        let (q, guides, held) = self.snap_result(p, from, tol, true);
+        let (q, guides, held) = self.snap_result(p, from, tol, tol, true);
         (q, guides, held.contains(&true))
     }
 
     /// The same snap, with the axes it holds. Point and path hits hold both axes, while
     /// independent alignment holds only the axes it reached.
     pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, [bool; 2]) {
-        self.snap_result(p, from, tol, false)
+        self.snap_result(p, from, tol, tol, false)
     }
 
-    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
+    /// The guides of what a drawn point on a whole pixel, `q`, lies on or lines up with. `reach` is
+    /// the snapping tolerance in document units, which sizes the square corner mark.
+    pub(super) fn guides_at(&self, q: Point, from: Option<&Leave>, reach: f64) -> Vec<Overlay> {
+        self.snap_result(q, from, PIXEL_ALIGNED, reach, false).1
+    }
+
+    /// Where `p` goes with targets `tol` away or nearer, its guides and the axes it holds. `mark`
+    /// sizes the square corner mark ([`Self::touch_guides`]).
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -1757,7 +1797,7 @@ impl Targets {
         if let Some(f) = from.filter(|f| f.contact)
             && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
         {
-            return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), [true; 2]);
+            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2]);
         }
         if let Some(q) = self.midpoint(p, tol) {
             return (q, self.label(q, "midpoint").into_iter().collect(), [true; 2]);

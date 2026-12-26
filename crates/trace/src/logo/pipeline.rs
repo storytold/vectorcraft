@@ -638,6 +638,7 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
             color,
             pixels: (s.area * (factor * factor) as f64) as usize,
             stroke: None,
+            widths: vec![],
             shape: None,
             gradient: None,
             square_caps: false,

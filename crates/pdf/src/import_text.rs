@@ -535,6 +535,13 @@ pub(crate) struct LineFacts {
     /// Horizontal point type in an available font with a character that may be drawn out of reading
     /// order: what its spacing is measured from, for [`in_reading_order`].
     pub as_drawn: Option<Box<Spacing>>,
+    /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
+    /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
+    /// they overlap. `None`: it isn't told, or text knockout is off.
+    pub knockout_object: Option<usize>,
+    /// See-through type that is stroked only where the same operator fills it too (text rendering
+    /// modes 2 and 6).
+    pub fill_stroke: bool,
 }
 
 /// The most a glyph on a curve turns from the one before it (about 20°).

@@ -20,6 +20,8 @@ pub mod locate;
 pub mod progress;
 pub mod samples;
 
+use std::borrow::Cow;
+
 use craft::behavior::{IconId, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, Link};
 use craft::ui::choice::Checkbox;
@@ -38,6 +40,7 @@ use egui::{Color32, Painter, Rect, Shape, Stroke, Ui, vec2};
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
+use crate::tab_picks::picked_tab;
 
 pub const ID: &str = "learn";
 
@@ -88,15 +91,12 @@ pub(crate) fn picked<K, E>(events: Vec<CollectionEvent<K, E>>) -> Option<K> {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The keys are the indexes of `TABS`.
     let keys = [0_usize, 1];
-    let source = keyed(&keys, |key: &usize| *key);
+    let title = |key: &usize| if *key == 0 { tl!("For you") } else { tl!("Skills") };
+    // The More tabs menu names its rows with this text.
+    let source = keyed(&keys, |key: &usize| *key).with_text(|key| Cow::Borrowed(title(key)));
     let shown = TABS.iter().position(|(tab, _)| *tab == app.ui.learn.tab).unwrap_or(0);
-    let out = TabStrip::new(tl!("Learn"))
-        .kind(TabKind::Panel)
-        .shown(shown)
-        .show_items(ui, &source, &mut |key, _| TabItem::new(if *key == 0 { tl!("For you") } else { tl!("Skills") }));
-    if let Some((tab, name)) = picked(out.response.events).and_then(|i| TABS.get(i))
-        && *tab != app.ui.learn.tab
-    {
+    let out = TabStrip::new(tl!("Learn")).kind(TabKind::Panel).shown(shown).show_items(ui, &source, &mut |key, _| TabItem::new(title(key)));
+    if let Some((_, name)) = picked_tab(out, Some(&shown)).and_then(|i| TABS.get(i)) {
         run(app, "learn.tab", json!({ "tab": name }));
     }
     match app.ui.learn.tab {
