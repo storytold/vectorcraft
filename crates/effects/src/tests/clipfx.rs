@@ -609,6 +609,62 @@ fn hidden_live_members_a_pathfinder_keeps_count_in_the_reserved_bounds() {
     }
 }
 
+/// With its live art charged, as a linked opacity mask projected for print has it, a clipping repeat
+/// takes a placed document by its frame, also in an envelope and when the file cannot be read.
+#[test]
+fn a_placed_document_clips_by_its_frame_in_the_reserved_region() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let placed = Node::new(
+        NodeId(3),
+        NodeKind::PlacedDocument(Box::new(vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/unread-in-a-reserved-clip.vectorcraft"),
+            key: "unread-in-a-reserved-clip".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        })),
+    );
+    let mut envelope = arched_square(4, Appearance::default());
+    *envelope.children_mut().unwrap() = vec![Arc::new(placed.clone())];
+    for (what, member) in [("placed", placed), ("in an envelope", distorting_appearance(envelope, false))] {
+        let rect = Node::path(NodeId(2), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), Appearance::default());
+        let mut group = Node::group(NodeId(5), vec![Arc::new(member), Arc::new(rect)]);
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 30})));
+        let mut spec = RepeatSpec::grid(vec![Arc::new(group)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let clip = Node::new(NodeId(6), NodeKind::Repeat(spec));
+        let unlimited = |_: usize| true;
+        let drawn = clip_outline(&clip).expect("the frame and the rectangle clip").0;
+        let reserved = crate::clip::clip_outline_reserving(&clip, Some(&unlimited)).expect("the frame and the rectangle clip").0;
+        let b = drawn.bounding_box();
+        assert!(b.x0 < 40.0 && (b.x1 - 140.0).abs() < 0.5, "{what}: the frame and the rectangle move: {b:?}");
+        assert!(near_rect(reserved.bounding_box(), b), "{what}: {:?}, drawn {b:?}", reserved.bounding_box());
+        assert!((reserved.area().abs() - drawn.area().abs()).abs() < 0.5, "{what}: {} and {}", reserved.area(), drawn.area());
+    }
+}
+
+/// A clipping path of members that do not overlap once the effect in its envelope has moved the bent
+/// shape hides the art in an export too.
+#[test]
+fn a_clip_without_a_region_hides_its_art_in_an_export() {
+    let mut appearance = Appearance::default();
+    appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    let envelope = distorting_appearance(arched_square(10, appearance), false);
+    let square = Node::path(NodeId(12), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default());
+    let mut clip = Node::group(NodeId(13), vec![Arc::new(envelope), Arc::new(square)]);
+    clip.extras_mut().clip_intersect = true;
+    assert!(clip_outline(&clip).is_none(), "the members do not overlap");
+    let hiding = crate::clip::clip_for_bake(&clip).expect("the export keeps the empty region");
+    let [guide] = hiding.children().unwrap().as_slice() else { panic!("a guide: {hiding:?}") };
+    assert!(matches!(guide.kind, NodeKind::Path { guide: true, .. }));
+    assert!(clip_outline(&clip_as_exported(&clip)).is_none());
+}
+
 /// Asserts that a Transform effect on the clip group of `clip`, on a group around it or on a group
 /// around a repeat of it moves the region of `clip`, on the canvas and in a direct export.
 fn assert_region_moves_with_the_groups_around_it(clip: &Node, what: &str) {

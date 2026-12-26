@@ -137,11 +137,11 @@ pub(crate) fn clips_by_distorted_repeater(clip: &Node) -> bool {
 
 /// Clipping path `clip` of a clip group for an export to bake: [`with_clip_effects_applied`], or a
 /// path of the region the canvas clips to, with the attributes and text wrap options of `clip`, when
-/// it clips by a live object whose source has geometry effects. All evaluation of a clip that depends
-/// on a distorted Repeater shares the export's Repeater allowance. When such a clip has no region, it
-/// becomes a group of a guide the size of its box, which hides the clipped art as well, so the
-/// Repeater is not evaluated again to bake it. One with text wrap options keeps its members. `None`
-/// when nothing changes it or the allowance refuses the evaluation.
+/// it clips by a live object whose source has geometry effects. When such a clip has no region, it
+/// becomes a group of a guide the size of its box, which hides the clipped art as well: its effects,
+/// baked in the source, could give it a region. One with text wrap options keeps its members. All
+/// evaluation of a clip that depends on a distorted Repeater shares the export's Repeater allowance.
+/// `None` when nothing changes it or the allowance refuses the evaluation.
 pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
     use crate::bake::{can_charge_repeaters, charged_to_repeaters};
     use vectorcraft_doc::live::generation_refusals;
@@ -165,7 +165,7 @@ pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
             return applied;
         }
         // An empty clip has nothing for type to wrap around, so one with wrap options keeps its members.
-        if region.is_none() && distorted && clip.extras().wrap.is_none() {
+        if region.is_none() && clip.extras().wrap.is_none() {
             // A guide adds nothing to a region, and keeps the box that writers place the clipping
             // path's name and other attributes in.
             let guide = clip.geometric_bounds().map(|b| {
@@ -534,12 +534,19 @@ fn keep_clipping_path(n: &mut Node) {
 }
 
 /// `n` expanded by one level with its generated art charged to `reserve`, when it is a live object or
-/// a distorted image without fills, strokes and effects of its own. `None` for any other object.
-fn expand_level(n: &Node, without_masks: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
+/// a distorted image without fills, strokes and effects of its own. For the `region` that `n` clips
+/// to, opacity masks are left out and placed documents give their frames. `None` for any other object.
+fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
     use vectorcraft_doc::live::{Hooks, expanded_group_hooks, is_live};
 
     let expands = is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty());
-    let hooks = Hooks { outline: Some(&crate::reshape::outline_text), without_masks, reserve: Some(reserve), ..Default::default() };
+    let hooks = Hooks {
+        outline: Some(&crate::reshape::outline_text),
+        clipping: region,
+        without_masks: region,
+        reserve: Some(reserve),
+        ..Default::default()
+    };
     expands.then(|| expanded_group_hooks(n, hooks))
 }
 
