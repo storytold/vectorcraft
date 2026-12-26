@@ -1437,7 +1437,7 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, has_area: true, used: false });
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }
