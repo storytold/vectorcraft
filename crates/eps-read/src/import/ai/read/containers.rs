@@ -432,13 +432,11 @@ impl<'a> Reader<'a> {
         }
         let on_hidden_lines = self.hidden_ids.contains(&k.id);
         let parts = out.get_mut(start..).unwrap_or_default();
+        add_effects(parts, &k.appearance.effects);
         for n in parts.iter_mut() {
             take_transparency(n, transparency_of(&k));
             n.visible &= k.visible;
             n.locked |= k.locked;
-            if !k.appearance.effects.is_empty() {
-                n.appearance.effects.extend(k.appearance.effects.iter().cloned());
-            }
             if let Some(plane) = k.extras().perspective.as_ref().filter(|_| !is_type(n)) {
                 n.extras_mut().perspective = Some(plane.clone());
             }
@@ -4347,6 +4345,25 @@ fn only_masked(group: &Node) -> bool {
         && extras == vectorcraft_doc::NodeExtras::default()
 }
 
+/// Add `effects` after those of each of `parts`. Neighbors with equal appearances share the new one.
+fn add_effects(parts: &mut [Node], effects: &[Effect]) {
+    if effects.is_empty() {
+        return;
+    }
+    let mut last: Option<(Shared<Appearance>, Shared<Appearance>)> = None;
+    for n in parts {
+        if let Some((before, after)) = &last
+            && *before == n.appearance
+        {
+            n.appearance = after.clone();
+            continue;
+        }
+        let before = n.appearance.clone();
+        n.appearance.effects.extend_from_slice(effects);
+        last = Some((before, n.appearance.clone()));
+    }
+}
+
 /// The number of objects in `n` that aren't groups, at any depth, or 1 for one that is no group.
 fn ungrouped_count(n: &Node) -> usize {
     match &n.kind {
@@ -5022,6 +5039,31 @@ mod tests {
         let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
         assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
         assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
+    }
+
+    /// The effects of a group count once for each member that gets them, so many of both stay within the limit of objects.
+    /// Members that look alike share them.
+    #[test]
+    fn the_effects_of_a_group_of_many_paths_count_toward_the_objects_read() {
+        let (inner, _) = nested_compound_with_effect();
+        let (members, effects) = (1000, 200);
+        let part = |id| Arc::new(Node::path(NodeId(id), PathData::default(), Default::default()));
+        let clip_group = Node::new(NodeId(5000), NodeKind::Group { children: vec![part(5001)], clip: true });
+        let children = std::iter::once(Arc::new(clip_group)).chain((1..members).map(part)).collect();
+        let mut group = Node::new(NodeId(5002), NodeKind::Group { children, clip: false });
+        group.appearance.effects = vec![inner.appearance.effects[0].clone(); effects];
+        let copies = members as usize * effects;
+        for (read, fits) in [(MAX_NODES - copies, true), (MAX_NODES - copies + 1, false)] {
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            let (kids, _) = reader.with_grouped_clips(vec![group.clone()], vec![]);
+            assert_eq!((kids.len(), reader.warnings.is_empty()), if fits { (1000, true) } else { (1, false) });
+            assert_eq!(reader.nodes, if fits { MAX_NODES } else { read });
+            if fits {
+                assert_eq!(kids[999].appearance.effects.len(), effects);
+                assert!(kids.windows(2).all(|two| Shared::ptr_eq(&two[0].appearance, &two[1].appearance)));
+            }
+        }
     }
 
     #[test]
