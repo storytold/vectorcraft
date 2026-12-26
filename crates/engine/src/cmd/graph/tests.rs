@@ -2892,8 +2892,15 @@ fn graphs_with_negative_values_stay_live_in_an_ai_file() {
     let below = json!({"ticks": 4, "axisMin": -8, "axisMax": -4});
     let sides = [json!({"valueAxis": "left"}), json!({"valueAxis": "right"}), json!({"valueAxis": "both"})];
     let settings: Vec<_> = sides.into_iter().chain([around, below]).map(|p| vec![p]).collect();
-    // The second series on a scale of its own, from 0, beside the first one's, which goes below 0.
-    let two_scales = vec![json!({"seriesIndexes": [1], "valueAxis": "right"}), json!({"valueAxis": "both", "separateScales": true})];
+    // The second series on a scale of its own. Both scales go below 0, so neither one's zero is on the bottom edge.
+    let two_scales = vec![
+        json!({"seriesIndexes": [1], "valueAxis": "right"}),
+        json!({
+            "valueAxis": "both", "separateScales": true,
+            "ticks": 4, "axisMin": -2, "axisMax": 6,
+            "rightTicks": 4, "rightAxisMin": -6, "rightAxisMax": 6
+        }),
+    ];
     for version in ["7", "16"] {
         for (kind, scales) in [
             (GraphKind::Column, 2),
@@ -2914,11 +2921,34 @@ fn graphs_with_negative_values_stay_live_in_an_ai_file() {
                 }
                 let (written, what) = (spec(&s, id), format!("version {version}: {} {steps:?}", kind.id()));
                 assert_eq!(written.rows[2][0], -1.0, "{what}");
+                let rect = written.rect;
+                // Measure the full-width horizontal axis lines up from the bottom of the plot.
+                let mut heights: Vec<_> = line_nodes(&s, id)
+                    .iter()
+                    .filter_map(|n| n.geometric_bounds())
+                    .filter(|b| b.x0 == rect.x0 && b.x1 == rect.x1 && b.y0 == b.y1)
+                    .map(|b| rect.y1 - b.y0)
+                    .collect();
+                heights.sort_by(f64::total_cmp);
+                assert!(matches!(heights.first(), Some(height) if *height > 0.0), "{what}: axis heights {heights:?}");
+                if written.separate_scales {
+                    // Zero is a quarter of the way up the left scale and halfway up the right scale.
+                    assert_eq!(heights, [rect.height() / 4.0, rect.height() / 2.0], "{what}");
+                } else {
+                    assert_eq!(heights.len(), 1, "{what}: axis heights {heights:?}");
+                    match written.axis_min {
+                        Some(-4.0) => assert!((heights[0] - rect.height() / 3.0).abs() < 1e-9, "{what}: axis heights {heights:?}"),
+                        Some(-8.0) => assert_eq!(heights, [rect.height()], "{what}"),
+                        _ => {}
+                    }
+                }
                 let (t, id) = through_ai(&mut s, version);
                 let read = spec(&t, id);
                 assert_eq!((read.kind, read.cells()), (kind, written.cells()), "{what}");
                 let axes = |g: &GraphSpec| (g.value_axis, g.separate_scales, g.right_series.clone(), g.ticks, g.axis_min, g.axis_max);
                 assert_eq!(axes(&read), axes(&written), "{what}");
+                let right = |g: &GraphSpec| (g.right_ticks, g.right_axis_min, g.right_axis_max);
+                assert_eq!(right(&read), right(&written), "{what}");
             }
         }
     }

@@ -2959,9 +2959,11 @@ mod tests {
     /// plot nearest that zero, and with one on the plot's bottom edge, whatever its scale.
     #[test]
     fn a_graphs_axis_line_is_at_the_zero_of_its_scale_or_on_the_bottom_edge() {
+        // A graph's name, how it differs from the sample graph, and the height of the zero of its scale.
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut GraphSpec), f64);
         // The plot is from 100 at the top to 250 at the bottom.
         let limits = |lo: f64, hi: f64| move |g: &mut GraphSpec| (g.ticks, g.axis_min, g.axis_max) = (4, Some(lo), Some(hi));
-        let cases: [(&str, &dyn Fn(&mut GraphSpec), f64); 6] = [
+        let cases: [Case; 6] = [
             // The values are from -5 to 10, in steps of 5.
             ("values on both sides of 0", &|g| g.rows[0] = vec![-5.0, 10.0], 200.0),
             // The left scale is from -5 to 10, and the right one from 0 to 6.
