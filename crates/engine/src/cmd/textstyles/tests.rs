@@ -1,5 +1,6 @@
 use super::*;
 
+mod follow_normal;
 mod paragraph_characters;
 
 #[test]
