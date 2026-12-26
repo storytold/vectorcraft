@@ -35,10 +35,40 @@ const MEASURES: &[&str] = &[
     "width", "x", "x0", "x1", "y", "y0", "y1",
 ];
 
-/// Methods that calculate another number: `left(&s, id).abs()` agrees with `left(&s, id)` only for some places.
-const CALCULATIONS: &[&str] = &[
-    "abs", "add", "ceil", "clamp", "cos", "div", "exp", "floor", "fract", "hypot", "ln", "mul", "neg", "powf", "powi", "recip", "rem", "round",
-    "signum", "sin", "sqrt", "sub", "tan", "trunc",
+/// Methods that give what they are called on, a part of it, or its place on a plane. Any other one can
+/// calculate a number: `left(&s, id).abs()` agrees with `left(&s, id)` only for some places.
+const READS: &[&str] = &[
+    "as_deref",
+    "as_ref",
+    "as_slice",
+    "borrow",
+    "bounds",
+    "center",
+    "clone",
+    "cloned",
+    "copied",
+    "doc",
+    "expect",
+    "first",
+    "geometric_bounds",
+    "get",
+    "height",
+    "homography",
+    "inverse",
+    "iter",
+    "last",
+    "map",
+    "map_rect_bbox",
+    "max",
+    "min",
+    "node",
+    "origin",
+    "plane_bounds",
+    "to_owned",
+    "to_vec",
+    "unwrap",
+    "visual_bounds",
+    "width",
 ];
 
 /// How many locals and closures a value is followed through.
@@ -243,7 +273,11 @@ impl<'a> After<'a> {
             read.session
                 && !read.of.is_empty()
                 && contains(&self.file.src[from..to], format!("\"{}\"", plane.to_lowercase()).as_bytes())
-                && read.of.iter().all(|(name, _)| !words(m, name.as_bytes(), from, to).is_empty())
+                && read.of.iter().all(|(name, set)| {
+                    // `id = target;` after the attach makes the read one of another object.
+                    let local = &name[..name.bytes().take_while(|&c| is_ident(c)).count()];
+                    !words(m, name.as_bytes(), from, to).is_empty() && *set <= from && set_again(m, local, (to, self.rest.0)).is_none()
+                })
         })
     }
 
@@ -328,8 +362,14 @@ impl<'a> After<'a> {
         calls_at(m, from, to).into_iter().all(|(at, name, method)| {
             let args = arguments(m, at);
             if method {
-                // `bounds.min()` is a corner, and `x.min(y)` a calculation.
-                return !CALCULATIONS.contains(&name.as_str()) && (args.is_empty() || !matches!(name.as_str(), "min" | "max"));
+                return READS.contains(&name.as_str())
+                    && match name.as_str() {
+                        // `bounds.min()` is a corner, and `x.min(y)` a calculation.
+                        "min" | "max" => args.is_empty(),
+                        // `plane.map(bounds(&s, id))` places what it reads, and `x.map(f64::exp2)` calculates.
+                        "map" => args.iter().all(|&arg| !locals(m, arg).is_empty()),
+                        _ => true,
+                    };
             }
             // What `want()` gives does not come from the session, and `f64::round(x)` is a calculation.
             if name.ends_with('!') || !args.iter().any(|&arg| starts_with_session(m, arg, session)) {
@@ -446,6 +486,7 @@ mod tests {
             "let g = grid(&s);\nlet (_, _, got) = g.plane_bounds(&s.doc().unwrap().doc, &[id]).unwrap();\n\
              assert_eq!(got, g.homography(Plane::Right).unwrap().map(bounds(&s, id)));",
             "assert_eq!(anchors(&s, id)[0], drawn(&s, id)[0]);",
+            "assert_eq!(anchors(&s, id).as_slice(), drawn(&s, id).as_slice());",
             "let got = bounds(&s, id);\nlet x0 = got.x0;\nassert_eq!(x0, drawn(&s, id).x0);",
             "let id = moved(&s);\nassert_eq!(bounds(&s, id), drawn(&s, id));",
             "assert_eq!(bounds(&s, id), drawn(&s, id));\nid = target;",
@@ -486,6 +527,23 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_object_is_the_one_that_the_name_held_at_the_attach() {
+        let body = |attached: &str, moved: &str| {
+            format!(
+                "s.execute(\"perspective.attach\", &json!({{\"ids\": [id.0], \"plane\": \"right\"}})).unwrap();\n{attached}\
+                 s.execute(\"perspective.move\", &json!({{\"ids\": [id.0], \"from\": [500, 380], \"to\": [505, 380]}})).unwrap();\n{moved}\
+                 assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));\nassert_eq!(bounds(&s, id), drawn(&s, id));"
+            )
+        };
+        assert_eq!(in_test(&body("", "")), 1);
+        assert_eq!(in_test(&body("let other = target;\n", "")), 1, "another local");
+        for set in ["let id = target;\n", "id = target;\n"] {
+            assert_eq!(in_test(&body(set, "")), 0, "{set}: the move can attach the target");
+            assert_eq!(in_test(&body("", set)), 0, "{set}: the test reads the target");
+        }
+    }
+
+    #[test]
     fn a_check_that_sees_the_move_is_enough() {
         let weak = "assert_eq!(bounds(&s, id), drawn(&s, id));";
         assert_eq!(in_test(&format!("{MOVE}{weak}")), 1);
@@ -506,6 +564,9 @@ mod tests {
             "assert_eq!(bounds(&s, id).x0, f64::round(bounds(&s, id).x0));",
             "assert_eq!(left(&s, id), left(&s, id).abs());",
             "assert_eq!(left(&s, id), left(&s, id).max(left(&s, id)));",
+            "assert_eq!(left(&s, id), left(&s, id).exp2());",
+            "assert_eq!(left(&s, id), left(&s, id).atan2(anchor(&s, id)));",
+            "assert_eq!(place(&s, id), place(&s, id).map(f64::exp2));",
             "let got = bounds(&s, id);\nid = target;\nassert_eq!(got, bounds(&s, id));",
             "let got = bounds(&s, id);\nlet id = other(&s);\nassert_eq!(got, bounds(&s, id));",
             "let got = bounds(&s, ids[0]);\nids[0] = target;\nassert_eq!(got, bounds(&s, ids[0]));",
