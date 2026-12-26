@@ -57,22 +57,24 @@ impl Plan {
     /// Puts the objects of each of `groups` of `d` that flattening keeps in the place of the group, as
     /// [`Self::with_art_of_kept_layers`] does the art of a layer. A group stays one object when `o` can
     /// change more than those objects: its clipping path, or overprints of its own fills and strokes.
-    pub(super) fn with_objects_of_kept_groups(mut self, d: &Document, o: &FlattenOptions, groups: &HashMap<NodeId, LayerGroup>) -> Self {
+    pub(super) fn with_objects_of_kept_groups(mut self, d: &Document, o: &FlattenOptions, groups: &HashMap<NodeId, LayerGroup>) -> Result<Self> {
         let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || (!o.preserve_overprints && overprints(g)));
         let gone: HashSet<NodeId> = self.kept.iter().copied().filter(|id| groups.contains_key(id) && !whole(id)).collect();
-        // The kept groups with transparency hold see-through objects that paint nothing, or images that
-        // Preserve Overprints keeps.
         let (shown, mut transparent): (Vec<_>, Vec<_>) = self.transparent.iter().copied().partition(|id| gone.contains(id));
-        if !shown.is_empty() {
-            // As the planner looks at them: a fill that Don't Fill Open Paths hides shows no transparency.
-            let drawn = d.with_open_fills_hidden();
-            let shows = |id: &NodeId| drawn.node(*id).is_some_and(|n| baked_art_shows_transparency(&drawn, n, o));
-            transparent.extend(shown.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied().filter(shows));
+        // A group with one child shows transparency through that child, so only the other groups need another planning pass.
+        let (single, others): (Vec<_>, Vec<_>) =
+            shown.into_iter().partition(|id| d.node(*id).and_then(Node::children).is_some_and(|children| children.len() == 1));
+        transparent.extend(single.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied());
+        let mut members: Vec<_> =
+            others.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied().filter(|id| d.node(*id).is_some()).collect();
+        if !members.is_empty() {
+            members.sort_by_cached_key(|id| d.index_path(*id));
+            transparent.extend(plan(d, &members, o, false, None)?.transparent);
         }
         transparent.sort_by_cached_key(|id| d.index_path(*id));
         self.transparent = transparent;
         let art = self.kept.iter().filter(|id| gone.contains(id)).filter_map(|id| groups.get(id)).flat_map(|g| g.objects.iter().copied()).collect();
-        self.with_art_for_kept(d, o, &|id| gone.contains(id), art)
+        Ok(self.with_art_for_kept(d, o, &|id| gone.contains(id), art))
     }
 
     /// Puts `art` of `d` in the place of the kept objects that `replaced` accepts.

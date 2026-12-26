@@ -613,6 +613,28 @@ fn a_preview_leaves_out_an_open_path_with_a_hidden_see_through_fill_in_a_knockou
     assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [empty], "the fill is hidden");
 }
 
+/// The Flattener Preview counts an instance of a symbol that holds a see-through path without paint in a
+/// top layer with Knockout Group on, as in a layer without it.
+#[test]
+fn a_preview_counts_a_symbol_of_an_unpainted_see_through_path_in_a_knockout_layer() {
+    use vectorcraft_doc::{Knockout, Symbol};
+    let _settings = settings_lock();
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut s = session();
+        let square = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = doc.node(square).unwrap().clone();
+        art.id = doc.alloc_id();
+        art.appearance = vectorcraft_doc::Appearance::default().into();
+        art.opacity = 0.5;
+        doc.symbols.push(Symbol { name: "Clear".into(), art: std::sync::Arc::new(art), dynamic: false });
+        *doc.node_mut(square).unwrap() = Node::new(square, NodeKind::SymbolInstance { symbol: "Clear".into(), xf: Default::default() });
+        std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = knockout;
+        let preview = run(&mut s, "flattener.preview", json!({}));
+        assert_eq!(preview["counts"]["transparentObjects"].as_u64(), Some(1), "{knockout:?}");
+    }
+}
+
 /// The Flattener Preview counts nothing for a top layer whose settings do not change its opaque art, and
 /// nothing for a layer at 0% opacity with a see-through object over other art.
 #[test]

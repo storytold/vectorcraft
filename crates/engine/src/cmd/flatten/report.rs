@@ -168,7 +168,8 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
         return groups;
     }
     // The clipping path of such a layer clips in the group.
-    targets.clip_layers.retain(|id| !moved.values().any(|layer| layer == id));
+    let moved_layers: HashSet<_> = moved.values().copied().collect();
+    targets.clip_layers.retain(|id| !moved_layers.contains(id));
     let mut paths = art.index_paths(objects);
     let mut roots = vec![];
     for id in std::mem::take(&mut targets.roots) {
@@ -513,11 +514,11 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
 /// [`report`] where the objects in each of `groups` ([`group_layer_looks`]) that has nothing to flatten
 /// count one by one ([`Plan::with_objects_of_kept_groups`]).
 fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
-    let changed = |plan: Plan, d: &Document| {
+    let changed = |plan: Plan, d: &Document| -> Result<Plan> {
         if o.in_layers {
-            plan.with_art_of_kept_layers(d, o)
+            Ok(plan.with_art_of_kept_layers(d, o))
         } else if groups.is_empty() {
-            plan
+            Ok(plan)
         } else {
             plan.with_objects_of_kept_groups(d, o, groups)
         }
@@ -527,12 +528,11 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
         let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result =
-            report_with_plan(&prepared, o, &mut expansion, || Ok(changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared)))?;
+        let mut result = report_with_plan(&prepared, o, &mut expansion, || changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared))?;
         result.prepared = Some(prepared);
         return Ok(result);
     }
-    report_with_plan(doc, o, &mut expansion, || Ok(changed(plan(doc, roots, o, false, None)?, doc)))
+    report_with_plan(doc, o, &mut expansion, || changed(plan(doc, roots, o, false, None)?, doc))
 }
 
 /// What flattening `targets` of `doc`, with `groups` ([`group_layer_looks`]) among them, with `o` would
