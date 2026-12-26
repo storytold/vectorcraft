@@ -1,7 +1,8 @@
 use serde_json::json;
-use vectorcraft_color::Color;
+use vectorcraft_color::{Color, cms};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
+use super::value_lines;
 use crate::Session;
 
 fn session() -> Session {
@@ -93,6 +94,29 @@ fn a_legend_takes_names_values_and_a_position() {
         assert!(s.execute("addon.color.swatchLegend", &bad).is_err(), "{bad}");
     }
     assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+/// The CMYK and RGB values are the numbers the Color panel's sliders show, through the active color
+/// profiles: a color of another model is converted as `color.convert` converts it, and a CMYK color
+/// and a gray keep their own inks.
+#[test]
+fn values_of_another_model_are_converted_through_the_profiles() {
+    let line = |c: Color, value: &str| value_lines(c, &[value.to_string()], false).remove(0);
+    let blue = Color::rgb8(0x33, 0x66, 0x99);
+    assert_eq!(line(blue, "cmyk"), "C=87 M=61 Y=19 K=0", "the default color settings, as docs/mcp.md gives them");
+    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let profiles = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(profiles.clone(), || {
+        assert_eq!(line(blue, "rgb"), "R=51 G=102 B=153", "the working space's own numbers");
+        let lab = Color::lab(45.0, 40.0, -20.0);
+        for c in [blue, lab] {
+            let [cy, m, y, k] = profiles.to_cmyk(&c, settings.intent).map(|v| (v * 100.0).round() as i32);
+            assert_eq!(line(c, "cmyk"), format!("C={cy} M={m} Y={y} K={k}"), "{c:?}");
+        }
+        assert_ne!(line(lab, "cmyk"), line(lab.in_model(cms::Model::Cmyk), "cmyk"), "not the profile-free inks");
+        assert_eq!(line(Color::cmyk(0.0, 1.0, 1.0, 0.25), "cmyk"), "C=0 M=100 Y=100 K=25");
+        assert_eq!(line(Color::gray(0.4), "cmyk"), "C=0 M=0 Y=0 K=40");
+    });
 }
 
 /// A chip of a global swatch is linked to it: editing the swatch recolours the chip. Each label is

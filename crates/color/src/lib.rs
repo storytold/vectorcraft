@@ -126,7 +126,9 @@ impl Color {
     /// black ink alone where this color is that and `rgb` has about no more of a hue than it, and
     /// the other models as [`Color::from_display_rgb_in`] gives them.
     pub fn changed_to(self, rgb: [f32; 3]) -> Self {
-        let Color::Cmyk { c, m, y, .. } = self else { return Color::from_display_rgb_in(rgb, self.model()) };
+        if self.model() != cms::Model::Cmyk {
+            return Color::from_display_rgb_in(rgb, self.model());
+        }
         let [r, g, b] = rgb;
         let spread = |[r, g, b]: [f32; 3]| r.max(g).max(b) - r.min(g).min(b);
         let hue_added = || {
@@ -137,7 +139,7 @@ impl Color {
             let differs = |a: [f32; 3], b: [f32; 3]| spread([a[0] - b[0], a[1] - b[1], a[2] - b[2]]);
             differs(rgb, own) > 0.01 && differs(share(rgb), share(own)) > 0.02
         };
-        if c.max(m).max(y) > 0.005 || hue_added() {
+        if !self.is_inked_gray() || hue_added() {
             let [c, m, y, k] = cms::display_inks(rgb);
             return Color::Cmyk { c, m, y, k };
         }
@@ -272,13 +274,15 @@ impl Color {
     pub fn invert(&self) -> Self {
         Color::from_display_rgb(self.to_rgb().map(|v| 1.0 - v))
     }
-    /// The RGB inverse expressed in the colour's own model (CMYK through the profile-free
-    /// [`Color::to_cmyk`]; a grey's ink is inverted).
+    /// The RGB inverse expressed in the color's own model: CMYK separated through the active CMYK
+    /// profile ([`Color::changed_to`]); the ink of a gray, and of a CMYK color of black ink alone, is
+    /// inverted, so inverting it again gives the color back.
     pub fn invert_keep_model(&self) -> Self {
         match *self {
             Color::Gray { k } => Color::Gray { k: 1.0 - k },
+            Color::Cmyk { c, m, y, k } if self.is_inked_gray() => Color::Cmyk { c, m, y, k: 1.0 - k },
             // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
-            _ => Color::from_display_rgb_in(self.to_rgb().map(|v| 1.0 - v), self.model()),
+            _ => self.changed_to(self.to_rgb().map(|v| 1.0 - v)),
         }
     }
     /// Complement in the colour's own model: each component becomes (highest + lowest) − itself,
@@ -339,6 +343,11 @@ impl Color {
             Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 => Some(k),
             _ => None,
         }
+    }
+    /// Whether this is a CMYK color of black ink alone, or with no more than about one 8-bit level of
+    /// the other inks: a gray, whatever trace of a hue its black shows.
+    pub fn is_inked_gray(&self) -> bool {
+        matches!(*self, Color::Cmyk { c, m, y, .. } if c.max(m).max(y) <= 0.005)
     }
     /// Two colors of black ink alone ([`Color::black_ink`]) mixed at `t` in that ink: a gray
     /// between two grays, else a CMYK color. `None` when either color has another ink.
@@ -830,22 +839,40 @@ mod tests {
         let settings = cms::ColorSettings { rgb: narrow.clone(), ..Default::default() };
         let cms = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
         // Cyan's inverse is a red outside the working space.
-        let inverses = cms::with_active(cms, || {
+        let (shown, want, inks, separated) = cms::with_active(cms.clone(), || {
+            let inverse = |c: Color| c.to_rgb().map(|v| 1.0 - v);
             let cyan = Color::lab(91.1, -50.0, -15.0);
-            assert!(cyan.invert().to_rgb()[1] > cyan.to_rgb().map(|v| 1.0 - v)[1] + 0.02, "the working space clips the inverse");
+            assert!(cyan.invert().to_rgb()[1] > inverse(cyan)[1] + 0.02, "the working space clips the inverse");
             let ink = Color::cmyk(1.0, 0.0, 0.0, 0.0);
-            [(cyan.invert_keep_model(), cyan.to_rgb()), (ink.invert_keep_model(), ink.to_rgb())].map(|(c, of)| match c {
-                // Edit Colors' CMYK is profile-free.
-                Color::Cmyk { .. } => (c.to_rgb_uncalibrated(), of),
-                _ => (c.to_rgb(), of),
-            })
+            let separated = cms.srgb_to_cmyk(inverse(ink), cms::Intent::RelativeColorimetric);
+            (cyan.invert_keep_model().to_rgb(), inverse(cyan), ink.invert_keep_model(), separated)
         });
         assert!(cms::unregister_icc(&narrow));
-        for (got, of) in inverses {
-            let want = of.map(|v| 1.0 - v);
-            for (a, b) in got.into_iter().zip(want) {
-                assert!((a - b).abs() < 1.0 / 255.0, "{got:?}, not {want:?}");
-            }
+        for (a, b) in shown.into_iter().zip(want) {
+            assert!((a - b).abs() < 1.0 / 255.0, "{shown:?}, not {want:?}");
+        }
+        let [c, m, y, k] = separated;
+        assert_eq!(inks, Color::cmyk(c, m, y, k), "the inks of the inverse itself");
+    }
+
+    /// Black ink alone inverts as a gray's ink does: light tints stay apart, white paper and full
+    /// black trade places, inverting twice gives the ink back, and an 8-bit level of another ink
+    /// beside the black makes no difference. A color with a hue doesn't invert that way.
+    #[test]
+    fn black_ink_alone_inverts_as_a_gray() {
+        for space in [cms::GENERIC_CMYK, cms::FOGRA51_CMYK, cms::DEVICE_CMYK] {
+            let settings = cms::ColorSettings { cmyk: space.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                for (k, inverse) in [(0.0, 1.0), (0.0625, 0.9375), (0.125, 0.875), (0.75, 0.25), (1.0, 0.0)] {
+                    for trace in [0.0, 1.0 / 255.0] {
+                        let black = Color::cmyk(trace, 0.0, 0.0, k);
+                        assert_eq!(black.invert_keep_model(), Color::cmyk(trace, 0.0, 0.0, inverse), "{space}");
+                        assert_eq!(black.invert_keep_model().invert_keep_model(), black, "{space}: twice");
+                    }
+                }
+                let rose = Color::cmyk(0.2, 0.5, 0.3, 0.25);
+                assert_ne!(rose.invert_keep_model(), Color::cmyk(0.2, 0.5, 0.3, 0.75), "{space}: a color with a hue");
+            });
         }
     }
 

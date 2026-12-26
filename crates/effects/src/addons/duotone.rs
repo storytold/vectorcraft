@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_doc::color::{Color, cms::Model};
+use vectorcraft_doc::color::Color;
 
 use crate::adjust::{LUT, curve_at, curve_points_on, lookup, sample};
 use crate::raster::color_param;
@@ -29,7 +29,7 @@ pub const MAX_TONES: usize = 4;
 pub const MAX_CURVE_POINTS: usize = 64;
 
 /// The parameters' description (`effect.apply`).
-pub(crate) const PARAMS: &str = "{tones: [{color: \"#rrggbb\" or a colour object, swatch?: a global or spot swatch's name (with the swatch's colour as `color`), curve?: \"tint,ink tint,ink …\" or [[tint, ink], …] (0..100, at most 64 points; \"0,0 100,100\"), active?: true}] (up to four inks, overprinting; any past four are left out), skipSpot?: false (colours linked to a spot swatch keep their colour)} prints the grey-equivalent tone of each colour the object paints with the inks, each at the tint its curve gives for the tone's: with one tone of a swatch, as a tint of that swatch (a spot tone prints on its own plate); with several, as the CMYK mix of their tints";
+pub(crate) const PARAMS: &str = "{tones: [{color: \"#rrggbb\" or a colour object, swatch?: a global or spot swatch's name (with the swatch's colour as `color`), curve?: \"tint,ink tint,ink …\" or [[tint, ink], …] (0..100, at most 64 points; \"0,0 100,100\"), active?: true}] (up to four inks, overprinting; any past four are left out), skipSpot?: false (colours linked to a spot swatch keep their colour)} prints the grey-equivalent tone of each colour the object paints with the inks, each at the tint its curve gives for the tone's: with one tone of a swatch, as a tint of that swatch (a spot tone prints on its own plate); with several, as the CMYK mix of their tints, an RGB or Lab tone taking the inks edit.colors.toCMYK gives it, except that \"#000000\" is black ink alone";
 
 /// The dialog's defaults: one black tone, its curve linear.
 pub(crate) fn defaults() -> Value {
@@ -59,7 +59,8 @@ pub fn tone_curve_points(v: Option<&Value>) -> Vec<(f32, f32)> {
 #[derive(Clone, Debug, PartialEq)]
 struct Tone {
     color: Color,
-    /// `color` as CMYK inks, which several tones mix in.
+    /// `color`'s inks through the active color settings ([`Color::inks`]), or black ink alone for RGB
+    /// black: what several tones mix in.
     cmyk: [f32; 4],
     /// The swatch the colour is of, if any.
     swatch: Option<String>,
@@ -88,10 +89,9 @@ impl Duotone {
             .filter(|t| t.is_object() && flag(t, "active", true))
             .map(|t| {
                 let color = finite(color_param(t, Color::BLACK));
-                let cmyk = match color.in_model(Model::Cmyk) {
-                    Color::Cmyk { c, m, y, k } => [c, m, y, k].map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }),
-                    _ => [0.0, 0.0, 0.0, 1.0],
-                };
+                // A tone stands for an ink, so black, the dialog's first tone, is the black ink.
+                let inks = if color == Color::BLACK { [0.0, 0.0, 0.0, 1.0] } else { color.inks() };
+                let cmyk = inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
                 let pts = tone_curve_points(t.get("curve"));
                 let swatch = t.get("swatch").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
                 Tone { color, cmyk, swatch, curve: sample(|x| curve_at(&pts, x)) }
