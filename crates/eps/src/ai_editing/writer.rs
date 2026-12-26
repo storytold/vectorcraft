@@ -1512,19 +1512,8 @@ impl<'a> Writer<'a> {
                     self.end_group("U", xy);
                 }
             }
-            NodeKind::Path { path, rule, guide, .. } => {
-                if *guide {
-                    // A path for each subpath with points, with the guide's own transparency, not
-                    // the one the object before it set.
-                    let subpaths = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
-                    if subpaths > 0 && self.take_art(subpaths, copies::anchor_count(&path.subpaths)) {
-                        self.set_object_xy(xy.object());
-                        ai_ops::guide(&mut self.body, self.to_art, path, true);
-                    }
-                } else {
-                    self.shape(n, path, *rule, xy);
-                }
-            }
+            NodeKind::Path { path, guide: true, .. } => self.guide_path(path, xy),
+            NodeKind::Path { path, rule, .. } => self.shape(n, path, *rule, xy),
             NodeKind::Compound { rule, .. } => self.shape(n, &compound_path(n), *rule, xy),
             NodeKind::Text(_) => self.text(n, xy),
             NodeKind::Image(im) if n.is_distorted_image() => self.distorted_image(n, im, xy),
@@ -2438,6 +2427,16 @@ impl<'a> Writer<'a> {
     }
 
     // ---------- paths ----------
+
+    /// The guide `path`: a path for each subpath with points, with the guide's own transparency `xy`,
+    /// not the one the object before it set.
+    fn guide_path(&mut self, path: &PathData, xy: Xy) {
+        let subpaths = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+        if subpaths > 0 && self.take_art(subpaths, copies::anchor_count(&path.subpaths)) {
+            self.set_object_xy(xy.object());
+            ai_ops::guide(&mut self.body, self.to_art, path, true);
+        }
+    }
 
     /// A path's fills and strokes, with the path's transparency `xy`: one object with one fill and
     /// a plain stroke over it where it can be, else [`Self::paint_items`].
