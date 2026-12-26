@@ -22972,10 +22972,11 @@ The text wrap of an object stays on the art that Create Outlines, Outline Stroke
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The art of a symbol
 instance that has wrap objects with different options inside it, or one beside objects without any, but no text wrap
-itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
-objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, art that has
-a text wrap, or wrap objects inside it, keeps those and the instance's options are dropped. Art without any gets the
-instance's options. When a raster effect other than a drop shadow or outer glow (a blur, feather
+itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to
+Symbol and Expand replace it with the instance's, and wrap objects inside the art keep their own. When Expand Appearance
+turns an instance into the art of its symbol, art that has a text wrap, or wrap objects inside it, keeps those and the
+instance's options are dropped. Art without any gets the instance's options. When a raster effect other than a drop
+shadow or outer glow (a blur, feather
 or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
 with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
 whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
