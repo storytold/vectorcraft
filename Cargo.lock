@@ -10365,6 +10365,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-ui-dialogs"
+version = "0.25.3"
+dependencies = [
+ "craft",
+ "craft-geom",
+ "egui",
+ "serde",
+ "serde_json",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-tools",
+]
+
+[[package]]
 name = "vectorcraft-ui-egui"
 version = "0.25.3"
 dependencies = [
@@ -10411,6 +10430,7 @@ dependencies = [
  "vectorcraft-text",
  "vectorcraft-three-d",
  "vectorcraft-tools",
+ "vectorcraft-ui-dialogs",
  "wat",
  "web-time",
 ]
