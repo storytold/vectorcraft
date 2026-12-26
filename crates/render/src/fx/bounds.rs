@@ -4123,13 +4123,14 @@ mod tests {
     }
 
     /// `Top` shows `Above`, `Found` and `Past`. The search looks at `Past`, ends at `Found`, which has the
-    /// object, and leaves `Above` for a search that asks about it. The answer about `Past` is kept.
+    /// object, and leaves `Above` for a search that asks about it. The answer about `Past` is kept. The
+    /// square after the object in `Found` is never looked at.
     #[test]
     fn a_symbol_search_ends_at_the_object_and_keeps_what_it_learned() {
         let mut doc = Document::new(200.0, 200.0);
         add_symbol(&mut doc, "Top", vec![instance_of(101, "Above"), instance_of(102, "Found"), instance_of(103, "Past")]);
         add_symbol(&mut doc, "Above", (1..=20).map(plain_square).collect());
-        add_symbol(&mut doc, "Found", vec![plain_square(21)]);
+        add_symbol(&mut doc, "Found", vec![plain_square(21), plain_square(23)]);
         add_symbol(&mut doc, "Past", vec![plain_square(22)]);
         let symbols = doc.symbol_boxes();
         let looked = std::cell::Cell::new(0);
@@ -4139,6 +4140,28 @@ mod tests {
         };
         for (name, held, count) in [("Top", true, 8), ("Past", false, 8), ("Found", true, 8), ("Above", false, 29)] {
             assert_eq!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), held, "{name}");
+            assert_eq!(looked.get(), count, "after {name}");
+        }
+    }
+
+    /// `Top` shows `Hidden`, `Found` and `Past`, and `Past` shows `Hidden` too. `Hidden` and `Found` have
+    /// the object. The search looks at `Past` first, then at the `Hidden` that `Past` shows, and ends
+    /// there, before `Found`. The answer kept about `Past` is that it holds the object.
+    #[test]
+    fn a_symbol_listed_twice_is_searched_before_the_answer_of_the_symbol_that_shows_it_is_kept() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Top", vec![instance_of(1, "Hidden"), instance_of(2, "Found"), instance_of(3, "Past")]);
+        add_symbol(&mut doc, "Hidden", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Found", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Past", vec![instance_of(5, "Hidden")]);
+        let symbols = doc.symbol_boxes();
+        let looked = std::cell::Cell::new(0);
+        let wanted = |n: &Node| {
+            looked.set(looked.get() + 1);
+            n.id == NodeId(4)
+        };
+        for (name, count) in [("Top", 8), ("Past", 8), ("Hidden", 8), ("Found", 10)] {
+            assert!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), "{name}");
             assert_eq!(looked.get(), count, "after {name}");
         }
     }
