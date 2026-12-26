@@ -327,7 +327,10 @@ impl<'a> Reader<'a> {
                 self.open(Kind::Clip, hidden)?
             }
             "U" | "*U" | "*W" | "Q" => self.end_container(w, hidden)?,
-            "Lb" => self.layer_attrs(&vals),
+            "Lb" => {
+                self.begin_hidden_layer(hidden)?;
+                self.layer_attrs(&vals)
+            }
             "Ln" => {
                 if let Some(Frame { kind: Kind::Layer(a), .. }) = self.frames.last_mut() {
                     a.name = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
@@ -552,6 +555,22 @@ impl<'a> Reader<'a> {
         if ended {
             self.plugin_group_ended();
         }
+    }
+
+    /// `%AI5_BeginLayer`: a layer opens.
+    pub(super) fn begin_layer(&mut self) -> Result<(), String> {
+        self.multi_mask_layer_starts()?;
+        self.open(Kind::Layer(Box::default()), false)?;
+        self.multi_mask_go_on();
+        Ok(())
+    }
+
+    /// An `Lb` on a `%_` line (`hidden`) opens its layer, one in an opacity mask's art for example: the
+    /// scanner skips the `%_%AI5_BeginLayer` before it as a comment. A layer whose `%AI5_BeginLayer` was
+    /// read, and which has no options yet, is the one the `Lb` is for.
+    fn begin_hidden_layer(&mut self, hidden: bool) -> Result<(), String> {
+        let begun = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(a), .. }) if a.color.is_none());
+        if hidden && !begun { self.begin_layer() } else { Ok(()) }
     }
 
     /// `… Lb`: a layer's options, `visible preview unlocked printing dimmed`, then the colour index

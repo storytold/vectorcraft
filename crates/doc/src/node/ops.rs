@@ -1113,7 +1113,7 @@ impl Node {
     /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
     fn scale_strokes_and_effects(&mut self, a: Affine, sc: &Scaling) {
         let Some(k) = sc.stroke_factor(a) else { return };
-        if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
+        if matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a, sc.repeater_extent)) {
             return;
         }
         self.appearance.scale_strokes(k);
@@ -1131,7 +1131,7 @@ impl Node {
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
-        let whole = Scaling { repeater_extent: false, ..*sc };
+        let whole = sc.with_repeaters_whole();
         let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);

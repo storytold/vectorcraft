@@ -11,6 +11,7 @@ use crate::*;
 mod hex_grid;
 mod last_settings;
 mod plugin_boundary;
+mod resize_option;
 mod template_recursion;
 
 include!("../../../engine/src/tests/support/repeater.rs");
@@ -1313,7 +1314,7 @@ fn resizing_a_grid_repeater_past_the_layout_work_limit_is_refused() {
         let mut s = session();
         let other = rect(&mut s, 10.0, -0.5, 1.0, 1.0);
         let (boundary, _) = thin_strip_repeater(&mut s);
-        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+        s.execute("object.repeater.options", &json!({"resizeChangesCount": true})).unwrap();
         if anchor {
             s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
         }
@@ -1434,19 +1435,21 @@ fn transform_each_checks_only_grid_repeaters_that_resize_their_boundaries() {
         let repeater = id_of(
             &s.execute(
                 "object.repeater.make",
-                &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 1.5, "spaceY": 1.5}),
+                &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 1.5, "spaceY": 1.5, "resizeChangesCount": enabled}),
             )
             .unwrap(),
         );
         assert!(cells_and_copies(&mut s).2 > 0);
-        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": enabled})).unwrap();
 
         // At the translated position, the scaled boundary is smaller than the spacing between floats.
         s.execute("object.transformEach", &json!({"scaleH": 1e-18, "scaleV": 1e-18, "reflectX": true, "moveH": 1024, "moveV": 1024})).unwrap();
         let doc = &s.doc().unwrap().doc;
         let NodeKind::Repeat(spec) = &doc.node(repeater).unwrap().kind else { panic!("The object must be a Repeat.") };
         assert!(!spec.repeater_fit_valid_with_doc(doc));
-        spec.clone()
+        let mut spec = spec.clone();
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("The object must be a Repeater.") };
+        assert_eq!(grid.resize_changes_count.take(), Some(enabled));
+        spec
     };
     assert_eq!(transform(false), transform(true));
 }
@@ -1755,20 +1758,18 @@ fn replaying_a_pattern_only_preview_batch_keeps_the_resolved_extent_option() {
 }
 
 #[test]
-fn transform_again_after_a_grid_repeater_preview_keeps_the_resolved_extent_option() {
+fn transform_again_after_a_grid_repeater_preview_follows_its_own_option() {
     let mut s = session();
     let (boundary, _) = shapes(&mut s);
-    s.execute("object.repeater.make", &json!({"geometry": "grid", "boundary": boundary.0})).unwrap();
+    s.execute("object.repeater.make", &json!({"geometry": "grid", "boundary": boundary.0, "resizeChangesCount": true})).unwrap();
     let boundary_width = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
     let start_width = boundary_width(&s);
     let (cell_width, cell_height, _) = cells_and_copies(&mut s);
 
-    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
     s.begin_interaction("Transform").unwrap();
     s.preview("object.transformEach", &json!({"scaleH": 200})).unwrap();
     s.commit_interaction().unwrap();
 
-    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": false})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
 
     let (width, height, _) = cells_and_copies(&mut s);
@@ -1778,7 +1779,7 @@ fn transform_again_after_a_grid_repeater_preview_keeps_the_resolved_extent_optio
 }
 
 #[test]
-fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
+fn resizing_a_grid_repeater_changes_its_copy_count_with_its_option_on() {
     let mut s = session();
     shapes(&mut s);
     s.execute("object.repeater.make", &json!({})).unwrap();
@@ -1791,19 +1792,20 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     assert!(s.journal.last().unwrap().1.get("repeaterExtent").is_none(), "{:?}", s.journal.last());
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // With the preference on, the cells keep their size and more copies fit.
-    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    // With the option on, the cells keep their size and more copies fit. The journal needs no choice, since the
+    // Repeater has its own.
+    s.execute("object.repeater.options", &json!({"resizeChangesCount": true})).unwrap();
     let before = undo_steps(&s);
     s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
     let (direct_w, direct_h, direct_count) = cells_and_copies(&mut s);
     assert_eq!((direct_w, direct_h), (w, h));
     assert!(direct_count > copies);
-    assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
+    assert!(s.journal.last().unwrap().1.get("repeaterExtent").is_none(), "{:?}", s.journal.last());
     assert_eq!(undo_steps(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
 
     // Committing the preview records one step and keeps the explicit resize option.
-    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": false})).unwrap();
+    s.execute("object.repeater.options", &json!({"resizeChangesCount": false})).unwrap();
     let before = undo_steps(&s);
     s.begin_interaction("Transform").unwrap();
     s.preview("object.transform", &json!({"matrix": [2, 0, 0, 1, 0, 0], "repeaterExtent": true})).unwrap();
@@ -1814,7 +1816,7 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true), "the journal keeps the choice");
     assert_eq!(undo_steps(&s), before + 1);
 
-    // Transform Again uses the committed resize option with the preference off.
+    // Transform Again uses the committed resize option with the Repeater's own off.
     s.execute("object.transformAgain", &json!({})).unwrap();
     let (again_w, _, again) = cells_and_copies(&mut s);
     assert!(again_w == w && again > wider, "{again} copies of {again_w}");
@@ -1822,12 +1824,11 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(cells_and_copies(&mut s), (w, h, copies));
 
-    // Transform Each uses the preference, and Transform Again with the parameter set to false scales the whole Repeater.
-    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    // Transform Each uses the option, and Transform Again with the parameter set to false scales the whole Repeater.
+    s.execute("object.repeater.options", &json!({"resizeChangesCount": true})).unwrap();
     s.execute("object.transformEach", &json!({"scaleH": 200, "scaleV": 100})).unwrap();
     let (each_w, _, each) = cells_and_copies(&mut s);
     assert!(each_w == w && each > copies, "{each} copies of {each_w}");
-    assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
     s.execute("object.transformAgain", &json!({"repeaterExtent": false})).unwrap();
     assert_eq!(cells_and_copies(&mut s).0, 2.0 * w);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1835,9 +1836,9 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     let err = s.execute("object.transformEach", &json!({"scaleH": 200, "repeaterExtent": "yes"})).unwrap_err().to_string();
     assert!(err.contains("repeaterExtent"), "{err}");
 
-    // A replayed step without the param scales the whole Repeater.
+    // A replayed step without the param follows the option too.
     s.replay("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
-    assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies));
+    assert_eq!(cells_and_copies(&mut s), (direct_w, direct_h, direct_count));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(cells_and_copies(&mut s), (w, h, copies));
 
@@ -1859,7 +1860,7 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     assert!(turned_w == w && turned_h == h && turned_count > copies, "{turned_count} copies of {turned_w} by {turned_h}");
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // The param takes precedence over the preference, and must be true or false.
+    // The param takes precedence over the option, and must be true or false.
     s.execute("object.scale", &json!({"sx": 200, "sy": 100, "repeaterExtent": false})).unwrap();
     assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies));
     s.execute("edit.undo", &json!({})).unwrap();
@@ -2203,7 +2204,7 @@ fn zero_box_width_scales_a_turned_grid_repeater_whole() {
         } else {
             s.execute("object.setBounds", &params).unwrap();
             if extent.is_none() {
-                assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
+                assert_eq!(s.journal.last().unwrap().1["repeaterExtentDefault"], json!(true));
             }
         }
 

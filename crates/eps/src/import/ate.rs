@@ -312,7 +312,7 @@ pub(crate) const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
 pub(crate) const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
-const MAX_PARA_STYLE_TABS: usize = 1 << 16;
+pub(crate) const MAX_PARA_STYLE_TABS: usize = 1 << 16;
 pub(crate) const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
 pub(crate) const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
@@ -1029,6 +1029,8 @@ impl Texts {
                         // Files start new type at Standard in the Normal style's sheet and give each
                         // run its own value: it isn't a setting of the document's Normal style.
                         "35" => name != NORMAL_CHAR_STYLE || !c.standard_vertical_roman,
+                        // A number that gives no language is passed over ([`Self::character_style`]).
+                        "38" => set.iter().any(|features| features.get(key).and_then(Val::num).and_then(dictionary_language).is_some()),
                         // Type without a stroke has none of a stroke's attributes ([`char_style`]).
                         "60" | "61" | "62" | "63" | "64" => !c.stroke.is_none(),
                         _ => true,
@@ -2835,6 +2837,7 @@ const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["12"], &["all_caps", "small_caps"]),
     (&["13"], &["position"]),
     (&["35"], &["tateChuYoko", "standardVerticalRoman"]),
+    (&["38"], &["language"]),
     (&["49"], &["akiLeft"]),
     (&["50"], &["akiRight"]),
     (&["53", "56"], &["fill"]),
@@ -2883,6 +2886,7 @@ fn char_attrs(c: &CharStyle) -> Option<serde_json::Map<String, serde_json::Value
         ("position", json!(c.position)),
         ("tateChuYoko", json!(c.tate_chu_yoko)),
         ("standardVerticalRoman", json!(c.standard_vertical_roman)),
+        ("language", json!(c.language)),
         ("akiLeft", json!(c.aki_left)),
         ("akiRight", json!(c.aki_right)),
         ("overprint_stroke", json!(c.overprint_stroke)),
@@ -3454,6 +3458,11 @@ mod tests {
             ("/35 1", json!({"tateChuYoko": false, "standardVerticalRoman": true})),
             ("/35 2", json!({"tateChuYoko": false, "standardVerticalRoman": false})),
             ("/35 3", json!({"tateChuYoko": true, "standardVerticalRoman": false})),
+            ("/38 3", json!({"language": "fr-CA"})),
+            // The default language is set like another; a number that gives none isn't.
+            ("/38 0", json!({"language": "en-US"})),
+            ("/38 999", json!({})),
+            ("/38 (3)", json!({})),
             ("/49 250", json!({"akiLeft": 250.0})),
             ("/50 1e9", json!({"akiRight": MAX_AKI})),
             ("/60 false", json!({"overprint_stroke": false})),
@@ -3467,14 +3476,14 @@ mod tests {
         ];
         let names: Vec<_> = (0..cases.len()).map(|i| format!("Case {i}")).collect();
         let sheets: Vec<_> = names.iter().zip(&cases).map(|(name, (keys, _))| (name.as_str(), format!("/5 0 /6 << {keys} >>"))).collect();
-        let normal = format!("/4 true /5 11 /10 30 /11 2 /35 1 /49 5 /60 true {stroke}");
+        let normal = format!("/4 true /5 11 /10 30 /11 2 /35 1 /38 4 /49 5 /60 true {stroke}");
         let read_defs = defs(&normal, &sheets);
         assert_eq!(read_defs.len(), cases.len() + 1);
         for (def, (keys, attrs)) in read_defs[1..].iter().zip(&cases) {
             assert_eq!(json!(def.attrs), *attrs, "{keys}");
         }
         let normal = json!({
-            "leading": null, "rotation": 30.0, "kerning": null, "opticalKerning": true, "akiLeft": 5.0,
+            "leading": null, "rotation": 30.0, "kerning": null, "opticalKerning": true, "language": "de", "akiLeft": 5.0,
             "stroke": red, "stroke_width": 2.0, "overprint_stroke": true,
         });
         assert_eq!(read_defs[0].name, NORMAL_CHAR_STYLE);
