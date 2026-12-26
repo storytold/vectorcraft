@@ -263,6 +263,8 @@ pub(super) struct State {
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
+    /// The path of the type whose `TextPath` the run read last ([`paths::text_path`]).
+    text_outline: RefCell<Option<paths::text_path::Outline>>,
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
@@ -572,7 +574,8 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text path, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -594,6 +597,7 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             "PathPoint" => {
                 paths::this_point(&h, &a)?;
             }
+            "TextPath" => paths::text_path::check(&h, &a)?,
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
             }
@@ -929,9 +933,9 @@ fn coords_of(d: &Data) -> std::result::Result<Coords, HostError> {
 
 /// Selects `before` again in the active document `doc` with the selection commands, so that the
 /// journal holds the change: a Layers panel target, a dynamic symbol instance's object or an Objects
-/// on Path group's object with its own command, else the objects in their order with their
-/// direct-selected anchors, then the segments, the ruler guides and the key object, guide or anchor.
-/// Objects that are now deleted, hidden or locked are left out.
+/// on Path group's object with its own command, else type paths as type paths or the objects in
+/// their order with their direct-selected anchors, then the segments, the ruler guides and the key
+/// object, guide or anchor. Objects that are now deleted, hidden or locked are left out.
 fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -> std::result::Result<(), HostError> {
     // Slices selected with the Slice Selection tool are the whole selection when there are any.
     let slices: Vec<u64> = before.slices.iter().filter(|i| doc.is_slice(**i)).map(|i| i.0).collect();
@@ -966,10 +970,13 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
     let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
+    let ids = || json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()});
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
+    } else if before.is_type_paths() && done_unless_refused(command(h, "select.typePath", &ids()))? {
+        // Refused when one of them has no type path now; they are then selected as objects below.
     } else if !kept.iter().any(partial) {
-        command(h, "select.set", &json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+        command(h, "select.set", &ids())?;
     } else {
         // One `select.anchorsMany` selects every object in its order: a partly selected path with
         // its anchors, a whole path with all of them and any other object with none. A path with
@@ -2393,7 +2400,8 @@ fn assign_selection(h: &Host, doc: Doc, v: &Data) -> Answer {
 
 /// Makes `ids` the selection of `doc`, with no command when it already is: the same objects, each
 /// selected as a whole (no dynamic symbol instance's object or Objects on Path group's object
-/// chosen in it), and no ruler guide, slice, key or Layers panel target.
+/// chosen in it, and no type by its type path alone), and no ruler guide, slice, key or Layers
+/// panel target.
 fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
     let same = with_doc(h, doc, |_, st| {
         let sel = &st.selection;
@@ -2408,6 +2416,7 @@ fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
             && sel.key.is_none()
             && sel.key_guide.is_none()
             && sel.key_anchor.is_none()
+            && sel.type_paths.is_empty()
     });
     if same {
         return Ok(Data::Undefined);
@@ -2864,10 +2873,30 @@ fn item_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id))))
 }
 
+/// `selected = true` selects the object whole, as an assignment to the document's `selection` does,
+/// next to what is selected already; `false` deselects it with its direct-selected anchors and
+/// segments. A value that would change nothing runs no command.
 fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
-    if with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id)) == on {
+    // A selected object may be selected only in part: a path by its anchors or segments, a group by
+    // a path in it that is, type by its type path. `true` selects type itself, and with it any
+    // other type selected by its type path: a selection holds type paths only when every selected
+    // object is one.
+    let same = with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        if sel.objects.contains(&item.id) != on || (on && sel.is_part_selected(item.id)) {
+            return Ok::<_, HostError>(false);
+        }
+        let picked = sel.anchors.len().max(sel.segments.len());
+        if !on || picked == 0 || !st.doc.node(item.id).is_some_and(|n| n.is_container()) {
+            return Ok(true);
+        }
+        // Looking for picked paths inside the object is charged by the number of picked paths.
+        h.charge_call(picked as u64)?;
+        Ok(!sel.with_picked_paths(&st.doc).contains(&item.id))
+    })?;
+    if same {
         if on {
             text::selection::end_in(h, item.doc.uid);
         }
@@ -2876,10 +2905,17 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     // Adding or removing the one object keeps how the others are selected (their direct-selected
     // anchors and segments, and the key object).
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
-    let id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (id, params) = selected_command(&ids, on);
+    on_doc(h, item.doc.uid, false, |h| command(h, id, &params))?;
     text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
+}
+
+/// The command and its params that add the objects `ids` to the selection, each selected whole
+/// (`on`), or deselect them, which are all selected.
+fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
 /// Whether the object or layer `n` is an object slice.

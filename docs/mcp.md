@@ -2088,6 +2088,14 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+`paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
+they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
+selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+With `aligned: true`, `item` is a row of the first named type path, and a type path without a matching row stays as it is.
+`appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
+id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
+on a locked artboard. `target` makes no difference here: null counts as omitted, and a value other than `object` or
+`contents` is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
@@ -5326,8 +5334,9 @@ through `$`:
   entry `[i]` gives. Each page item
   (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/) has `typename`, `parent`, `name`, `note` (the
   Attributes panel's note, trimmed as `attributes.set` trims it), `hidden`, `locked`, `selected` (assigning it adds
-  or removes only that object, as `select.add` and `select.toggle` do, and the other objects stay selected as they
-  were), `opacity` (0 to
+  or removes only that object, as `select.add` with `whole: true` and `select.toggle` do, and the other objects stay
+  selected as they were; a path with only some anchors or segments selected reads `true`, and assigning `true` selects
+  it whole, which is VectorCraft's own rule), `opacity` (0 to
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
@@ -5573,7 +5582,7 @@ through `$`:
   beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
   `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
-  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
+  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection, each object whole (`select.add` with `whole: true`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
@@ -6216,8 +6225,11 @@ through `$`:
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
   its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
   from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
-  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. With Global Edit on, the change is passed on to the other
-  members from what is still selected after the lost points are deselected.
+  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. It takes area
+  type and type on a path outside perspective too, and replaces their type path: each subpath then needs at least two
+  anchors, a new height along the frame's own axes turns Auto Size off, and subpaths equal to the ones the type has
+  record no undo step. With Global Edit on, the change is passed on to the other members from what is still selected
+  after the lost points are deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
@@ -6417,8 +6429,10 @@ through `$`:
   `removeAll()`. `add()` makes empty point type at the origin and `pointText(anchor, orientation?)` at `anchor`, both
   with `text.create`; `areaText(path, orientation?)` and `pathText(path, startTValue?, endTValue?, orientation?)` turn
   a `PathItem` into area type or type on a path with `text.createInPath`, the orientation being a `TextOrientation`
-  value; a `startTValue` or `endTValue` that is given throws an error that says it is not available yet, and
-  `baseFrame` and `postFix` thread the new frame as the threaded-type paragraph below describes. A `Layer` and a
+  value; `startTValue` and `endTValue` set where the type starts and ends, as the members of the same names do (an
+  `endTValue` of 0 or none is the end of an open path and once round a closed one; a value that is not on the path
+  throws and leaves the path as it was),
+  and `baseFrame` and `postFix` thread the new frame as the threaded-type paragraph below describes. A `Layer` and a
   `GroupItem` have `textFrames` with the same members. VectorCraft's own rules for
   them: they list the type objects directly in the layer or group, topmost first, and their `add()`, `pointText`,
   `areaText` and `pathText` put the new type on top of the layer's or group's contents, whatever the current layer.
@@ -6438,7 +6452,70 @@ through `$`:
   `AREATEXT` or `PATHTEXT`), `contents`, `orientation`, `textRange`, `characters`, `words`, `paragraphs`,
   `createOutline()` (Type › Create Outlines, giving the group of outlines, or `null` when the type has nothing to
   outline and the command removes it), `convertPointObjectToAreaObject()` and
-  `convertAreaObjectToPointObject()`. A `TextRange` (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
+  `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command
+  (except an `endTValue` that adds a bracket, and a `startTValue` of 0 for type that starts before an open path):
+  - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
+    rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
+  - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
+    the path's segments from 0, the one that closes a closed path last: its whole part is the segment and its fraction
+    the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
+    number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
+    end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. On a closed path, an end less
+    than a billionth of the path's length past the start is at the start, and the type goes all the way round. Type that
+    starts before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the
+    path's start.
+  - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
+    with `object.move`. Type in perspective gives the place it is drawn at.
+  - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
+    thread; when one of them is hidden or locked, it throws, unless every frame has the value already.
+  - `antialias` is the frame's anti-aliasing method, a `TextAntialias` value (`NONE`, `SHARP`, `CRISP`, `STRONG`), set
+    with `text.setFormat`.
+  - `matrix` is read-only: a `Matrix` record (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/) from the type's own
+    space to script coordinates. The Y axis of the type's space runs the way `app.coordinateSystem`'s does, so upright
+    type gives the `mValueA` to `mValueD` of the identity in both systems. Type in perspective has no such matrix, and
+    reading it throws.
+
+  The area members throw for a frame that is not area type, the path members for one that is not type on a path, and
+  `anchor` for one that is not point type, read or set. A bad value throws and changes nothing. These ranges, the meaning
+  of a T value and the errors are VectorCraft's own rules.
+
+  `TextFrame.textPath` is read-only: the `TextPath` (https://ai-scripting.docsforadobe.dev/jsobjref/TextPath/) of area
+  type or type on a path. It has:
+  - `pathPoints`, `closed`, `area` and `setEntirePath()`, which work as a `PathItem`'s do and are written with
+    `path.setAnchors`;
+  - `position`, `left`, `top`, `width` and `height`, the box of the path without its stroke. Setting one moves or scales
+    the path alone, and the characters keep their size;
+  - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
+    theirs;
+  - `selectedPathPoints` and `selected` of a point. The points of a type path are selected together. All of them read
+    `ANCHORPOINT` while the type is selected, as a type path or as an object, or a group that holds it is, and
+    `NOSELECTION` otherwise. Assigning `ANCHORPOINT` selects the type path (`select.typePath`) next to other selected type
+    paths, or adds the type (`select.add`) when anything else is selected, ruler guides included, which stay selected.
+    `NOSELECTION` deselects it (`select.remove`). A loop that gives the points different values leaves all of them with
+    the last value it assigned. Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws
+    in a selected group. Assigning the frame to `document.selection`, or `true` to its `selected` or its layer's
+    `hasSelectedArtwork`, selects the type itself when only its type path is selected. Each `select.add` here also turns
+    the other selected type paths into their type, because type paths are selected only next to each other;
+  - `evenodd`, `opacity` and `blendingMode`, which read `false`, `100` and `BlendModes.NORMAL`. A type path fills by the
+    nonzero rule and has no opacity or blend mode of its own. Assigning the value it reads does nothing, and another value
+    throws. The text frame's `opacity` and `blendingMode` change the path and the characters together;
+  - `parent` (the frame's), `editable` and `typename`.
+
+  These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
+  than 0 and at most 3,999,856 points, on an infinite canvas too. A size or position in range still throws when the path
+  would reach past the document's coordinate limit (4,000,000 points from the origin on either axis, 1,000,000,000 on an
+  infinite canvas). A size the path does not have, such as the height of a level line, cannot be set. A change to the
+  height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
+  `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
+  type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket before
+  the start or within 1e-9 of the path's length after it, and moves a start at the path's end to its start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `clipping`, `guides`, `note`,
+  `polarity` and `resolution` throw an error that says they are not available yet.
+
+  A `TextRange`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
   `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
   `remove()`, `changeCaseTo(type)`, `duplicate(relativeObject?, insertionLocation?)` and
@@ -6462,8 +6539,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
   `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
   the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`, `UPPERCASE`) hold
-  strings such as `"Justification.CENTER"`.
+  `TextOrientation`, `TextAntialias`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`,
+  `UPPERCASE`) hold strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
   paragraph break as `\r` and a forced line break as `\u0003`, and takes `\r`, `\n` or `\r\n` for a paragraph break. A
@@ -6515,7 +6592,7 @@ through `$`:
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
   for `app.undo()`, which then takes back the edit before them. Every other call is one step, also when the text
   then reads the same, as when the first character of `aa` moves to the end, and one that throws changes nothing. Members
-  the help pages list that are not here, such as `TextFrame.textPath` and `TextRange.kerning`, throw an error that says
+  the help pages list that are not here, such as `TextRange.kerning`, throw an error that says
   they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
@@ -6639,8 +6716,8 @@ through `$`:
   a frame links the last frame of one story to the first frame of another, whose text flows on after the first story's
   text, and `null` breaks that link, no text moving across it. `areaText(path, orientation?, baseFrame?,
   postFix?)` and `pathText(path, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)` thread the new frame
-  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
-  not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
+  after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`.
+  `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
   `words`, `paragraphs`, `lines`, `insertionPoints`, `textRanges` and `textSelection`.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
@@ -8311,6 +8388,9 @@ source art stays at its bottom.
 `select.set {ids}` replaces the selection, `select.add {ids}` adds to it,
 `select.toggle {id}` or `select.toggle {ids}` toggles each target, and `select.remove {id}` or `select.remove {ids}`
 takes each target out of the selection.
+`select.add` leaves a listed object that is selected already as it is, with only the anchors or segments picked on it;
+`whole: true` selects each listed object whole and clears the picks on it and on the paths inside it. The key object,
+guide or anchor stays.
 `select.remove` also takes out an object inside a selected group or compound path and keeps the rest of the group
 selected: the outermost selected object around it leaves the selection, and the objects inside it on the way down to
 the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. When one
@@ -22940,7 +23020,10 @@ Pressing Escape while dragging out a new type frame cancels the drag and keeps t
 As in the reference app, dragging a bounding-box handle of area type resizes its type area instead of scaling the
 type: the Selection tool sends `object.transform {matrix, typeAreas: true}`, which reshapes the frame of each area
 type object it transforms (other objects, type inside groups and point type transform as usual) and reflows the
-text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
+text at its size, through its thread too. The document's coordinate limit applies to the frame as it is on the page,
+also when the type is scaled. A frame of type scaled down so far that its points lie more than 1,000,000,000 points
+out in the type's own space is refused too, because no text is laid out there. A transform that would take a frame past
+either limit is an error and changes nothing. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
 frames in one step, `guides: [dx, dy]` moves the selected ruler guides too (Direct Selection moving picked frame anchors), and
