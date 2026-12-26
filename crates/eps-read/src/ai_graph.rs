@@ -1047,10 +1047,15 @@ pub(crate) type Line = (Paint, f64, Option<SeriesStrokeStyle>);
 /// The fills and strokes of `p` that draw. The writers leave out the others, and the reader reads
 /// nothing in their place.
 fn drawn_items(p: &Node) -> impl Iterator<Item = &AppearanceItem> {
-    p.appearance.items.iter().filter(|item| match item {
+    p.appearance.items.iter().filter(|item| draws(item))
+}
+
+/// Whether fill or stroke `item` draws.
+fn draws(item: &AppearanceItem) -> bool {
+    match item {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
-    })
+    }
 }
 
 /// Whether a series keeps every setting of the strokes that draw path `p`, one of its marks

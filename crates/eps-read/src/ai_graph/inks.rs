@@ -8,7 +8,7 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, GraphicStyle, MAX_GRAPH_SERIES, Node, NodeId, NodeKind, SeriesPaint};
 
-use super::{EDGE, drawn_items};
+use super::{EDGE, drawn_items, draws};
 
 /// How far apart the aspects of two radial gradients that are the same may be.
 const SAME_ASPECT: f64 = 1e-3;
@@ -446,12 +446,12 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
     if all_at(&|_| geom, Reuse::Same, false) { shared(Some(geom), g.angle, false, false) } else { None }
 }
 
-/// Give the gradients on `mark`, a path of a series whose paint is `slot`, the place that the graph gives them when it
-/// draws the mark again. The marks read from a file have the file's rounded numbers, and `slot` a place worked out from
+/// Give the gradients that draw `mark`, a path of a series whose paint is `slot`, the place that the graph gives them when
+/// it draws the mark again. The marks read from a file have the file's rounded numbers, and `slot` a place worked out from
 /// them.
 pub(crate) fn place_as_kept(mark: &mut Node, slot: &SeriesPaint) {
     let Some(bounds) = mark.geometric_bounds() else { return };
-    for item in &mut mark.appearance.items {
+    for item in mark.appearance.items.iter_mut().filter(|item| draws(item)) {
         let (kept, unit_box, on) = match &*item {
             AppearanceItem::Fill(_) => (&slot.fill, slot.fill_unit_box, bounds),
             AppearanceItem::Stroke(s) => (&slot.stroke, slot.stroke_unit_box, s.paint_bounds(bounds)),
@@ -475,8 +475,8 @@ fn near(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, within: f64) -> 
     near_within(kind, a, b, (within, within), (within, within))
 }
 
-/// [`near`] with tolerances of their own across and down: `point` for the start and the focal point, and `end` for the
-/// end or a circle's radius.
+/// [`near`] with tolerances of their own across and down: `point` for the start, focal point, and radius across an
+/// ellipse's vector, and `end` for the end or a circle's radius.
 fn near_within(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, point: (f64, f64), end: (f64, f64)) -> bool {
     let at = |p: kurbo::Point, q: kurbo::Point, (x, y): (f64, f64)| ((p.x - q.x) / x).hypot((p.y - q.y) / y) <= 1.0;
     if kind == GradientKind::Linear {
@@ -484,18 +484,21 @@ fn near_within(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, point: (f
     }
     // Two circles, or ellipses that differ from one by no more than the tolerance, are alike whatever way they point.
     let radii = [a.length(), a.length() * a.aspect, b.length(), b.length() * b.aspect];
+    let [a_along, a_across, b_along, b_across] = radii;
     let (least, most) = radii.iter().fold((f64::INFINITY, 0.0_f64), |(least, most), r| (least.min(*r), most.max(*r)));
     let within = end.0.min(end.1);
     let circles = kind == GradientKind::Radial && most - least <= within;
     // Turning an ellipse moves its edge by no more than the turn times the difference of its radii.
     let same_ellipse = || {
-        let [a_along, a_across, b_along, b_across] = radii;
         let turn = (a.end - a.start).cross(b.end - b.start).abs() / (a_along * b_along);
         (a_along - b_along).abs() <= within && (a_across - b_across).abs() <= within && turn * (b_along - b_across).abs() <= within
     };
     let ends = circles || {
         let same_end = at(a.end, b.end, end) || (kind == GradientKind::Radial && (at(a.end, b.start - (b.end - b.start), end) || same_ellipse()));
-        same_end && (a.aspect - b.aspect).abs() <= SAME_ASPECT
+        // The radius across the vector follows a box, and scales its rounding, as the vector does, so either of the two
+        // tolerances can apply to it whatever way the ellipse lies.
+        let same_across =kind != GradientKind::Radial || (a_across - b_across).abs() <= point.0.max(point.1);
+        same_end && same_across && (a.aspect - b.aspect).abs() <= SAME_ASPECT
     };
     at(a.start, b.start, point) && ends && at(a.focal.unwrap_or(a.start), b.focal.unwrap_or(b.start), point)
 }
@@ -505,7 +508,7 @@ mod tests {
     use craft_geom::shapes;
     use kurbo::Point;
     use vectorcraft_color::{Color, Gradient, GradientStop};
-    use vectorcraft_doc::{Appearance, Document};
+    use vectorcraft_doc::{Appearance, Document, FillLayer};
 
     use super::*;
 
@@ -971,6 +974,21 @@ mod tests {
         }
     }
 
+    /// A hidden fill keeps its own gradient, as the series' paint comes from the fills that draw.
+    #[test]
+    fn only_the_visible_fill_takes_the_kept_gradient() {
+        let paint = |geom| Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..gradient(GradientKind::Linear) }));
+        let shown = paint(at((0.0, 0.0), (5.0, 0.0)));
+        let hidden = FillLayer { visible: false, ..FillLayer::new(paint(at((0.0, 2.0), (5.0, 2.0)))) };
+        let mut appearance = Appearance::basic(shown, Paint::None, 0.0);
+        appearance.items.insert(1, AppearanceItem::Fill(hidden.clone()));
+        let mut mark = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+        let slot = SeriesPaint { fill: Some(paint(at((0.0, 1.0), (5.0, 1.0)))), ..SeriesPaint::default() };
+        place_as_kept(&mut mark, &slot);
+        assert_eq!(Some(mark.appearance.items[0].paint()), slot.fill.as_ref());
+        assert_eq!(mark.appearance.items[1], AppearanceItem::Fill(hidden));
+    }
+
     /// A circle and an ellipse of nearly its size in the same place are two gradients when their radii are visibly apart.
     #[test]
     fn a_large_circle_and_a_flatter_ellipse_are_not_alike() {
@@ -978,6 +996,18 @@ mod tests {
         let flatter = GradientGeom { aspect: 0.9985, ..circle };
         assert!(!near(GradientKind::Radial, &circle, &flatter, 0.1));
         assert!(near(GradientKind::Radial, &circle, &at((0.0, 0.0), (0.0, 1000.05)), 0.1));
+    }
+
+    /// Flat ellipses on one long axis are two gradients when their short radii are visibly apart.
+    #[test]
+    fn ellipses_with_the_same_major_axis_must_have_nearby_minor_radii() {
+        let a = GradientGeom { aspect: 0.01, ..at((0.0, 0.0), (1000.0, 0.0)) };
+        let farther = GradientGeom { aspect: 0.0109, ..a };
+        let closer = GradientGeom { aspect: 0.01005, ..a };
+        assert!(!near(GradientKind::Radial, &a, &farther, 0.1));
+        assert!(near(GradientKind::Radial, &a, &closer, 0.1));
+        assert!(!near_within(GradientKind::Radial, &a, &farther, (0.05, 0.1), (10.0, 10.0)));
+        assert!(near_within(GradientKind::Radial, &a, &closer, (0.025, 0.1), (10.0, 10.0)));
     }
 
     /// An ellipse in one place on the page keeps its axis when it is nearly a circle.
