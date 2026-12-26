@@ -2092,18 +2092,19 @@ fn solo_plate_marks_in_a_blended_pattern_paint_keep_their_color() {
     }
 }
 
-/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too,
-/// also in the fill of an area type frame in the pattern's tile.
+/// The gray that stands for a missing pattern, or for one nested past the most tiles whose art gives
+/// no color, is a mark too, also in the fill of an area type frame in the pattern's tile.
 #[test]
 fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
-    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, PatternDef, pattern_paint};
     use vectorcraft_doc::text::{CharStyle, TextObject};
     let square = Rect::new(0.0, 0.0, 20.0, 20.0);
     for name in ["Missing", "Nested 0", "Framed"] {
         let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
-        // Each pattern's tile is filled with the next pattern, and the last with white.
-        for depth in 0..=crate::pattern::MAX_TILE_DEPTH {
-            let last = depth == crate::pattern::MAX_TILE_DEPTH;
+        // Each pattern's tile is filled with the next pattern, and the last with white. The one
+        // inside the most tiles is filled with another pattern, which gives no color.
+        for depth in 0..=MAX_TILE_DEPTH + 1 {
+            let last = depth == MAX_TILE_DEPTH + 1;
             let paint = if last { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)) } else { pattern_paint(&format!("Nested {}", depth + 1)) };
             let art = Node::path(doc.alloc_id(), shapes::rectangle(square), Appearance::basic(paint, Paint::None, 0.0));
             let mut pattern = PatternDef::new(&format!("Nested {depth}"), vec![Arc::new(art)]);
@@ -2936,6 +2937,68 @@ fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() 
     }
     for (what, view) in [("enlarged", Affine::scale(3.0)), ("enlarged and rotated", Affine::rotate(0.5) * Affine::scale(3.0))] {
         assert_ne!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: hard");
+    }
+}
+
+/// Colorized images marked pixelated keep hard pixels magnified, a grey one too, and drawn reduced
+/// they are drawn as images that aren't marked: from a mip or smoothed, so a dither shows its
+/// tone, and stacked on their grid with the others of it. With hard image masks off (the import's
+/// page checks) the mark changes nothing.
+#[test]
+fn a_colorized_image_marked_pixelated_draws_reduced_as_one_that_is_not() {
+    let checker = |odd: usize, dark: u8| (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == odd { dark } else { 255 }).collect::<Vec<u8>>();
+    let two = |dark: u8, marked: bool| {
+        let mut d = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker(0, dark))), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+        // The other pixels of the grid in another ink: no gaps show between the two.
+        d.images.insert("other".into(), ImageBlob::new("image/png", gray_png_of(64, 64, checker(1, dark))));
+        let last = d.layers[0].children().unwrap().last().unwrap().clone();
+        let NodeKind::Image(im) = &last.kind else { panic!("the image is on top") };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key: "other".into(), ..(**im).clone() })));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        let other = d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+        for id in [last.id, other] {
+            d.node_mut(id).unwrap().extras_mut().pixelated = marked;
+        }
+        d
+    };
+    let draw = |dark: u8, marked: bool, view: Affine, opts: &RenderOptions| Renderer::new().render(&two(dark, marked), 40, 20, view, opts).pixels;
+    for image_mips in [false, true] {
+        let opts = RenderOptions { image_mips, ..Default::default() };
+        for scale in [0.25, 0.6] {
+            let view = Affine::scale(scale);
+            assert!(draw(0, true, view, &opts) == draw(0, false, view, &opts), "reduced to {scale}, mips {image_mips}: as unmarked");
+        }
+        let (large, soft) = (Affine::scale(3.0), RenderOptions { hard_image_masks: false, ..opts.clone() });
+        let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+        assert!(draw(64, false, large, &opts) != draw(64, false, large, &nearest), "grey plates, not marked: smoothed");
+        assert!(draw(64, true, large, &opts) == draw(64, true, large, &nearest), "grey plates, marked: hard");
+        assert!(draw(64, true, large, &soft) == draw(64, false, large, &soft), "page checks: the mark changes nothing");
+        assert!(draw(0, true, large, &soft) == draw(0, false, large, &soft), "page checks of stencils: the mark changes nothing");
+    }
+}
+
+/// The pieces of a colorized image warped with Anti-Alias off keep hard pixels drawn reduced too:
+/// each piece has its own scale, and some would be smoothed beside others that aren't.
+#[test]
+fn the_pieces_of_a_pixelated_colorized_warp_keep_hard_pixels_drawn_reduced() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 64 } else { 255 }).collect();
+    let flat = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker)), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+    let warped = |pixelated: bool, masked: bool| {
+        let mut d = flat.clone();
+        let n = d.layers[0].children().unwrap()[1].clone();
+        let NodeKind::Image(im) = &n.kind else { panic!("the image is on top") };
+        let pieces = vectorcraft_doc::live::mesh_warp_image(&n, im, &|p| p, 2, pixelated, masked);
+        d.remove(n.id).unwrap();
+        d.insert(Some(d.layers[0].id), 1, pieces).unwrap();
+        d
+    };
+    let opts = RenderOptions::default();
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |d: &Document, opts: &RenderOptions| Renderer::new().render(d, 40, 20, Affine::scale(0.6), opts).pixels;
+    for masked in [false, true] {
+        let (marked, plain) = (warped(true, masked), warped(false, masked));
+        assert!(draw(&marked, &opts) == draw(&marked, &nearest), "masked {masked}: hard pixels");
+        assert!(draw(&plain, &opts) != draw(&plain, &nearest), "masked {masked}: smoothed with Anti-Alias on");
     }
 }
 

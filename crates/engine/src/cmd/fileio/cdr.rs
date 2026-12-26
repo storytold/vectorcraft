@@ -1,7 +1,7 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
-//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills and
-//! outlines, bitmaps, artistic text as point type and paragraph text as area type, their hidden
-//! and locked states, fill rules and uniform transparency that
+//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills,
+//! two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point type
+//! and paragraph text as area type, their hidden and locked states, fill rules and uniform transparency that
 //! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the
@@ -22,13 +22,18 @@ use crate::Result;
 mod bitmaps;
 mod shapes;
 mod text;
+mod tiles;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
     "CDR blends, drop shadows, extrusions, text of versions before 7 or after 15 and other objects VectorCraft doesn't ",
     "read yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
     "decorations and multibyte characters) was not kept"
 );
-const UNSUPPORTED_FILLS: &str = "CDR fountain, pattern, texture and PostScript fills were left out";
+const UNSUPPORTED_FILLS: &str = concat!(
+    "CDR fountain, vector pattern and PostScript fills were left out, and so were two-color pattern, bitmap and texture fills on ",
+    "text and bitmaps, in versions before 6, without a picture VectorCraft reads or past the import limits; tiles that the drawing ",
+    "shifts, mirrors or changes with their object were opened as plain tiles"
+);
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
 const ARROWHEADS: &str = "CDR outline arrowheads were left out";
@@ -36,18 +41,16 @@ const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under th
 const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
-/// Shown with [`UNSUPPORTED_OBJECTS`] or [`TOO_DEEP`]: `craft-cdr` opens a PowerClip frame whose
-/// contents were all left out as a plain shape. Its warnings name neither the kinds of objects
-/// left out nor the frames that lost their contents, so this line is shown whenever objects were
-/// left out. Once `craft-cdr` reports which frames lost their contents, show it only for those.
-const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty, as plain shapes";
-/// The first version, in hundreds, whose PowerClip frames `craft-cdr` reads: earlier versions
-/// store their objects' styles inline, and the reader opens none of them as frames.
-const FRAMES_FROM: u16 = 400;
+/// Shown only when a PowerClip frame lost all it clips: the reader counts the frames whose contents
+/// it left out, and the mapping notes the frames whose contents it could not place or store.
+const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty";
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
+const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
 const TEXT_STROKES: &str = "outlines on stretched or skewed CDR text were approximated, and their width varies around the characters";
 const TEXT_REPAIRED: &str = "CDR text with a damaged frame or size was kept: it opened as point type or at 12 pt";
+/// Shown for `.cdr` and `.cmx` files alike.
+const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
     "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out";
@@ -109,6 +112,8 @@ const MAX_MASTER_COPIES: usize = 1 << 23;
 const MAX_GUIDES: usize = 100_000;
 /// The most layers made from the master page's and the pages' layers: VectorCraft's own limit.
 const MAX_LAYERS: usize = 10_000;
+/// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
+const MAX_SPOTS: usize = 10_000;
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub(super) fn is_cdr(bytes: &[u8]) -> bool {
@@ -124,10 +129,7 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
-    // Objects the reader or the mapping left out, a container left clipping nothing because the
-    // mapping could not place its text or place or store its bitmaps, or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || frames_emptied || d.warnings.contains(&Warning::TooDeep);
-    if d.version >= FRAMES_FROM && left_out {
+    if d.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -147,7 +149,7 @@ pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 }
 
 /// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// container was left clipping nothing because its bitmaps or text were left out.
+/// container was left clipping nothing because the mapping left out its contents.
 fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bitmaps_cut: &str) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
@@ -162,6 +164,12 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.bitmaps_left_out > 0 {
         warnings.push(bitmaps_cut.to_string());
+    }
+    if b.spots_cut {
+        warnings.push(SPOTS_CUT.to_string());
+    }
+    if b.pattern_inks_lost {
+        warnings.push(PATTERN_INKS.to_string());
     }
     if b.text_strokes_approximated {
         warnings.push(TEXT_STROKES.to_string());

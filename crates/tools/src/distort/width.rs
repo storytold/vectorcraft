@@ -199,11 +199,16 @@ impl Drag {
 
     /// Alt, pressed or released at any time during a center drag that switches with it
     /// ([`Self::live_alt`]), makes the drag a copy or a move again, as Alt does for a move with
-    /// the Selection tool.
-    fn follow_alt(&mut self, alt: bool) {
+    /// the Selection tool ([`ToolContext::drag_copies`]).
+    fn follow_alt(&mut self, cx: &ToolContext, alt: bool) {
         if self.live_alt {
-            self.mode = if alt { Mode::Copy } else { Mode::Move };
+            self.mode = if self.copies(cx, alt) { Mode::Copy } else { Mode::Move };
         }
+    }
+
+    /// Whether a center drag that switches with Alt copies with Alt down or up (`alt`).
+    fn copies(&self, cx: &ToolContext, alt: bool) -> bool {
+        cx.drag_copies(alt, self.moved && self.mode == Mode::Copy)
     }
 
     fn apply_width(&mut self, p: Point, side: Option<bool>) {
@@ -1349,9 +1354,9 @@ impl WidthTool {
 
     /// [`Self::release`], after one more drag sample at the release when Alt was pressed or let
     /// go after the last sample of a center drag that switches with Alt, so the release decides
-    /// between a copy and a move, and where it lands.
+    /// between a copy and a move ([`ToolContext::drag_copies`]), and where it lands.
     fn release_after_alt(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        if self.drag.as_ref().is_some_and(|d| d.live_alt && d.moved && (d.mode == Mode::Copy) != ev.mods.alt) {
+        if self.drag.as_ref().is_some_and(|d| d.live_alt && d.moved && (d.mode == Mode::Copy) != d.copies(cx, ev.mods.alt)) {
             let mut acts = self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, ..*ev });
             acts.extend(self.release(cx, ev));
             return acts;
@@ -1643,8 +1648,8 @@ impl Tool for WidthTool {
                 if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
                     return vec![];
                 }
+                d.follow_alt(cx, ev.mods.alt);
                 d.moved = true;
-                d.follow_alt(ev.mods.alt);
                 match d.mode {
                     Mode::Width(side) => d.apply_width(p, side),
                     Mode::Move if d.fixed => return vec![],
@@ -2588,6 +2593,26 @@ mod tests {
                 if cmd == "stroke.widthPoint.set" && v["index"] == json!(1) && v["t"].as_f64() == Some(0.5)),
             "{acts:?}"
         );
+    }
+
+    /// With [`ToolContext::alt_drag_keeps_copy`] on, a center drag that has shown a copy goes on
+    /// copying once Alt is let go. An Alt press let go before the drag starts has shown none, so it
+    /// slides the point.
+    #[test]
+    fn with_the_preference_on_a_center_drag_keeps_its_copy() {
+        let (d, _) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+        let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+        let mut t = WidthTool::default();
+        for press in [alt, none] {
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, press));
+            t.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, alt));
+            assert_eq!(preview(&t.pointer(&c, &ev(PointerKind::Drag, 180.0, 200.0, none))).0, "stroke.widthPoint.copy");
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 180.0, 200.0, none)), vec![Action::Commit], "the copy shown is kept");
+        }
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, alt));
+        assert_eq!(preview(&t.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, none))).0, "stroke.widthPoint.set");
     }
 
     #[test]

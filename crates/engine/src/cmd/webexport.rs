@@ -662,7 +662,7 @@ fn region(doc: &Document, drawn: &Document, s: &WebSettings) -> std::result::Res
         };
         slices
             .iter()
-            .fold(vectorcraft_render::encode::art_bounds(drawn), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
+            .fold(vectorcraft_render::encode::output_bounds(drawn), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
             .ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {
@@ -1119,6 +1119,13 @@ struct Cell<'a> {
     px: [u32; 4],
 }
 
+/// The slices of `doc` as laid out ([`vectorcraft_render::encode::slice_layout`]) for [`cells`]; none
+/// when `s` saves one image. Taken before [`render`], whose drawing can read placed files that change
+/// the layout: the image's region and `slice.list` are measured without them.
+fn areas(doc: &Document, s: &WebSettings) -> Vec<SliceArea> {
+    if s.slices == SliceScope::None { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
+}
+
 /// The slices of `doc` that get cells (`selected`: the selected slice ids for
 /// [`SliceScope::Selected`]), in pixels of `r`. Empty when the document has none (or `s` says none).
 fn cells<'a>(areas: &'a [SliceArea], selected: &[NodeId], s: &WebSettings, r: &WebRender) -> std::result::Result<Vec<Cell<'a>>, String> {
@@ -1178,8 +1185,8 @@ const IMAGES: &str = "images";
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image in
 /// `images/`). The page comes first. `rich_black` is [`render`]'s.
 pub fn export_files(doc: &Document, selected: &[NodeId], s: &WebSettings, rich_black: bool, stem: &str) -> std::result::Result<WebFiles, String> {
+    let areas = areas(doc, s);
     let r = render(doc, s, rich_black)?;
-    let areas = doc.slice_layout();
     let cells = cells(&areas, selected, s, &r)?;
     let ext = s.format.ext();
     let html = s.output == WebOutput::Html;
@@ -1465,8 +1472,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
+    let areas = areas(doc, settings);
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
-    let areas = doc.slice_layout();
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
@@ -1903,8 +1910,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
+    let areas = areas(doc, &settings);
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
-    let areas = doc.slice_layout();
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
     let image_cells: Vec<&Cell> =

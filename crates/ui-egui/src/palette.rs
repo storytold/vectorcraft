@@ -217,8 +217,9 @@ fn drafts() -> Vec<Draft> {
     // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
+    // A UI command that only answers when it runs with no params is no result either.
     let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)) {
+    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -571,9 +572,10 @@ fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
     vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
-/// Whether `e` is a tool's result.
-fn is_tool(e: &HelpEntry) -> bool {
-    e.ids().first().is_some_and(|id| id.starts_with("tool:"))
+/// The tool whose result, or whose options' setting, `e` is.
+fn tool_of(e: &HelpEntry) -> Option<&str> {
+    let tool = e.ids().first()?.strip_prefix("tool:")?;
+    Some(tool.split_once('#').map_or(tool, |(tool, _)| tool))
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
@@ -629,6 +631,10 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
             let mut words = description(params);
             if english != plain {
                 words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+            }
+            // A tool is also found by the settings of its options, listed as their own results or not.
+            for name in settings::tool_option_names(&d.id, lang) {
+                words = if words.is_empty() { name } else { format!("{words}\n{name}") };
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
@@ -871,8 +877,11 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let homes = tool_homes(app);
     if built.tool_homes != homes {
         let b = Arc::make_mut(&mut built);
-        for (entry, home) in b.entries.iter_mut().filter(|e| is_tool(e)).zip(&homes) {
-            *entry = entry.clone().with_home(home.clone());
+        let home_of: HashMap<&str, &String> = vectorcraft_tools::catalog::tools().map(|t| t.id).zip(&homes).collect();
+        for entry in &mut b.entries {
+            if let Some(home) = tool_of(entry).and_then(|tool| home_of.get(tool)) {
+                *entry = entry.clone().with_home((*home).clone());
+            }
         }
         b.tool_homes = homes;
     }
@@ -1353,6 +1362,40 @@ mod tests {
             assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
             assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
         }
+    }
+
+    /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
+    /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
+    /// nothing.
+    #[test]
+    fn a_pick_of_snapping_preset_asks_for_the_preset() {
+        let command = menus::snapping_presets::COMMAND;
+        let mut app = app_on(Session::new());
+        let in_use = |app: &mut VectorcraftApp| app.run(command, json!({})).unwrap()["preset"].clone();
+        app.run(command, json!({"preset": "grid"})).unwrap();
+        assert_eq!(in_use(&mut app), "grid");
+        assert!(!app.any_dialog_open());
+
+        pick(&mut app, command);
+        assert!(app.any_dialog_open(), "{}", app.ui.status);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "grid", "OK with nothing changed keeps the preset in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("glyph"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "glyph");
+
+        app.run("view.snapToPixel", json!({})).unwrap();
+        assert_eq!(in_use(&mut app), "custom");
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "custom", "OK with no preset chosen changes no switch");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog waits for a preset").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "default");
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -2072,6 +2115,29 @@ mod tests {
         assert_eq!(undo(&app), before + 1, "{}", app.ui.status);
     }
 
+    /// UI commands that only answer without params are no results: List Tutorials, a query, and Set Workspace Units, whose
+    /// dialog's command, Workspace Options…, stays one. A pick of Playback Options opens its dialog, which the command run
+    /// directly does not, and a pick of AI Integrations in a window without that Preferences page says why.
+    #[test]
+    fn a_ui_command_that_only_answers_is_no_result() {
+        let ids: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for (query, stays) in [("learn.list", "learn.skills"), ("window.workspace.setUnits", "window.workspace.options")] {
+            assert!(!ids.contains(query), "{query} is no result");
+            assert!(ids.contains(stays), "{stays} stays");
+        }
+        let mut app = app_on(Session::new());
+        let options = crate::panels::actions::PLAYBACK_OPTIONS;
+        assert_eq!(app.run(options, json!({})).unwrap()["speed"], "accelerated");
+        assert!(!app.any_dialog_open());
+        pick(&mut app, options);
+        let open: Vec<_> = crate::tests::picks::open_dialogs(&app).into_iter().map(|d| d.key).collect();
+        assert_eq!(open, [Some("actionPlayback".to_string())], "{}", app.ui.status);
+        close_dialogs(&mut app, false);
+        pick(&mut app, "prefs.agents");
+        assert!(crate::prefs_dialog::page(&app).is_none());
+        assert!(app.ui.status.contains("agents can't use this window"), "{}", app.ui.status);
+    }
+
     /// The UI commands that open an engine command's dialog or ask first are still listed, and the
     /// engine commands they wrap are not.
     #[test]
@@ -2080,9 +2146,10 @@ mod tests {
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
+        let answers = crate::shortcut_editor::UI_ANSWERS;
         let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3, "each skipped command is a UI command");
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c) && !answers.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3 - answers.len(), "each skipped command is a UI command");
         assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
@@ -2331,8 +2398,10 @@ mod tests {
             assert_eq!(home(&format!("tool:{tool}")), tool_home(&app, tool), "{tool}");
         }
         assert!(!label("tool:knife").contains(" › "), "{}", label("tool:knife"));
-        let none =
-            entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
+        let none = entries
+            .iter()
+            .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
+            .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
@@ -2702,6 +2771,8 @@ mod tests {
         assert_eq!(first("ea"), "file.exportAs", "the initials of Export As…");
         assert_eq!(first("save"), "file.save");
         assert!(within("export", "file.exportAs", 3));
+        assert_eq!(first("export selection as multiple assets"), "file.exportSelectionMultiple");
+        assert!(place("multiple assets", "file.exportSelectionMultiple").is_some());
         assert_eq!(first("rect"), "tool:rectangle");
         let (tool, effect) = (place("rect", "tool:rectangle"), place("rect", "effect:convertToShape.rectangle"));
         assert!(effect.is_some() && tool < effect, "{tool:?} {effect:?}");
