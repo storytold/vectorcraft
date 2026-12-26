@@ -1264,7 +1264,8 @@ impl WarpedType {
     /// it draws as that look does with the type's own characters: `made` gives the text object a slot
     /// became, and `grouped` the group that holds a slot's type and its look. A frame in `threaded`
     /// keeps its look, since the frames of a thread share one story, and so does type past the last
-    /// check. The box of a look that showed is left out of the comparisons with the page (`restyled`).
+    /// check. The box of a look that the page draws ([`undrawn`]) is left out of the comparisons with it
+    /// (`restyled`).
     /// Type in the art of opacity masks is settled the same way, in the order it was read among the
     /// rest and with the same checks: that in the masks of `doc`'s layers, and that in the masks of the
     /// art kept `aside` (each with how deep it would be). Its look's box stays in the comparisons with
@@ -1286,6 +1287,7 @@ impl WarpedType {
         if dashed.is_empty() {
             return settled;
         }
+        let undrawn = undrawn(doc);
         let mut shown = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown));
         // What isn't among the layers' objects is in masks, and so are its look and the group of both.
@@ -1325,7 +1327,7 @@ impl WarpedType {
                 continue;
             }
             let Ok(drawn) = doc.remove(one.look) else { continue };
-            if look.shown && text.shown {
+            if !undrawn.contains(&one.look) && !undrawn.contains(&id) {
                 restyled.extend(drawn.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
@@ -1421,6 +1423,8 @@ impl WarpedType {
         let looks = std::mem::take(looks);
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
+        // Type that draws nothing has no box in `restyled`: an equal one there is another object's.
+        let undrawn = undrawn(doc);
         let looks: Vec<([NodeId; 2], WarpedLook)> = looks
             .into_iter()
             .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
@@ -1486,6 +1490,7 @@ impl WarpedType {
             } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
+                let left_out = left_out.filter(|_| !undrawn.contains(&id));
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
                     restyled.remove(at);
                 }
@@ -1545,6 +1550,23 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
         out.insert(n.id);
         n.children().into_iter().flatten().for_each(|c| collect_shown(c, out));
     }
+}
+
+/// The objects on `doc`'s layers that draw nothing on the page: those hidden or at 0% opacity, and all
+/// that is in them. In a knockout group an object at 0% opacity still hides what is below it, so it
+/// isn't one of them.
+pub(crate) fn undrawn(doc: &Document) -> BTreeSet<NodeId> {
+    fn walk(n: &Node, within: bool, knocks_out: bool, out: &mut BTreeSet<NodeId>) {
+        let undrawn = within || !n.visible || (n.opacity <= 0.0 && !knocks_out);
+        if undrawn {
+            out.insert(n.id);
+        }
+        let knocks_out = n.knocks_out(knocks_out);
+        n.children().into_iter().flatten().for_each(|c| walk(c, undrawn, knocks_out, out));
+    }
+    let mut out = BTreeSet::new();
+    doc.layers.iter().for_each(|l| walk(l, false, false, &mut out));
+    out
 }
 
 /// The text object `id` in `n`, itself included.
@@ -1665,7 +1687,7 @@ pub(super) fn can_go(holder: &Node, at: usize) -> bool {
 
 /// What the boxes of the clipping paths round object `id` of `doc` leave of `bounds`, or `None` when
 /// they leave nothing.
-fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
+pub(crate) fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
     let (mut inner, mut left) = (id, bounds);
     while let Some((Some(outer), at, _)) = doc.position(inner) {
         let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
@@ -2262,6 +2284,16 @@ mod tests {
             assert_eq!(settled(&mut doc, &mut warped, false), (1, vec![(text, 1)], 1), "{below} {characters}");
             assert_eq!(warped.dash_checks, 0);
         }
+    }
+
+    /// A look in a layer at 0% opacity draws nothing on the page, and leaves no area out of the
+    /// comparisons with it.
+    #[test]
+    fn type_with_aligned_dashes_in_a_transparent_layer_leaves_no_area_out() {
+        let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
+        let (layer, text) = (doc.layers[0].id, doc.layers[0].children().unwrap()[1].id);
+        doc.node_mut(layer).unwrap().opacity = 0.0;
+        assert_eq!(settled(&mut doc, &mut warped, false), (1, vec![(text, 1)], 0));
     }
 
     /// The look stays beside plain type where it draws an unbroken stroke, where no check is left,

@@ -13143,6 +13143,111 @@ fn a_group_with_a_listed_style_is_linked() {
     assert_eq!(a[0].extras().graphic_style, Some(1));
 }
 
+/// An instance of the symbol `Dot`, 8 points wide, after its drawn look: a square, or with `live` the
+/// instance itself. It has the art style `name`.
+fn styled_instance(name: &str, live: bool) -> String {
+    let own = instance("Dot", [2.0, 0.0, 0.0, -2.0, 20.0, 50.0]);
+    let look = if live { own.clone() } else { format!("{RED}{}f\n", rect_path(16.0, 46.0, 24.0, 54.0)) };
+    let hidden: String = own.lines().map(|l| format!("%_{l}\n")).collect();
+    format!("0 Ae\nu\n{look}U\n1 0.6 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n{hidden}1 ({name}) XW\n")
+}
+
+/// A symbol instance with a style of effects alone comes in as the instance, with the effects live
+/// and the look's transparency. One whose style has a fill, and one in a symbol's art, stay as they
+/// are drawn.
+#[test]
+fn a_symbol_instance_takes_a_style_of_effects() {
+    let styles = styles_and_list(&[shadow_style("Shadow"), fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Shadow", "Blue"]);
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", true))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(&a[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot"), "{a:#?}");
+    let effects: Vec<&str> = a[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!((effects, a[0].opacity), (vec!["stylize.dropShadow"], 0.6));
+    // Its look holds the instance, whose area is left out of the comparison with the page.
+    assert_eq!(r.restyled_instances, [a[0].id]);
+    // GUARDS: the look left out a box of a size that no art has: it was measured without the symbol's.
+    assert_eq!(r.restyled, []);
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
+    assert_eq!((r.restyled_instances.len(), r.restyled.len()), (1, 1), "a look drawn as a path has its box");
+
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(!matches!(a[0].kind, NodeKind::SymbolInstance { .. }), "{a:#?}");
+
+    let outer = symbols(&(symbol("Dot", &dot(), 5) + &symbol("Outer", &styled_instance("Shadow", false), 5)));
+    let placed = layer(&instance("Outer", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+    let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{outer}{placed}"));
+    let Some(outer) = r.doc.symbols.iter().find(|s| s.name == "Outer") else { panic!("{:#?}", r.doc.symbols) };
+    let mut live = 0;
+    vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// Objects read with their art style in a hidden layer leave nothing out of the comparison with the
+/// page, which doesn't draw them.
+#[test]
+fn styled_objects_in_a_hidden_layer_leave_no_area_out() {
+    // GUARDS: an instance or a path in a hidden layer left its box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow");
+    let shown = layer(&art_of);
+    let hidden = shown.replacen("\n1 1 1 1 0 0 1", "\n0 1 1 1 0 0 1", 1);
+    assert_ne!(shown, hidden);
+    for (layer, visible, left_out) in [(shown, true, (1, 1)), (hidden, false, (0, 0))] {
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer));
+        assert_eq!(r.doc.layers[0].visible, visible);
+        let effects: Vec<usize> = art(&r.doc).iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(effects, [1, 1], "visible: {visible}");
+        assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "visible: {visible}");
+    }
+}
+
+/// Objects read with their art style in a hidden group leave nothing out of the comparison with the
+/// page either, though they are set to show there.
+#[test]
+fn styled_objects_in_a_hidden_group_leave_no_area_out() {
+    // GUARDS: a path, a group or an instance in a hidden group left its look's box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped;
+    for (open, close) in [("u\n", "U\n"), ("q\n", "Q\n"), ("u\nu\n", "U\nU\n")] {
+        for (hide, visible, left_out) in [("0 Xw\n", true, (1, 2)), ("1 Xw\n", false, (0, 0))] {
+            let body = layer(&format!("0 Ae\n{hide}{open}0 Xw\n{art_of}{close}"));
+            let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+            assert_eq!(art(&r.doc)[0].visible, visible, "{hide}{open}");
+            let mut effects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&r.doc.layers[0], &mut |n| effects += n.appearance.effects.len());
+            assert_eq!(effects, 3, "{hide}{open}");
+            assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "{hide}{open}");
+        }
+    }
+}
+
+/// A group's opacity follows its end, after the objects in it are read with their art style: at 0% the
+/// areas they leave out of the comparison with the page, each by its object's id in the document, are
+/// those of objects that draw nothing, and so is a linked image's placeholder there.
+#[test]
+fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let image = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped + &image;
+    for (opacity, drawn) in [("0", 0), ("0.5", 4)] {
+        let body = layer(&format!("0 Ae\nu\n{art_of}U\n0 {opacity} 0 2 0 Xy\n0 0 Xd\n6 () XW\n"));
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+        let areas = r.restyled.iter().chain(&r.placeholders).map(|(id, _)| *id);
+        let ids: Vec<_> = areas.chain(r.restyled_instances.iter().copied()).collect();
+        assert_eq!((r.restyled.len(), r.placeholders.len(), r.restyled_instances.len()), (2, 1, 1), "{opacity}");
+        assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
+        let undrawn = undrawn(&r.doc);
+        assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");
+    }
+}
+
 /// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
 fn gaussian_blur(radius: f64) -> String {
     format!(
@@ -16065,6 +16170,23 @@ fn warped_type_doc(n: usize) -> (Document, Vec<super::envelope::WarpedLook>) {
     }
     doc.layers = vec![Arc::new(layer)];
     (doc, looks)
+}
+
+/// Warped type at 0% opacity left no box out of the comparison with the page: when its look takes its
+/// place, an equal box of an object that draws stays left out.
+#[test]
+fn transparent_warped_type_keeps_the_box_of_another_object() {
+    let left_out = Rect::new(1.0, 2.0, 3.0, 4.0);
+    for (opacity, boxes) in [(1.0, 0), (0.0, 1)] {
+        let (mut doc, mut looks) = warped_type_doc(2);
+        looks.remove(0);
+        looks[0].left_out = Some(left_out);
+        doc.node_mut(looks[0].slot).unwrap().opacity = opacity;
+        let warped = super::envelope::WarpedType { looks, checks: 0, ..Default::default() };
+        let mut restyled = vec![left_out];
+        assert_eq!(warped.settle(&mut doc, Some, &Default::default(), &mut restyled), 1, "{opacity}");
+        assert_eq!(restyled.len(), boxes, "{opacity}");
+    }
 }
 
 /// Warped text objects share the import's budget of checks. One past it keeps its drawn art with its

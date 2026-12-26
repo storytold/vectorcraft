@@ -950,6 +950,7 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        let containers_show = self.containers_show();
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
@@ -1003,6 +1004,7 @@ impl<'a> Reader<'a> {
             })
         };
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
         // A group with drawn looks put back in it is checked against its own look below.
         let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let object = put_back.as_ref().map_or(object, |p| &p.group);
@@ -1022,7 +1024,7 @@ impl<'a> Reader<'a> {
             space,
             turn,
         };
-        let read = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st)));
+        let read = self.styles.get(&style).filter(|st| !keeps_look && !(sampled && follows_pen(st)));
         let appearance = read.and_then(|st| {
             let appearance =
                 styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, &mut self.look_comparisons));
@@ -1114,10 +1116,13 @@ impl<'a> Reader<'a> {
                 self.blend_art.forget(&p.group);
                 p.group
             });
-            let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
+            // A look in a hidden layer or group draws nothing on the page.
+            let look_shows = containers_show && !hidden && look.visible;
+            let left_out = look_box(&object, &look).filter(|_| look_shows && object.visible);
             if let Some(b) = left_out {
-                self.restyled.push(b);
+                self.restyled.push((object.id, b));
             }
+            note_instance(&mut self.restyled_instances, &object, look_shows);
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
@@ -2012,6 +2017,12 @@ fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
     matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && checks > 0
 }
 
+/// Is `object` a symbol instance in a symbol's art? It keeps its drawn look: whether the file has the
+/// symbol it names is known only once all symbols are read ([`Reader::check_symbols`]).
+fn unresolved_instance(object: &Node, in_symbol: bool) -> bool {
+    in_symbol && matches!(object.kind, NodeKind::SymbolInstance { .. })
+}
+
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
 /// `None` when it has none or more than one, or when the stroke's widths would not show even with
 /// nothing past it in the comparison ([`WeighedStroke::new`]).
@@ -2022,6 +2033,32 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
     });
     let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
     WeighedStroke::new(object, appearance, at, width)
+}
+
+/// The box of `look`, the drawn look of `object`. That of a symbol instance is measured without the
+/// instances in it, whose size is known only with their symbols' art: the box of `object` itself is left
+/// out for them ([`note_instance`]).
+fn look_box(object: &Node, look: &Node) -> Option<Rect> {
+    fn without_instances(n: &Node) -> Option<Node> {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return None;
+        }
+        let mut n = n.clone();
+        if let Some(children) = n.children_mut() {
+            *children = children.iter().filter_map(|c| without_instances(c).map(Arc::new)).collect();
+        }
+        Some(n)
+    }
+    if matches!(object.kind, NodeKind::SymbolInstance { .. }) { without_instances(look)?.visual_bounds() } else { look.visual_bounds() }
+}
+
+/// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
+/// it is a visible symbol instance whose look `shows`: the look may hold the instance itself, whose box
+/// is known only with its symbol's art, or leave out effects that reach past what it draws.
+fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
+    if shows && object.visible && matches!(object.kind, NodeKind::SymbolInstance { .. }) {
+        instances.push(object.id);
+    }
 }
 
 /// The effects a freeform gradient is read beside: they draw around or over the object's own outline.
@@ -2183,10 +2220,10 @@ fn look_placements(
 }
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
-/// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`],
-/// [`image_shapes`]), or paints an object other than type with a gradient of its own that an image
-/// look can't place.
+/// this reads, asks a group or symbol instance for fills or strokes, has Pathfinder effects on
+/// anything but a group with no fills or strokes, moves the outline of an object it isn't read on
+/// ([`moves_with`], [`image_shapes`]), or paints an object other than type with a gradient of its own
+/// that an image look can't place.
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
@@ -2195,9 +2232,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // A Warp or Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
-    // A symbol instance draws its symbol's art: it keeps its drawn look.
+    // A symbol instance draws its symbol's art: fills and strokes in its style paint over that art,
+    // which its own fills and strokes stain instead, so it keeps its drawn look.
+    let instance = matches!(object.kind, NodeKind::SymbolInstance { .. });
     if !st.plain
-        || matches!(object.kind, NodeKind::SymbolInstance { .. })
+        || (instance && !st.items.is_empty())
         // The caller checks a stroke with one centered width array against a look that draws.
         || (!slot && !st.simple && !stacked && !image_shape && !st.uneven)
         || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
@@ -2344,7 +2383,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // Pucker & Bloat are kept only where they draw the outlines the drawn look has. Zig Zag on a
     // group keeps the drawn look. With Zig Zag alone, what the look doesn't draw isn't compared, and
     // a look that draws nothing is compared by its hidden objects only: it needn't show the object.
-    let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+    let puckers = puckers_outline(&st.effects);
     if zig_zag || (!slot && puckers) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
         let compared = |n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
@@ -2353,6 +2392,12 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         }
     }
     heads_placed(object, look, appearance, paints.space)
+}
+
+/// Is one of `effects` a Pucker & Bloat that moves the outline, read only on the objects
+/// [`puckers_whole`] names?
+pub(crate) fn puckers_outline(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0))
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Pucker & Bloat: is
