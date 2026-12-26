@@ -10,6 +10,8 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(feature = "craft-objects")]
 pub mod objects;
 mod private;
@@ -56,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask or other look of its own come in as one group with it; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -101,12 +103,16 @@ fn process_tag() -> u64 {
     *TAG
 }
 
-/// Whether `layer` changes how its art draws: hidden, clipping, transparent, masked, or with fills,
-/// strokes or effects of its own.
-fn layer_looks(layer: &Node) -> bool {
+/// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).
+pub(super) fn layer_looks(layer: &Node) -> bool {
+    !layer.visible || layer_has_look(layer)
+}
+
+/// Whether `layer`, hidden or not, has a look of its own: clipping, transparent, masked, or with
+/// fills, strokes or effects.
+pub(super) fn layer_has_look(layer: &Node) -> bool {
     let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
-    !layer.visible
-        || matches!(layer.kind, NodeKind::Layer { clip: true, .. })
+    matches!(layer.kind, NodeKind::Layer { clip: true, .. })
         || layer.opacity != plain.opacity
         || layer.blend != plain.blend
         || layer.isolate != plain.isolate
@@ -931,6 +937,24 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "svg": s.clipboard.svg() }))
 }
 
+/// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted
+/// template sublayers or art that was nested or drawn too deep.
+fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
+    use vectorcraft_doc::depth::{merged_note, symbols_note};
+
+    use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
+
+    let template_omitted = warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING);
+    let template_error = "nothing is left to paste without the template sublayers of layers with a look of their own";
+    let depth_notes: Vec<_> = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note)).collect();
+    match (template_omitted, depth_notes.is_empty()) {
+        (true, false) => Some(bad(cmd, format!("{template_error}; {}", depth_notes.join("; ")))),
+        (true, true) => Some(bad(cmd, template_error)),
+        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", depth_notes.join("; ")))),
+        (false, true) => None,
+    }
+}
+
 fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importSvg";
     let svg = match (str_param(p, "svg"), str_param(p, "dataBase64")) {
@@ -943,7 +967,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fonts = super::fonts::generation();
     let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    super::place::group_knockout_layers(&mut src, false, &mut warnings);
+    super::place::group_styled_layers(&mut src, false, &mut warnings);
     for note in Clipboard::measure_read(&mut src, fonts) {
         if !warnings.contains(&note) {
             warnings.push(note);
@@ -951,6 +975,9 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
+        if let Some(error) = nothing_left(C, &warnings) {
+            return Err(error);
+        }
         return Err(bad(C, "the SVG has no drawable objects"));
     }
     clip.read_warnings.clone_from(&warnings);

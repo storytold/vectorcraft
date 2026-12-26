@@ -8186,12 +8186,20 @@ Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
-members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
-and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
-That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
-When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
-groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
-left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.
+members come back as elements of the group around it. Place and the `clipboard.import*` commands leave the layers of a
+file out, and put the objects of a knockout layer in one knockout group, without its template sublayers and ruler guides
+(Place leaves out the paths made into guides too). Both also make a group of a layer with another look of its own (see
+Place). A layer that directly contains paths made into guides and nothing else makes no group. `clipboard.import*` brings
+those guides in loose.
+`warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
+`clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
+That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
+When editable art of any file nests too deep where `file.place` or a paste after `clipboard.import*` puts it (inside an
+isolated group, or in place of an object in groups), the deepest objects are merged into the group around them, and
+symbol instances and pattern paints drawn too deep are left out; `warnings` reports both. A place where the art's group
+fits but nothing in it does is still refused. When only a clipping path is left, it is kept if it is visible and paints,
+or if a group around it in the art paints its members, and for a paste also if the group pasted into or one around that
+does.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.
@@ -12652,10 +12660,12 @@ overlaps no transparency stays linked, except with `textToOutlines` when its fil
 envelope, a blend, a live Repeat or another live object that holds the placed document, `strokesToOutlines` alone
 leaves the placed document linked. The command otherwise replaces the placed
 document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
-Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
-instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
-fill or stroke set on the placed document itself, which the page does not show, is left out. A placed document that is
-or is in a clipping path stays linked. A placed document whose file is missing or changed also stays linked, unless the app
+Type takes the fonts the file carries. Images and gradients in the art keep their kind. Art that nests too deep where it
+takes the place of the placed document is merged or left out with a warning, which PDF, EPS and print output also give
+when the bounds of the placed document reach an exported page. A placed document or a symbol instance in the art is
+replaced the same way when it holds such type or strokes, and stays as it is when it does not. A fill or stroke set on
+the placed document itself, which the page does not show, is left out. A placed document that is or is in a clipping path
+stays linked. A placed document whose file is missing or changed also stays linked, unless the app
 still has the contents that were placed, which the page then shows and the command converts. In the art, a symbol
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
@@ -18674,8 +18684,23 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. The art's bounds of a placed file hold its type by its
-layout box. A placed document's art and symbols draw, on the canvas and in
+with `link: false` or from `dataBase64` it is one group. A top-level layer of the file with an opacity, blend mode,
+isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its own becomes an unlocked group with it.
+A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
+Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
+layer that has a visible effect, or a fill or stroke that draws, comes in with its art beside the artboard too, since
+that art can change what the look draws; when the bounds of that layer do not reach the artboard, the whole layer is
+left out. From any other layer that does not clip, such as one with only an opacity or a hidden effect, only the objects
+directly in it that reach the artboard come in; a group that reaches it comes in whole.
+With `crop: "bounding"` that holds for every layer that does not clip, and the layer's own effect measures the objects
+that come in. With either, a clipping layer whose bounds reach the artboard comes in whole, with its objects beside the
+artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
+its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
+draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
+effects add. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
@@ -20122,6 +20147,14 @@ lists them all, unless another message has replaced the Copy or Cut's while the 
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
 replies still list every note of their own format.
+
+The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
+group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
+guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
+in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
+of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too, except with
+`clipboard.importSvg`, which brings both in visible.
+Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every

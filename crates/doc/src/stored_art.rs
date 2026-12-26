@@ -474,6 +474,13 @@ impl Document {
         None
     }
 
+    /// How deep stored object `id` ([`Self::stored_node`]) is nested: 1 for a layer or the art of a
+    /// symbol, graph design or pattern, and one more in each container or opacity mask, as the cap
+    /// on nesting counts it ([`crate::MAX_DEPTH`]).
+    pub fn stored_depth(&self, id: NodeId) -> Option<usize> {
+        self.stored_path(id).map(|(_, steps)| steps.len() + 1)
+    }
+
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
     /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
     /// are not found ([`Self::is_variant_art`]).
@@ -622,6 +629,8 @@ mod tests {
         let mut seen = vec![];
         d.visit_stored(|n, _| seen.push(n.id.0));
         assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 13, 14]);
+        let depths = [d.layers[0].id.0, 10, 11, 12, 13, 14, 99].map(|id| d.stored_depth(NodeId(id)));
+        assert_eq!(depths, [Some(1), Some(2), Some(3), Some(1), Some(1), Some(1), None]);
     }
 
     #[test]

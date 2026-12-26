@@ -282,7 +282,7 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
     let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
     let mut warnings = vec![];
-    crate::cmd::place::group_knockout_layers(&mut d, false, &mut warnings);
+    crate::cmd::place::group_styled_layers(&mut d, false, &mut warnings);
     assert!(!d.too_deep(None));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
@@ -317,7 +317,7 @@ fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() 
         }
         let l = Arc::make_mut(&mut d.layers[0]);
         (l.knockout, l.visible, l.locked) = (Knockout::On, visible, true);
-        crate::cmd::place::group_knockout_layers(&mut d, placed, &mut vec![]);
+        crate::cmd::place::group_styled_layers(&mut d, placed, &mut vec![]);
         let art: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| (n.knockout, n.visible, n.locked)).collect();
         let want = if grouped { vec![(Knockout::On, true, false)] } else { vec![(Knockout::Neutral, true, false); 2] };
         assert_eq!(art, want, "visible {visible}, placed {placed}");

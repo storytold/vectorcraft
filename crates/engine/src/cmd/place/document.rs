@@ -233,8 +233,8 @@ fn loaded_art(
     let layers = std::mem::take(&mut l.doc.layers);
     let drawn = l.doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
-    let nodes = super::on_artboard(&symbols, &layers, board);
-    let frame = if bounding { super::shown_bounds(&symbols, &nodes) } else { Some(board) };
+    let (nodes, bounds) = super::on_artboard(&symbols, &layers, board, !bounding);
+    let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if base.is_none() { layers } else { vec![] };
     Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
@@ -1021,8 +1021,16 @@ pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 
 /// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
-/// before. → whether the art has a size to be placed by.
-pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
+/// before. Art that nests too deep in `d` is merged or left out, as [`expand`] does, and `notes` get
+/// what was done, each once. → whether the art has a size to be placed by.
+pub(in crate::cmd) fn expand_read(
+    d: &mut Document,
+    id: NodeId,
+    read: &ReadDocument,
+    boxed: bool,
+    notes: &mut Vec<String>,
+    cmd: &str,
+) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
     let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
@@ -1047,6 +1055,9 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     out.appearance.contents_index = None;
     out.kind = art.kind;
     out.appearance.effects = n.effects_as_group();
+    if let Some(depth) = d.stored_depth(id) {
+        super::limit_placed(d, &mut out, depth, notes)?;
+    }
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }
@@ -1058,15 +1069,24 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 /// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
 /// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
-/// replaced where it is stored.
-pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
-    expand_all(d, &[id], &mut Passes::default(), cmd, |_, _| Ok(()))
+/// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
+/// does, and `warnings` get the notes of that, each once.
+pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
+    let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
+    let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
+    *warnings = passes.warnings;
+    done
 }
 
-/// What the [`expand_all`] calls of one command have taken of the limits on fitting the symbols of
-/// each file, by the file's [`file_id`].
+/// What the [`expand_all`] calls of one command share.
 #[derive(Default)]
-pub(crate) struct Passes(BTreeMap<(String, String), super::symbols::Spent>);
+pub(crate) struct Passes {
+    /// What they have taken of the limits on fitting the symbols of each file, by the file's
+    /// [`file_id`].
+    spent: BTreeMap<(String, String), super::symbols::Spent>,
+    /// The notes of art that nested too deep, each once.
+    pub(crate) warnings: Vec<String>,
+}
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
 /// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
@@ -1122,7 +1142,7 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
-    let spent = passes.0.entry(file_id(p)).or_default();
+    let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
     let mut known = BTreeMap::new();
@@ -1145,6 +1165,8 @@ fn expand_copies(
     for node in &nodes {
         node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
     }
+    // The depths at which the art is within the nesting caps.
+    let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
         vectorcraft_doc::cancel::check()?;
         let (children, threads) = super::copies(d, &nodes, &src.text_threads);
@@ -1158,6 +1180,12 @@ fn expand_copies(
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
+        if let Some(depth) = d.stored_depth(id)
+            && !fits.contains(&depth)
+            && !super::limit_placed(d, &mut out, depth, &mut passes.warnings)?
+        {
+            fits.insert(depth);
+        }
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.
         if d.node(id).is_some() {

@@ -335,6 +335,77 @@ fn flattening_outlines_the_shown_page_of_a_pdf_in_the_font_it_carries() {
     assert!((ink.width() - 80.0).abs() < 1.0 && (ink.height() - 70.0).abs() < 1.0, "the bar of the file's font: {ink:?}");
 }
 
+/// Writes a file titled `title` with type and a blue square in a layer whose look makes a group of
+/// it. That group nests the square deeper than an object can be.
+fn deep_source(path: &str, title: &str) {
+    source(path, title, |d| {
+        // A hidden effect makes a group of the layer and adds no transparency.
+        let hidden = Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: false };
+        Arc::make_mut(&mut d.layers[0]).appearance.effects.push(hidden);
+        let mut art = filled(d, Rect::new(2.0, 2.0, 14.0, 14.0), solid(BLUE));
+        // The layer is 1 deep and the square one level short of the limit.
+        for _ in 0..vectorcraft_doc::depth::MAX_DEPTH - 3 {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        }
+        vec![art, letters(d)]
+    });
+}
+
+/// The group for the look of a file's layer adds a level to the art that takes the place of a linked
+/// file: art that then nests too deep is merged, with a warning, and the type is outlined.
+#[test]
+fn flattening_merges_deep_art_in_a_layer_with_a_look_and_warns() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-deep-look");
+    let src = dir.file("deep.vectorcraft");
+    deep_source(&src, "flatten-deep-look");
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    // The square covers 144 pixels, too few for the picture check to miss.
+    let blue = |pixels: &[u8]| pixels.chunks(4).filter(|px| px.iter().zip(BLUE).all(|(a, b)| a.abs_diff(b) <= 8)).count();
+    assert!(blue(&before) >= 100, "the page shows the square before");
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    let merged = vectorcraft_doc::depth::merged_note();
+    assert_eq!((&r["warning"], &r["warningDetails"]), (&json!(merged), &json!([merged])), "{r}");
+    assert_eq!(tally(doc(&s)), Tally::default(), "outlines alone");
+    assert!(!doc(&s).too_deep(None));
+    assert_looks_like(&s, &before, "deep art");
+    assert!(blue(&picture(&s)) >= 100, "the merged art keeps the square");
+}
+
+/// PDF, EPS and print output that outlines the type of a linked file warns, once, of the file's art
+/// that nests too deep in place of it, where it is on an exported page.
+#[test]
+fn output_warns_of_deep_art_of_a_linked_file_on_its_pages() {
+    let _g = settings_lock();
+    let dir = Folder::new("output-deep-look");
+    let src = dir.file("deep.vectorcraft");
+    deep_source(&src, "output-deep-look");
+    let merged = json!(vectorcraft_doc::depth::merged_note());
+    let outlined = json!({"textToOutlines": true});
+    let print = json!({"advanced": {"flattenerPreset": "Outlined"}});
+    for (at, warns) in [([200, 150], 1), ([2000, 150], 0)] {
+        let mut s = session();
+        s.execute("flattener.presets.save", &json!({"name": "Outlined", "preset": "high", "textToOutlines": true})).unwrap();
+        let id = place_with(&mut s, &src, &json!({ "at": at }));
+        // Art on the page in the same group does not put the file there.
+        let on_page = s.execute("shape.rectangle", &json!({"x": 300, "y": 250, "width": 20, "height": 20})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [id.0, on_page]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        for (what, command, params) in [
+            ("PDF 1.3", "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false, "flattener": outlined})),
+            ("EPS", "document.exportEps", json!({"artboards": [0], "flattener": outlined, "previewFormat": "none"})),
+            ("print to PDF", "file.print", json!({"format": "pdf", "settings": print})),
+            ("print to PostScript", "file.print", json!({"format": "postscript", "settings": print})),
+        ] {
+            let r = s.execute(command, &params).unwrap();
+            let told = r["warnings"].as_array().unwrap().iter().filter(|w| **w == merged).count();
+            assert_eq!(told, warns, "{what} at {at:?}: {}", r["warnings"]);
+        }
+    }
+}
+
 /// A file that can't be read stays linked, with a warning and no undo step.
 #[test]
 fn flattening_keeps_a_missing_file_linked_and_warns() {

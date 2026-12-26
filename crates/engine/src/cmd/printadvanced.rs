@@ -93,9 +93,10 @@ pub(crate) struct PreparedNotes {
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
-/// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
-/// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
-/// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
+/// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
+/// missing from an image made by Print as Bitmap or the flattener, and what the flattener did to art
+/// that nests too deep in placed files. These notes use the final sheet areas when available.
+/// When the sheets cannot be laid out, losses anywhere in the art count.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -141,8 +142,7 @@ pub(crate) fn prepare_noting(
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
-    // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
+    // When artboards are ignored, the sheets follow the bounds of the art, which flattening can change.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
     // See-through images over bare paper are not flattened, and neither is a pattern fill that is
@@ -155,7 +155,8 @@ pub(crate) fn prepare_noting(
                     || placed_art_shows_transparency(&printed, &o)
                     || symbol_art_shows_transparency(&printed, &o)
                     || brush_art_shows_transparency(&printed, &o))));
-    let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
+    let original_notes = (output_notes.undecoded, output_notes.nested);
+    let (undecoded, nested) = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         match (pages.as_deref(), after.as_deref()) {
             (Some(before), Some(after))
@@ -164,18 +165,23 @@ pub(crate) fn prepare_noting(
                         (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
                     }) =>
             {
-                output_notes.undecoded
+                original_notes
             }
-            (None, None) => output_notes.undecoded,
-            _ if !output_notes.undecoded_anywhere => false,
-            _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
+            (None, None) => original_notes,
+            _ if !output_notes.undecoded_anywhere && !output_notes.nested_anywhere => (false, Vec::new()),
+            _ => {
+                // Recheck both losses in one flattening using the new sheet areas.
+                let (_, notes) = flatten_document_noting_undecoded(&printed, &o, after.as_deref())?;
+                (notes.undecoded, notes.nested)
+            }
         }
     } else {
-        output_notes.undecoded
+        original_notes
     };
     if undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
+    output.losses.extend(nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 
