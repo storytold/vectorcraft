@@ -1655,7 +1655,7 @@ impl Writer<'_> {
         let art = self.eps_page.or_else(drawn);
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
         let images: Vec<Arc<Node>> = self.styled.values().filter(|n| checked_image(n)).cloned().collect();
-        let mut others: Vec<Option<Rect>> = images.iter().filter(|n| self.image_compared(n)).map(|n| reach(n)).collect();
+        let mut others: Vec<Option<Rect>> = self.compared_images(images).iter().map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
         for s in &doc.symbols {
@@ -1676,8 +1676,20 @@ impl Writer<'_> {
         }
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
         let images: Vec<Arc<Node>> = definitions.filter(|n| checked_image(n)).cloned().collect();
-        others.extend(images.iter().filter(|n| self.image_compared(n)).map(|_| None));
+        others.extend(self.compared_images(images).iter().map(|_| None));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others)
+    }
+
+    /// Those of `images` that the reader compares ([`Self::image_compared`]). Once they take all of its
+    /// checks, the pixels of the rest aren't read: they count too.
+    fn compared_images(&mut self, mut images: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        let mut compared = 0;
+        images.retain(|n| {
+            let counts = compared >= crate::import::ENVELOPE_CHECKS || self.image_compared(n);
+            compared += usize::from(counts);
+            counts
+        });
+        images
     }
 
     /// Can the pixels of `n`, a [`checked_image`], be written with its Warp or Transforms, so that the
