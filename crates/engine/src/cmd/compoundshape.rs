@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected; when a shape has text wrap options, its shown members get them in place of their own, unless their outlines together are over 20,000 anchors and subpaths and larger than the shape's → {ids}",
             has_compound_shape,
             release
         ),
@@ -170,7 +170,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Make Compound Shape", |d, sel| {
         super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
-        let id = d.wrap(&roots, |children| {
+        let id = super::textwrap::wrap_objects(d, &roots, |children| {
             let children = children
                 .into_iter()
                 .map(|c| {
@@ -288,8 +288,9 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = s.edit("Release Compound Shape", |d, sel| {
         let (mut items, mut released) = (vec![], vec![]);
         for id in &shapes {
-            let members = d.node(*id).and_then(Node::children).ok_or(EngineError::NoNode(*id))?;
-            let out: Vec<Node> = members
+            let shape = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let members = shape.children().ok_or(EngineError::NoNode(*id))?;
+            let mut out: Vec<Node> = members
                 .iter()
                 .map(|c| {
                     let mut c = (**c).clone();
@@ -298,6 +299,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            shape.give_text_wrap(&mut out);
             items.push((*id, out));
         }
         d.insert_beside(items, true)?;
@@ -335,6 +337,7 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
+            n.take_shared_text_wrap(&[&shape]);
             made.push(n.id);
             items.push((*id, vec![n]));
         }

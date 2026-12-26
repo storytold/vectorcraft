@@ -9,8 +9,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-
 use craft_geom::{FillRule, PathData};
 use craft_pathops::addons::stencil::{BRIDGE_WIDTH_RANGE, BridgeDirection, BridgeSpec, MAX_BRIDGES_PER_ISLAND, stencil_bridges};
 use serde_json::{Value, json};
@@ -19,7 +17,7 @@ use vectorcraft_doc::{Document, Node, NodeId};
 use super::super::super::edit::selected_roots;
 use super::super::super::object::choice;
 use super::super::super::pathops::{effect_leaves_nothing, length_given, node_path, shape_node, shown_pf_leaves, style_of, with_trim_param};
-use super::super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or};
+use super::super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or, textwrap};
 use crate::{EngineError, Result, Session};
 
 /// Stencil Bridges' command (the id in [`specs`]).
@@ -130,12 +128,11 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, original) = s.edit("Stencil Bridges", |d, sel| {
         let mut made = shape_node(d, path, None);
         style.apply(&mut made);
-        let mut taken = vec![];
-        let id = d.wrap(&roots, |nodes| {
-            taken = nodes;
-            made
-        })?;
-        let original = if keep { Some(hide_originals(d, taken)?) } else { None };
+        textwrap::share_wrap(d, &mut made, &roots);
+        // The originals go to another layer, with the text wrap options of a live object they leave.
+        let originals = keep.then(|| roots.iter().filter_map(|id| Some(textwrap::taken_to(d, *id, None)?.into_owned())).collect());
+        let id = d.wrap(&roots, |_| made)?;
+        let original = originals.map(|nodes| hide_originals(d, nodes)).transpose()?;
         sel.set([id]);
         Ok((id, original))
     })?;
@@ -147,7 +144,7 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Put `nodes` in a new hidden layer above the others, in their order, and return its id.
-fn hide_originals(d: &mut Document, nodes: Vec<Arc<Node>>) -> Result<NodeId> {
+fn hide_originals(d: &mut Document, nodes: Vec<Node>) -> Result<NodeId> {
     let mut taken = std::collections::HashSet::new();
     d.walk(|n| {
         if n.is_layer() {
@@ -160,7 +157,7 @@ fn hide_originals(d: &mut Document, nodes: Vec<Arc<Node>>) -> Result<NodeId> {
         .unwrap_or_else(|| ORIGINAL_LAYER.to_string());
     let layer = d.add_layer(Some(&name));
     for (i, n) in nodes.into_iter().enumerate() {
-        d.insert(Some(layer), i, Arc::unwrap_or_clone(n))?;
+        d.insert(Some(layer), i, n)?;
     }
     d.node_mut(layer).ok_or(EngineError::NoNode(layer))?.visible = false;
     Ok(layer)

@@ -1776,7 +1776,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             }
             return Err(EngineError::Other(format!("{label} produced an empty result")));
         }
-        let new_node = if op == PathfinderOp::Unite {
+        let mut new_node = if op == PathfinderOp::Unite {
             let r =
                 results.into_iter().next().ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             // Test clipped leaves against the final outline, including art joined across roots.
@@ -1839,6 +1839,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
+        super::textwrap::share_wrap(d, &mut new_node, &roots);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
         Ok((vec![nid], no_area))

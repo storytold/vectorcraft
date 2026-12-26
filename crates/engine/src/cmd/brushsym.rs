@@ -462,12 +462,12 @@ fn art_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
 
 /// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.
 pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
-    Ok(art_of(&s.doc()?.doc, &art_roots(s, p, cmd)?))
+    let d = &s.doc()?.doc;
+    Ok(as_one_art(art_roots(s, p, cmd)?.iter().filter_map(|id| d.node(*id).cloned()).collect()))
 }
 
-/// The objects `ids` as one art node (a group for several objects, in the order of `ids`), ids kept.
-fn art_of(d: &Document, ids: &[NodeId]) -> Option<Node> {
-    let nodes: Vec<Node> = ids.iter().filter_map(|id| d.node(*id).cloned()).collect();
+/// `nodes` as one art node (a group for several, in their order), ids kept.
+fn as_one_art(nodes: Vec<Node>) -> Option<Node> {
     match nodes.len() {
         0 => None,
         1 => nodes.into_iter().next(),

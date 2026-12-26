@@ -1789,6 +1789,91 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
     assert_eq!(wrapped(most + 1, &group), [3, 3]);
 }
 
+/// `count` squares with ids from `first`, each with text wrap options `wrap`.
+fn wrap_squares(first: u64, count: usize, wrap: Option<crate::TextWrap>) -> Vec<Arc<Node>> {
+    let square = |id| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+        n.extras_mut().wrap = wrap;
+        Arc::new(n)
+    };
+    (first..).take(count).map(square).collect()
+}
+
+/// A live object takes the text wrap options its shown objects all have, and gives them back to the
+/// shown ones. Hidden objects do not count and keep theirs, and an object with options of its own
+/// takes none.
+#[test]
+fn a_live_object_gathers_and_gives_the_text_wrap_of_its_shown_objects() {
+    let (wrap, own) = (crate::TextWrap { offset: 9.0, invert: true }, crate::TextWrap::default());
+    let mut hidden = (*wrap_squares(5, 1, Some(own))[0]).clone();
+    hidden.visible = false;
+    let children: Vec<_> = wrap_squares(2, 2, Some(wrap)).into_iter().chain([Arc::new(hidden)]).collect();
+    let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children });
+    let mut given = live.clone();
+    live.gather_text_wrap();
+    assert_eq!(text_wraps(&live), [(1, wrap), (5, own)]);
+
+    let mut objects: Vec<Node> = live.children().unwrap().iter().map(|c| (**c).clone()).collect();
+    live.give_text_wrap(&mut objects);
+    let options: Vec<_> = objects.iter().flat_map(text_wraps).collect();
+    assert_eq!(options, [(2, wrap), (3, wrap), (5, own)]);
+
+    given.extras_mut().wrap = Some(own);
+    given.gather_text_wrap();
+    assert_eq!(text_wraps(&given), [(1, own), (2, wrap), (3, wrap), (5, own)]);
+}
+
+/// The clipping path of a clip group does not count for the options that an object made of the group
+/// takes, and keeps its own when the clipped art gets others, also when it is not marked as one.
+#[test]
+fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let new = crate::TextWrap { offset: 3.0, invert: false };
+    for marked in [false, true] {
+        let mut clip = (*wrap_squares(2, 1, Some(own))[0]).clone();
+        clip.set_clipping_path(marked);
+        let mut group = Node::group(NodeId(1), std::iter::once(Arc::new(clip)).chain(wrap_squares(3, 2, Some(wrap))).collect());
+        group.set_clips(true);
+
+        let mut image = (*wrap_squares(8, 1, None)[0]).clone();
+        image.take_shared_text_wrap(&[&group]);
+        assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
+
+        assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
+        assert_eq!(text_wraps(&group), [(2, own), (3, new), (4, new)], "marked {marked}");
+    }
+}
+
+/// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
+/// options in it, and it gives them none when it has options of its own. An object combined from
+/// others goes without theirs when its outline is past the limit and larger than theirs together.
+#[test]
+fn text_wrap_stays_where_it_is_past_the_outline_limit() {
+    let wrap = crate::TextWrap::default();
+    // Each square has 4 anchors and 1 subpath.
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    for (count, moved) in [(most, true), (most + 1, false)] {
+        let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children: wrap_squares(10, count, Some(wrap)) });
+        live.gather_text_wrap();
+        let first = text_wraps(&live)[0].0;
+        assert_eq!((first, text_wraps(&live).len()), if moved { (1, 1) } else { (10, count) }, "{count} squares");
+
+        let mut objects: Vec<Node> = wrap_squares(10, count, None).into_iter().map(Arc::unwrap_or_clone).collect();
+        live.extras_mut().wrap = Some(wrap);
+        live.give_text_wrap(&mut objects);
+        assert_eq!(objects.iter().filter(|n| n.extras().wrap.is_some()).count(), if moved { count } else { 0 }, "{count} squares");
+
+        let source = wrap_squares(9, 1, Some(wrap)).remove(0);
+        let mut large = Node::group(NodeId(8), objects.into_iter().map(Arc::new).collect());
+        large.extras_mut().wrap = Some(wrap);
+        for (from, taken) in [(source.as_ref(), moved), (&large, true)] {
+            let mut combined = Node::group(NodeId(7), wrap_squares(10, count, None));
+            combined.take_shared_text_wrap(&[from]);
+            assert_eq!(combined.extras().wrap.is_some(), taken, "{count} squares from object {}", from.id.0);
+        }
+    }
+}
+
 /// The fills and strokes that a clipping path paints have none of its text wrap options, whether
 /// it is a path or the group of its pieces.
 #[test]

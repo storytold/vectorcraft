@@ -159,7 +159,7 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let gid = d.alloc_id();
-    Ok(d.wrap(ids, |children| Node::group(gid, children))?)
+    Ok(crate::cmd::textwrap::wrap_objects(d, ids, |children| Node::group(gid, children))?)
 }
 
 /// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
