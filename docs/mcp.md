@@ -3629,8 +3629,15 @@ or a view state that is off), print state and lock, nested as sublayers the way 
 (layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
 hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
 around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
-that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
-paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
+that the art of hidden layers was left out. A clip group that doesn't cover the page, round art of layers that show or print
+differently, comes in as up to three: one for its art that prints, one for its visible art that doesn't, and one for its
+hidden art. Each goes to one layer, so the art of two layers that both print stays together. A transparency group that
+comes in as a group stays one object. When some of its art prints it goes to the layer of that art, and visible art
+in it whose own layer doesn't print then prints too, with a warning; when none does, nothing in it prints. Its art that is
+off is a hidden object beside its visible art, with a warning of its own. The same goes for a clip inside such a group, a
+clip with more than 32 levels of such clips in it, and a clip read when too few of the import's objects or of the anchors
+for copies of clipping paths are left to split it. Art outside them goes to a layer per page (except the opaque white page a
+`.ai` paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/map.pdf","textAs":"outlines","layers":false}}}
