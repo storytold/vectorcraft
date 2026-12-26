@@ -49,13 +49,13 @@ const STEPS: usize = 6;
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     let has = |code: &[u8], names: &[&[u8]]| names.iter().any(|name| contains(code, name));
-    if !has(m, &[b"contains_rect", b"lerp", b".union("]) {
+    if !has(m, &[b"contains_rect", b"lerp", b"union"]) {
         return vec![];
     }
     let art = Art { file, all: callables(m) };
     let mut hits = vec![];
     for t in &file.tests {
-        let equals = has(&m[t.open..t.close], &[b"lerp", b".union("]);
+        let equals = has(&m[t.open..t.close], &[b"lerp", b"union"]);
         for call in macro_calls(m, t.open, t.close).iter().filter(|call| is_assert_macro(&call.name)) {
             let found = match call.args.as_slice() {
                 [left, right, ..] if equals && call.name.ends_with("_eq") => art.equal(*left, *right).map(|(note, gates)| (note, gates, right.1)),
@@ -394,6 +394,7 @@ mod tests {
             ),
             format!("{both}assert_eq!(culled.union(drawn), culled, \"it holds the art\");"),
             format!("{both}assert_eq!(drawn.union(culled), culled);"),
+            format!("{both}assert_eq!(culled.union /* the art */ (drawn), culled);"),
             "let culled = cull_bounds(&symbols, &n);\nlet drawn = n.visual_bounds();\nassert!(culled.unwrap().contains_rect(drawn.unwrap()));"
                 .to_owned(),
             "let (whole, cull) = with_fonts_unchanged(|| {\n    let r = Renderer::new();\n    (art_bounds(&d), r.effect_bounds(&symbols, &n))\n});\n\
