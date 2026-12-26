@@ -512,7 +512,7 @@ fn a_rotated_diamond_within_reach_keeps_its_gradient_without_copy_room() {
     assert_eq!(copies, CopiesMade { copied: false, cut: true });
     assert_eq!(shapes.len(), 1);
     assert_eq!(shapes[0].path, path);
-    assert!(!shapes[0].adrift.gradients);
+    assert!(!shapes[0].adrift.takes(&red_to_blue()));
 }
 
 /// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
