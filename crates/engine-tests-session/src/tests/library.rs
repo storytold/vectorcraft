@@ -2713,6 +2713,8 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a}), "missing `to`"),
         (json!({"library": from, "items": a, "to": "Nope"}), "no library `Nope`"),
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
+        (json!({"library": 42, "items": a, "to": to}), "`library` must be a string"),
+        (json!({"library": from, "items": a, "to": 42}), "`to` must be a string"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
@@ -2830,6 +2832,30 @@ fn a_library_file_and_its_links_are_one_library() {
     assert!(elsewhere.join("Shared.vclibrary").is_file());
 }
 
+/// A library whose file has become a link to another library's file since it was read takes no items
+/// from that one, and gives it none: the second write would undo the first.
+#[cfg(unix)]
+#[test]
+fn items_do_not_move_between_two_names_of_one_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-one-file");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("B", 2.0)])}));
+    let (file, link) = (dir.join(format!("{from}.vclibrary")), dir.join(format!("{to}.vclibrary")));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let before = (std::fs::read(&file).unwrap(), get(&mut s, &from), get(&mut s, &to));
+    for (from, to, item) in [(&from, &to, "A"), (&to, &from, "B")] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let params = json!({"library": from, "items": [{"kind": "charStyle", "item": item}], "to": to});
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("are kept in one file"), "{command}: {e}");
+        }
+    }
+    assert_eq!((std::fs::read(&file).unwrap(), get(&mut s, &from), get(&mut s, &to)), before);
+}
+
 /// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
 /// to an item one after another, or out of the library, all or none.
 #[test]
@@ -2856,6 +2882,8 @@ fn several_items_are_placed_or_deleted_at_once() {
         ("library.moveItem", json!({"items": [c("A"), p], "before": "D"})),
         ("library.moveItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.moveItem", json!({"items": []})),
+        ("library.moveItem", json!({"items": [c("A"), p], "group": false})),
+        ("library.moveItem", json!({"items": [c("A")], "before": 1})),
         ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
         ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.removeItem", json!({"items": []})),

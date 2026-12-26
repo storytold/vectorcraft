@@ -12512,7 +12512,7 @@ graphic by its id and by its name, goes once. A document open to edit a moved gr
 never saved from then on. The file of `to` is written also when `to` has every item already.
 A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
 `library.delete` deletes those links with it. Both
-commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in or kept in the same file, are errors that
 change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
 library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
 a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
@@ -12527,7 +12527,7 @@ not read its file, which the failed second save can leave damaged. The error the
 from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
-Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two
+Copy To and Move To (submenus of the other libraries, with the file names of those that share a name), Move to Group and Delete for the whole selection; the first two
 are in the menu of a single item too
 ([help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/create-and-manage-creative-cloud-libraries.html)).
 Dragging a selected item in the panel moves the selected items of its list with it; dropped on the canvas, only the

@@ -1382,6 +1382,20 @@ fn an_items_menu_copies_or_moves_it_to_another_library() {
     assert_eq!(panel.app().ui.status, "Moved 1 item to Client & Co");
 }
 
+/// Two libraries of one name show the names of their files in the menus, and the row picked is the
+/// library the item goes to.
+#[test]
+fn libraries_of_one_name_are_told_apart_in_the_menus() {
+    let mut app = app();
+    let ids: Vec<String> =
+        (0..2).map(|_| app.run("library.create", json!({"name": "Client"})).unwrap()["id"].as_str().unwrap().to_string()).collect();
+    styled(&mut app, &["A"], &[]);
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Copy To", &format!("Client ({})", ids[1]));
+    assert_eq!((styles_in(&panel, &ids[0]), styles_in(&panel, &ids[1])), (vec![], vec!["A".to_string()]));
+}
+
 /// With one library there is nowhere to copy or move an item to: both rows are disabled.
 #[test]
 fn copy_to_and_move_to_need_another_library() {

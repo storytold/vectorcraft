@@ -618,17 +618,21 @@ impl<'a> View<'a> {
         if selection.items.is_empty() && selection.anchor.is_none() {
             return self;
         }
-        let mut selected: HashSet<ItemKey> = std::mem::take(&mut selection.items).into_iter().collect();
+        let mut selected: HashMap<ItemKind, HashSet<String>> = HashMap::new();
+        for (kind, key) in std::mem::take(&mut selection.items) {
+            selected.entry(kind).or_default().insert(key);
+        }
         let (lead, anchor) = (selection.lead.take(), selection.anchor.take());
         for item in self.showing(closed) {
-            let item = (item.kind, item.key.to_string());
-            if lead.as_ref() == Some(&item) {
-                selection.lead = Some(item.clone());
+            let named = |key: &Option<ItemKey>| key.as_ref().is_some_and(|(kind, key)| *kind == item.kind && key == item.key);
+            if named(&lead) {
+                selection.lead.clone_from(&lead);
             }
-            if anchor.as_ref() == Some(&item) {
-                selection.anchor = Some(item.clone());
+            if named(&anchor) {
+                selection.anchor.clone_from(&anchor);
             }
-            selection.items.extend(selected.take(&item));
+            let key = selected.get_mut(&item.kind).and_then(|keys| keys.take(item.key));
+            selection.items.extend(key.map(|key| (item.kind, key)));
         }
         Arc::make_mut(&mut self.membership).selected.clone_from(&selection.items);
         self.selection = selection;
@@ -1051,8 +1055,11 @@ impl<'a> View<'a> {
         for (label, command) in [(tl!("Copy To"), "library.copyItems"), (tl!("Move To"), "library.moveItems")] {
             Menu::submenu_row_enabled(ui, label, !self.others.is_empty(), |ui, _| {
                 for (id, name) in &self.others {
-                    // Two libraries can have one name; an `&` would mark the row's letter.
-                    if MenuItem::new(name.replace('&', "&&")).id_salt(*id).show(ui).ran {
+                    // Two libraries can have one name: their rows show the names of their files too.
+                    let shared = self.others.iter().filter(|(_, other)| other == name).count() > 1;
+                    let row = if shared { format!("{name} ({id})") } else { name.to_string() };
+                    // An `&` would mark the row's letter.
+                    if MenuItem::new(row.replace('&', "&&")).id_salt(*id).show(ui).ran {
                         act = Some(Act::Run(command, json!({ "items": item_list(items), "to": id })));
                     }
                 }
