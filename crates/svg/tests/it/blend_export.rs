@@ -1362,8 +1362,8 @@ fn hidden_art_reports_no_lost_blend_modes() {
 
 /// SVG isolates a masked group, so the blend mode of art that an object in it shows by name is lost
 /// there, which is reported: that of a symbol, a placed file or a brush. So is one on a masked object
-/// in the art of a symbol or a file, in a half-opaque group. That of art that doesn't blend, that the
-/// object isolates or that a stroke without paint doesn't draw isn't.
+/// in such art, in a half-opaque group. That of art that doesn't blend, that the object isolates or
+/// that a stroke without paint doesn't draw isn't.
 #[test]
 fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -1378,6 +1378,8 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
         ("masked", "brush without paint", false),
         ("half", "symbol", true),
         ("half", "file", true),
+        ("half", "brush", true),
+        ("half", "brush without paint", false),
     ];
     for (around, shows, lost) in cases {
         for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
@@ -1433,6 +1435,40 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
             let (warnings, svg) = lost_blends(&d);
             let want: &[&str] = if lost && blend == BlendMode::Multiply && !isolate { &[warning] } else { &[] };
             assert_eq!(warnings, want, "{case}: {svg}");
+        }
+    }
+}
+
+/// A Multiply stroke draws its brush art in an isolated group, so the blend mode of that art isn't lost
+/// when the group of an opacity mask takes the stroke's. The cyan art over the yellow is green, on the
+/// canvas and in the file opened again.
+#[test]
+fn a_masked_stroke_that_blends_reports_no_lost_blend_mode_of_its_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for in_group in [false, true] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut art, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]), rect(&mut d, r, [255; 3]));
+        art.blend = BlendMode::Multiply;
+        store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.blend) = (Some("Brush".into()), BlendMode::Multiply);
+        let mut n = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0)), look);
+        if in_group {
+            n = Node::group(d.alloc_id(), vec![n.into()]);
+        }
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        add(&mut d, yellow);
+        add(&mut d, n);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "in a group {in_group}: {svg}");
+        assert!(!svg.contains("data-vc-blend-through"), "in a group {in_group}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("reopened", render_artboard(&back))] {
+            let got = image.over_white(5, 10);
+            assert!(within(got, [0, 255, 0], 3), "in a group {in_group}, {what}: {got:?}\n{svg}");
         }
     }
 }

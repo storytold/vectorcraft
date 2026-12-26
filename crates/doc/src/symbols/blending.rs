@@ -150,7 +150,8 @@ impl SymbolBoxes<'_> {
     fn placed_art_blends(&self, p: &PlacedDocument) -> bool {
         self.reads_files.set(true);
         let read = p.art_read(Some(self.doc)).0;
-        let not_read = self.doc.mounted_placement(p).is_none()
+        // A file that a document prepared for output could not read draws nothing.
+        let not_read = !self.doc.prepared_placement(&p.key)
             && read.as_ref().is_none_or(|read| read.preview)
             && self.doc.images.contains_key(&p.key);
         not_read
@@ -540,6 +541,12 @@ mod tests {
         assert!(!n.blends_through_in(&d.symbol_boxes()), "no file");
         d.images.insert(p.key.clone(), crate::ImageBlob::new("application/json", b"unread".to_vec()));
         assert!(n.blends_through_in(&d.symbol_boxes()), "not read yet");
+        let mut around = d.clone();
+        around.insert(Some(around.layers[0].id), 0, n.clone()).unwrap();
+        // Without a preview, the file reads as nothing here.
+        let prepared = crate::placed_document::with_previews(|| around.with_placed_art());
+        assert!(prepared.prepared_placement(&p.key) && prepared.mounted_placement(&p).is_none(), "could not be read");
+        assert!(!n.blends_through_in(&prepared.symbol_boxes()), "nothing is drawn of a file that could not be read");
         let mut file = Document::new(10.0, 10.0);
         let art = square(&mut file, BlendMode::Normal);
         read_as(&p, file, art);

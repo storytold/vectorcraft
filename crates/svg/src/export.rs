@@ -604,9 +604,9 @@ struct Writer<'a> {
     /// kept with it, so no other one takes the address.
     blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
     /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
-    /// it, and of each placed file.
+    /// it, and of each placed file and brush.
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
-    /// The search of symbol and file art under way ([`Writer::search_symbol_art`]).
+    /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
