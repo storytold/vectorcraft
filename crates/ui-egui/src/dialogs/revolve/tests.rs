@@ -1,4 +1,5 @@
 //! The 3D dialog through the app frame: what its controls do to the document.
+
 use craft::ui::patterns::form_dialogs::FieldValue;
 use egui::{Event, Key, Modifiers, PointerButton, vec2};
 use serde_json::{Value, json};

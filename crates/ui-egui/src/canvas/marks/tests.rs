@@ -4,11 +4,7 @@ use super::*;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    app
-}
+include!("../../tests/support/canvas/marks/tests.rs");
 
 /// An upright view of 800 × 600 points on the document's middle at zoom 1.
 fn view() -> CanvasView {
@@ -686,18 +682,6 @@ fn missing_links_are_marked_round_their_box_in_any_view_until_turned_off() {
     }
     app.run("view.showMissingLinks", json!({"on": false})).unwrap();
     assert!(marks_of(&mut app, &view()).missing.is_empty());
-}
-
-/// The menu item runs the engine's toggle, and its label follows it.
-#[test]
-fn the_missing_links_menu_item_uses_the_engine_toggle() {
-    let mut app = app();
-    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Show Missing Links");
-    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
-    assert!(app.session.active().unwrap().show_missing_links);
-    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Hide Missing Links");
-    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
-    assert!(!app.session.active().unwrap().show_missing_links);
 }
 
 #[test]
