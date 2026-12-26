@@ -803,15 +803,20 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                 Err(_) | Ok(Submitted::NotEnoughCredits | Submitted::SignInEnded) => true,
                 Ok(_) => false,
             };
-            let seen = shown_open(app).is_some_and(|open| open.account == account) && !matches!(result, Err(NotSent::Cancelled));
+            let shown = crate::panel_docking::panel_body_shown(app, ID) && shown_open(app).is_some_and(|open| open.account == account);
+            let seen = shown && !matches!(result, Err(NotSent::Cancelled));
+            let sets = app.ui.status_sets;
             if open_of(app, &account).is_some() {
                 take_sent(app, ctx, result);
             } else if matches!(result, Ok(Submitted::Unsure(_))) {
                 app.artcraft_generate.untold = Some(account);
             }
-            // The panel says why only while it shows the account that the request was for.
+            // The panel says why only while it is visible and shows the account that the request was for. A reason that the
+            // status bar already gives stays.
             if nothing_spent && !seen {
-                tell(app, ctx, tl!("The picture was not started, and no credits were used.").to_owned());
+                let is_told = app.ui.status_sets != sets;
+                let text = if is_told { app.ui.status.clone() } else { tl!("The picture was not started, and no credits were used.").to_owned() };
+                tell(app, ctx, text);
             }
         }
         news => {
@@ -1436,7 +1441,7 @@ fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
 }
 
 fn panel_shown(app: &VectorcraftApp) -> bool {
-    host(app).is_some() && crate::panel_docking::visible(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
+    host(app).is_some() && crate::panel_docking::panel_body_shown(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
 }
 
 /// Says `text` in the status bar when the panel is hidden.

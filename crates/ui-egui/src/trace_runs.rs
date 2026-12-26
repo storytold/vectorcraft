@@ -147,7 +147,7 @@ fn forget_old_notes(app: &mut VectorcraftApp) {
 
 /// [`start`] for an image that was just placed with the warnings `placed`: they show once the trace ends, with what the
 /// trace says. An error when the trace doesn't start, and `placed` doesn't show then.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn start_placed(app: &mut VectorcraftApp, command: &str, p: Value, placed: Vec<String>) -> Result<(), String> {
     if !placed.is_empty() {
         // What the status bar says once the trace ends came after the place.

@@ -535,6 +535,33 @@ fn a_request_without_an_answer_is_asked_about_and_not_sent_again() {
 }
 
 #[test]
+fn a_request_refused_out_of_sight_is_told_in_the_status_bar() {
+    for (hide, params) in [("close", json!({"panel": ID})), ("minimize", json!({"panel": ID, "minimized": true}))] {
+        let mut rig = Rig::ready();
+        let answer = rig.service.hold(GENERATE);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+        rig.app.run(&format!("window.panel.{hide}"), params).unwrap();
+        answer.send(Some((402, json!({"success": false}).to_string().into_bytes()))).unwrap();
+        rig.until("the answer", |rig| rig.app.artcraft_generate.sending == 0);
+        assert_eq!(rig.app.ui.status, "The picture was not started, and no credits were used.", "{hide}");
+    }
+}
+
+#[test]
+fn the_reason_nothing_was_sent_stays_in_the_status_bar() {
+    let mut rig = Rig::ready();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let with = rig.app.artcraft_generate.open.as_ref().unwrap().following.clone();
+    let news = News::Sent(Box::new((Err(NotSent::Busy), with)));
+    let opening = rig.app.artcraft_generate.opening;
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert_eq!(rig.app.ui.status, "One picture is being made. You can start another when it finishes.");
+}
+
+#[test]
 fn automation_can_neither_generate_nor_answer_and_a_screen_reader_can() {
     let mut rig = Rig::ready();
     rig.agent_click("Generate for 5 credits");
