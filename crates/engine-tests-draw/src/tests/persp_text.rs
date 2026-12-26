@@ -2014,8 +2014,8 @@ fn moving_an_image_whose_moved_box_would_cross_the_horizon_is_refused() {
     assert!(grid(&s).plane_bounds(&s.doc().unwrap().doc, &[image]).is_some());
 }
 
-/// A path that lies past the horizon already does not let an image in the same group move past it. The
-/// path itself does not keep the group from moving.
+/// A path that lies past the horizon already does not let an image in the same group or blend move past
+/// it. The path itself does not keep the group or blend from moving.
 #[test]
 fn a_member_past_the_horizon_does_not_take_another_one_there() {
     let mut s = art_session();
@@ -2029,28 +2029,34 @@ fn a_member_past_the_horizon_does_not_take_another_one_there() {
         placement: Default::default(),
         pixels: None,
     };
-    let [with_path, with_image] = [None, Some(image)].map(|image| {
-        insert(&mut s, |d| {
-            let other = match image {
-                Some(image) => vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
-                None => box_path(d, PLACED),
-            };
-            let members = [box_path(d, past), other].map(std::sync::Arc::new).to_vec();
-            let mut n = vectorcraft_doc::Node::group(d.alloc_id(), members);
-            persp::set_attachment(&mut n, Plane::Right, 0.0);
-            n
-        })
-    });
     let hi = grid(&s).homography(Plane::Right).unwrap().inverse().unwrap();
     assert!(hi.apply(Point::new(past.x0, past.y0)).is_none(), "the path lies past the horizon");
     let toward_the_viewer = |id: NodeId| json!({"ids": [id.0], "from": [584, 380], "to": [551, 380], "snap": false});
-    let before = node(&s, with_path);
-    s.execute("perspective.move", &toward_the_viewer(with_path)).unwrap();
-    assert_ne!(node(&s, with_path), before);
-    let (before, steps) = (node(&s, with_image), undo_len(&s));
-    let e = s.execute("perspective.move", &toward_the_viewer(with_image)).unwrap_err();
-    assert!(e.to_string().contains("would cross the horizon"), "{e}");
-    assert_eq!((node(&s, with_image), undo_len(&s)), (before, steps));
+    for what in ["group", "blend"] {
+        let [with_path, with_image] = [None, Some(image.clone())].map(|image| {
+            insert(&mut s, |d| {
+                let other = match image {
+                    Some(image) => vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
+                    None => box_path(d, PLACED),
+                };
+                let children = [box_path(d, past), other].map(std::sync::Arc::new).to_vec();
+                let kind = match what {
+                    "group" => NodeKind::Group { children, clip: false },
+                    _ => NodeKind::Blend { children, spec: Box::default() },
+                };
+                let mut n = vectorcraft_doc::Node::new(d.alloc_id(), kind);
+                persp::set_attachment(&mut n, Plane::Right, 0.0);
+                n
+            })
+        });
+        let before = node(&s, with_path);
+        s.execute("perspective.move", &toward_the_viewer(with_path)).unwrap();
+        assert_ne!(node(&s, with_path), before, "{what}");
+        let (before, steps) = (node(&s, with_image), undo_len(&s));
+        let e = s.execute("perspective.move", &toward_the_viewer(with_image)).unwrap_err();
+        assert!(e.to_string().contains("would cross the horizon"), "{what}: {e}");
+        assert_eq!((node(&s, with_image), undo_len(&s)), (before, steps), "{what}");
+    }
 }
 
 /// An instance on a plane whose projection puts part of its art behind the viewer can still be moved
