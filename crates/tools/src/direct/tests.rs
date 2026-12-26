@@ -320,6 +320,52 @@ fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
     }
 }
 
+/// Past the open end of a hidden segment, a press on paint that belongs to another segment takes the
+/// whole path. It takes the hidden segment where a projecting cap of it paints the spot.
+#[test]
+fn a_press_past_a_hidden_open_end_takes_the_segment_only_where_its_cap_paints() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, LineCap, Node};
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(499.0, 450.0);
+    // The mask ends at x = 500, just short of the second line. The first is 20 pt from the press.
+    let shown = craft_geom::SubPath::polyline(&[Point::new(479.0, 410.0), Point::new(479.0, 490.0)], false);
+    let ends = [Point::new(501.0, 450.0), Point::new(540.0, 450.0)];
+    // The start arrowhead is on the first line, away from the press.
+    let caps = [
+        (LineCap::Butt, None, false),
+        (LineCap::Butt, Some(Arrowhead::Triangle), false),
+        (LineCap::Round, None, true),
+        (LineCap::Square, None, true),
+    ];
+    for (cap, arrow, taken) in caps {
+        // Its first or its last anchor is the end beside the press.
+        for (points, seg) in [([ends[0], ends[1], Point::new(540.0, 480.0)], 0), ([Point::new(540.0, 480.0), ends[1], ends[0]], 1)] {
+            let (mut d, _, clip, art) = doc_with_masked_square();
+            d.node_mut(clip).unwrap().locked = true;
+            let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 50.0);
+            for item in &mut stroked.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    (stroke.cap, stroke.start_arrow, stroke.arrow_scale) = (cap, arrow.clone(), (10.0, 10.0));
+                }
+            }
+            let mut path = PathData::single(shown.clone());
+            path.subpaths.push(craft_geom::SubPath::polyline(&points, false));
+            *d.node_mut(art).unwrap() = Node::path(art, path, stroked);
+            let c = cx(&d, &s, &p);
+            let painted = hit_test(&d, at, HitOptions { tol: 0.0, ..c.selection_hit_options() });
+            assert_eq!(painted.map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
+            let down = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            let action = if taken {
+                Action::Exec("select.segments".into(), json!({"id": art.0, "segments": [[1, seg]]}))
+            } else {
+                Action::Exec("select.set".into(), json!({"ids": [art.0]}))
+            };
+            assert_eq!(down, vec![action], "{cap:?} cap at segment {seg}, arrowhead {arrow:?}");
+        }
+    }
+}
+
 /// #3748: in isolation mode Direct Selection and Group Selection take the art that the
 /// isolated clip group hides outside its mask, and a drag from there moves it; outside
 /// isolation mode a press there does not take it.
@@ -431,6 +477,52 @@ fn a_selected_group_inside_a_mask_offers_its_hidden_anchors() {
     tool.pointer(&cx(&d, &none, &p), &PointerEvent::new(PointerKind::Move, own.x, own.y));
     for s in [&none, &around] {
         assert_eq!(tool.hover_mark(&cx(&d, s, &p)), Some((clip, own)), "with {:?} selected", s.objects);
+    }
+    // An anchor of the art inside the mask or on its edge shows without the inner group too, so its mark stays.
+    for x in [450.0, 500.0] {
+        let end = Point::new(x, 450.0);
+        let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(420.0, 420.0), end], false));
+        *d.node_mut(path).unwrap().path_data_mut().unwrap() = line;
+        tool.pointer(&cx(&d, &group, &p), &PointerEvent::new(PointerKind::Move, end.x, end.y));
+        for s in [&group, &around, &none] {
+            let c = cx(&d, s, &p);
+            assert_eq!(hit_anchor(&c, end, c.point_tol()), Some((path, 0, 1, end)), "with {:?} selected", s.objects);
+            assert_eq!(tool.hover_mark(&c), Some((path, end)), "with {:?} selected", s.objects);
+        }
+    }
+    // It goes once a press there takes the anchor of a path above, or none under a fill. That is looked up once.
+    let (layer, over, end) = (d.layers[0].id, d.alloc_id(), Point::new(500.0, 450.0));
+    let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(499.0, 450.0), Point::new(499.0, 300.0)], false));
+    for (cover, taken) in [(line, Some(over)), (craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 600.0, 600.0)), None)] {
+        let mut d = d.clone();
+        d.insert(Some(layer), 2, Node::path(over, cover, Appearance::default_art())).unwrap();
+        tool.pointer(&cx(&d, &group, &p), &PointerEvent::new(PointerKind::Move, end.x, end.y));
+        for (s, id, checks) in [(&group, Some(path), 0), (&none, taken, 1)] {
+            let c = cx(&d, s, &p);
+            assert_eq!(hit_anchor(&c, end, c.point_tol()).map(|(id, ..)| id), id, "with {:?} selected", s.objects);
+            let before = MARKS_CHECKED.get();
+            for _ in 0..3 {
+                assert_eq!(tool.hover_mark(&c), (checks == 0).then_some((path, end)), "with {:?} selected", s.objects);
+            }
+            assert_eq!(MARKS_CHECKED.get() - before, checks);
+        }
+    }
+}
+
+/// Leaving isolation mode selects the clip group and brings its mask back: the mark on an anchor that
+/// the mask hides goes then, before the pointer moves.
+#[test]
+fn the_mark_on_a_hidden_anchor_goes_when_isolation_ends() {
+    let (d, g, _, art) = doc_with_masked_square();
+    let (none, p, corner) = (Selection::default(), paint(), Point::new(350.0, 350.0));
+    let mut group = Selection::default();
+    group.add(g);
+    let isolated = ToolContext { isolation: Some(g), ..cx(&d, &none, &p) };
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&isolated, &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    assert_eq!(tool.hover_mark(&isolated), Some((art, corner)));
+    for s in [&group, &none] {
+        assert_eq!(tool.hover_mark(&cx(&d, s, &p)), None, "with {:?} selected", s.objects);
     }
 }
 
