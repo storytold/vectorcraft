@@ -2396,8 +2396,8 @@ pub(crate) fn paints_near_each_object(id: &str) -> bool {
 }
 
 /// The visible raster stack, keeping only the last Rasterize effects that the renderer draws.
-pub(crate) fn drawn_raster_effects(art: &Node) -> Vec<effects::RasterFx> {
-    let mut stack = effects::raster_effects_of(&art.appearance.effects, art.id.0);
+pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects::RasterFx> {
+    let mut stack = effects::raster_effects_of(effects, seed);
     let rasterize = |fx: &effects::RasterFx| matches!(fx, effects::RasterFx::Rasterize(_));
     let mut skipped = stack.iter().filter(|fx| rasterize(fx)).count().saturating_sub(super::raster::MAX_RASTERIZE);
     stack.retain(|fx| {
@@ -2408,86 +2408,332 @@ pub(crate) fn drawn_raster_effects(art: &Node) -> Vec<effects::RasterFx> {
     stack
 }
 
-/// Grows the bounds of one object in `art` by how far `art`'s effects that paint near each object
-/// ([`paints_near_each_object`]) paint past it: a drop shadow only where it falls, and a shadow or
-/// glow at 0% opacity not at all. Shadows and outer glows paint below the object, so a blur of the
-/// object does not spread them. Each Rasterize passes the painted bounds of its stage to the next one.
-/// Feather blurs the content and clips it when there is an outline. Create Clipping Mask clips the
-/// whole image made by Rasterize. A piece with no paint left has no bounds.
-pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> impl Fn(Rect) -> Option<Rect> + use<> {
+/// Measures how far the raster effects of `art` paint around one object's bounds, as separate boxes.
+/// Each stage spreads its content and casts its shadows and glows from the same input. Blurs and
+/// pixel filters spread only the content. Smart Blur in Edge Only mode preserves coverage.
+/// Clear shadows and glows add no paint. A box inside another is left out.
+/// A shadow stack, or a stage that does not clip, replaces more than 16 boxes with their union, and
+/// a Feather stage with more than 16 input boxes casts one shadow box from each.
+/// Feather blurs and clips the content to the outline. A zero-radius Feather runs only in a stage
+/// with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding Rasterize
+/// and no shadows or glows in the stage.
+/// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
+/// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
+/// hard edges keeps the pixels whose centers the object covers.
+/// Create Clipping Mask clips that image before the next stage. Each clip keeps the intersections
+/// of the paint boxes and the outline contour boxes, and unites more than 16 of them within each
+/// contour. A hole's box repeats part of its outer contour's box. Without an outline, neither effect clips.
+/// A piece with no paint left returns no boxes.
+///
+/// Effects measured around the whole art include Rasterize on white, SVG filters and Radial Blur.
+/// [`SideReach::filled`] gives, apart from the objects, what Inner Glow and a white image with Create
+/// Clipping Mask fill.
+pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     use effects::RasterFx;
 
-    #[derive(Default)]
-    struct Stage {
-        below: Vec<RasterFx>,
-        blur: f64,
-        feathered: bool,
-        masked: bool,
-        white_image: bool,
-    }
-
     let line = 72.0 / doc_raster_ppi(symbols.document());
-    let stack = drawn_raster_effects(art);
-    let art_outline = stack
+    let stack = drawn_raster_effects(&art.appearance.effects, art.id.0);
+    let outline = stack
         .iter()
-        .any(|fx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
+        .any(|fx| matches!(fx, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
         .then(|| effects::clip_outline(art))
         .flatten()
-        .map(|(outline, _)| outline.bounding_box());
+        .map(|(outline, _)| {
+            let mut contours: Vec<_> = craft_geom::PathData::from_bezpath(&outline)
+                .subpaths
+                .into_iter()
+                .filter_map(|sp| craft_geom::PathData::single(sp).bounds())
+                .collect();
+            contours.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+            let mut right = f64::NEG_INFINITY;
+            contours
+                .into_iter()
+                .map(|b| {
+                    right = right.max(b.x1);
+                    (b, right)
+                })
+                .collect::<Vec<_>>()
+        });
+    // Each Rasterize makes its image over the whole art as spread by the preceding effects.
+    let mut area = stack
+        .iter()
+        .any(|fx| matches!(fx, RasterFx::Rasterize(_)))
+        .then(|| {
+            let brushed = brush_art_bounds_before_raster_without(symbols, art, ViewItems::EXPORT);
+            craft_geom::union_opt(drawn_bounds_without(symbols, art, ViewItems::EXPORT), brushed)
+        })
+        .flatten();
     let mut stages = Vec::new();
-    let mut stage = Stage::default();
-    // The latest white image supplies the outline for subsequent clips.
-    let mut outline_stages = 0;
-    for fx in stack {
-        let clips = art_outline.is_some() || outline_stages > 0;
-        match fx {
-            RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if opacity > 0.0 => stage.below.push(fx),
-            RasterFx::Feather { .. } if clips => {
-                stage.feathered = true;
-                stage.blur = 0.0;
+    let mut filled = Vec::new();
+    // Inner Glow fills the outline, so a later one adds nothing to the first.
+    let mut glows = outline.is_some();
+    let mut start = 0;
+    for (i, fx) in stack.iter().enumerate() {
+        let around = area;
+        area = around.map(|b| fx.spread(b, line));
+        if let RasterFx::Rasterize(r) = fx {
+            let mut stage = SideStage::new(&stack[start..i], start > 0, outline.is_some());
+            // What earlier effects paint can cover a pixel in part, also with hard edges.
+            let smooth = r.anti_alias || i > 0;
+            stage.grid = around.map(|b| SideGrid { image: r.image(b, line), cell: r.cell(line), smooth });
+            stage.masked = r.clipping_mask;
+            if glows && inner_glow(&stack[start..i]) {
+                glows = false;
+                filled.push((stages.len() + 1, stage.image(contour_boxes(&outline), outline.as_deref())));
             }
-            RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => stage.blur += 1.5 * radius,
-            RasterFx::Rasterize(r) if r.clipping_mask && clips => {
-                stages.truncate(outline_stages);
-                stage = Stage { masked: true, ..Stage::default() };
+            if let Some(b) = around.filter(|_| r.white) {
+                let image = r.image(b, line);
+                let parts = outline.as_deref().map_or_else(|| vec![image], |outline| clip_side_boxes(&[image], outline));
+                filled.push((stages.len() + 1, parts));
             }
-            RasterFx::Rasterize(r) => {
-                let white_image = r.white && !r.clipping_mask;
-                stage.white_image = white_image;
-                stages.push(std::mem::take(&mut stage));
-                if white_image {
-                    outline_stages = stages.len();
-                }
-            }
-            _ => {}
+            stages.push(stage);
+            start = i + 1;
         }
     }
-    stages.push(stage);
-    let cut = |b: Rect, outline: Option<Rect>| {
-        let r = outline.map_or(b, |outline| b.intersect(outline));
-        (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
-    };
-    move |b| {
-        let mut outline = art_outline;
-        stages.iter().try_fold(b, |input, stage| {
-            let input = if stage.masked { cut(input, outline)? } else { input };
-            let content = if stage.feathered { cut(input, outline) } else { Some(input) };
-            let blurred = content.map(|r| r.inflate(stage.blur, stage.blur));
-            let shadows = (!stage.below.is_empty()).then(|| {
-                stage.below.iter().fold(input, |r, e| match e {
-                    RasterFx::DropShadow { dx, dy, blur, .. } => {
-                        let o = 1.5 * blur;
-                        (r + craft_geom::Vec2::new(*dx, *dy)).inflate(o, o).union(r)
-                    }
-                    e => e.spread(r, line),
-                })
+    if start < stack.len() {
+        stages.push(SideStage::new(&stack[start..], start > 0, outline.is_some()));
+        if glows && inner_glow(&stack[start..]) {
+            filled.push((stages.len(), contour_boxes(&outline)));
+        }
+    }
+    SideReach { stages, outline, filled, line }
+}
+
+fn inner_glow(stack: &[effects::RasterFx]) -> bool {
+    stack.iter().any(|fx| matches!(fx, effects::RasterFx::InnerGlow { opacity, .. } if *opacity > 0.0))
+}
+
+fn contour_boxes(outline: &Option<Vec<(Rect, f64)>>) -> Vec<Rect> {
+    outline.iter().flatten().map(|&(b, _)| b).collect()
+}
+
+/// The measure that [`reach_on_sides`] makes for one art.
+pub(crate) struct SideReach {
+    stages: Vec<SideStage>,
+    /// The outline's contour boxes by their left edges, each with the rightmost edge up to it.
+    outline: Option<Vec<(Rect, f64)>>,
+    /// What an effect paints in the outline whether an object paints there or not, and the first
+    /// stage after it.
+    filled: Vec<(usize, Vec<Rect>)>,
+    line: f64,
+}
+
+impl SideReach {
+    /// The painted boxes of the object that covers `boxes`.
+    pub(crate) fn of(&self, boxes: &[Rect]) -> Vec<Rect> {
+        boxes.iter().flat_map(|&b| self.painted(b, 0)).collect()
+    }
+
+    /// The painted boxes of each part that Inner Glow and the images of Rasterize on white fill,
+    /// also where no object paints: each contour of the outline, or a whole image without an outline.
+    pub(crate) fn filled(&self) -> impl Iterator<Item = Vec<Rect>> {
+        self.filled.iter().flat_map(|&(after, ref parts)| parts.iter().map(move |&b| self.painted(b, after))).filter(|boxes| !boxes.is_empty())
+    }
+
+    /// What the stages from `first` on paint around `b`.
+    fn painted(&self, b: Rect, first: usize) -> Vec<Rect> {
+        self.stages[first..].iter().fold(vec![b], |input, stage| stage.paint(input, self.outline.as_deref(), self.line))
+    }
+}
+
+/// The most separate boxes that a stage of [`reach_on_sides`] keeps for one object without uniting any.
+const MAX_SIDE_BOXES: usize = 16;
+
+/// The raster effects up to a Rasterize or the end of the stack, as [`reach_on_sides`] measures them.
+#[derive(Default)]
+struct SideStage {
+    below: Vec<effects::RasterFx>,
+    // Each entry spreads the content up to its next Feather clip.
+    feather_spreads: Vec<f64>,
+    spread: f64,
+    grid: Option<SideGrid>,
+    masked: bool,
+}
+
+impl SideStage {
+    fn new(stack: &[effects::RasterFx], follows_rasterize: bool, has_outline: bool) -> Self {
+        use effects::RasterFx;
+
+        let pixel_path = (follows_rasterize && stack.iter().all(|fx| super::raster::content_changing(&fx)))
+            || stack.iter().any(|fx| {
+                matches!(fx, RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+                    || matches!(fx, RasterFx::Pixel(_))
             });
-            let painted = craft_geom::union_opt(blurred, shadows)?;
-            if stage.white_image {
-                outline = Some(painted);
+        let mut stage = Self::default();
+        for fx in stack {
+            match fx {
+                RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0 => stage.below.push(fx.clone()),
+                RasterFx::Feather { radius } if pixel_path => {
+                    stage.spread += 1.5 * radius;
+                    if has_outline {
+                        stage.feather_spreads.push(std::mem::take(&mut stage.spread));
+                    }
+                }
+                RasterFx::GaussianBlur { radius, .. } => stage.spread += 1.5 * radius,
+                RasterFx::Pixel(filter) => stage.spread += side_filter_spread(filter),
+                _ => {}
             }
-            Some(painted)
-        })
+        }
+        stage
+    }
+
+    fn paint(&self, input: Vec<Rect>, outline: Option<&[(Rect, f64)]>, line: f64) -> Vec<Rect> {
+        let feather = outline.filter(|_| !self.feather_spreads.is_empty());
+        let content = match feather {
+            Some(outline) => self.paint_feathered(input, outline, line),
+            None => input.into_iter().flat_map(|b| self.paint_box(b, line)).collect(),
+        };
+        let mut content = self.image(content, outline);
+        if feather.is_none() && !(self.masked && outline.is_some()) {
+            limit_side_boxes(&mut content);
+        }
+        content
+    }
+
+    /// What the Rasterize that ends the stage makes of `content`.
+    fn image(&self, mut content: Vec<Rect>, outline: Option<&[(Rect, f64)]>) -> Vec<Rect> {
+        if let Some(grid) = &self.grid {
+            content.retain_mut(|b| {
+                *b = grid.cover(*b);
+                has_area(*b)
+            });
+        }
+        match outline {
+            Some(outline) if self.masked => clip_side_boxes(&content, outline),
+            _ => content,
+        }
+    }
+
+    /// The stage's content clipped by its Feathers, then its shadows: a list for each of a few `input`
+    /// boxes, one box for each of many.
+    fn paint_feathered(&self, input: Vec<Rect>, outline: &[(Rect, f64)], line: f64) -> Vec<Rect> {
+        let mut shadows = Vec::new();
+        for &b in &input {
+            let cast = self.shadow(b, line);
+            if input.len() > MAX_SIDE_BOXES {
+                shadows.extend(cast.into_iter().reduce(|a, b| a.union(b)));
+            } else {
+                shadows.extend(cast);
+            }
+        }
+        let mut content = input;
+        for &spread in &self.feather_spreads {
+            content.iter_mut().for_each(|b| *b = b.inflate(spread, spread));
+            content = clip_side_boxes(&content, outline);
+        }
+        content.iter_mut().for_each(|b| *b = b.inflate(self.spread, self.spread));
+        content.extend(shadows);
+        content
+    }
+
+    fn paint_box(&self, input: Rect, line: f64) -> Vec<Rect> {
+        let mut content = vec![input.inflate(self.spread, self.spread)];
+        for shadow in self.shadow(input, line) {
+            add_side_box(&mut content, shadow);
+        }
+        content
+    }
+
+    fn shadow(&self, input: Rect, line: f64) -> Vec<Rect> {
+        let mut painted = Vec::new();
+        for fx in &self.below {
+            let cast = |silhouette: Rect| match fx {
+                effects::RasterFx::DropShadow { dx, dy, blur, .. } => {
+                    let o = 1.5 * blur;
+                    (silhouette + craft_geom::Vec2::new(*dx, *dy)).inflate(o, o)
+                }
+                _ => fx.spread(silhouette, line),
+            };
+            let shadows: Vec<_> = std::iter::once(input).chain(painted.iter().copied()).map(cast).collect();
+            for shadow in shadows {
+                add_side_box(&mut painted, shadow);
+            }
+            limit_side_boxes(&mut painted);
+        }
+        painted
+    }
+}
+
+fn side_filter_spread(filter: &effects::PixelFx) -> f64 {
+    use effects::{PixelFx, pixel::SmartBlurMode};
+
+    match filter {
+        PixelFx::Svg(_) | PixelFx::RadialBlur { .. } | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => 0.0,
+        _ => filter.outset(Rect::ZERO),
+    }
+}
+
+fn has_area(b: Rect) -> bool {
+    b.x0 < b.x1 && b.y0 < b.y1
+}
+
+/// Add `painted` to `boxes`, leaving out boxes that lie inside another.
+fn add_side_box(boxes: &mut Vec<Rect>, painted: Rect) {
+    if !boxes.iter().any(|b| b.union(painted) == *b) {
+        boxes.retain(|b| b.union(painted) != painted);
+        boxes.push(painted);
+    }
+}
+
+fn limit_side_boxes(boxes: &mut Vec<Rect>) {
+    if boxes.len() > MAX_SIDE_BOXES
+        && let Some(bounds) = boxes.iter().copied().reduce(|a, b| a.union(b))
+    {
+        boxes.clear();
+        boxes.push(bounds);
+    }
+}
+
+fn clip_side_boxes(boxes: &[Rect], contours: &[(Rect, f64)]) -> Vec<Rect> {
+    fn unite_by_contour(clipped: &mut Vec<(usize, Rect)>) {
+        clipped.sort_by_key(|&(i, _)| i);
+        clipped.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 = kept.1.union(next.1);
+            }
+            same
+        });
+    }
+    let mut clipped: Vec<(usize, Rect)> = Vec::new();
+    for b in boxes {
+        // Uniting them here keeps the list no longer than a few entries for each contour.
+        if clipped.len() > MAX_SIDE_BOXES + 2 * contours.len() {
+            unite_by_contour(&mut clipped);
+        }
+        let end = contours.partition_point(|(contour, _)| contour.x0 < b.x1);
+        let start = contours[..end].partition_point(|&(_, right)| right <= b.x0);
+        let near = contours[start..end].iter().enumerate();
+        clipped.extend(near.map(|(i, (contour, _))| (start + i, b.intersect(*contour))).filter(|&(_, b)| has_area(b)));
+    }
+    if clipped.len() > MAX_SIDE_BOXES {
+        unite_by_contour(&mut clipped);
+    }
+    clipped.into_iter().map(|(_, b)| b).collect()
+}
+
+/// The pixels of a Rasterize image, `cell` wide from the top-left corner of `image`.
+struct SideGrid {
+    image: Rect,
+    cell: f64,
+    smooth: bool,
+}
+
+impl SideGrid {
+    fn cover(&self, b: Rect) -> Rect {
+        let axis = |origin: f64, lo: f64, hi: f64| {
+            let (lo, hi) = ((lo - origin) / self.cell, (hi - origin) / self.cell);
+            let (first, last) = if self.smooth {
+                ((lo + 1e-6).floor(), (hi - 1e-6).ceil())
+            } else {
+                // Include centers within a millionth of a pixel of either edge.
+                ((lo - 0.5 - 1e-6).ceil(), (hi - 0.5 + 1e-6).floor() + 1.0)
+            };
+            (origin + first * self.cell, origin + last * self.cell)
+        };
+        let (x0, x1) = axis(self.image.x0, b.x0, b.x1);
+        let (y0, y1) = axis(self.image.y0, b.y0, b.y1);
+        Rect::new(x0.max(self.image.x0), y0.max(self.image.y0), x1.min(self.image.x1), y1.min(self.image.y1))
     }
 }
 

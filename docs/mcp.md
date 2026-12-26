@@ -16685,7 +16685,11 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes and with the
 effects on paths, compound paths and symbol instances. The Pathfinder effect of a layer, and every effect of a clipping
 layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
-its bounds overlap, also when it reaches past the artboard's edge, and a group or a clipping layer counts whole. An
+its bounds overlap, also when it reaches past the artboard's edge. A group counts whole, and so does a clipping layer
+without a Pathfinder effect. Each piece that a layer's Pathfinder effect makes counts on its own. When the layer also
+has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it, and
+the layer counts whole when it has Crop Marks, Radial Blur, an SVG filter or Rasterize on white without Create
+Clipping Mask. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
