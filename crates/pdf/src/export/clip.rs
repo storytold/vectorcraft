@@ -14,6 +14,7 @@
 //!
 //! [`super::long_stroke`] does the same for strokes.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use kurbo::{ParamCurve, PathSeg, Point};
@@ -423,6 +424,80 @@ fn contours(path: &BezPath) -> Contours {
     out
 }
 
+/// A clipping path around what is drawn.
+#[derive(Clone)]
+pub(super) struct ArtClip {
+    outline: Arc<(BezPath, FillRule)>,
+    /// Its space → the space of the page (or of the form or pattern cell being written).
+    placed: Affine,
+    /// Its outline with every contour closed, made when it is first needed.
+    closed: OnceCell<BezPath>,
+}
+
+impl ArtClip {
+    pub(super) fn new(outline: Arc<(BezPath, FillRule)>, placed: Affine) -> Self {
+        Self { outline, placed, closed: OnceCell::new() }
+    }
+
+    pub(super) fn outline(&self) -> &BezPath {
+        &self.outline.0
+    }
+
+    /// Keep the boxes of `parts`, in the space that `to_page` places as [`Self::placed`] does this one,
+    /// that the clipping path fills some of. A box turned in the space of the path counts as the box
+    /// round it there.
+    pub(super) fn retain_filled(&self, parts: &mut Vec<Rect>, to_page: Affine) {
+        if self.placed.determinant().abs() > 0.0 {
+            let to_clip = self.placed.inverse() * to_page;
+            let closed = self.closed.get_or_init(|| closed(&self.outline.0));
+            parts.retain(|part| fills_some_of(closed, self.outline.1, to_clip.transform_rect_bbox(*part)));
+        }
+    }
+}
+
+/// `path` with every contour closed, as a clipping path closes it.
+fn closed(path: &BezPath) -> BezPath {
+    BezPath::from_path_segments(contours(path).into_iter().flatten())
+}
+
+/// Whether `path`, whose contours are [`closed`], fills some of the inside of `area` by `rule`: its
+/// outline enters `area`, or goes around it.
+fn fills_some_of(path: &BezPath, rule: FillRule, area: Rect) -> bool {
+    if path.segments().any(|seg| enters(seg, area)) {
+        return true;
+    }
+    let winding = path.winding(area.center());
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// Whether `seg` has points inside `area`, found by halving it. One that comes so close to `area` that
+/// hundreds of pieces don't tell counts as entering it.
+fn enters(seg: PathSeg, area: Rect) -> bool {
+    /// Halving a line as long as a file can hold down to a millionth of a point takes about 50 steps.
+    const MAX_HALVES: usize = 512;
+    let inside = |p: Point| p.x > area.x0 && p.x < area.x1 && p.y > area.y0 && p.y < area.y1;
+    let near = |seg: &PathSeg| {
+        let b = Shape::bounding_box(seg);
+        b.x0 < area.x1 && b.x1 > area.x0 && b.y0 < area.y1 && b.y1 > area.y0
+    };
+    if !near(&seg) {
+        return false;
+    }
+    let mut left = vec![seg];
+    for _ in 0..MAX_HALVES {
+        let Some(seg) = left.pop() else { return false };
+        if inside(seg.start()) || inside(seg.end()) {
+            return true;
+        }
+        let (a, b) = seg.subdivide();
+        left.extend([a, b].into_iter().filter(near));
+    }
+    !left.is_empty()
+}
+
 /// `paths`, which clip inside one another, in parts where the outline of each is within `limits`, whose
 /// areas together hold all of them that is in `shown`, which is on `page`. Parts that hold nothing of
 /// one of them are left out. `None` when each is short enough on all of `page` to be written whole,
@@ -560,6 +635,31 @@ mod tests {
         let mut seen = parts.iter().filter(|part| part.area.contains(p)).map(|part| part.paths[i].winding(p));
         let first = seen.next()?;
         seen.all(|w| w == first).then_some(first)
+    }
+
+    /// An area counts as filled where the outline enters it or goes around it by the fill rule, not where
+    /// it only touches it. An open contour is closed as a clipping path closes it.
+    #[test]
+    fn a_path_fills_some_of_the_areas_its_outline_enters_or_surrounds() {
+        let at = |x: f64, y: f64| Rect::new(x, y, x + 20.0, y + 20.0);
+        let triangle = "M0 0L100 0L0 100";
+        let ring = "M0 0L100 0L100 100L0 100Z M20 20L80 20L80 80L20 80Z";
+        let round = "M0 0C133 0 133 100 0 100Z";
+        for (path, area, nonzero, even_odd) in [
+            (triangle, at(10.0, 10.0), true, true),
+            (triangle, at(40.0, 40.0), true, true),
+            (triangle, at(70.0, 70.0), false, false),
+            (triangle, at(-20.0, 10.0), false, false),
+            (triangle, Rect::new(-10.0, -10.0, 110.0, 110.0), true, true),
+            (ring, at(40.0, 40.0), true, false),
+            (ring, at(10.0, 40.0), true, true),
+            (round, at(75.0, 40.0), true, true),
+            (round, at(90.0, 0.0), false, false),
+        ] {
+            let outline = closed(&BezPath::from_svg(path).unwrap());
+            assert_eq!(fills_some_of(&outline, FillRule::NonZero, area), nonzero, "{path} in {area}");
+            assert_eq!(fills_some_of(&outline, FillRule::EvenOdd, area), even_odd, "{path} in {area} by even-odd");
+        }
     }
 
     /// `n` × `n` small rings (a circle with a square hole), 10 apart, inside a large ring.
