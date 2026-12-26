@@ -601,8 +601,9 @@ fn a_brush_with_art_dropped_inside_a_fill_with_path_only_places_nothing() {
 }
 
 /// A pattern swatch of the Swatches panel dropped where there is no art places a copy of its tile art and tile there,
-/// centered on the drop point and selected, in one undo step; a color swatch, a pattern from elsewhere and a drop
-/// inside a fill with Object Selection by Path Only place nothing, and a drop on art fills it.
+/// centered on the drop point and selected, in one undo step; a swatch the document does not have, a pattern from
+/// elsewhere and a drop inside a fill with Object Selection by Path Only place nothing, and a drop on art fills it.
+/// A swatch the document has stamps a rectangle instead (see below).
 #[test]
 fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
     use crate::panel_drag::SwatchRows;
@@ -627,10 +628,10 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
     let pattern = swatch("Checks", vectorcraft_doc::pattern::pattern_paint("Checks"));
     let off = Point::new(250.0, 220.0);
     let n = undo_len(&app);
-    drop_at(&mut app, swatch("Red", Paint::solid(Color::from_hex("#ed1c24").unwrap())), off, DropOperation::Move).unwrap();
+    drop_at(&mut app, swatch("Ghost", Paint::solid(Color::from_hex("#ed1c24").unwrap())), off, DropOperation::Move).unwrap();
     let elsewhere = Payload::Panel(PanelDrag::paint(vectorcraft_doc::pattern::pattern_paint("Checks")));
     drop_at(&mut app, elsewhere, off, DropOperation::Move).unwrap();
-    assert_eq!(undo_len(&app), n, "a color swatch and a pattern from elsewhere place nothing");
+    assert_eq!(undo_len(&app), n, "a swatch the document does not have and a pattern from elsewhere place nothing");
     drop_at(&mut app, pattern.clone(), off, DropOperation::Move).unwrap();
     let st = app.session.active().unwrap();
     assert_eq!(undo_len(&app), n + 1);
@@ -648,6 +649,351 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
     drop_at(&mut app, pattern, inside, DropOperation::Move).unwrap();
     let fill = app.session.active().unwrap().doc.node(NodeId(id)).unwrap().appearance.fill_paint();
     assert!(matches!(&fill, Paint::Pattern { pattern, .. } if pattern == "Checks"), "{fill:?}");
+}
+
+/// A swatch row dropped where there is no art stamps a 20x10mm rectangle of it:
+/// one undo step, the rectangle selected and centred on the drop point, filled
+/// with the swatch's color and no stroke. A plain swatch applies flat, as on
+/// art; only global and spot swatches stay linked (see the strip test).
+#[test]
+fn a_color_swatch_dropped_off_the_art_places_a_flat_rectangle_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(250.0, 220.0);
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    assert_eq!(st.history.undo.last().unwrap().label, "Place Swatch Art");
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let node = st.doc.node(*placed).unwrap();
+    let b = node.geometric_bounds().unwrap();
+    let (w, h) = (20.0 * 72.0 / 25.4, 10.0 * 72.0 / 25.4);
+    assert!((b.width() - w).abs() < 1e-6 && (b.height() - h).abs() < 1e-6, "{b:?}");
+    assert!((b.center() - at).hypot() < 1e-6, "{b:?} centred on {at:?}");
+    let fill = node.appearance.fill_paint();
+    assert!(matches!(&fill, Paint::Solid { swatch: None, color, .. } if *color == Color::from_hex("#ed1c24").unwrap()), "{fill:?}");
+    assert!(matches!(node.appearance.stroke_paint(), Paint::None), "stamped with no stroke");
+}
+
+/// A gradient swatch dropped where there is no art stamps its rectangle with the gradient fitted to it.
+#[test]
+fn a_gradient_swatch_dropped_off_the_art_places_a_fitted_gradient_rectangle_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run(
+        "swatch.new",
+        json!({"name": "Fade", "gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}, "keepModel": true}),
+    )
+    .unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(250.0, 220.0);
+    let payload = swatch_drop(&app, vec!["Fade"]);
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let node = st.doc.node(*placed).unwrap();
+    let b = node.geometric_bounds().unwrap();
+    assert!((b.center() - at).hypot() < 1e-6, "{b:?} centred on {at:?}");
+    let Paint::Gradient(fill) = node.appearance.fill_paint() else { panic!("a gradient fill") };
+    assert!(fill.geom.is_none(), "the gradient fits the stamped rectangle");
+}
+
+/// Several dragged swatches stamp a row of 20x10mm rectangles, edge to edge in
+/// drop order and centred on the drop point; rows that name no paint are
+/// skipped. One undo step selects them all. Plain swatches stamp flat; the
+/// global one stays linked.
+#[test]
+fn several_swatches_dropped_off_the_art_place_a_strip_of_rectangles_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    for (name, color) in ["Brick", "Leaf"].iter().zip(["#ed1c24", "#00a651"]) {
+        app.run("swatch.new", json!({"name": name, "color": color})).unwrap();
+    }
+    app.run("swatch.new", json!({"name": "Lagoon", "color": "#0057ff", "global": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(200.0, 200.0);
+    let payload = swatch_drop(&app, vec!["Brick", "Leaf", "Lagoon", "Ghost"]);
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1, "the strip is one undo step");
+    assert_eq!(st.selection.objects.len(), 3, "the ghost row places nothing");
+    let w = 20.0 * 72.0 / 25.4;
+    for (i, (name, color)) in ["Brick", "Leaf", "Lagoon"].into_iter().zip(["#ed1c24", "#00a651", "#0057ff"]).enumerate() {
+        let id = st.selection.objects[i];
+        let b = st.doc.node(id).unwrap().geometric_bounds().unwrap();
+        assert!((b.width() - w).abs() < 1e-6, "{b:?}");
+        assert!((b.center() - Point::new(at.x - w + i as f64 * w, at.y)).hypot() < 1e-6, "{b:?}");
+        let fill = st.doc.node(id).unwrap().appearance.fill_paint();
+        if name == "Lagoon" {
+            assert!(matches!(&fill, Paint::Solid { swatch: Some(s), .. } if s == name), "the global swatch stays linked: {fill:?}");
+        } else {
+            let Paint::Solid { swatch: None, color: c, .. } = fill else { panic!("a flat fill: {fill:?}") };
+            assert_eq!(c, Color::from_hex(color).unwrap(), "a plain swatch stamps its color: {fill:?}");
+        }
+    }
+}
+
+/// A swatch dragged from another document stamps its shown color without the link.
+#[test]
+fn a_foreign_swatch_dropped_off_the_art_places_an_unlinked_rectangle_there() {
+    let (mut app, ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let (document, reverts) = {
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let payload = Payload::Panel(PanelDrag::Paint {
+        paint: Paint::solid(Color::from_hex("#ff0000").unwrap()),
+        params: json!({"swatch": "Ink"}),
+        rows: Some(SwatchRows {
+            document,
+            reverts,
+            grabbed: "Ink".into(),
+            names: vec!["Ink".into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    });
+    let at = Point::new(250.0, 180.0);
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let fill = st.doc.node(*placed).unwrap().appearance.fill_paint();
+    let Paint::Solid { swatch, color, .. } = &fill else { panic!("a solid fill: {fill:?}") };
+    assert!(swatch.is_none(), "the link stays in the other document: {fill:?}");
+    assert_eq!(*color, Color::from_hex("#ff0000").unwrap());
+}
+
+/// A foreign swatch from a document whose revert count changed places nothing.
+#[test]
+fn a_reverted_foreign_swatch_dropped_off_the_art_places_nothing() {
+    let (mut app, ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let (document, reverts) = {
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let payload = Payload::Panel(PanelDrag::Paint {
+        paint: Paint::solid(Color::from_hex("#ff0000").unwrap()),
+        params: json!({"swatch": "Ink"}),
+        rows: Some(SwatchRows {
+            document,
+            reverts: reverts + 1,
+            grabbed: "Ink".into(),
+            names: vec!["Ink".into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    });
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, Point::new(250.0, 180.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n, "a stale foreign revert count places nothing");
+}
+
+/// A foreign Lab spot swatch with `spot_use_lab` off stamps its shown CMYK color, not stored Lab.
+#[test]
+fn a_foreign_lab_spot_swatch_with_cmyk_display_places_cmyk() {
+    let (mut app, ctx) = app_with_canvas();
+    let lab = Color::Lab { l: 55.0, a: 60.0, b: 35.0 };
+    app.run("swatch.new", json!({"name": "SpotLab", "color": {"l": 55.0, "a": 60.0, "b": 35.0}, "spot": true})).unwrap();
+    let expected = {
+        let st = app.session.active_mut().unwrap();
+        std::sync::Arc::make_mut(&mut st.doc).spot_use_lab = false;
+        st.doc.linked_color(lab, true)
+    };
+    assert!(matches!(expected, Color::Cmyk { .. }), "{expected:?}");
+    let (document, reverts) = {
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let payload = Payload::Panel(PanelDrag::Paint {
+        paint: Paint::solid(lab),
+        params: json!({"swatch": "SpotLab"}),
+        rows: Some(SwatchRows {
+            document,
+            reverts,
+            grabbed: "SpotLab".into(),
+            names: vec!["SpotLab".into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    });
+    drop_at(&mut app, payload, Point::new(250.0, 180.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let fill = st.doc.node(*placed).unwrap().appearance.fill_paint();
+    let Paint::Solid { swatch: None, color: actual, .. } = fill else { panic!("expected unlinked solid fill: {fill:?}") };
+    let (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: ec, m: em, y: ey, k: ek }) = (actual, expected) else {
+        panic!("expected CMYK shown color: {actual:?} vs {expected:?}");
+    };
+    assert!((c - ec).abs() < 1e-4 && (m - em).abs() < 1e-4 && (y - ey).abs() < 1e-4 && (k - ek).abs() < 1e-4, "{actual:?} vs {expected:?}");
+}
+
+/// Swatch stamps keep their exact 20x10mm size and centre when Align New Objects to Pixel Grid is on.
+#[test]
+fn a_color_swatch_dropped_off_the_art_ignores_pixel_grid_alignment() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("document.setup", json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(250.3, 220.7);
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let b = st.doc.node(*placed).unwrap().geometric_bounds().unwrap();
+    let (w, h) = (20.0 * 72.0 / 25.4, 10.0 * 72.0 / 25.4);
+    assert!((b.width() - w).abs() < 1e-6 && (b.height() - h).abs() < 1e-6, "{b:?}");
+    assert!((b.center() - at).hypot() < 1e-6, "{b:?} centred on {at:?}");
+}
+
+/// Stamping swatches inside an already-open `edit.undoGroup.begin` joins that group without closing it early.
+#[test]
+fn swatch_drop_inside_an_open_undo_group_keeps_it_open() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let n = undo_len(&app);
+    app.run("edit.undoGroup.begin", json!({"label": "Outer"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "select": false})).unwrap();
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, Point::new(250.0, 220.0), DropOperation::Move).unwrap();
+    assert!(app.session.active().unwrap().undo_group.is_some(), "outer undo group must stay open");
+    app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20, "select": false})).unwrap();
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1, "all edits share the outer undo step");
+    assert_eq!(st.history.undo.last().unwrap().label, "Outer");
+}
+
+/// With New Art Has Basic Appearance off, stamping a swatch clears inherited extra fills, strokes,
+/// effects, opacity, isolate, knockout, and knockout-shape flags.
+#[test]
+fn swatch_drop_clears_inherited_extra_strokes() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("prefs.set", json!({"key": "newArtBasic", "value": false})).unwrap();
+    let multi = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("appearance.addFill", json!({"ids": [multi]})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [multi], "color": "#0000ff"})).unwrap();
+    app.run("appearance.addStroke", json!({"ids": [multi]})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [multi], "color": "#00ff00"})).unwrap();
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow", "ids": [multi]})).unwrap();
+    app.run("transparency.set", json!({"ids": [multi], "opacity": 50, "isolate": true, "knockout": true, "knockoutShape": true})).unwrap();
+    app.run("graphicStyle.new", json!({"name": "Fancy", "id": multi})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, Point::new(250.0, 220.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let node = st.doc.node(*placed).unwrap();
+    let fills = node.appearance.items.iter().filter(|it| it.is_fill()).count();
+    let painted_strokes =
+        node.appearance.items.iter().filter(|it| matches!(it, vectorcraft_doc::appearance::AppearanceItem::Stroke(s) if !s.paint.is_none())).count();
+    assert_eq!(fills, 1, "one plain fill: {:?}", node.appearance.items);
+    assert_eq!(painted_strokes, 0, "no painted strokes: {:?}", node.appearance.items);
+    assert!(node.appearance.effects.is_empty(), "effects cleared: {:?}", node.appearance.effects);
+    assert!((node.opacity - 1.0).abs() < 1e-6, "opacity reset: {}", node.opacity);
+    assert!(!node.isolate, "isolate reset");
+    assert_eq!(node.knockout, Default::default(), "knockout reset: {:?}", node.knockout);
+    assert!(!node.knockout_shape, "knockoutShape reset");
+    assert!(matches!(node.appearance.fill_paint(), Paint::Solid { swatch: None, color, .. } if color == Color::from_hex("#ed1c24").unwrap()));
+}
+
+/// When a multi-swatch drop fails partway (e.g. second stamp past canvas limit), art, selection, and paint defaults stay unchanged.
+#[test]
+fn failed_multi_swatch_drop_preserves_paint_defaults() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("swatch.new", json!({"name": "Leaf", "color": "#00a651"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#112233", "defaultsOnly": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#445566", "defaultsOnly": true})).unwrap();
+    let before = app.session.paint.clone();
+    let n = undo_len(&app);
+    let (nodes_before, selection_before) = {
+        let st = app.session.active().unwrap();
+        (st.doc.node_count(), st.selection.objects.clone())
+    };
+    // Standard canvas limit is 4,000,000 pt; place the pair so the 1st stamp fits and the 2nd exceeds it.
+    let payload = swatch_drop(&app, vec!["Brick", "Leaf"]);
+    assert!(drop_at(&mut app, payload, Point::new(3_999_990.0, 0.0), DropOperation::Move).is_err());
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n, "failed drop records no undo step");
+    assert_eq!(st.doc.node_count(), nodes_before, "failed drop leaves no stamped rectangle");
+    assert_eq!(st.selection.objects, selection_before, "failed drop preserves selection");
+    assert_eq!(app.session.paint.fill, before.fill, "default fill unchanged");
+    assert_eq!(app.session.paint.stroke, before.stroke, "default stroke unchanged");
+}
+
+/// A pattern row in a multi-drop fills its rectangle with the pattern instead of placing tile art
+/// (a plain swatch stamps flat, as on art), whichever row was grabbed first.
+#[test]
+fn a_pattern_row_in_a_multi_drop_fills_its_rectangle_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    let tile = app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Checks", "edit": false})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(200.0, 200.0);
+    let payload = swatch_drop(&app, vec!["Brick", "Checks"]);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.objects.len(), 2);
+    let fills: Vec<_> = st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.fill_paint()).collect();
+    assert!(matches!(&fills[0], Paint::Solid { swatch: None, .. }), "a plain swatch stamps flat: {fills:?}");
+    assert!(matches!(&fills[1], Paint::Pattern { pattern, .. } if pattern == "Checks"), "{fills:?}");
+    // Reverse order: pattern swatch grabbed first still stamps both rows.
+    let reverse = swatch_drop(&app, vec!["Checks", "Brick"]);
+    drop_at(&mut app, reverse, Point::new(200.0, 260.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.objects.len(), 2, "grabbing the pattern first still stamps both rows");
+    let fills: Vec<_> = st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.fill_paint()).collect();
+    assert!(matches!(&fills[0], Paint::Pattern { pattern, .. } if pattern == "Checks"), "{fills:?}");
+    assert!(matches!(&fills[1], Paint::Solid { swatch: None, .. }), "a plain swatch stamps flat: {fills:?}");
+}
+
+/// A swatch drag of the rows `names` in the active document: the grabbed row's
+/// paint with its link, as the Swatches panel starts it.
+fn swatch_drop(app: &VectorcraftApp, names: Vec<&str>) -> Payload {
+    let st = app.session.active().unwrap();
+    let paint = st.doc.swatch(names[0]).map(|w| w.paint.clone()).unwrap_or(Paint::None);
+    Payload::Panel(PanelDrag::Paint {
+        paint,
+        params: json!({"swatch": names[0]}),
+        rows: Some(SwatchRows {
+            document: st.uid,
+            reverts: st.reverts,
+            grabbed: names[0].into(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    })
 }
 
 #[test]

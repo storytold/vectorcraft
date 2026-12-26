@@ -523,6 +523,12 @@ impl Session {
     /// [`Session::end_undo_scope`]: open an undo group there or, when one is open already, join it,
     /// so that the edits are part of its step. `None` without a document.
     pub fn begin_undo_scope(&mut self) -> Option<UndoScope> {
+        self.begin_named_undo_scope(None)
+    }
+
+    /// [`Session::begin_undo_scope`] with the undo step named `label` when this scope opens the
+    /// group (else after its first edit). Joining an already-open group keeps that group's label.
+    pub fn begin_named_undo_scope(&mut self, label: Option<String>) -> Option<UndoScope> {
         // An edit the tool computes on another thread is a step before the scope, so the scope's
         // snapshot holds it. A failure to apply it was the edit's own, and the scope begins all the
         // same.
@@ -573,7 +579,7 @@ impl Session {
             (outer, g.moved_states.len())
         });
         if joined.is_none() {
-            self.begin_undo_group();
+            self.begin_named_undo_group(label);
             if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
                 id = g.id.clone();
             }

@@ -204,7 +204,7 @@ pub(crate) fn run_with_pattern(
 
 /// The params of `paint` without the swatch links that name the source document's swatches, keeping the colors
 /// they show (see [`unlinked_paint`]). None when nothing needs unlinking.
-fn unlinked_params(paint: &Paint) -> Option<Value> {
+pub(crate) fn unlinked_params(paint: &Paint) -> Option<Value> {
     let mut v = crate::panels::paint_params(&unlinked_paint(paint)?);
     v["keepModel"] = json!(true);
     Some(v)
