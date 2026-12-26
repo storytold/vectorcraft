@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use craft_geom::Rect;
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, GraphicStyle, MAX_GRAPH_SERIES, Node, NodeId, NodeKind, SeriesPaint};
 
@@ -224,7 +224,7 @@ fn placed(g: &GradientPaint, on: Rect, form: Option<&EditingForm>, file_unit: f6
     let has_radii = length.min(across) >= MIN_RADIAL_RADIUS * file_unit
         && (form.is_none() || geom.aspect == 1.0 || length.max(across) >= MIN_ELLIPSE_MAJOR_RADIUS * file_unit);
     let shape = if form.is_some() { ASPECTS.contains(&geom.aspect) } else { (geom.aspect - 1.0).abs() <= 1e-6 };
-    let focal = |f| geom.unit_frame().is_some_and(|m| (m.inverse() * f).to_vec2().hypot() <= 1.0);
+    let focal = |f: Point| geom.unit_frame().is_some_and(|m| (m.inverse() * f).to_vec2().hypot() <= 1.0);
     has_radii && shape && geom.focal.is_none_or(focal)
 }
 
