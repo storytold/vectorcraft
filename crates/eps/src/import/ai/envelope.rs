@@ -1549,7 +1549,7 @@ impl WarpedType {
             let Some(InMask { node: whole, depth, can_go, .. }) = found.remove(&id) else { continue };
             // The objects in it that come in as their looks, as they show outside it too, are those looks here.
             let placed = with_looks_in(&whole, &mut looks);
-            let (mut live, mut drawn) = (placed.unwrap_or_else(|| whole.clone()), look.clone());
+            let (mut live, mut drawn) = (as_in_look(placed.unwrap_or_else(|| whole.clone())), look.clone());
             // The mask would be on either, so what it covers is compared too.
             if mask_for(&whole, &look).is_some() {
                 live.extras_mut().mask = None;
@@ -1577,6 +1577,12 @@ fn holds_one_of(n: &Node, masked: &BTreeMap<NodeId, Node>) -> bool {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| holds |= masked.contains_key(&n.id));
     holds
+}
+
+/// `n` as a drawn look holds it: an image without its opacity mask and the effects that its look doesn't
+/// hold ([`super::image_look::without_raster_effects`]), any other object as it is.
+fn as_in_look(n: Node) -> Node {
+    if matches!(n.kind, NodeKind::Image(_)) { super::image_look::without_raster_effects(&n, &n.appearance) } else { n }
 }
 
 /// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
