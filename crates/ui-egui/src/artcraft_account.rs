@@ -26,7 +26,7 @@ mod desktop;
 #[cfg(test)]
 pub(crate) use desktop::stand_in;
 #[cfg(not(target_arch = "wasm32"))]
-pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
+pub use desktop::{ArtCraftHost, ListedAccount, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{access, answers, ask_sign_in, in_use, signed_out, tick};
 
