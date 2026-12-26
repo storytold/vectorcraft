@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 use super::command_specs::{self, Code, Spec, text_of};
 use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
+use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
     File, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end, command_params,
@@ -901,7 +902,7 @@ fn functions(code: usize, m: &[u8]) -> Vec<Function> {
     let read = |c: super::flow::Callable| {
         let after = skip_ws(m, skip_ws(m, c.span.0 + "fn".len()) + c.name.len());
         let list = if m.get(after) == Some(&b'<') { skip_ws(m, angle_end(m, after)) } else { after };
-        let parts = split_args(m, list + 1, matching(m, list)?);
+        let parts = param_spans(m, (list + 1, matching(m, list)?));
         let values: Vec<bool> = parts.iter().map(|&(from, to)| !words(m, b"Value", from, to).is_empty()).collect();
         let method = c.params.first().is_some_and(|first| first.rsplit(['&', ' ']).next() == Some("self"));
         // The `,` after the last parameter of a list over several lines gives one more, without a name.

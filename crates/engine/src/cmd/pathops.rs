@@ -2854,7 +2854,8 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
     })
 }
 
-/// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it).
+/// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
+/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
 pub(crate) fn replace_leaves(
@@ -2867,7 +2868,8 @@ pub(crate) fn replace_leaves(
     leaves(&n, &mut lv);
     let (mut replacement, mut changed) = (root, 0);
     for l in lv {
-        let Some(new) = f(d, &l)? else { continue };
+        let Some(mut new) = f(d, &l)? else { continue };
+        new.take_text_wrap(&l);
         let nid = new.id;
         let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;

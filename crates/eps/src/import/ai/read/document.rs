@@ -1048,10 +1048,11 @@ impl Reader<'_> {
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
 /// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
-/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
-/// layers' reader's. It reads no placed PDF in a symbol.
+/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
+/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
+/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
+/// in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();
@@ -1399,7 +1400,8 @@ impl<'a> Reader<'a> {
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
+                let parts_take_mask = self.parts_take_mask(&value);
+                if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
                     {
                         let mut extras = n.extras_mut();
                         match &mut extras.mask {
@@ -1408,7 +1410,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
-                } else if !on("Disabled") {
+                } else if !on("Disabled") && !parts_take_mask {
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
@@ -1654,7 +1656,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
     /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`. `None` when the palette is empty.
+    /// `patterns`, placed as the palette has it in data VectorCraft wrote
+    /// ([`swatch_xf`](super::ops::swatch_xf)). `None` when the palette is empty.
     fn palette_swatches(&mut self, patterns: &[PatternDef]) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
@@ -1674,13 +1677,17 @@ impl<'a> Reader<'a> {
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
-                Cell::Pattern(p) => {
+                Cell::Pattern(p, matrix) => {
                     let pattern = self.global_names.get(Global::Pattern, &p).to_string();
-                    patterns.iter().find(|d| d.name == pattern)?;
+                    let def = patterns.iter().find(|d| d.name == pattern)?;
                     if e.name == p {
                         e.name.clone_from(&pattern);
                     }
-                    (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
+                    // The matrix goes by the tile of the file's own definition: `patterns` can have
+                    // another pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(def.tile);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
+                    (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
             Some(Swatch { name: e.name, paint, global, spot })
@@ -1693,6 +1700,27 @@ impl<'a> Reader<'a> {
             .map(|(name, s)| vectorcraft_color::swatch::SwatchGroup { name, swatches: s.into_iter().filter_map(swatch).collect() })
             .collect();
         Some((swatches, groups))
+    }
+
+    /// Whether art, a swatch of the file's palette or a graphic style paints with pattern `name`, as the
+    /// file names it.
+    fn paints_with(&self, name: &str) -> bool {
+        use crate::import::ai::palette::Cell;
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p, _) if p == name);
+        self.painted_patterns.contains(name)
+            || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
+            || self.style_patterns().any(|p| p == name)
+    }
+
+    /// The patterns the file's art styles paint with, by their names in the file.
+    pub(super) fn style_patterns(&self) -> impl Iterator<Item = &String> {
+        use crate::import::ai::style::StyleItem;
+        self.styles.values().flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten())).filter_map(|i| {
+            match i {
+                StyleItem::Pattern { name, .. } | StyleItem::Stroke { pattern: Some((name, ..)), .. } => Some(name),
+                _ => None,
+            }
+        })
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
@@ -1969,7 +1997,8 @@ impl<'a> Reader<'a> {
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
     }
 
-    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+    /// Settle the objects that the data never closed, each with a warning.
+    fn settle_unclosed(&mut self) {
         if self.graph.is_some() {
             self.graph_plain();
             self.graph = None;
@@ -1983,6 +2012,10 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
+    }
+
+    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+        self.settle_unclosed();
         self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".to_string().into());
@@ -2092,6 +2125,19 @@ impl<'a> Reader<'a> {
             doc.units = u;
             doc.units_from_file = true;
         }
+        // A pattern only graphs use, as a design, is a graph design and no pattern.
+        let designs: HashMap<String, String> = self
+            .graph_designs
+            .iter()
+            .filter(|(name, _)| !self.paints_with(name))
+            .map(|(name, (design, _))| (self.global_names.get(Global::Pattern, name).to_string(), design.clone()))
+            .collect();
+        let mut graph_labels = std::mem::take(&mut self.graph_labels);
+        doc.patterns.retain(|p| {
+            let design = designs.get(&p.name);
+            graph_labels.patterns.extend(design.filter(|_| !graph_labels.styled.is_empty()).map(|design| (design.clone(), p.clone())));
+            design.is_none()
+        });
         // The file's own swatches in place of the defaults, in its order and colour groups.
         let own_palette = match self.palette_swatches(&doc.patterns) {
             Some((swatches, groups)) => {
@@ -2131,6 +2177,10 @@ impl<'a> Reader<'a> {
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
             unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
+        // The patterns of graph designs, which can be patterns of the document again.
+        for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art) {
+            unset += vectorcraft_doc::swatches::map_shared_paints(n, &mut |p| settle_black(p, black));
+        }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
         let (styles, ids, warning) = self.graphic_styles(to_doc);
         self.warnings.extend(warning);
@@ -2142,7 +2192,7 @@ impl<'a> Reader<'a> {
                 for symbol in &mut doc.symbols {
                     link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
                 }
-                for pattern in &mut doc.patterns {
+                for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
@@ -2164,6 +2214,9 @@ impl<'a> Reader<'a> {
             doc.map_solid_paints(&mut follow);
             for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
                 vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
+            }
+            for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art) {
+                vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut follow);
             }
         }
         let mut warnings = self.warnings;
@@ -2267,6 +2320,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            graph_labels,
             line_strokes: HashMap::new(),
             unset_black: left_out || self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,

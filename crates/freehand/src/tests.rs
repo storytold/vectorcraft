@@ -98,6 +98,39 @@ fn gradient_angle_and_centre_follow_the_group_transform() {
 }
 
 #[test]
+fn a_contour_gradient_opens_with_its_last_color_at_the_center() {
+    for version in [10, 11] {
+        let doc = read(&synth::contour_gradient(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let mut items = Vec::new();
+        flat(&doc.layers[0].items, &mut items);
+        let radial: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Path(Path { fill: Fill::Radial { cx, cy, stops }, .. }) => Some((*cx, *cy, stops)),
+                _ => None,
+            })
+            .collect();
+        let [(cx, cy, stops)] = radial.as_slice() else { panic!("v{version}: expected one radial fill, got {}", radial.len()) };
+        assert!(near(*cx, 0.25) && near(*cy, 0.375), "v{version}: center {cx}, {cy}");
+        let [center, outline] = stops.as_slice() else { panic!("v{version}: expected two stops, got {}", stops.len()) };
+        assert!(near(center.offset, 0.0) && near(center.color.b, 1.0) && near(center.color.r, 0.0), "v{version}: {center:?}");
+        assert!(near(outline.offset, 1.0) && near(outline.color.r, 1.0) && near(outline.color.b, 0.0), "v{version}: {outline:?}");
+        assert!(doc.warnings.iter().any(|w| w.contains("contour gradients were drawn as radial gradients")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_contour_gradient_in_freehand_8_and_9_is_refused_by_name() {
+    for version in [8, 9] {
+        assert_eq!(
+            message(&synth::contour_gradient(version)),
+            "the FreeHand file has a contour gradient, which cannot be read from this FreeHand version",
+            "v{version}"
+        );
+    }
+}
+
+#[test]
 fn linear_gradient_is_normal_to_the_transformed_bands() {
     // The local square is 10 by 10. Its origin maps to (80, 95) on the y-down page.
     for (matrix, input, degrees, from, to) in [
@@ -748,7 +781,7 @@ fn text_of(doc: &crate::Document) -> String {
 /// reader took the whole placement record.
 #[test]
 fn text_on_a_path_opens_with_the_art_stored_after_it() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         assert_eq!(text_of(&doc), "Curved", "v{version}");
         let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
@@ -774,7 +807,7 @@ fn only_text(doc: &crate::Document) -> &Text {
 /// transform moves it by (30, 40).
 #[test]
 fn text_on_a_path_follows_its_path_through_its_own_transform() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         let text = only_text(&doc);
         assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
@@ -797,11 +830,6 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
     let lost = |w: &&String| w.starts_with("text whose path could not be read");
     assert_eq!(doc.warnings.iter().filter(lost).count(), 1, "{:?}", doc.warnings);
     assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
-}
-
-#[test]
-fn text_on_a_path_in_freehand_8_is_refused_by_name() {
-    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
 }
 
 /// The triangle is stored after the image, so it only comes back right when the reader took the
