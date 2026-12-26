@@ -301,9 +301,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The names of styles in the document, with whether each was added.
+type PlacedStyles = Vec<(String, bool)>;
+
 /// The names of the styles `picked` of `lib` in the document, with whether each was added, and the
 /// warning when type in the patterns added keeps its wrap shapes.
-fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(Vec<(String, bool)>, Option<&'static str>)> {
+fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, Option<&'static str>)> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
     let (existing, mut renamed) = loop {
