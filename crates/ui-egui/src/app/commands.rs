@@ -31,7 +31,7 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// the commands that embed linked images and replace embedded ones. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
-/// any omitted draft.
+/// any omitted draft. `library.use` lists placement warnings, including when saved wrap shapes are kept.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -44,6 +44,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.revert"
             | "library.editGraphic"
             | "library.editText"
+            | "library.use"
             | "links.embed"
             | "links.replaceEmbedded"
             | "links.update"
@@ -119,6 +120,7 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
     for id in [
         "cut.export",
         "file.newProfiles.applyDefaults",
+        "library.use",
         "links.embed",
         "links.replaceEmbedded",
         "links.update",

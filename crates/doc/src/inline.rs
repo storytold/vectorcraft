@@ -252,7 +252,7 @@ impl Document {
     pub fn resolve_trees_inline_art_with(&self, art: &mut [Arc<Node>], layout: &mut dyn FnMut(&mut TextObject)) {
         let bounds = self.inline_bounds();
         for n in art {
-            resolve_tree(n, &|name| bounds.bounds(name), layout, &mut vec![]);
+            bounds.resolve_tree_with(n, layout);
         }
     }
 
@@ -294,6 +294,11 @@ pub struct InlineBounds<'a> {
 }
 
 impl InlineBounds<'_> {
+    /// Resolve inline graphics in one tree, sharing this pass's symbol measurements.
+    pub fn resolve_tree_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject)) {
+        resolve_tree(art, &|name| self.bounds(name), layout, &mut vec![]);
+    }
+
     fn bounds(&self, name: &str) -> Option<Rect> {
         self.measured.get(name, || {
             let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());

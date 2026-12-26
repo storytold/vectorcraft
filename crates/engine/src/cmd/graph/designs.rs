@@ -2,7 +2,7 @@ use super::edit::{regenerate, regenerate_detached};
 use std::collections::BTreeSet;
 
 use super::{Arc, Document, GraphDesign, GraphKind, GraphSpec, Node, Result, Session, Value, bad, json, ok, str_param};
-use crate::cmd::clipboard::resources::import_graph_designs;
+use crate::cmd::clipboard::resources::{Imported, import_graph_designs};
 use crate::cmd::swatchlib::{concealed_library_id, shown_library_id};
 
 /// The document's graph design names, in order.
@@ -61,26 +61,23 @@ pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(
 /// Add designs `names` of library `lib` to `d` with the resources their art uses, and redraw the
 /// graphs that already name a design the document lacked: one of `names`, or one their art uses.
 /// The graphs in the art of the symbols that came in are drawn with the designs the document kept.
-pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<()> {
+pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<Vec<String>> {
     let imported = import_graph_designs(lib, d, names)?;
-    if !imported.kept_designs.is_empty() {
-        redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
-    }
     if !imported.added_designs.is_empty() {
         refresh_graphs(d, &imported.added_designs, &[], &BTreeSet::new())?;
     }
-    Ok(())
+    Ok(imported.warnings)
 }
 
 /// [`bring_in`] library design `name` for graph `id`, whose new spec is `spec`: when that redraws
 /// the graph, `spec` takes the rectangle the redraw gave it, so a graph moved or resized since it
 /// was last drawn stays where it is.
-pub(super) fn bring_in_for(d: &mut Document, lib: &Document, name: &str, id: super::NodeId, spec: &mut GraphSpec) -> Result<()> {
-    bring_in(d, lib, &[name.to_string()])?;
+pub(super) fn bring_in_for(d: &mut Document, lib: &Document, name: &str, id: super::NodeId, spec: &mut GraphSpec) -> Result<Vec<String>> {
+    let warnings = bring_in(d, lib, &[name.to_string()])?;
     if let Some(g) = d.node(id).and_then(|n| n.extras().graph.as_deref()) {
         spec.rect = g.rect;
     }
-    Ok(())
+    Ok(warnings)
 }
 
 /// Whether graph `g` draws a series with design `name`: as the marker of a series drawn with
@@ -210,12 +207,13 @@ pub(crate) fn redraw_with_designs(d: &mut Document, ids: &[super::NodeId], names
 
 /// Draw the graphs in the art of symbols `symbols` again that draw a series with one of the
 /// designs `names`: graphs of the symbols a paste added, after the paste kept the document's own
-/// designs of those names.
+/// designs of those names. → the symbols whose art it drew again, with the art they had.
 pub(crate) fn redraw_symbols_with_designs(
     d: &mut Document,
     symbols: &std::collections::BTreeSet<String>,
     names: &std::collections::BTreeSet<String>,
-) {
+) -> Vec<(String, Arc<Node>)> {
+    let mut redrawn = vec![];
     for i in 0..d.symbols.len() {
         let Some(s) = d.symbols.get(i).filter(|s| symbols.contains(&s.name) && holds(&s.art, names)) else { continue };
         let old = s.art.clone();
@@ -226,7 +224,9 @@ pub(crate) fn redraw_symbols_with_designs(
         // Instances' changes to parts the redraw replaced are dropped.
         let name = s.name.clone();
         crate::cmd::symboledit::follow_art_change(d, &name, &old);
+        redrawn.push((name, old));
     }
+    redrawn
 }
 
 /// Whether `n`'s subtree, the art of opacity masks included, holds a graph that draws a series
@@ -448,10 +448,10 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         let mut seen = std::collections::HashSet::new();
         wanted.retain(|n| seen.insert(n.clone()));
         let (existing, added): (Vec<String>, Vec<String>) = wanted.into_iter().partition(|n| taken(s, n));
-        if !added.is_empty() {
-            s.edit("New Design", |d, _| bring_in(d, &lib, &added))?;
-        }
-        return Ok(json!({ "added": added, "existing": existing }));
+        let warnings = if added.is_empty() { vec![] } else { s.edit("New Design", |d, _| bring_in(d, &lib, &added))? };
+        let mut out = json!({ "added": added, "existing": existing });
+        Imported::warn(&warnings, &mut out);
+        return Ok(out);
     }
     if let Some(lib) = library_param(s, p, C)? {
         return Ok(json!({ "designs": design_names(&lib) }));

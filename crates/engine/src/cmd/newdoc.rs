@@ -1397,7 +1397,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newProfiles.applyDefaults";
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let mode = s.doc()?.doc.color_mode;
-    let (mut src, warnings) = match s.read_profile(name, true) {
+    let (mut src, mut warnings) = match s.read_profile(name, true) {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
@@ -1425,12 +1425,12 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
         None => vec![],
     };
-    let apply = |d: &mut Document| -> Result<()> {
+    let apply = |d: &mut Document| -> Result<Vec<String>> {
         if let Some(after) = &fonts {
             super::compositefonts::set_fonts(d, after, &fonts_changed)?;
         }
         let before = d.clone();
-        let (appearance, attrs) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
+        let (appearance, attrs, warnings) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
         let attrs = if attrs.is_empty() {
             attrs
         } else {
@@ -1448,24 +1448,31 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
             }
         }
-        super::textstyles::redefine_normal_char(d, &attrs)
+        super::textstyles::redefine_normal_char(d, &attrs)?;
+        Ok(warnings)
     };
     // An undo step only when the document changes; Undo puts the new-art paints back too.
     let paint_before = super::colormgmt::new_art_colors_before(s)?;
-    let mut run = || -> Result<bool> {
+    let mut run = || -> Result<(bool, Vec<String>)> {
         let mut trial = (*s.doc()?.doc).clone();
-        apply(&mut trial)?;
+        let mut warnings = apply(&mut trial)?;
         let changed = trial != *s.doc()?.doc;
         if changed {
-            s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            warnings = s.edit("Use Profile Defaults", |d, _| apply(d))?;
         }
-        Ok(changed)
+        Ok((changed, warnings))
     };
-    let changed = run();
+    let applied = run();
     if fonts.is_some() {
         super::compositefonts::sync(s);
     }
-    let changed = changed?;
+    let (changed, imported_warnings) = applied?;
+    // Reading the profile and adding its art both bind the fonts the file carries, and warn alike.
+    for warning in imported_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     super::newart::reset(s);
     // The selection's appearance does not replace the defaults just set.
     s.note_defaults_only();

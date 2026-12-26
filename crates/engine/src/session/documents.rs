@@ -690,10 +690,21 @@ impl Session {
 
     /// Refresh text bounds before opening, including already measured type when fonts were loaded.
     pub(crate) fn refresh_text_bounds_after_font_load(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
+        Self::measure_and_wrap_text(doc, fonts_loaded, None)
+    }
+
+    /// Measure type and resolve wrap, recording changed graph designs for clipboard placement when requested.
+    pub(crate) fn measure_and_wrap_text(doc: &mut Document, fonts_loaded: bool, rewrapped_designs: Option<&mut BTreeSet<String>>) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+        let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
         let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc, fonts_loaded);
-        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+        let refresh = |doc: &mut Document| cmd::textwrap::refresh_all_after_measurement(before.as_ref(), doc);
+        let warning = match rewrapped_designs {
+            Some(names) => cmd::textwrap::track_rewrapped_designs(doc, names, refresh),
+            None => refresh(doc),
+        };
+        if let Some(warning) = warning {
             warnings.push(warning.into());
         }
         warnings
@@ -734,6 +745,7 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
+            let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
                 each_text_where(tree, &mut stale, &mut cmd::typecmd::refresh_bounds_for_first_frame);
@@ -742,7 +754,7 @@ impl Session {
             // been measured again: the text holding one whose size changed is measured again too,
             // a symbol's type before the type that shows that symbol inline.
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-            if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            if let Some(warning) = cmd::textwrap::refresh_all_after_measurement(before.as_deref(), doc) {
                 log::warn!("{warning}");
             }
         });
@@ -1311,6 +1323,11 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     }
     // Inline graphics take their size from their symbols' art, measured above.
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    // Area type in the art of symbols, graph designs and patterns and in opacity masks follows the
+    // wrap objects measured in that art.
+    if let Some(warning) = cmd::textwrap::refresh_stored_after_measurement(&before, d) {
+        log::warn!("{warning}");
+    }
     // As after an edit: area type follows its wrap objects, threads with a frame that changed
     // flow again, and the symbol or opacity mask being edited takes what its editing layer
     // has now.
@@ -1492,18 +1509,30 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
         remeasure_tree(tree);
     }
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-    // Area type copied with its wrap objects follows the type in them. The clipboard holds objects
-    // of several layers in one, where type can lie under wrap objects of another layer: then it
-    // keeps its shapes until it is pasted.
-    if cmd::textwrap::wrapped_as_stored(&before)
-        && let Some(warning) = cmd::textwrap::refresh_after_measurement(&mut d)
-    {
+    // Symbols, graph designs, patterns and opacity masks are copied whole, with the wrap objects of
+    // their area type. Area type copied with its wrap objects follows the type in them. The clipboard
+    // holds objects of several layers in one, where type can lie under wrap objects of another layer:
+    // then it keeps its shapes until it is pasted.
+    let mut rewrapped_designs = clip.rewrapped_designs.clone();
+    let (stored, objects) = cmd::textwrap::track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| {
+        if cmd::textwrap::wrapped_as_stored(&before) {
+            (cmd::textwrap::refresh_stored_after_measurement(&before, d), cmd::textwrap::refresh_after_measurement(d))
+        } else {
+            (cmd::textwrap::refresh_stored_alone_after_measurement(&before, d), None)
+        }
+    });
+    let warning = stored.or(objects);
+    if let Some(warning) = warning {
         log::warn!("{warning}");
+    }
+    let mut read_warnings = clip.read_warnings.clone();
+    if let Some(warning) = warning.filter(|warning| !read_warnings.iter().any(|note| note.as_str() == *warning)) {
+        read_warnings.push(warning.into());
     }
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
-    Some(clip.with_type_of(d))
+    Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
@@ -1542,7 +1571,7 @@ fn sample_repeaters(
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
 /// measured differently. Only that type and the nodes on the way to it are copied.
-fn remeasure_tree(n: &mut Arc<Node>) -> bool {
+pub(crate) fn remeasure_tree(n: &mut Arc<Node>) -> bool {
     let mut changed = false;
     if let NodeKind::Text(t) = &n.kind {
         let mut measured = (**t).clone();

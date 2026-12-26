@@ -673,14 +673,7 @@ where
     if !same(&unfitted(a), &unfitted(b)) {
         return false;
     }
-    let mut sizes = std::collections::HashMap::new();
-    for n in a.iter().chain(b) {
-        let mut note = |t: &TextObject| {
-            sizes.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).filter_map(|i| Some((i.symbol.clone(), i.bounds?))));
-            false
-        };
-        has_text_where(n, &mut note);
-    }
+    let sizes = inline_sizes(a, b);
     let mut fit = |t: &mut TextObject| {
         if !fits_itself(t) {
             return t.normalize_paras();
@@ -694,12 +687,25 @@ where
     same(&a, &b)
 }
 
+/// The sizes that the inline graphics in `a` and `b` have, by the symbol they show.
+pub(crate) fn inline_sizes(a: &[Arc<Node>], b: &[Arc<Node>]) -> std::collections::HashMap<String, craft_geom::Rect> {
+    let mut sizes = std::collections::HashMap::new();
+    for n in a.iter().chain(b) {
+        let mut note = |t: &TextObject| {
+            sizes.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).filter_map(|i| Some((i.symbol.clone(), i.bounds?))));
+            false
+        };
+        has_text_where(n, &mut note);
+    }
+    sizes
+}
+
 /// Take out of `t` what laying it out sets, to compare it without a layout: the top and height of
 /// an Auto Size frame (scaling a frame about its top edge can round that edge), and with Block on
 /// what [`block::block_fit`] writes into the characters (the sizes, the leading and the shifts and
 /// gaps that follow the size) and the runs it splits at the lines. A glyph choice keeps a run
 /// apart from the one before it, so it is taken out as well.
-fn without_fit(t: &mut TextObject) {
+pub(crate) fn without_fit(t: &mut TextObject) {
     t.normalize_paras();
     if let Some(b) = auto_height_frame(t) {
         let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(b.x0, 0.0, b.x1, 1.0));
