@@ -2455,9 +2455,8 @@ impl ReadFile {
 }
 
 /// The note for images whose inks became RGB and that couldn't be decoded again for the color settings of
-/// their document: those of a file that opens ([`ReadFile::decode_again`]), or
-/// a placed, embedded or pasted one ([`InkColors::note`]).
-pub(super) const OLD_INK_COLORS: &str =
+/// their document: those of a file that opens, or of a placed, embedded or pasted one.
+pub const OLD_INK_COLORS: &str =
     "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
 /// The note for the answer to use the CMYK profile of a file that is not a TIFF.

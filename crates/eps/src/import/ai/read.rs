@@ -969,6 +969,9 @@ struct Reader<'a> {
     cmyk_colors: usize,
     rgb_colors: usize,
     color_model: Option<bool>,
+    /// The data's own header says it is a CMYK document's. [`Self::color_model`] is also `Some` for a
+    /// mode the data is read again in ([`with_known_black`]).
+    cmyk_header: bool,
     warnings: Vec<String>,
     /// Objects read as their drawn look (several fills or strokes, effects, brushes).
     drawn_looks: usize,
@@ -1469,6 +1472,7 @@ impl<'a> Reader<'a> {
             cmyk_colors: 0,
             rgb_colors: 0,
             color_model: None,
+            cmyk_header: false,
             warnings: Vec::new(),
             drawn_looks: 0,
             brush_art_looks: HashMap::new(),
