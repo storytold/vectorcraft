@@ -6460,6 +6460,25 @@ fn a_compound_shapes_transform_turns_its_fills_shadow() {
     }
 }
 
+/// A caller's room for symbol art covers all the instances in a compound shape. An instance past it
+/// refuses the whole area, instead of being left out of it, and the art made is counted.
+#[test]
+fn a_compound_shapes_symbol_art_is_held_to_the_callers_room() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = |y: f64| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf }))
+    };
+    let mut shape = Node::group(NodeId(0), vec![instance(0.0), instance(50.0)]);
+    shape.extras_mut().compound_shape = true;
+    let (area, made) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 1600.0).abs() < 0.01);
+    assert!(made >= 16, "the squares of both instances count: {made}");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 13).is_none(), "the second instance has no room");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 0).is_none(), "neither has room");
+}
+
 /// A compound shape draws the area its members' modes make, one unpainted path that its own
 /// appearance paints; evaluated, it is plain art painted with that appearance.
 #[test]
@@ -6714,9 +6733,45 @@ fn unpainted_paths_still_cut_beside_a_compound_shape_under_the_effect_of_a_group
     }
 }
 
+/// While an export bakes a clipping path, a symbol instance in a compound shape adds nothing to the
+/// shape's area, also when the group around the shape has an effect. Anywhere else it adds its art.
+#[test]
+fn an_instance_in_a_compound_shape_adds_nothing_to_an_exported_clipping_path_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(instance_of(7, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let hook = |c: &Node| member_art(Some(&doc), c);
+    for (clipping, want) in [(true, Rect::new(3.0, 0.0, 13.0, 10.0)), (false, Rect::new(3.0, 0.0, 203.0, 200.0))] {
+        let leaves = crate::bake::with_clipping_path(clipping, || member_leaves(Some(&doc), &moved, Some(&hook)));
+        assert_eq!(leaves.len(), 1, "clipping path: {clipping}");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!(near(b, want), "clipping path: {clipping}, {b:?}");
+    }
+}
+
+/// A compound shape past the budget in a group with an effect is drawn as its members, and the image
+/// that the refused area drew gives its room back: with room for the art of one image, the image takes
+/// its effect.
+#[test]
+fn the_image_of_a_refused_compound_area_gives_its_room_back_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![]);
+    let inner = with_effect(Node::group(NodeId(5), vec![Arc::new(with_effect(image_node(6), offset_10()))]), scaled(50.0));
+    // 200 squares in one place overlap in 19,900 pairs.
+    let squares = (100..300).map(|id| sq(id, 0.0, Color::BLACK));
+    let mut shape = Node::group(NodeId(10), std::iter::once(Arc::new(inner)).chain(squares).collect());
+    shape.extras_mut().compound_shape = true;
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    assert!(compound_shape_area(Some(&doc), &shape, Some(&hook)).is_none());
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let art = starting_with_placed_room(room_for_one_image(), || shape_art(Some(&doc), &moved, Some(&hook))).unwrap();
+    assert_eq!(images_and_effects(&art), (1, 0));
+}
+
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
 /// shape a box. One past the budget takes part as its members, each with its own effect applied before
-/// the one of the group, and its own fill adds nothing.
+/// the one of the group, and its own fill adds nothing, also with a Pathfinder effect of its own.
 #[test]
 fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     let mut apart = (*sq(2, 30.0, Color::BLACK)).clone();
@@ -6737,12 +6792,16 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
-    let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
-    assert_eq!(leaves.len(), 200);
-    for leaf in &leaves {
-        // 10 pt, offset by 10 pt on each side and then halved.
-        let b = leaf.geometric_bounds().unwrap();
-        assert!((b.width() - 15.0).abs() < 1e-3, "{:?}: {b:?}", leaf.id);
+    let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    for many in [many, divided] {
+        let own = many.appearance.effects.clone();
+        let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
+        assert_eq!(leaves.len(), 200, "{own:?}");
+        for leaf in &leaves {
+            // 10 pt, offset by 10 pt on each side and then halved.
+            let b = leaf.geometric_bounds().unwrap();
+            assert!((b.width() - 15.0).abs() < 1e-3, "{own:?}, {:?}: {b:?}", leaf.id);
+        }
     }
 }
 

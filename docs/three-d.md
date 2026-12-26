@@ -225,7 +225,7 @@ of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
 that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
-wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
+wherever they lie, such as a freeform gradient that an effect before the 3D effect moves; mcp.md lists them all. On the canvas, a gradient that was not placed
 by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
@@ -443,6 +443,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
   area cut to the clip, and each stroke's outline cut to the clip and filled in the stroke's paint. The clipping path
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
+- A compound shape with a fill or stroke of its own builds from the area its members make with their shape modes, in
+  that paint, so a Subtract member cuts a hole and builds no solid of its own. The effect is refused when the members
+  are too complex to combine. A compound shape without paint of its own builds from its members, each in its own paint.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
 - An Intertwine builds from its members and from the parts of members raised over others, each cut to its raised area.
   Expanding it leaves the effect on a group of that art, which draws the same solids.

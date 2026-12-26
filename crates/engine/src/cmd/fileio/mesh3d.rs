@@ -30,12 +30,13 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect};
+use craft_geom::kurbo::flatten;
+use craft_geom::{Affine, PathData, PathEl, Point, Rect, Shape as _};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, cancel};
-use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, cancel};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach, rendered};
 
 mod library_materials;
 pub(crate) use library_materials::LibrarySurfaces;
@@ -648,7 +649,7 @@ pub(crate) fn textures<'a>(
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
-        let paint = paint.map(|p| (&p.paint, p.fit));
+        let paint = paint.map(|p| (&p.paint, p.fit, p.traced.as_ref()));
         let same = |d: &&Drawn| {
             d.colors == colors
                 && d.frame == frame
@@ -656,7 +657,7 @@ pub(crate) fn textures<'a>(
                 && d.read == read
                 && d.map == map
                 && d.graphics.iter().eq(on_face.iter().copied())
-                && d.paint.as_ref().map(|(p, fit)| (p, *fit)) == paint
+                && d.paint.as_ref().map(|(p, fit, traced)| (p, *fit, traced.as_ref())) == paint
         };
         let png = match drawn.iter().find(same) {
             Some(d) => d.picture.clone(),
@@ -665,28 +666,9 @@ pub(crate) fn textures<'a>(
                     Some(g) => vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)?,
                     None => None,
                 };
-                let graphics = art.is_some();
-                let mut made = None;
-                if graphics || paint.is_some() {
-                    if budget.draw(u64::from(w) * u64::from(h), graphics) {
-                        let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        let (png, opacity) = picture(doc, renderer, (colors, paint, map_art), art, (frame, scale), (w, h))?;
-                        cancel::check().map_err(|e| e.to_string())?;
-                        let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
-                        if budget.keep(bytes, graphics) {
-                            made = Some((png, opacity));
-                        } else if graphics {
-                            return Err(format!(
-                                "the graphics' textures take more than {} MiB: lower textureSize (now {size})",
-                                library_materials::MAX_IMAGE_BYTES >> 20
-                            ));
-                        }
-                    } else if graphics {
-                        return Err(format!("the graphics need more than {MAX_TEXTURE_PIXELS} pixels of textures: lower textureSize (now {size})"));
-                    }
-                }
+                let made = face_picture(doc, &mut renderer, budget, (colors, paint, map_art), art, (frame, scale), (w, h))?;
                 let graphics = on_face.into_iter().cloned().collect();
-                let paint = paint.map(|(p, fit)| (p.clone(), fit));
+                let paint = paint.map(|(p, fit, traced)| (p.clone(), fit, traced.cloned()));
                 drawn.push(Drawn { colors, paint, frame, center, graphics, map, read, picture: made.clone() });
                 made
             }
@@ -700,6 +682,65 @@ pub(crate) fn textures<'a>(
     Ok(out)
 }
 
+/// The picture of one face for [`textures`]: `art`, the graphics on it, drawn over its paint, or over
+/// its color without one ([`picture`]). `None` when it has neither art nor paint, when the picture of
+/// a paint alone passes the limits, and when no outline places its gradient: the face takes its one
+/// color. An error when the graphics pass the limits. The first picture makes `renderer`.
+fn face_picture(
+    doc: &Document,
+    renderer: &mut Option<vectorcraft_render::Renderer>,
+    budget: &mut TextureBudget,
+    (colors, paint, covers): (([f32; 4], f32, f32), Option<FacePaint>, bool),
+    art: Option<Node>,
+    (frame, scale): (Rect, f64),
+    (w, h): (u32, u32),
+) -> Result<Option<Picture>, String> {
+    let (graphics, size) = (art.is_some(), w.max(h));
+    let paint = paint.filter(|(.., traced)| traced.is_none_or(|art| budget.trace(art, scale)));
+    if !graphics && paint.is_none() {
+        return Ok(None);
+    }
+    if !budget.draw(u64::from(w) * u64::from(h), graphics) {
+        if graphics {
+            return Err(format!("the graphics need more than {MAX_TEXTURE_PIXELS} pixels of textures: lower textureSize (now {size})"));
+        }
+        return Ok(None);
+    }
+    let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+    let ground = match paint {
+        Some((_, _, Some(traced))) => {
+            let pixels = traced_pixels(doc, renderer, traced, (frame, scale), (w, h));
+            cancel::check().map_err(|e| e.to_string())?;
+            budget.averaged |= pixels.is_none();
+            pixels.map_or(Ground::Color, Ground::Traced)
+        }
+        Some((paint, fit, None)) => Ground::Fitted((paint, fit)),
+        None => Ground::Color,
+    };
+    if !graphics && matches!(ground, Ground::Color) {
+        return Ok(None);
+    }
+    let (png, opacity) = picture(doc, renderer, (colors, ground, covers), art, (frame, scale), (w, h))?;
+    cancel::check().map_err(|e| e.to_string())?;
+    let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
+    if budget.keep(bytes, graphics) {
+        return Ok(Some((png, opacity)));
+    }
+    if graphics {
+        let most = library_materials::MAX_IMAGE_BYTES >> 20;
+        return Err(format!("the graphics' textures take more than {most} MiB: lower textureSize (now {size})"));
+    }
+    Ok(None)
+}
+
+/// The most lines the outlines that gradients follow have in the pictures of one export
+/// ([`TextureBudget::trace`]).
+const MAX_TRACED_LINES: usize = 1 << 18;
+
+/// The lines a picture of a gradient that follows an outline counts beside those of the outline, and
+/// again for each subpath: a stroke's caps and joins and the steps of its width profile take some.
+const TRACED_LINES: usize = 64;
+
 /// What the pictures of one export take so far ([`textures`]): the pixels drawn, and the bytes of
 /// the PNG files kept, opacity maps included in every format. The pictures of gradients and patterns
 /// without graphics take at most half of each limit, and an export whose graphics or library
@@ -712,6 +753,8 @@ pub(crate) struct TextureBudget {
     pub bytes: usize,
     /// The pixels and bytes of the pictures without graphics.
     pub painted: (u64, usize),
+    /// The lines of the outlines that the gradients drawn follow ([`MeshPaint::traced`]).
+    pub lines: usize,
     /// A gradient or pattern went without a picture past the limits.
     pub plain: bool,
     /// A gradient or pattern has no place on its solid, or lies under a side's graphics, and is one
@@ -738,6 +781,35 @@ impl TextureBudget {
             made = make(&mut budget);
         }
         made.map(|made| (made, budget))
+    }
+
+    /// Take the lines of the outline of `art`, which a gradient follows ([`MeshPaint::traced`]), drawn
+    /// at `scale` pixels a point: a gradient along or across a stroke is drawn in slices, one or more
+    /// for each. False, taking none, past [`MAX_TRACED_LINES`], as soon as the count passes it.
+    fn trace(&mut self, art: &Node, scale: f64) -> bool {
+        let steps = match art.appearance.items.first() {
+            Some(AppearanceItem::Stroke(s)) => s.profile.as_ref().map_or(0, |p| p.points.len()),
+            _ => 0,
+        };
+        let each = steps.saturating_add(TRACED_LINES);
+        let tolerance = (0.125 / scale).max(1e-4);
+        let path = art.path_data().map(PathData::to_bezpath).unwrap_or_default();
+        let mut lines = self.lines.saturating_add(TRACED_LINES);
+        for el in path.elements() {
+            lines = lines.saturating_add(if matches!(el, PathEl::MoveTo(_)) { each } else { 0 });
+        }
+        for seg in path.segments() {
+            if lines > MAX_TRACED_LINES {
+                break;
+            }
+            flatten(seg.path_elements(tolerance), tolerance, |el| lines = lines.saturating_add(usize::from(!matches!(el, PathEl::MoveTo(_)))));
+        }
+        if lines > MAX_TRACED_LINES {
+            self.plain = true;
+            return false;
+        }
+        self.lines = lines;
+        true
     }
 
     /// Take `pixels` for a picture, with `graphics` or without; false, taking none, past the limit.
@@ -864,8 +936,9 @@ fn paint_frame(p: &MeshPaint) -> Option<Rect> {
 struct Drawn {
     /// The part's color, the opacity of its face and the opacity of its object.
     colors: ([f32; 4], f32, f32),
-    /// The gradient or pattern drawn in place of the color, and the box it fits ([`MeshPaint::fit`]).
-    paint: Option<(Paint, Option<Rect>)>,
+    /// The gradient or pattern drawn in place of the color, the box it fits ([`MeshPaint::fit`]), and
+    /// the art whose outline it follows ([`MeshPaint::traced`]).
+    paint: Option<(Paint, Option<Rect>, Option<Arc<Node>>)>,
     /// The part of the art's plane the picture covers.
     frame: Rect,
     /// The center the graphics are placed about ([`MeshGraphics::center`]).
@@ -882,6 +955,169 @@ struct Drawn {
 
 /// A gradient or pattern and the box it fits ([`MeshPaint::fit`]).
 type FittedPaint<'a> = (&'a Paint, Option<Rect>);
+
+/// [`FittedPaint`] and the art whose outline a gradient follows ([`MeshPaint::traced`]).
+type FacePaint<'a> = (&'a Paint, Option<Rect>, Option<&'a Arc<Node>>);
+
+/// What a picture draws the graphics over.
+enum Ground<'a> {
+    /// The color of the part.
+    Color,
+    /// A pattern, or a gradient placed on a box.
+    Fitted(FittedPaint<'a>),
+    /// A gradient that follows an outline.
+    Traced(TracedPixels),
+}
+
+/// The pixels a picture draws past each side of its frame, so that its edge pixels are covered.
+const MARGIN: u32 = 2;
+
+/// A gradient that follows the outline of some art ([`MeshPaint::traced`]) in every pixel of a
+/// picture and of [`MARGIN`] more on each side, premultiplied.
+struct TracedPixels {
+    shown: vectorcraft_render::Rendered,
+    /// The same without the opacity of the gradient's stops, when some are transparent.
+    opaque: Option<vectorcraft_render::Rendered>,
+}
+
+/// The pixels of a picture of `w` × `h` pixels that `art` draws over `frame` at `scale` pixels a
+/// point. A pixel that the art leaves clear, or covers too faintly to have a color of its own, has
+/// the color of the nearest one it covers ([`nearest_covered`]): a corner of a mesh on the outline
+/// shows the paint inside it. `None` when the art draws no pixel, and when its contour gradient can't
+/// be drawn and falls back to one color.
+fn traced_pixels(
+    doc: &Document,
+    renderer: &mut vectorcraft_render::Renderer,
+    art: &Arc<Node>,
+    (frame, scale): (Rect, f64),
+    (w, h): (u32, u32),
+) -> Option<TracedPixels> {
+    let (cols, rows) = (w + 2 * MARGIN, h + 2 * MARGIN);
+    let (pw, ph) = (u16::try_from(cols).ok()?, u16::try_from(rows).ok()?);
+    let margin = f64::from(MARGIN);
+    let view = Affine::translate((margin, margin)) * Affine::scale(scale) * Affine::translate((-frame.x0, -frame.y0));
+    let mut draw = |art: &Arc<Node>| {
+        renderer.stats.contour_fallbacks = 0;
+        let drawn = renderer.render_node(doc, art, pw, ph, view)?;
+        (renderer.stats.contour_fallbacks == 0).then_some(drawn.pixels)
+    };
+    let shown = draw(art)?;
+    let opaque = match vectorcraft_render::effects::opaque_paint(art.appearance.items.first()?.paint()) {
+        (paint, Some(_)) => {
+            let mut opaque = Node::clone(art);
+            *opaque.appearance.items.first_mut()?.paint_mut() = paint;
+            Some(draw(&Arc::new(opaque))?)
+        }
+        _ => None,
+    };
+    let coverage: Vec<u8> = opaque.as_ref().unwrap_or(&shown).as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    let source = nearest_covered(&coverage, cols as usize)?;
+    let spread = |pixels: &[u8]| {
+        let pixels = pixels.as_chunks::<4>().0;
+        let at = |k: u32| {
+            let covered = u32::from(coverage[k as usize]);
+            pixels[k as usize].map(|v| ((u32::from(v) * 255 + covered / 2) / covered).min(255) as u8)
+        };
+        vectorcraft_render::Rendered { width: cols, height: rows, pixels: source.iter().flat_map(|k| at(*k)).collect() }
+    };
+    Some(TracedPixels { shown: spread(&shown), opaque: opaque.as_deref().map(spread) })
+}
+
+/// For each pixel of an image `width` pixels wide, itself where `coverage` is at least `FAINTEST`
+/// (or the most in the image, when that is less), else the nearest such pixel, measured in a straight
+/// line. `None` when nothing is covered.
+fn nearest_covered(coverage: &[u8], width: usize) -> Option<Vec<u32>> {
+    /// The least coverage, of 255, from which a premultiplied pixel gives its color back closely.
+    const FAINTEST: u8 = 16;
+    const NONE: u32 = u32::MAX;
+    let least = coverage.iter().copied().max().filter(|most| *most > 0)?.min(FAINTEST);
+    let mut source: Vec<u32> = coverage.iter().zip(0..).map(|(c, k)| if *c >= least { k } else { NONE }).collect();
+    // The nearest covered pixel of the column: the one above first, then the one below when it is nearer.
+    let rows_to = |k: usize, from: u32| (k / width).abs_diff(from as usize / width);
+    for k in width..source.len() {
+        if source[k] == NONE {
+            source[k] = source[k - width];
+        }
+    }
+    for k in (0..source.len().saturating_sub(width)).rev() {
+        let below = source[k + width];
+        if below != NONE && (source[k] == NONE || rows_to(k, below) < rows_to(k, source[k])) {
+            source[k] = below;
+        }
+    }
+    // The nearest in the whole image is one of those that the columns have in this row. Each span is a
+    // pixel, its column, its squared distance in rows, and the first column it is the nearest one for.
+    let mut spans: Vec<(u32, i64, i64, i64)> = vec![];
+    for (y, row) in source.chunks_exact_mut(width).enumerate() {
+        spans.clear();
+        for (x, from) in (0_i64..).zip(row.iter().copied()).filter(|(_, from)| *from != NONE) {
+            let rows = y.abs_diff(from as usize / width) as i64;
+            let (far, mut start) = (rows * rows, 0);
+            while let Some((_, x0, far0, start0)) = spans.last().copied() {
+                // The first column nearer to this pixel than to the one before it.
+                start = ((x * x - x0 * x0 + far - far0).div_euclid(2 * (x - x0)) + 1).max(0);
+                if start > start0 {
+                    break;
+                }
+                spans.pop();
+                start = 0;
+            }
+            if start < width as i64 {
+                spans.push((from, x, far, start));
+            }
+        }
+        let mut end = width;
+        for (from, _, _, start) in spans.iter().rev() {
+            row[*start as usize..end].fill(*from);
+            end = *start as usize;
+        }
+    }
+    Some(source)
+}
+
+impl TracedPixels {
+    /// The picture of `w` × `h` pixels without graphics, at `opacity`.
+    fn picture(&self, (w, h): (u32, u32), opacity: f32) -> Result<Picture, String> {
+        let row = 4 * self.shown.width as usize;
+        let (margin, side) = (4 * MARGIN as usize, 4 * w as usize);
+        let rows = self.shown.pixels.chunks(row).skip(MARGIN as usize).take(h as usize);
+        let shown = rows.flat_map(|row| row.iter().skip(margin).take(side));
+        let pixels = shown.map(|v| (f32::from(*v) * opacity).round() as u8).collect();
+        encoded(&vectorcraft_render::Rendered { width: w, height: h, pixels })
+    }
+
+    /// The gradient as an image over `back`, the picture's frame with its margins, and an image of
+    /// its opacity, white, for an opacity mask. With `covers` the gradient is opaque under that mask;
+    /// otherwise it has its own opacity and no mask.
+    fn nodes(&self, back: Rect, covers: bool) -> Result<(Node, Option<Node>), String> {
+        let image = |pixels: Vec<u8>| {
+            let (cols, rows) = (self.shown.width, self.shown.height);
+            let image = rendered::Rendered { rect: back, cols, rows, samples: 1, pixels, gray: false };
+            rendered::image_node(NodeId(0), &image).map(Arc::unwrap_or_clone).ok_or_else(|| "a gradient could not be drawn".to_string())
+        };
+        match self.opaque.as_ref().filter(|_| covers) {
+            Some(opaque) => {
+                let white = self.shown.pixels.as_chunks::<4>().0.iter().flat_map(|p| [255, 255, 255, p[3]]).collect();
+                Ok((image(opaque.to_straight())?, Some(image(white)?)))
+            }
+            None => Ok((image(self.shown.to_straight())?, None)),
+        }
+    }
+}
+
+/// `drawn` as a PNG, with a grayscale PNG of its alpha when some of it is not opaque.
+fn encoded(drawn: &vectorcraft_render::Rendered) -> Result<Picture, String> {
+    let alpha: Vec<u8> = drawn.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    let opacity = if alpha.iter().all(|a| *a == 255) {
+        None
+    } else {
+        let gray = image::GrayImage::from_raw(drawn.width, drawn.height, alpha).ok_or("the texture's opacity could not be drawn")?;
+        let mut png = vec![];
+        gray.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("PNG encoding failed: {e}"))?;
+        Some(Arc::new(png))
+    };
+    Ok((Arc::new(drawn.to_png()?), opacity))
+}
 
 /// `paint` and the area to fill with it, `back` or a larger one, so that it draws on `back` as it
 /// draws on the art it fits (`fit`). The points of a freeform gradient spread by a fraction of half
@@ -907,9 +1143,9 @@ fn ground_paint((paint, fit): FittedPaint, back: Rect) -> (Paint, Rect) {
     (paint, area)
 }
 
-/// `art` drawn over `paint`, or over `color` without one, as a PNG of `w` × `h` pixels whose top left
-/// is `frame`'s top left, at `scale` pixels a point, with a grayscale PNG of its alpha when some of
-/// it is not opaque. As on the canvas, the art and the paint are drawn at `face` (the opacity of the
+/// `art` drawn over `ground`, a paint or the part's `color`, as a PNG of `w` × `h` pixels whose top
+/// left is `frame`'s top left, at `scale` pixels a point, with a grayscale PNG of its alpha when some
+/// of it is not opaque. As on the canvas, the art and the paint are drawn at `face` (the opacity of the
 /// face's fill or stroke), the color at its own opacity without `object`'s, and `object` (the
 /// object's opacity) applies to the whole picture. With `covers`, `art` is Map Art's, which a
 /// gradient's transparent stops cover with the face. A color with no opacity (Invisible Geometry)
@@ -917,36 +1153,43 @@ fn ground_paint((paint, fit): FittedPaint, back: Rect) -> (Paint, Rect) {
 fn picture(
     doc: &Document,
     renderer: &mut vectorcraft_render::Renderer,
-    ((color, face, object), paint, covers): (([f32; 4], f32, f32), Option<FittedPaint>, bool),
+    ((color, face, object), ground, covers): (([f32; 4], f32, f32), Ground, bool),
     art: Option<Node>,
     (frame, scale): (Rect, f64),
     (w, h): (u32, u32),
 ) -> Result<Picture, String> {
-    // The color reaches two pixels past the frame, so the picture's edge pixels are covered.
-    let reach = 2.0 / scale;
-    let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
-    let (fill, area) = match paint {
-        Some(paint) => ground_paint(paint, back),
-        None => (Paint::solid(Color::rgb(color[0], color[1], color[2])), back),
-    };
-    let (fill, mask) = if covers { vectorcraft_render::effects::opaque_paint(&fill) } else { (fill, None) };
-    let mask = mask.map(|mask| {
-        let cover = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(mask, Paint::None, 0.0));
-        Box::new(vectorcraft_doc::OpacityMask::new(cover, true))
-    });
-    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     // The color's opacity has the face's and the object's in it; a gradient draws its stops' own.
-    ground.opacity = if color[3] <= 0.0 {
+    let opacity = if color[3] <= 0.0 {
         0.0
-    } else if paint.is_some() {
+    } else if !matches!(ground, Ground::Color) {
         unit(face)
     } else if object > 0.0 {
         unit(color[3] / object)
     } else {
         0.0
     };
+    if let (Ground::Traced(pixels), None) = (&ground, &art) {
+        return pixels.picture((w, h), opacity * object);
+    }
+    let reach = f64::from(MARGIN) / scale;
+    let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
+    let filled = |paint: Paint, area: Rect| {
+        let (paint, mask) = if covers { vectorcraft_render::effects::opaque_paint(&paint) } else { (paint, None) };
+        let over = |paint| Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0));
+        (over(paint), mask.map(over))
+    };
+    let (mut ground, mask) = match ground {
+        Ground::Traced(pixels) => pixels.nodes(back, covers)?,
+        Ground::Fitted(paint) => {
+            let (paint, area) = ground_paint(paint, back);
+            filled(paint, area)
+        }
+        Ground::Color => filled(Paint::solid(Color::rgb(color[0], color[1], color[2])), back),
+    };
+    let mask = mask.map(|cover| Box::new(vectorcraft_doc::OpacityMask::new(cover, true)));
+    ground.opacity = opacity;
     let art = art.map(|mut art| {
         art.opacity *= unit(face);
         Arc::new(art)
@@ -960,16 +1203,7 @@ fn picture(
     let (pw, ph) = (u16::try_from(w).map_err(|_| "texture too large")?, u16::try_from(h).map_err(|_| "texture too large")?);
     let view = Affine::scale(scale) * Affine::translate((-frame.x0, -frame.y0));
     let drawn = renderer.render_node(doc, &group, pw, ph, view).ok_or_else(|| "the graphics could not be drawn".to_string())?;
-    let alpha: Vec<u8> = drawn.pixels.iter().skip(3).step_by(4).copied().collect();
-    let opacity = if alpha.iter().all(|a| *a == 255) {
-        None
-    } else {
-        let gray = image::GrayImage::from_raw(w, h, alpha).ok_or("the texture's opacity could not be drawn")?;
-        let mut png = vec![];
-        gray.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("PNG encoding failed: {e}"))?;
-        Some(Arc::new(png))
-    };
-    Ok((Arc::new(drawn.to_png()?), opacity))
+    encoded(&drawn)
 }
 
 #[cfg(test)]
