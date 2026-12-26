@@ -48,6 +48,8 @@ const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 /// The most bytes of text, font names and symbol names an import copies into objects (a block's
 /// text and name are copied for every placement).
 const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+/// The most bytes of multiline text an import measures to tell whether its lines fit their column.
+const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -59,11 +61,14 @@ const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
 const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest are left out";
+const UNGROUPED: &str = "the drawing has 2,000,000 objects: the parts of some leaders and multilines are not grouped";
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
+const UNCHECKED_COLUMNS: &str = "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all is";
 const NO_IMAGE_FILE: &str = "images that name no image file are left out";
 const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
@@ -73,6 +78,10 @@ const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
 /// the file is read.
 const IMAGE_KEY: &str = "dxf-image-";
 
+/// An object, with the number of the entity it is a part of ([`Item::entity`]). Every object of a
+/// drawing goes through a list of these, so they hold it by reference.
+type Part = (Option<u32>, Arc<Node>);
+
 /// How a path paints.
 #[derive(Clone, Copy)]
 enum Look<'g> {
@@ -80,6 +89,8 @@ enum Look<'g> {
     Line,
     /// Filled with its color.
     Fill,
+    /// Filled with its color by the non-zero rule.
+    Solid,
     /// Filled with a gradient hatch's gradient.
     Gradient(&'g Grad),
     /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
@@ -240,6 +251,8 @@ pub(crate) struct Build<'d, 'a> {
     /// Dash lengths and text bytes kept so far.
     dash_values: usize,
     text_bytes: usize,
+    /// Bytes of text measured so far to compare its lines with their column.
+    column_bytes: usize,
     warnings: Vec<String>,
 }
 
@@ -282,7 +295,7 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::new(d.regions.clone()),
+            conv: Converter::new(d.refs.clone(), d.hidden_layers()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),
@@ -318,6 +331,7 @@ impl<'d, 'a> Build<'d, 'a> {
             elements: 0,
             dash_values: 0,
             text_bytes: 0,
+            column_bytes: 0,
             warnings: vec![],
         }
     }
@@ -411,6 +425,9 @@ impl<'d, 'a> Build<'d, 'a> {
     /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
     /// unit and at the scale asked for (fitting computes its own).
     pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
+        if layout.block.is_some() {
+            self.conv.points.leave_model_view();
+        }
         let items = self.conv.items(&self.d.layout_records(layout));
         let bounds = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
         let (k, size, offset) = self.placement(bounds, natural, ratio)?;
@@ -496,7 +513,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut items = self.conv.block_items(&def.records, def.regions.clone());
+        let mut items = self.conv.block_items(name, def.prefix.as_deref(), &def.records, def.refs.clone());
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
@@ -789,7 +806,7 @@ impl<'d, 'a> Build<'d, 'a> {
             let p = &it.props;
             let on_zero = p.layer == "0";
             // Fills draw no stroke, and pattern lines carry their own dashes.
-            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_) | Shade::Solid, .. });
             let stroked = !filled;
             let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
             s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
@@ -917,7 +934,7 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all.
     fn layers(&mut self, items: &[Item]) -> Vec<Arc<Node>> {
-        let mut layers: Vec<(String, Vec<Arc<Node>>)> = vec![];
+        let mut layers: Vec<(String, Vec<Part>)> = vec![];
         let mut index: HashMap<String, usize> = HashMap::new();
         let top = Inherit::default();
         let map = self.map;
@@ -929,7 +946,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 layers.len() - 1
             });
             if let Some((_, children)) = layers.get_mut(i) {
-                children.push(Arc::new(node));
+                children.push((it.entity, Arc::new(node)));
             }
         }
         layers
@@ -948,11 +965,38 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                 }
                 if let Some(c) = l.children_mut() {
-                    *c = children;
+                    *c = self.gathered(children);
                 }
                 Arc::new(l)
             })
             .collect()
+    }
+
+    /// `nodes` with the parts of each entity in a group. At the object limit the parts stay as they
+    /// are, with a warning.
+    fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Arc<Node>> {
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut rest = nodes.into_iter().peekable();
+        while let Some((entity, node)) = rest.next() {
+            let mut parts = vec![];
+            while entity.is_some()
+                && let Some((_, n)) = rest.next_if(|(e, _)| *e == entity)
+            {
+                parts.push(n);
+            }
+            if parts.is_empty() || self.nodes >= MAX_NODES {
+                if !parts.is_empty() {
+                    self.warn(UNGROUPED);
+                }
+                out.push(node);
+                out.append(&mut parts);
+                continue;
+            }
+            self.nodes += 1;
+            let children = std::iter::once(node).chain(parts).collect();
+            out.push(Arc::new(Node::group(self.doc.alloc_id(), children)));
+        }
+        out
     }
 
     /// One item as an object, drawn by `map` (world coordinates to its parent's space).
@@ -964,6 +1008,7 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Solid } => self.path(bp, Look::Solid, 0.0, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
@@ -1030,7 +1075,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
     /// lineweight).
     fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
-        let fill = matches!(look, Look::Fill | Look::Gradient(_));
+        let fill = matches!(look, Look::Fill | Look::Solid | Look::Gradient(_));
         let n = bp.elements().len();
         if self.elements.saturating_add(n) > MAX_ELEMENTS {
             self.warn(TOO_MANY_POINTS);
@@ -1088,7 +1133,7 @@ impl<'d, 'a> Build<'d, 'a> {
             ap.keep_strokes_in_range();
             ap
         };
-        let rule = if fill { FillRule::EvenOdd } else { FillRule::NonZero };
+        let rule = if fill && !matches!(look, Look::Solid) { FillRule::EvenOdd } else { FillRule::NonZero };
         let kind = |path: PathData| NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
         let mut n = if path.subpaths.len() > 1 {
             // Several loops (a hatch with islands) paint as one compound path. Each loop is an
@@ -1126,27 +1171,35 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let d = self.d;
-        let family = t.family.as_deref().or_else(|| d.styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
-        let family = family.filter(|f| f.len() <= MAX_FAMILY_BYTES);
+        let family = family_of(t, &d.styles);
         if !self.charge_text(t.text.len().saturating_add(family.map_or(0, str::len))) {
             return None;
         }
-        let default = CharStyle::default();
-        let style = CharStyle {
-            font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-            size: t.height / CAP_HEIGHT * s,
-            h_scale: t.width * 100.0,
-            leading: t.leading.map(|l| l * s),
-            fill: Paint::solid(rgb_color(self.rgb(p, inh))),
-            ..default
-        };
+        let style = CharStyle { fill: Paint::solid(rgb_color(self.rgb(p, inh))), ..char_style(t, family, s) };
         let mut obj = TextObject::point(Point::ZERO, &t.text, style);
         obj.xf = m * Affine::scale(1.0 / s);
         obj.para.justify = t.justify;
+        self.check_column(t, &obj, s);
         if let Some(span) = t.span {
             fill_span(&mut obj, span, s);
         }
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
+    }
+
+    /// Warn when an imported line of `t`, laid out as `obj`, is wider than the column the
+    /// drawing wraps it to. One warning stands for every text, so nothing is measured after the first.
+    fn check_column(&mut self, t: &TextItem, obj: &TextObject, s: f64) {
+        let Some(column) = t.column.filter(|_| !self.warnings.iter().any(|w| w == UNWRAPPED)) else { return };
+        let bytes = self.column_bytes.saturating_add(t.text.len());
+        if bytes > MAX_COLUMN_BYTES {
+            self.warn(UNCHECKED_COLUMNS);
+            return;
+        }
+        self.column_bytes = bytes;
+        // A line that just fits can measure a little more than the width stored.
+        if longest_line(obj) / s > column * 1.001 {
+            self.warn(UNWRAPPED);
+        }
     }
 
     /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
@@ -1379,13 +1432,14 @@ impl<'d, 'a> Build<'d, 'a> {
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, inner));
+            nodes.extend(self.item(it, map, inh, inner).map(|n| (it.entity, Arc::new(n))));
         }
         self.stack.pop();
+        let mut nodes = self.gathered(nodes);
         match nodes.len() {
             0 => None,
-            1 => nodes.pop(),
-            _ => Some(Node::group(self.doc.alloc_id(), nodes.into_iter().map(Arc::new).collect())),
+            1 => nodes.pop().map(Arc::unwrap_or_clone),
+            _ => Some(Node::group(self.doc.alloc_id(), nodes)),
         }
     }
 
@@ -1488,7 +1542,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 Geom::Path { width, .. } => {
                     *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
                 }
-                // Gradients fill, and pattern lines carry their own dashes at the lineweight.
+                // Gradients and solid areas fill, and pattern lines carry their own dashes at the lineweight.
                 Geom::Shaded { .. } | Geom::Text(_) | Geom::Image(_) => false,
                 Geom::Insert(ins) => {
                     let child = self.inherit(&it.props, inh);
@@ -1784,12 +1838,47 @@ fn symbol_scale(placed: Affine, symbol_map: Affine) -> f64 {
     if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
+/// The font family `t` is set in: the one it names itself, else the one of its style in `styles`
+/// (families by upper-case style name). `None`: the default font.
+pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>) -> Option<&'t str> {
+    let family = t.family.as_deref().or_else(|| styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
+    family.filter(|f| f.len() <= MAX_FAMILY_BYTES)
+}
+
+/// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
+/// default.
+fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
+    let default = CharStyle::default();
+    CharStyle {
+        font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
+        size: t.height / CAP_HEIGHT * s,
+        h_scale: t.width * 100.0,
+        leading: t.leading.map(|l| l * s),
+        ..default
+    }
+}
+
+/// The length of `obj`'s longest line in its own space, laid out in its font.
+fn longest_line(obj: &TextObject) -> f64 {
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
+    layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max)
+}
+
+/// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
+/// is out of range.
+pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
+    // Measured at 10 pt, whatever the size of the drawing's units.
+    let s = 10.0 * CAP_HEIGHT / t.height;
+    if !(s > 0.0 && s.is_finite()) {
+        return 0.0;
+    }
+    longest_line(&TextObject::point(Point::ZERO, &t.text, char_style(t, family, s))) / s
+}
+
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
 /// (`s`: points per drawing unit), measured in the font it is set in.
 fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
-    let natural = layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max);
-    let Some(k) = span.scale(natural / s) else { return };
+    let Some(k) = span.scale(longest_line(obj) / s) else { return };
     for r in &mut obj.runs {
         match span {
             Span::Fit(_) => r.style.h_scale *= k,

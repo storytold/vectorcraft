@@ -3239,6 +3239,11 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     assert!(!texts.contains("Continue in Background"), "no background button in {texts}");
     assert!(!texts.contains("waiting"), "{texts}");
 
+    // A read that waits for the installed fonts says so.
+    app.placing.pending[0].fonts.store(true, Ordering::Release);
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Loading fonts…") && !texts.contains("Reading the file…"), "{texts}");
+
     // Another file queued shows more waiting
     let next_path = saved("progress", "next.png", &picture(Png, 100, 100));
     start(&mut app, &json!({"path": next_path, "at": [200, 150]}), false).unwrap();
