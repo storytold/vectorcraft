@@ -168,8 +168,8 @@ fn a_circle_through_selected_anchors_of_a_turned_key_goes_through_where_they_are
     pick(&mut s, &[(bar, &[1, 2])]);
     // The stored right edge of the bar is drawn as its bottom one, (240, 280)–(260, 280).
     let v = s.execute("shape.circleThroughPoints", &json!({})).unwrap();
-    let circle = [&v["cx"], &v["cy"], &v["radius"]].map(|n| n.as_f64().unwrap());
-    assert!(circle.iter().zip([250.0, 280.0, 10.0]).all(|(a, w)| (a - w).abs() < 1e-6), "{v}");
+    let [cx, cy, radius] = [&v["cx"], &v["cy"], &v["radius"]].map(|n| n.as_f64().unwrap());
+    assert!((cx - 250.0).abs() < 1e-6 && (cy - 280.0).abs() < 1e-6 && (radius - 10.0).abs() < 1e-6, "{v}");
 }
 
 /// A curvature circle drawn while a turned key is isolated lies on the path it was measured on: one
