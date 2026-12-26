@@ -554,9 +554,9 @@ fn write_color(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, nam
     write_paint(h, style, old, key, &color.map_or(Paint::None, |c| Paint::solid(store(c))))
 }
 
-/// Sets the paint `key` (`fill` or `stroke`) of `style` to `paint`. A new stroke
-/// also gives a style whose weight is not set, or is 0, the Normal style's weight (for a paragraph
-/// style the Normal paragraph style's, where it sets one), or 1 point where that is 0 too.
+/// Sets the paint `key` (`fill` or `stroke`) of `style` to `paint`. A new stroke also gives a style
+/// whose weight is not set, or is 0, the Normal style's weight (for a paragraph style the Normal
+/// paragraph style's, where it sets one), or 1 point where that is 0 too.
 fn write_paint(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, paint: &Paint) -> Answer {
     let mut attrs = old.clone();
     attrs.insert(key.to_string(), json!(paint));

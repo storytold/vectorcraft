@@ -25690,6 +25690,8 @@ its features turned off, distinct from unset.
 `charStyle.new`, `charStyle.setAttrs` and `charStyle.edit` reject a tint outside 0 to 1, a link to a swatch that is
 not a global swatch of the document, a stroke weight outside 0 to 4000000, more than 256 feature tags and an
 OpenType feature tag the shaper does not know, unless the style or the text it is made from already has that value.
+A gradient that names a gradient swatch of the document and equals the gradient the swatch holds keeps the links and
+colors of the swatch's stops, also where a stop links to a deleted swatch or its color differs from its swatch's color.
 They also reject a size outside 0.1 to 1296, explicit leading outside 0.1 to 5000, horizontal or vertical scale
 outside 1 to 10000, baseline shift or Tate-chu-yoko offsets outside -1296 to 1296, tracking or kerning
 outside -1000 to 10000, rotation outside -360 to 360, a stroke miter limit outside 1 to 500, a
