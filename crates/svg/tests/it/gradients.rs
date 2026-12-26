@@ -189,19 +189,32 @@ fn links_to_an_id_given_twice_lead_to_the_last() {
     assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
 }
 
-/// A later element with the id that a gradient has ends the links to that id, so `y` takes its spread
-/// from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those inside it. An
-/// object with an empty `id` in another namespace before its `xml:id` gets another id. Without the id
-/// the gradients link in a circle that `a` links into, and `y`, which has the stops, takes no spread.
+/// A pattern on a circle of links that `a`, which nothing paints with, links into: `b` has the tile and
+/// takes its size from `c`, also once the link between them is left out.
 #[test]
-fn a_later_element_ends_the_links_while_it_keeps_the_id() {
-    for (last, spread) in [
-        ("<rect xml:id='x'/>", GradientSpread::Reflect),
-        ("<circle xml:id='x' r='1'/>", GradientSpread::Reflect),
-        ("<text id='x'>t</text>", GradientSpread::Reflect),
-        ("<use id='x'/>", GradientSpread::Reflect),
-        ("<text><tspan id='x'>t</tspan></text>", GradientSpread::Pad),
-        ("<circle q:id='' xml:id='x' r='1' xmlns:q='urn:test'/>", GradientSpread::Pad),
+fn a_pattern_on_an_opened_circle_keeps_the_size_it_takes_from_the_others() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><pattern id='a' href='#b'/>\
+               <pattern id='b' href='#c'><rect width='2' height='2' fill='#0f0'/></pattern>\
+               <pattern id='c' href='#b' width='5' height='5' patternUnits='userSpaceOnUse'/></defs><rect width='10' height='10' fill='url(#b)'/></svg>";
+    let d = import(svg).unwrap();
+    let paint = d.layers[0].children().unwrap()[0].appearance.fill_paint().clone();
+    assert!(matches!(paint, Paint::Pattern { .. }), "{paint:?}");
+}
+
+/// Whether or not a later element with the id that a gradient has ends the links to that id, `y` takes
+/// its spread from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those
+/// inside it. An object with an empty `id` in another namespace before its `xml:id` gets another id.
+/// Without the id the gradients link in a circle that `a` links into: the link of `y`, which has the
+/// stops, is left out, and the spread is written on `y`.
+#[test]
+fn a_gradient_keeps_its_spread_whether_or_not_a_later_element_ends_the_links() {
+    for last in [
+        "<rect xml:id='x'/>",
+        "<circle xml:id='x' r='1'/>",
+        "<text id='x'>t</text>",
+        "<use id='x'/>",
+        "<text><tspan id='x'>t</tspan></text>",
+        "<circle q:id='' xml:id='x' r='1' xmlns:q='urn:test'/>",
     ] {
         let svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='a' href='#y'/><linearGradient id='x' href='#y'/>\
@@ -210,7 +223,7 @@ fn a_later_element_ends_the_links_while_it_keeps_the_id() {
         );
         let read = imported_gradients(&svg);
         assert_eq!(read.len(), 1, "{last}");
-        assert_eq!((read[0].stops.len(), read[0].spread), (2, spread), "{last}");
+        assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect), "{last}");
     }
 }
 

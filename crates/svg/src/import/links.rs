@@ -4,7 +4,8 @@
 //! `usvg-0.48.1/src/parser/svgtree/mod.rs:619`), so from an element that links into a circle it is
 //! not part of (`a` → `b` → `c` → `b`) it never stops. Before usvg reads the SVG, one link of such a
 //! circle is left out: the link of an element with stops or content of its own, or else the one that
-//! closes the circle.
+//! closes the circle. The attributes that element took through its link are written on it, so every
+//! element of the circle is drawn as before. ([`super::server_transform`] has written the transforms.)
 //!
 //! These are the only links usvg follows from one element to the next this way. It reads `<use>`s (of
 //! symbols too) within a depth limit, notes the markers it is inside, and takes one step from a
@@ -16,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 use craft_svg::tree::usvg::roxmltree;
 
 use super::css::XNode;
+use super::prepass::tag_name_end;
+use super::server_transform::quote;
 use super::{Edits, budget};
 
 /// The elements that take what they lack from the one they link to, by kind: usvg stops at a link
@@ -36,8 +39,49 @@ fn kind(n: XNode) -> Option<Kind> {
     }
 }
 
+/// The attributes usvg looks up along the links of a `tag`: those it takes only from a `tag` too, up to
+/// the first element that is not one, and those it takes from any element of the kind (`resolve_attr`,
+/// `usvg-0.48.1/src/parser/paint_server.rs`).
+fn looked_up(tag: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    const GRADIENT: &[&str] = &["gradientUnits", "spreadMethod"];
+    match tag {
+        "linearGradient" => (&["x1", "y1", "x2", "y2"], GRADIENT),
+        "radialGradient" => (&["cx", "cy", "r", "fx", "fy", "fr"], GRADIENT),
+        "pattern" => (&[], &["x", "y", "width", "height", "viewBox", "preserveAspectRatio", "patternUnits", "patternContentUnits"]),
+        "filter" => (&[], &["x", "y", "width", "height", "filterUnits", "primitiveUnits"]),
+        _ => (&[], &[]),
+    }
+}
+
+/// The attributes of element `n` in the namespaces that usvg reads.
+fn read_attributes<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = roxmltree::Attribute<'a, 'i>> {
+    n.attributes().filter(|a| matches!(a.namespace(), None | Some(super::SVG_NS | budget::XLINK_NS | roxmltree::NS_XML_URI)))
+}
+
+/// The attributes, with their values, that `n` takes from the elements `along` its links. Each
+/// attribute of these is looked at once.
+fn taken<'a, 'i: 'a>(n: XNode<'a, 'i>, along: impl Iterator<Item = XNode<'a, 'i>>) -> Vec<(&'static str, &'a str)> {
+    let tag = n.tag_name().name();
+    let (own_tag, any_tag) = looked_up(tag);
+    let mut lacks: Vec<&'static str> = own_tag.iter().chain(any_tag).copied().filter(|name| !read_attributes(n).any(|a| a.name() == *name)).collect();
+    let mut taken = vec![];
+    for from in along {
+        if from.tag_name().name() != tag {
+            lacks.retain(|name| !own_tag.contains(name));
+        }
+        for a in read_attributes(from) {
+            if let Some(i) = lacks.iter().position(|name| *name == a.name()) {
+                taken.push((lacks.swap_remove(i), a.value()));
+            }
+        }
+    }
+    taken
+}
+
 /// The link of a gradient, pattern or filter.
 struct Link<'a, 'i> {
+    /// The element it is on.
+    on: XNode<'a, 'i>,
     kind: Kind,
     /// The id it leads to.
     target: &'a str,
@@ -55,25 +99,30 @@ struct Links<'a, 'i> {
 }
 
 impl<'a, 'i> Links<'a, 'i> {
-    /// `shows` gives the elements usvg keeps with their ids of what a `<use>` shows.
-    fn read(xml: &'a roxmltree::Document<'i>, mut shows: impl FnMut(XNode<'a, 'i>) -> Vec<XNode<'a, 'i>>) -> Self {
-        let root = xml.root_element();
+    /// `shows` gives the element that a `<use>` shows.
+    fn read(xml: &'a roxmltree::Document<'i>, mut shows: impl FnMut(XNode<'a, 'i>) -> Option<XNode<'a, 'i>>) -> Self {
+        let elements: Vec<_> = elements(xml.root_element()).collect();
         // An id refers to the last element usvg keeps with it
         // (`usvg-0.48.1/src/parser/svgtree/parse.rs:116`), so the links of the others aren't followed.
         let mut named = HashMap::new();
-        for n in elements(root) {
-            let shown = if budget::svg_name(n) == Some("use") { shows(n) } else { vec![] };
-            named.extend(std::iter::once(n).chain(shown).filter_map(|n| Some((id(n)?, n))));
+        let mut seen = HashSet::new();
+        for &n in elements.iter().rev() {
+            let shown = if budget::svg_name(n) == Some("use") { shown_text_parts(n, &mut seen, &mut shows) } else { vec![] };
+            for n in shown.into_iter().chain([n]) {
+                if let Some(id) = id(n) {
+                    named.entry(id).or_insert(n);
+                }
+            }
         }
         let mut links = Links::default();
-        for n in elements(root) {
+        for n in elements {
             let (Some(kind), Some(id), Some(at), Some(target)) = (kind(n), id(n), budget::link(n), budget::shown_id(n)) else { continue };
             // usvg stops at a link of an element to itself.
             if id == target || named.get(id) != Some(&n) {
                 continue;
             }
             let filled = n.children().any(|c| budget::is_part(&c) && (kind != Kind::Gradient || c.tag_name().name() == "stop"));
-            links.of.insert(id, Link { kind, target, at, filled });
+            links.of.insert(id, Link { on: n, kind, target, at, filled });
             links.order.push(id);
         }
         links
@@ -107,8 +156,9 @@ impl<'a, 'i> Links<'a, 'i> {
     }
 
     /// The links to leave out, so that usvg comes to an end from every id: one of each circle that
-    /// something leads into. Each link is followed once.
-    fn closing(&self) -> Vec<roxmltree::Attribute<'a, 'i>> {
+    /// something leads into, with the attributes its element takes through it. Each link is followed
+    /// once.
+    fn closing(&self) -> Vec<Closing<'a, 'i>> {
         let circles = self.on_circles();
         let mut closing = vec![];
         let mut seen = HashSet::new();
@@ -127,10 +177,22 @@ impl<'a, 'i> Links<'a, 'i> {
             }
             // Each element of the circle still comes to its stops or content when the link that goes is
             // on an element that has them.
-            closing.extend(circle.iter().rev().find(|link| link.filled).or(circle.last()).map(|link| link.at));
+            let goes = circle.iter().rposition(|link| link.filled).unwrap_or(circle.len().saturating_sub(1));
+            // The elements its link leads along: those after it, then those before it.
+            let along = circle.iter().skip(goes + 1).chain(circle.iter().take(goes)).map(|link| link.on);
+            closing.extend(circle.get(goes).map(|link| Closing { on: link.on, at: link.at, taken: taken(link.on, along) }));
         }
         closing
     }
+}
+
+/// A link to leave out.
+struct Closing<'a, 'i> {
+    /// The element it is on.
+    on: XNode<'a, 'i>,
+    at: roxmltree::Attribute<'a, 'i>,
+    /// The attributes that element takes through it, with their values.
+    taken: Vec<(&'static str, &'a str)>,
 }
 
 /// `root` and the elements in it that usvg keeps with their ids, in document order. It skips an element
@@ -166,19 +228,26 @@ fn is_text_part(n: XNode) -> bool {
 }
 
 /// The elements usvg keeps with their ids of what `<use>` `u` shows, through other `<use>`s too: those
-/// inside a `<text>`. The others are copied without (`ignore_ids` in
-/// `usvg-0.48.1/src/parser/svgtree/parse.rs`). `shows` gives the element that a `<use>` shows.
-fn shown_text_parts<'a, 'i>(u: XNode<'a, 'i>, shows: &mut impl FnMut(XNode<'a, 'i>) -> Option<XNode<'a, 'i>>) -> Vec<XNode<'a, 'i>> {
+/// inside a `<text>`, the last first. The others are copied without (`ignore_ids` in
+/// `usvg-0.48.1/src/parser/svgtree/parse.rs`). `shows` gives the element that a `<use>` shows. The
+/// elements in `seen` are skipped and those looked at are added: when the last `<use>` is asked for
+/// first, a copy further on has their ids already.
+fn shown_text_parts<'a, 'i>(
+    u: XNode<'a, 'i>,
+    seen: &mut HashSet<roxmltree::NodeId>,
+    shows: &mut impl FnMut(XNode<'a, 'i>) -> Option<XNode<'a, 'i>>,
+) -> Vec<XNode<'a, 'i>> {
     let mut parts = vec![];
-    // Two copies of one element are the same for its id.
-    let mut seen = HashSet::new();
     let mut todo = vec![u];
     while let Some(n) = todo.pop() {
         if !seen.insert(n.id()) {
             continue;
         }
         match budget::svg_name(n) {
-            Some("text") => parts.extend(elements(n).skip(1)),
+            Some("text") => {
+                let inside: Vec<_> = elements(n).skip(1).collect();
+                parts.extend(inside.into_iter().rev());
+            }
             Some("use") => todo.extend(shows(n)),
             _ => todo.extend(n.children().filter(budget::is_part)),
         }
@@ -188,33 +257,30 @@ fn shown_text_parts<'a, 'i>(u: XNode<'a, 'i>, shows: &mut impl FnMut(XNode<'a, '
 
 /// The id of element `n`: usvg takes an `xml:id` for one too, and the first of several.
 fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-    n.attributes()
-        .find(|a| a.name() == "id" && matches!(a.namespace(), None | Some(super::SVG_NS | budget::XLINK_NS | XML_NS)))
-        .map(|a| a.value())
-        .filter(|id| !id.is_empty())
+    read_attributes(n).find(|a| a.name() == "id").map(|a| a.value()).filter(|id| !id.is_empty())
 }
 
-/// Leaves out a link of each circle in `xml` that usvg would follow without end. `xml` has the ids that
-/// usvg reads: of an element that gets another id later, the one it has now would count.
-pub(super) fn open_circles<'a, 'i>(xml: &'a roxmltree::Document<'i>, edits: &mut Edits) {
-    let mut closing = Links::read(xml, |_| vec![]).closing();
+/// Leaves out a link of each circle in `xml` (the text `svg`) that usvg would follow without end. `xml`
+/// has the ids that usvg reads: of an element that gets another id later, the one it has now would
+/// count.
+pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) {
+    let mut closing = Links::read(xml, |_| None).closing();
     // The ids in what `<use>`s show can only end links, so they are looked up when there is a circle.
     if !closing.is_empty() {
         let uses = budget::Measure::new(xml);
-        // Each `<use>` once: `shows` looks through all the `<use>`s of it.
-        let mut shown = HashMap::new();
-        let mut shows = |u: XNode<'a, 'i>| {
-            *shown.entry(u.id()).or_insert_with(|| match uses.shows(u) {
-                budget::Shows::All(n) => Some(n).filter(budget::is_part),
-                _ => None,
-            })
+        let shows = |u| match uses.shows(u) {
+            budget::Shows::All(n) => Some(n).filter(budget::is_part),
+            _ => None,
         };
-        closing = Links::read(xml, |u| shown_text_parts(u, &mut shows)).closing();
+        closing = Links::read(xml, shows).closing();
     }
-    for link in closing {
+    for Closing { on, at, taken } in closing {
+        let quote = quote(svg, at).unwrap_or("\"");
+        for (name, value) in taken {
+            edits.insert(tag_name_end(svg, on), format!(" {name}={quote}{}{quote}", crate::xml_escape(value)));
+        }
         // An empty `href` still wins over an `xlink:href` beside it, which usvg doesn't read then.
-        edits.set_value(link, "");
+        edits.set_value(at, "");
     }
 }
 
@@ -230,7 +296,7 @@ mod tests {
     fn opened(body: &str) -> String {
         let svg = svg(body);
         let mut edits = Edits::default();
-        open_circles(&roxmltree::Document::parse(&svg).unwrap(), &mut edits);
+        open_circles(&svg, &roxmltree::Document::parse(&svg).unwrap(), &mut edits);
         edits.apply(&svg).into_owned()
     }
 
@@ -273,6 +339,50 @@ mod tests {
             let body = |c: &str| format!("<{tag} id='a' href='#b'/><{tag} id='b' href='#c'><title/><style/></{tag}><{tag} id='c' href='{c}'/>");
             assert_eq!(opened(&body("#b")), svg(&body("")));
         }
+    }
+
+    /// The element whose link goes gets what it took through that link: of each attribute it lacks, the
+    /// first one along the links.
+    #[test]
+    fn an_opened_circle_keeps_the_attributes_taken_through_it() {
+        let body = |taken: &str, b: &str| {
+            format!(
+                "<pattern id='a' href='#b'/><pattern{taken} id='b' href='{b}' width='1'><rect/></pattern>\
+                 <pattern id='c' href='#d' xlink:height='2' width='9' patternTransform='scale(2)'/><pattern id='d' href='#b' height='9' x='3'/>"
+            )
+        };
+        assert_eq!(opened(&body("", "#c")), svg(&body(" height='2' x='3'", "")));
+        // Lengths come from the same kind of gradient only, up to one of the other kind.
+        let body = |taken: &str, b: &str| {
+            format!(
+                "<linearGradient id='a' href='#b'/><linearGradient{taken} id='b' href='{b}'><stop/></linearGradient><linearGradient id='c' href='#d' x1='1'/>\
+                 <radialGradient id='d' href='#e' r='5' spreadMethod='reflect'/><linearGradient id='e' href='#b' x2='7' gradientUnits='userSpaceOnUse'/>"
+            )
+        };
+        assert_eq!(opened(&body("", "#c")), svg(&body(" x1='1' spreadMethod='reflect' gradientUnits='userSpaceOnUse'", "")));
+        // The value can't end the attribute, whichever quotes the tag is written with.
+        let quoted = r##"<filter id="a" href="#b"/><filter id="b" href="#c"><feBlend/></filter><filter id="c" href="#b" x='"'/>"##;
+        assert_eq!(opened(quoted), svg(&quoted.replace(r##"id="b" href="#c""##, r#"x="&quot;" id="b" href="""#)));
+    }
+
+    /// What several `<use>`s show is looked through once, from the last `<use>` on.
+    #[test]
+    fn what_many_uses_show_is_looked_through_once() {
+        let svg = svg("<g id='g'><text><tspan id='x'/><tspan id='y'/></text><text><tspan id='z'/></text></g><use href='#g'/><use href='#g'/>");
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let group = xml.descendants().find(|n| n.attribute("id") == Some("g"));
+        let (mut seen, mut asked) = (HashSet::new(), 0);
+        let uses = xml.descendants().filter(|n| n.has_tag_name("use"));
+        let shown: Vec<Vec<_>> = uses
+            .map(|u| {
+                let parts = shown_text_parts(u, &mut seen, &mut |_| {
+                    asked += 1;
+                    group
+                });
+                parts.into_iter().filter_map(id).collect()
+            })
+            .collect();
+        assert_eq!((shown, asked), (vec![vec!["z", "y", "x"], vec![]], 2));
     }
 
     #[test]
