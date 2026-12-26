@@ -20361,10 +20361,21 @@ which scale with the insert; and one per depth or set of ancestors when the nest
 own ancestors changes the art they draw), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
-(smoothed meshes draw their surface's vertices). Indexed colours
+(smoothed meshes draw their surface's vertices). Points become the mark the drawing shows them with (`$PDMODE` and
+`$PDSIZE`: a dot, a plus, a cross, a tick or nothing, with a circle or a square around it); a mark sized relative to a view is a
+dot in a block, in a paper layout and where the drawing stores no view, with a warning. Leaders and multileaders become
+their lines and arrowheads, multileaders with their text or block; multilines their lines with the cuts in them and
+their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
+group. Once the drawing has 2,000,000 objects, the rest are left out and the objects of an entity stay separate, each
+with a warning. Points, leaders and multilines past 4,000,000 path points in all are left out, with a warning, and so is
+any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. A block shows the text of
+its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
+attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
+an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
+too; one on layer 0 takes the layer of its insert or multileader. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
-vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+vertices are missing, pattern hatches drawn as their boundaries, fills behind and frames around multiline text, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 External references draw the DXF or DWG drawings they name, where they are inserted. A reference's file is looked
 for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder
@@ -20406,7 +20417,8 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. A drawing
+pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
 answers an error that names its version and says to save it as DXF or as a DWG from R10 to 2018, without converting it.

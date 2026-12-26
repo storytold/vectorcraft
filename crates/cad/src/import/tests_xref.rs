@@ -213,6 +213,132 @@ fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
 }
 
 #[test]
+fn referenced_leaders_use_their_drawings_blocks_and_points_the_hosts_style() {
+    // Block record A1 is `Dot` in the reference and `HostDot` in the host.
+    let record = |name: &'static str| vec![(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A1"), (2, name), (0, "ENDTAB")];
+    let block = |name: &'static str| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")];
+        b.extend([(0, "LINE"), (8, "0"), (10, "-1"), (20, "0"), (11, "0"), (21, "0"), (0, "ENDBLK")]);
+        b
+    };
+    let style = |mode: &'static str| vec![(9, "$PDMODE"), (70, mode), (9, "$PDSIZE"), (40, "4")];
+    let mut art = vec![(0, "LEADER"), (8, "0"), (10, "0"), (20, "0"), (10, "100"), (20, "0")];
+    art.extend([(1001, "ACAD"), (1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "10"), (1070, "341"), (1005, "A1"), (1002, "}")]);
+    // The reference hides its points; the host shows a plus reaching 4 each way.
+    art.extend([(0, "POINT"), (8, "0"), (10, "50"), (20, "50")]);
+    let child = drawing(&style("1"), &record("Dot"), &block("Dot"), &art);
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(block("HostDot"));
+    let host = drawing(&style("2"), &record("HostDot"), &blocks, &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let mut names = names(&r.document);
+    names.sort_unstable();
+    assert_eq!(names, ["Plan", "Plan|Dot"]);
+    let plan = symbol(&r.document, "Plan").children().unwrap();
+    let [_, plus] = &plan[..] else { panic!("{} objects", plan.len()) };
+    let b = plus.geometric_bounds().unwrap();
+    assert!((b.width() - 8.0).abs() < 1e-9 && (b.height() - 8.0).abs() < 1e-9, "{b:?}");
+}
+
+/// The texts in `n`.
+fn words(n: &Node) -> Vec<String> {
+    match &n.kind {
+        NodeKind::Text(t) => vec![t.plain_text()],
+        _ => n.children().into_iter().flatten().flat_map(|c| words(c)).collect(),
+    }
+}
+
+#[test]
+fn a_references_attributes_show_as_the_host_says() {
+    let mode = |mode: &'static str| vec![(9, "$ATTMODE"), (70, mode)];
+    // A block of a line and two constant attributes, the second one invisible. Its insert has an
+    // attribute on layer 0 and one on the reference's own layer `Notes`, which is off.
+    let mut block = vec![(0, "BLOCK"), (8, "0"), (2, "Tag"), (70, "2"), (10, "0"), (20, "0")];
+    block.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+    for (text, tag, flags) in [("fixed", "A", "2"), ("fixed too", "B", "3")] {
+        block.extend([(0, "ATTDEF"), (8, "0"), (10, "3"), (20, "1"), (40, "2"), (1, text), (2, tag), (70, flags)]);
+    }
+    block.push((0, "ENDBLK"));
+    let mut art = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, "Tag"), (10, "0"), (20, "0")];
+    for (text, tag, layer) in [("own", "C", "0"), ("off", "D", "Notes")] {
+        art.extend([(0, "ATTRIB"), (8, layer), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, tag), (70, "1")]);
+    }
+    art.push((0, "SEQEND"));
+    let cases: [(&'static str, &'static str, &[&str]); 3] = [("2", "0", &["fixed", "fixed too", "own"]), ("1", "2", &["fixed"]), ("0", "2", &[])];
+    for (host, reference, want) in cases {
+        let child = drawing(&mode(reference), &layer("Notes", "-1"), &block, &art);
+        let host = drawing(&mode(host), &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let mut texts: Vec<String> = ["Plan", "Plan|Tag"].iter().flat_map(|name| words(symbol(&r.document, name))).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, want, "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn attributes_repeat_the_constants_of_the_drawing_read_not_of_a_saved_copy() {
+    // A block of a line and constant attributes of the tag `A`, each a text and its layer.
+    let block = |name: &'static str, flags: &'static str, path: &[(i32, &'static str)], constants: &[(&'static str, &'static str)]| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0")];
+        b.extend_from_slice(path);
+        b.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+        for (text, layer) in constants {
+            b.extend([(0, "ATTDEF"), (8, *layer), (10, "3"), (20, "1"), (40, "2"), (1, *text), (2, "A"), (70, "2")]);
+        }
+        b.push((0, "ENDBLK"));
+        b
+    };
+    let child = drawing(&[], &layer("Off", "-1"), &block("Tag", "2", &[], &[("new", "0"), ("off", "Off")]), WALL);
+    // The host saved both blocks with a constant that the drawing read no longer has.
+    let mut blocks = block("Plan", "4", &[(3, "Plan"), (1, "plan.dxf")], &[("old", "0")]);
+    blocks.extend(block("Plan|Tag", "18", &[], &[("old", "0")]));
+    // Whether the drawing is found, and whether the insert's attribute comes in.
+    let cases = [
+        ("Plan", "old", true, true),
+        ("Plan|Tag", "old", true, true),
+        ("Plan|Tag", "new", true, false),
+        ("Plan|Tag", "off", true, true),
+        // Without the drawing, the reference shows nothing and the saved copy of its block shows.
+        ("Plan", "old", false, true),
+        ("Plan|Tag", "old", false, false),
+    ];
+    for (name, text, found, kept) in cases {
+        let mut insert = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, name), (10, "0"), (20, "0")];
+        insert.extend([(0, "ATTRIB"), (8, "0"), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, "A"), (70, "0"), (0, "SEQEND")]);
+        let host = drawing(&[], &[], &blocks, &insert);
+        let files = [("plan.dxf", child.clone())];
+        let r = Disk::new(if found { &files } else { &[] }).import(&host, &points());
+        let own: Vec<String> = r.document.layers.iter().flat_map(|l| words(l)).collect();
+        let want: &[&str] = if kept { &[text] } else { &[] };
+        assert_eq!(own, want, "{text} of an insert of {name}, drawing found: {found}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn the_names_a_references_multilines_copy_count_its_own_name() {
+    // 40 multilines of two lines in a reference with a name of 500 bytes, which goes before the
+    // layer (but layer 0) and the linetype (but the keywords) of every part: up to 5 a multiline,
+    // so about 100 KB of names against the 64 KB that tests allow.
+    let long: &'static str = "P".repeat(500).leak();
+    for (layer, linetype, over) in [("Walls", "BYLAYER", true), ("0", "Dashed", true), ("0", "BYLAYER", false)] {
+        let mut one = vec![(0, "MLINE"), (8, layer), (6, linetype), (2, "Wall"), (70, "1"), (71, "1")];
+        for x in ["0", "100"] {
+            one.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+            one.extend([(74, "2"), (41, "5"), (41, "0"), (75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+        }
+        let child = drawing(&[], &[], &[], &one.repeat(40));
+        let host = drawing(&[], &[], &xref_block(long, "plan.dxf", "4"), &insert(long, "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let warned = r.warnings.iter().any(|w| w.contains("layer and linetype names"));
+        assert_eq!(warned, over, "{layer} {linetype}: {:?}", r.warnings);
+        let drawn = symbol(&r.document, long).children().unwrap().len();
+        assert_eq!(drawn < 40, over, "{drawn} on {layer} in {linetype}");
+        assert!(drawn > 1, "the first ones come in");
+    }
+}
+
+#[test]
 fn a_reference_not_found_is_listed_and_left_out() {
     let disk = Disk::new(&[]);
     let r = disk.import(&host("4"), &points());

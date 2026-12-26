@@ -7,8 +7,9 @@
 //! becomes a layer (hidden, frozen, locked and non-plotting layers keep that), or all art goes on
 //! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
 //! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
-//! text point type; named blocks symbols
-//! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
+//! text point type; points the marks the drawing shows them with; leaders and multileaders their
+//! lines, arrowheads and text or block; multilines their lines, caps, joints and fill; named blocks
+//! symbols (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
 //! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. External references draw the drawings they name ([`import_with`]). What can't come in is
@@ -16,7 +17,9 @@
 //!
 //! - `reader`: what the import uses of the drawing `craft_dxf::model` reads: header, tables,
 //!   blocks and layouts.
-//! - `entity`: entities to items (geometry and properties).
+//! - `refs`: what entities look up in their drawing: styles and blocks by handle, how points show.
+//! - `entity`: entities to items (geometry and properties); `mark` the points, `leader` the leaders
+//!   and multileaders, `mline` the multilines.
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
@@ -29,7 +32,11 @@ mod build;
 mod curve;
 mod entity;
 mod hatch;
+mod leader;
+mod mark;
+mod mline;
 mod reader;
+mod refs;
 mod text;
 mod xref;
 
@@ -296,6 +303,8 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_annotation;
 #[cfg(test)]
 mod tests_dwg;
 #[cfg(test)]
