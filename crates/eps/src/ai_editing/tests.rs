@@ -13996,28 +13996,33 @@ fn warped_type_past_the_readers_checks_is_written_as_its_outlines() {
 }
 
 /// Images with Transforms keep their checks from type with a Warp that is written before them: past
-/// them the type is written as its outlines, and each of the images opens live.
+/// them the type is written as its outlines, and each of the images opens live. Images with a Warp of
+/// the earlier map, which are written as their drawn look, take none.
 #[test]
 fn images_with_transforms_keep_their_checks_from_warped_type() {
-    let images = crate::import::ENVELOPE_CHECKS - 1;
-    let mut doc = Document::new(200.0, 100.0);
-    for text in ["First", "Second"] {
-        let mut n = label(&mut doc, 60.0, 60.0, text);
-        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
-        put(&mut doc, n);
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    for (effect, images, kept, stays) in [(moved, limit - 1, limit - 1, vec!["First"]), (old_warp(), limit, 0, vec!["First", "Second"])] {
+        let mut doc = Document::new(200.0, 100.0);
+        for text in ["First", "Second"] {
+            let mut n = label(&mut doc, 60.0, 60.0, text);
+            n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+            put(&mut doc, n);
+        }
+        for _ in 0..images {
+            let photo = warped_photo(&mut doc, vec![effect.clone()]);
+            put(&mut doc, photo);
+        }
+        let what = &effect.id;
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), stays.len() < 2, "{what}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{what}: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let a = back.layers[0].children().unwrap();
+        let live = a.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
+        let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref().unwrap_or("unnamed")).collect();
+        assert_eq!((live, typed), (kept, stays), "{what}: {notes:?}");
     }
-    for _ in 0..images {
-        let photo = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
-        put(&mut doc, photo);
-    }
-    let (p, warnings) = private_data(&doc, &opts()).unwrap();
-    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
-    assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
-    let (back, notes) = crate::ai_alone(&p.data).unwrap();
-    let a = back.layers[0].children().unwrap();
-    let live = a.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
-    let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
-    assert_eq!((live, typed), (images, vec![Some("First")]), "{notes:?}");
 }
 
 /// Envelopes written as their art, here for a Fidelity that isn't a whole number, take none of the

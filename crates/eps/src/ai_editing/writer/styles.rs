@@ -662,10 +662,11 @@ fn shaped_image(n: &Node) -> bool {
         }
 }
 
-/// Is `n` an image that the reader compares with its drawn look, which takes one of its checks
-/// ([`Writer::checks_left`])?
+/// Is `n` an image that may be written with its Warp or Transforms, which takes one of the reader's
+/// checks ([`Writer::checks_left`])? One with a Warp of an earlier map is written as its drawn look
+/// ([`Writer::check_left`]).
 fn checked_image(n: &Node) -> bool {
-    warped_image(n) || shaped_image(n)
+    (warped_image(n) || shaped_image(n)) && !n.appearance.effects.iter().any(warp_map_changes)
 }
 
 /// Is `n` an image that keeps several effects, or one that isn't a Warp, in an art style
