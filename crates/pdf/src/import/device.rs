@@ -10,8 +10,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    ImageData, MaskSpec, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -414,7 +414,7 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         self.flush();
         let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, rule)))
+            FrameKind::Clip(Box::new(self.clip_node(path, rule)), self.current_group())
         } else if self.page_boxes.is_empty() {
             FrameKind::Skip
         } else {
@@ -429,7 +429,15 @@ impl<'a> Device<'a> for Builder<'_> {
         let mask = mask.map(|m| self.soft_mask(&m));
         let opacity = opacity_in_range(opacity);
         self.open_groups.push();
-        self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
+        let blend = blend(blend_mode);
+        let (constant, masked) = match mask.as_deref() {
+            Some(MaskSpec::Opacity(a)) => (*a, false),
+            mask => (1.0, mask.is_some()),
+        };
+        if masked || blend != BlendMode::Normal || opacity * constant < 0.999 {
+            self.open_groups.set_whole();
+        }
+        self.stack.push(Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
     }

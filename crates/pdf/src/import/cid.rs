@@ -200,16 +200,17 @@ pub(crate) fn identify_glyph(face: &vectorcraft_text::FontFace, embedded: &BezPa
     let db = vectorcraft_text::FontDb::global();
     IDENTIFIABLE.iter().cloned().flatten().filter_map(char::from_u32).find(|c| {
         let gid = face.glyph_for(*c);
-        gid != 0 && same_shape(embedded, &(to_pdf * db.outline(face, gid).as_ref().clone()))
+        // Within 2/1000 em.
+        gid != 0 && same_shape(embedded, &(to_pdf * db.outline(face, gid).as_ref().clone()), 2.0)
     })
 }
 
-/// Do outlines `a` and `b` draw the same segments, every point within 2/1000 em (closing
-/// commands aside)?
-fn same_shape(a: &BezPath, b: &BezPath) -> bool {
+/// Do outlines `a` and `b` draw the same segments, every point within `reach` (closing commands
+/// aside)?
+pub(super) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
     let drawn = |p: &BezPath| p.elements().iter().filter(|e| !matches!(e, PathEl::ClosePath)).copied().collect::<Vec<_>>();
     let (a, b) = (drawn(a), drawn(b));
-    let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= 2.0;
+    let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= reach;
     a.len() == b.len()
         && a.iter().zip(&b).all(|(x, y)| match (x, y) {
             (PathEl::MoveTo(p), PathEl::MoveTo(q)) | (PathEl::LineTo(p), PathEl::LineTo(q)) => near(*p, *q),

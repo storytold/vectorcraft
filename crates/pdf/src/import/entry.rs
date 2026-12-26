@@ -5,6 +5,7 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
+use super::layer_clips::clip_layers;
 use super::state::{Builder, OutlinedLines, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -55,6 +56,11 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 /// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
+
+/// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
+/// ([`Builder::pop_clip`]).
+pub(super) const LAYERS_CLIPPED_TOGETHER: &str = "the file cuts the art of several layers with too many clipping paths, or too long ones, \
+     to clip the art of each layer alone: some of it opened on another layer, and some art of hidden layers opened unclipped";
 
 /// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
 pub(super) const GLYPHS_PARTED: &str =
@@ -241,29 +247,34 @@ fn merge_order(order: &mut Vec<usize>, known: &mut HashSet<usize>, page: &[usize
     }
 }
 
-/// The layer of group `g`, in `color`: its art and sublayers. `None` for a group that isn't read.
+/// The layer of group `g`, in `color`: its art and sublayers, cut by its clipping path in `clips` when
+/// it has one there. `None` for a group that isn't read.
 fn group_layer(
     b: &mut Builder<'_>,
     g: usize,
     ocgs: &Ocgs,
     nesting: &Nesting,
     art: &mut HashMap<usize, Vec<Arc<Node>>>,
+    clips: &mut HashMap<usize, Node>,
     color: LayerColor,
 ) -> Option<Node> {
     let ocg = ocgs.list.get(g)?;
     let mut l = Node::layer(b.id(), &ocg.name, color);
     (l.visible, l.locked) = (ocg.on, ocg.locked);
-    let mut children = vec![];
+    let clipping_path = clips.remove(&g);
+    let clips_art = clipping_path.is_some();
+    let mut children: Vec<Arc<Node>> = clipping_path.into_iter().map(Arc::new).collect();
     for &c in nesting.get(&g).into_iter().flatten() {
         if c == g {
             children.extend(art.remove(&g).unwrap_or_default());
-        } else if let Some(sub) = group_layer(b, c, ocgs, nesting, art, color) {
+        } else if let Some(sub) = group_layer(b, c, ocgs, nesting, art, clips, color) {
             children.push(Arc::new(sub));
         }
     }
-    if let NodeKind::Layer { children: c, printable, .. } = &mut l.kind {
+    if let NodeKind::Layer { children: c, printable, clip, .. } = &mut l.kind {
         *c = children;
         *printable = ocg.print;
+        *clip = clips_art;
     }
     Some(l)
 }
@@ -698,11 +709,12 @@ fn read_opened(
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
     let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);
+    let mut clips = clip_layers(&mut group_art, &std::mem::take(&mut b.shared_clips), &ocgs);
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
             // Sublayers take their top-level layer's colour.
-            Slot::Group(g) => match group_layer(&mut b, g, &ocgs, &nesting, &mut group_art, LayerColor::Preset((n % 27) as u8)) {
+            Slot::Group(g) => match group_layer(&mut b, g, &ocgs, &nesting, &mut group_art, &mut clips, LayerColor::Preset((n % 27) as u8)) {
                 Some(l) => l,
                 None => continue,
             },
@@ -855,7 +867,7 @@ fn reopen_with_groups_on(
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
             // This walk of the pages reports no steps of its own; Cancel stops it between pages.
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let read = reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream());
+            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream());
             #[cfg(test)]
             if let Some(token) = tests::CANCEL_VISIBILITY_READ.take() {
                 token.cancel();
