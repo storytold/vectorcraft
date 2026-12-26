@@ -645,7 +645,8 @@ impl Writer<'_> {
     /// along the path where the stroke's width profile gives it, the stroke's style and the brush by
     /// name. `closed`: as [`super::styles::path_profile`] takes it. `None` when the brush isn't
     /// written live, for settings or a profile that aren't written, and for a Calligraphic stroke that
-    /// follows its width points.
+    /// follows its width points or that what the pen recorded changes
+    /// ([`Calligraphic::moved_by_recording`]).
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -661,6 +662,8 @@ impl Writer<'_> {
             // The reader gives a Calligraphic stroke no width points, so one that follows them is
             // written as it is drawn.
             BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
+            // The file holds no pen recording: the reader draws the brush as without one.
+            BrushKind::Calligraphic(c) if c.moved_by_recording(st) => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [

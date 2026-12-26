@@ -22373,6 +22373,54 @@ fn a_calligraphic_path_that_follows_its_width_points_is_written_as_drawn() {
     }
 }
 
+/// The file holds no pen recording, so a path whose Calligraphic brush draws differently with its own
+/// comes back as it is drawn, with a warning, also at brush settings of its own. One whose samples are all
+/// half way comes back with the brush, and so does one whose samples the brush doesn't read.
+#[test]
+fn a_calligraphic_path_that_its_pen_recording_changes_is_written_as_drawn() {
+    use vectorcraft_doc::{AngleProfile, PressureProfile};
+    type Record<'a> = &'a dyn Fn(&mut StrokeLayer);
+    let flat = |v: f64| PressureProfile { points: vec![(0.0, v), (1.0, v)] };
+    let press = |st: &mut StrokeLayer| st.pressure = Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] });
+    let turn = |st: &mut StrokeLayer| st.rotation = Some(AngleProfile { points: vec![(0.0, 0.0), (1.0, 120.0)] });
+    let halfway = |st: &mut StrokeLayer| {
+        let level = AngleProfile { points: vec![(0.0, 0.0), (1.0, 0.0)] };
+        (st.pressure, st.tilt, st.wheel) = (Some(flat(0.5)), Some(flat(0.5)), Some(flat(0.5)));
+        (st.bearing, st.rotation) = (Some(level.clone()), Some(level));
+    };
+    // The brush's angle follows the rotation and its size the pressure.
+    let unread = |st: &mut StrokeLayer| {
+        (st.tilt, st.wheel) = (Some(flat(0.9)), Some(flat(0.1)));
+    };
+    let nib = &brush_library()[0];
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    for own in [serde_json::json!({}), serde_json::json!({"size": 12.0})] {
+        let written = |record: Record<'_>| own_settings_line(board, nib, &own, &|_, line| record(line.appearance.stroke_mut().unwrap()));
+        for (what, record) in [("pressed", &press as Record<'_>), ("turned", &turn as Record<'_>)] {
+            let (n, warned) = written(record);
+            assert!(matches!(n.kind, NodeKind::Group { .. }) && warned, "{what} {own}: {n:#?}");
+            let mut line = Node::path(
+                vectorcraft_doc::NodeId(1),
+                shapes::line((20.0, 50.0).into(), (280.0, 60.0).into()),
+                Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0),
+            );
+            let st = line.appearance.stroke_mut().unwrap();
+            (st.brush, st.brush_options) = (Some(nib.name.clone()), own.as_object().unwrap().clone());
+            record(st);
+            let path = line.path_data().unwrap().to_bezpath();
+            let drawn = vectorcraft_brush::stroke_pieces(&Document::new(300.0, 200.0), nib, &path, line.appearance.stroke().unwrap());
+            let (got, want) = (n.visual_bounds().unwrap(), drawn[0].visual_bounds().unwrap());
+            assert!((got.height() - want.height()).abs() < 0.1 && (got.width() - want.width()).abs() < 0.1, "{got:?}, drawn as {want:?}");
+        }
+        for (what, record) in [("half way", &halfway as Record<'_>), ("unread", &unread as Record<'_>)] {
+            let (n, warned) = written(record);
+            assert!(!warned, "{what} {own}");
+            let st = n.appearance.stroke().unwrap();
+            assert_eq!((st.brush.as_deref(), &serde_json::Value::Object(st.brush_options.clone())), (Some("Nib"), &own), "{what}");
+        }
+    }
+}
+
 /// Art brushes at another width, flipped along or across, scaled proportionately or stretched
 /// between guides (flipped along too, or at guides the written numbers round) are written with those
 /// options, and a path with each comes back as the path with the brush on its stroke.

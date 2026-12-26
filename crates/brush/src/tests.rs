@@ -4765,10 +4765,12 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
                 .flat_map(|n| n.path_data().into_iter().flat_map(|p| p.subpaths.iter().map(|s| s.anchors.len())))
                 .sum();
             assert!(drawn > 100, "{drawn}");
-            assert_eq!(draw_count(&brush, bp, &st, drawn - 1), None, "{drawn}");
+            assert!(draw_count(&brush, bp, &st, drawn - 1).is_err(), "{drawn}");
         }
     }
-    assert_eq!(draw_count(&calli(30.0, 40.0, 6.0), &many, &uneven, 10_000), None);
+    // Each line counts for over 2,000 samples, so the start of the fifth ends the counting: it went
+    // through nine of the path's segments.
+    assert_eq!(draw_count(&calli(30.0, 40.0, 6.0), &many, &uneven, 10_000), Err(CountStopped { used: 9 }));
     // A curve that turns gently has no corners between its ends: it counts for its points alone.
     let mut waves = BezPath::new();
     waves.move_to((0.0, 0.0));
@@ -4778,10 +4780,69 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
     }
     let mut points = 0;
     craft_geom::flatten(waves.iter(), 0.02, |_| points += 1);
-    assert!(draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), 2 * points + 41 * 40).is_some());
-    assert!(draw_count(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000).is_some());
-    assert_eq!(draw_count(&pen, &many, &stroke(1.0), 10_000), None);
-    assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_some());
+    let counted = draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), 2 * points + 41 * 40).unwrap();
+    // One less stops at the last curve, and every point flattened by then was work.
+    let stopped = draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), counted - 1).unwrap_err();
+    assert!(stopped.used > points && stopped.used < counted, "{stopped:?}, {points} points, {counted} counted");
+    assert!(draw_count(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000).is_ok());
+    assert_eq!(draw_count(&pen, &many, &stroke(1.0), 10_000), Err(CountStopped { used: 9 }));
+    assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_ok());
+}
+
+/// A pen recording changes the drawn nib when it moves a value that affects the outline.
+#[test]
+fn a_recording_half_way_leaves_the_nib_as_it_is() {
+    use vectorcraft_doc::{AngleProfile, PressureProfile};
+    let nib = |mode, by| Calligraphic { variation: [0.0, 0.0, by], modes: Some([Variation::Fixed, Variation::Fixed, mode]), ..Default::default() };
+    let level = |v: f64| Some(PressureProfile { points: vec![(0.0, 0.5), (0.5, v), (1.0, 0.5)] });
+    let turned = |v: f64| Some(AngleProfile { points: vec![(0.0, 0.0), (1.0, v)] });
+    let recorded = |v: f64, angle: f64| StrokeLayer {
+        pressure: level(v),
+        tilt: level(v),
+        wheel: level(v),
+        bearing: turned(angle),
+        rotation: turned(angle),
+        ..stroke(1.0)
+    };
+    let follows = [Variation::Pressure, Variation::Tilt, Variation::StylusWheel, Variation::Bearing, Variation::Rotation];
+    for mode in follows {
+        assert!(nib(mode, 2.0).moved_by_recording(&recorded(0.9, 30.0)), "{mode:?}");
+        // A whole turn between two samples passes every angle.
+        assert_eq!(nib(mode, 2.0).moved_by_recording(&recorded(0.5, 360.0)), matches!(mode, Variation::Bearing | Variation::Rotation), "{mode:?}");
+        assert!(!nib(mode, 2.0).moved_by_recording(&recorded(0.5, 0.0)), "{mode:?}");
+        assert!(!nib(mode, 0.0).moved_by_recording(&recorded(0.9, 30.0)), "{mode:?} without a variation");
+        assert!(!nib(mode, 2.0).moved_by_recording(&stroke(1.0)), "{mode:?} without a recording");
+    }
+    for mode in [Variation::Fixed, Variation::Random] {
+        assert!(!nib(mode, 2.0).moved_by_recording(&recorded(0.9, 30.0)), "{mode:?}");
+    }
+    // A round nib gets no rounder with more pressure, and is flatter with less.
+    let round = |mode| Calligraphic { variation: [0.0, 20.0, 0.0], modes: Some([Variation::Fixed, mode, Variation::Fixed]), ..Default::default() };
+    assert_eq!([0.9, 0.1].map(|v| round(Variation::Pressure).moved_by_recording(&recorded(v, 0.0))), [false, true]);
+    // The tilt is recorded the other way round: 1 is flat, which takes the variation off.
+    assert_eq!([0.9, 0.1].map(|v| round(Variation::Tilt).moved_by_recording(&recorded(v, 0.0))), [true, false]);
+    // At the wrap, the angle normalizes to +180°. A full turn visits both sides.
+    for (start, end, changes) in [(0.0, 180.0, false), (-360.0, -180.0, false), (0.0, -180.0, true), (0.0, 190.0, true), (0.0, 360.0, true)] {
+        let rotation = Some(AngleProfile { points: vec![(0.0, start), (1.0, end)] });
+        let rotated = StrokeLayer { rotation, ..stroke(1.0) };
+        assert_eq!(round(Variation::Rotation).moved_by_recording(&rotated), changes, "{start}° to {end}°");
+    }
+    let mut turning =
+        Calligraphic { variation: [20.0, 0.0, 0.0], modes: Some([Variation::Rotation, Variation::Fixed, Variation::Fixed]), ..Default::default() };
+    let angled = recorded(0.9, 30.0);
+    assert!(!turning.moved_by_recording(&angled));
+    turning.roundness = 80.0;
+    assert!(turning.moved_by_recording(&angled));
+    turning.roundness = 100.0;
+    turning.modes = Some([Variation::Rotation, Variation::Random, Variation::Fixed]);
+    assert!(!turning.moved_by_recording(&angled));
+    turning.variation[1] = 20.0;
+    assert!(turning.moved_by_recording(&angled));
+    turning.modes = Some([Variation::Rotation, Variation::Pressure, Variation::Fixed]);
+    assert!(!turning.moved_by_recording(&angled));
+    // Each value follows its own samples.
+    let pressed = StrokeLayer { pressure: level(0.9), ..stroke(1.0) };
+    assert!(!nib(Variation::Tilt, 2.0).moved_by_recording(&pressed));
 }
 
 /// [`draw_count`] never counts fewer points than bending an Art brush's art along a path works out,
@@ -4842,19 +4903,32 @@ fn an_art_brush_stroke_is_counted_by_the_steps_it_takes() {
                 let made = warp::DENSE_POINTS.get();
                 assert!(!pieces.is_empty() && made > 100, "{made}");
                 assert!(count >= made, "{count} counted, {made} made");
-                assert_eq!((draw_count(brush, bp, st, count), draw_count(brush, bp, st, count - 1)), (Some(count), None));
+                assert_eq!(draw_count(brush, bp, st, count), Ok(count));
+                assert!(draw_count(brush, bp, st, count - 1).is_err_and(|e| e.used > 0));
             }
         }
     }
     // Each of the two long edges of the block takes all the steps a chord may.
-    assert!(draw_count(&brushes[0], &long, &stroke(1.0), usize::MAX).is_some_and(|n| n > 8_000));
+    let count = draw_count(&brushes[0], &long, &stroke(1.0), usize::MAX).unwrap();
+    assert!(count > 8_000, "{count}");
+    // Counting them goes through the block's four segments and the path's line only.
+    let stopped = draw_count(&brushes[0], &long, &stroke(1.0), count - 1).unwrap_err();
+    assert!((6..100).contains(&stopped.used), "{stopped:?}");
+    let subpaths = 100;
+    let sub = craft_geom::SubPath::polyline(&[Point::new(3.0, 1.0)], false);
+    let path = craft_geom::PathData::new(vec![sub; subpaths]);
+    let brush = beside(Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let count = draw_count(&brush, &long, &stroke(1.0), usize::MAX).unwrap();
+    let stopped = draw_count(&brush, &long, &stroke(1.0), count - 1).unwrap_err();
+    assert!(stopped.used >= subpaths, "{stopped:?}");
     // A stroke in the art that draws is outlined along the path, which isn't counted.
     let mut lined = rect_art(10.0, 4.0);
     lined.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
-    assert_eq!(draw_count(&art_brush(lined, ArtScale::Stretch), &long, &stroke(1.0), usize::MAX), None);
+    // The counting went through the path's start and its line, and the one object of the art.
+    assert_eq!(draw_count(&art_brush(lined, ArtScale::Stretch), &long, &stroke(1.0), usize::MAX), Err(CountStopped { used: 3 }));
     let mut dot = point(None, 1);
     dot.appearance.stroke_mut().unwrap().cap = LineCap::Round;
-    assert_eq!(draw_count(&beside(dot), &long, &stroke(1.0), usize::MAX), None);
+    assert_eq!(draw_count(&beside(dot), &long, &stroke(1.0), usize::MAX), Err(CountStopped { used: 5 }));
 }
 
 /// Room for more pieces than the tests make.

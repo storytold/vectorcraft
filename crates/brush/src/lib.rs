@@ -174,6 +174,51 @@ impl Calligraphic {
     pub fn uses_pen(&self) -> bool {
         self.modes().iter().any(|m| m.follows_pen())
     }
+    /// Does the pen recording change the drawn nib's size, roundness, or orientation?
+    pub fn moved_by_recording(&self, stroke: &StrokeLayer) -> bool {
+        let mid = vectorcraft_doc::PressureProfile::MID;
+        // Compare the angle offset and the roundness and size after their drawing limits apply.
+        let angle = |by: f64| by;
+        let roundness = |by: f64| Self::moved(1, self.roundness, by).clamp(1.0, 100.0);
+        let size = |by: f64| Self::moved(2, self.size, by).max(0.05);
+        let values: [&dyn Fn(f64) -> f64; 3] = [&angle, &roundness, &size];
+        let modes = self.modes();
+        let changes = |i: usize| {
+            let (mode, by, value) = (modes[i], self.variation[i], values[i]);
+            // The reach is negative for tilt because a flat pen records 1.
+            let (samples, middle, reach) = match mode {
+                Variation::Fixed | Variation::Random => return false,
+                Variation::Pressure => (stroke.pressure.as_ref().map(|p| &p.points), mid, mid),
+                Variation::Tilt => (stroke.tilt.as_ref().map(|p| &p.points), mid, -mid),
+                Variation::StylusWheel => (stroke.wheel.as_ref().map(|p| &p.points), mid, mid),
+                Variation::Bearing => (stroke.bearing.as_ref().map(|p| &p.points), 0.0, 180.0),
+                Variation::Rotation => (stroke.rotation.as_ref().map(|p| &p.points), 0.0, 180.0),
+            };
+            let turns = matches!(mode, Variation::Bearing | Variation::Rotation);
+            let moves = |share: f64| {
+                let moved = (value(share * by) - value(0.0)).abs();
+                moved > 1e-6 || moved.is_nan()
+            };
+            let Some(samples) = samples else { return false };
+            let normalized = |v: f64| if v.is_finite() { craft_geom::normalize_deg(v) } else { 0.0 };
+            let sample_moves = samples.iter().any(|&(_, v)| {
+                let v = if turns { normalized(v) } else { v };
+                moves((v - middle) / reach)
+            });
+            // An interval that wraps visits both ends of the variation.
+            sample_moves
+                || (turns
+                    && (moves(1.0) || moves(-1.0))
+                    && samples.windows(2).any(|pair| {
+                        let (a, b) = (pair[0].1, pair[1].1);
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        a.is_finite() && b.is_finite() && (hi - lo >= 360.0 || normalized(lo) > normalized(hi))
+                    }))
+        };
+        // A nib that stays circular looks the same at every angle.
+        let can_be_elliptical = roundness(0.0) != 100.0 || (modes[1] == Variation::Random && self.variation[1] != 0.0);
+        changes(1) || changes(2) || (can_be_elliptical && changes(0))
+    }
     /// Value `i` (0 angle, 1 roundness, 2 size) moved by `by`: the angle turns round past ±180°,
     /// roundness and size stay within their [`Self::RANGES`]. A result that is not a number is
     /// `value`, kept within its range.
@@ -1679,12 +1724,22 @@ pub fn stroke_pieces_within_objects(
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
+/// A count of what a stroke takes to draw that ended without a result ([`draw_count`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountStopped {
+    /// The work the counting itself did: the path's subpaths, segments and flattened points it went
+    /// through, and for an Art brush the objects, subpaths, segments and flattened points of the art
+    /// along each run. This is less than the count where one point stands for many, as each does of a
+    /// nib sampled along the path.
+    pub used: usize,
+}
+
 /// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
-/// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
-/// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
-/// Calligraphic or an Art brush, or an Art brush whose art has strokes that may draw
+/// before any of it is drawn, and at least as many anchors as it then has. [`CountStopped`] when it is
+/// more than `most`, past which nothing is counted, and for a brush this doesn't count: one other than
+/// a Calligraphic or an Art brush, or an Art brush whose art has strokes that may draw
 /// ([`strokes_draw`]), opacity masks or objects other than paths, compound paths and groups.
-pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
+pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Result<usize, CountStopped> {
     use kurbo::PathEl;
     let brush = with_stroke_settings(brush, stroke);
     // What each flattened point adds, what each end of a segment and each subpath add besides, and
@@ -1704,10 +1759,10 @@ pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize
         // The path itself, with the points of a width profile and their copies a turn either way on
         // each subpath. The art along it is counted below.
         BrushKind::Art(_) => (1, 0, 3 * stroke.profile.as_ref().map_or(0, |p| p.points.len()), warp::TRACK_TOL),
-        _ => return None,
+        _ => return Err(CountStopped { used: 0 }),
     };
     let fans = matches!(brush.kind, BrushKind::Calligraphic(_));
-    let mut count = 0usize;
+    let (mut count, mut used) = (0usize, 0usize);
     let mut from = craft_geom::Point::ZERO;
     let mut start = from;
     for el in bp.iter() {
@@ -1731,9 +1786,10 @@ pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize
                 }
             });
         }
+        used = used.saturating_add(points);
         count = count.saturating_add((points + fanned).saturating_mul(each)).saturating_add(extra);
         if count > most {
-            return None;
+            return Err(CountStopped { used });
         }
         from = match el {
             PathEl::MoveTo(p) => {
@@ -1745,8 +1801,11 @@ pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize
         };
     }
     match &brush.kind {
-        BrushKind::Art(a) => Some(count + warp::art_count(a, bp, stroke_weight(stroke), stroke, most - count)?),
-        _ => Some(count),
+        BrushKind::Art(a) => match warp::art_count(a, bp, stroke_weight(stroke), stroke, most - count) {
+            Ok(art) => Ok(count + art),
+            Err(stopped) => Err(CountStopped { used: used.saturating_add(stopped.used) }),
+        },
+        _ => Ok(count),
     }
 }
 

@@ -871,8 +871,9 @@ impl Drawn {
 /// The work comes off `left` (from [`ChecksLeft::work`], [`MAX_PATH_WORK`] at most): the
 /// [`art_weight`] of the object for each fill and stroke and of the brush's art, and what the brush
 /// can work out to draw the stroke, counted before it draws ([`vectorcraft_brush::draw_count`]), of
-/// which a Calligraphic brush takes only what it drew, but at least an eighth. `None` when `left`
-/// isn't enough, for another object, or for a stroke whose brush `brush` doesn't give.
+/// which a Calligraphic brush takes only what it drew, but at least an eighth. A count that stops
+/// takes the work it did ([`vectorcraft_brush::CountStopped`]). `None` when `left` isn't enough, for
+/// another object, or for a stroke whose brush `brush` doesn't give.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
@@ -907,10 +908,12 @@ pub(super) fn as_drawn<'a>(
                 return None;
             }
             let brush = finished(draft.clone(), sections)?;
-            let Some(work) = vectorcraft_brush::draw_count(&brush, &outline, stroke, *left) else {
-                // Counting that far is work too, though far less of it than drawing.
-                *left -= *left / 32;
-                return None;
+            let work = match vectorcraft_brush::draw_count(&brush, &outline, stroke, *left) {
+                Ok(work) => work,
+                Err(stopped) => {
+                    *left = left.saturating_sub(stopped.used);
+                    return None;
+                }
             };
             let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &outline, stroke);
             *left -= match &draft.kind {

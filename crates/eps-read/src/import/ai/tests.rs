@@ -20593,6 +20593,27 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() 
     assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
 }
 
+/// Counting what a path too large for one check takes comes off the import's work
+/// ([`brush::MAX_DRAWN_WORK`]) by the points the counting went through. After 40 paths of 500 wide
+/// curves, a line has no work left and keeps its look, as it does past the checks; after two of them it
+/// opens with the brush.
+#[test]
+fn paths_too_large_to_check_take_the_work_of_counting_them() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 1.0, [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], 0);
+    let look = drawn_with(&def, "Six D", &serde_json::json!({"size": 12.0}), None);
+    let there_and_back = "%_20 6680 5020 6680 5020 20 C\n%_5020 6680 20 6680 20 20 C\n".repeat(250);
+    let large = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n{there_and_back}%_n\n1 (Inked) XW\n");
+    let live = |n: usize| {
+        brush::BRUSH_CHECKS_MADE.set(0);
+        let r = read_ok(&format!("{def}{style}{}", layer(&format!("{}{}", large.repeat(n), brushed_path_as(&look)))));
+        assert_eq!(brush::BRUSH_CHECKS_MADE.get(), n + 1);
+        paths_among(&r.doc)
+    };
+    assert_eq!(live(2), [false, false, true]);
+    assert_eq!(live(40), [false; 41]);
+}
+
 /// A compound path whose brush could draw more than one check may ([`brush::MAX_PATH_WORK`]) keeps its
 /// look: each subpath of a stroke whose nib follows the pen counts for over 2,000 corners, so ten
 /// lines open with the brush and a hundred don't.

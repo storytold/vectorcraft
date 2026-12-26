@@ -18,7 +18,7 @@ use vectorcraft_doc::{
 };
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
-use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
+use crate::{ArtBrush, ArtScale, CornerSource, CountStopped, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
 const MAX_SEG: f64 = 1.5;
@@ -267,16 +267,20 @@ fn chord_steps(a: Point, b: Point, max_du: f64) -> usize {
 
 /// At least as many points as [`densified`] makes of `sp` with the same settings, none of them made.
 /// The counting ends with the segment that takes it past `most`. Part steps count too, one more than
-/// the length gives, so the same art a little longer or shorter counts for little more or less.
-fn dense_count(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64], most: usize) -> usize {
+/// the length gives, so the same art a little longer or shorter counts for little more or less. The
+/// subpaths, segments and flattened points the counting goes through are added to `used`.
+fn dense_count(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64], most: usize, used: &mut usize) -> usize {
     let mut count = 1.0f64;
+    *used = used.saturating_add(1);
     for i in 0..sp.segment_count() {
+        *used = used.saturating_add(1);
         let c = sp.segment(i);
         let el = if sp.segment_is_line(i) { PathEl::LineTo(c.p3) } else { PathEl::CurveTo(c.p1, c.p2, c.p3) };
         let mut from = c.p0;
         craft_geom::flatten([PathEl::MoveTo(c.p0), el], flat_tol.max(1e-4), |e| {
             if let PathEl::LineTo(to) = e {
                 count += ((to.x - from.x).abs() / max_du + 1.0).min(MAX_SUB as f64) + crossed(breaks, from.x, to.x).len() as f64;
+                *used = used.saturating_add(1);
                 from = to;
             }
         });
@@ -1346,18 +1350,21 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
 
 /// At least as many objects and points as [`art`] works out for `bp`, counted before any is made: each
 /// art segment takes steps by the length of its run, up to [`MAX_SUB`] for a chord, whatever anchors
-/// the pieces end up with. `None` when it is more than `most`, which ends the counting, and for art
-/// with a stroke that may draw ([`crate::strokes_draw`]), an opacity mask or an object other than a
-/// path, compound path or group, which can take more.
-pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, most: usize) -> Option<usize> {
+/// the pieces end up with. [`CountStopped`] when it is more than `most`, which ends the counting, and
+/// for art with a stroke that may draw ([`crate::strokes_draw`]), an opacity mask or an object other
+/// than a path, compound path or group, which can take more.
+pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, most: usize) -> Result<usize, CountStopped> {
     let mut counted = true;
+    // The objects of the art, those of each run, and what the counting goes through on each run.
+    let mut used = 0usize;
     a.art.walk(&mut |n| {
+        used += 1;
         counted &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
             && n.extras().mask.is_none()
             && !crate::strokes_draw(n);
     });
     if !counted {
-        return None;
+        return Err(CountStopped { used });
     }
     let objects = a.art.count_with_masks();
     let mut count = 0usize;
@@ -1365,18 +1372,19 @@ pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &Stroke
         let Some((along, cross)) = run_map(a, run, b.width(), cross, width) else { return ControlFlow::Continue(()) };
         count = count.saturating_add(objects);
         let steps = Steps::new(b, along, cross, profile_height(art, b, width.profile) / 2.0 * cross, width);
-        let add = |path: &PathData, times: usize, count: &mut usize| {
+        used = used.saturating_add(objects).saturating_add(steps.breaks.len());
+        let add = |path: &PathData, times: usize, (count, used): (&mut usize, &mut usize)| {
             for sp in &path.subpaths {
                 if *count > most {
                     return;
                 }
-                let dense = dense_count(sp, steps.flat_tol, steps.max_du, &steps.breaks, most - *count);
+                let dense = dense_count(sp, steps.flat_tol, steps.max_du, &steps.breaks, most - *count, used);
                 *count = count.saturating_add(dense.saturating_mul(times));
             }
         };
         art.walk(&mut |n| {
             if let NodeKind::Path { path, .. } = &n.kind {
-                add(path, 1, &mut count);
+                add(path, 1, (&mut count, &mut used));
             }
             // At an uneven width, a stroke that draws nothing is still worked out: the object is split
             // into a path for each fill and stroke ([`outline_profile_art`]), and each path is bent and
@@ -1391,14 +1399,16 @@ pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &Stroke
             });
             count = count.saturating_add(split).saturating_add(profiles);
             match &n.kind {
-                NodeKind::Path { path, .. } => add(path, 2 * split, &mut count),
-                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).for_each(|p| add(p, 2 * split, &mut count)),
+                NodeKind::Path { path, .. } => add(path, 2 * split, (&mut count, &mut used)),
+                NodeKind::Compound { children, .. } => {
+                    children.iter().filter_map(|c| c.path_data()).for_each(|p| add(p, 2 * split, (&mut count, &mut used)));
+                }
                 _ => {}
             }
         });
         if count > most { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     });
-    (count <= most).then_some(count)
+    if count > most { Err(CountStopped { used }) } else { Ok(count) }
 }
 
 /// What [`each_run`] calls for a run: the track, the run's ends on it, the oriented art and its

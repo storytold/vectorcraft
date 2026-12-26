@@ -2259,6 +2259,8 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bo
 
 /// Take the settings of their own off the brushed strokes of `ap`, and a profile that doesn't vary the
 /// width: without one, the brush draws the same whether it would follow one and wherever that starts.
+/// What the pen recorded comes off too: a stroke whose brush draws differently with it isn't written with
+/// the brush ([`Writer::brush_filter`]).
 fn leave_out_brush_settings(ap: &mut Cow<'_, Appearance>) {
     if !ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
         return;
@@ -2268,6 +2270,7 @@ fn leave_out_brush_settings(ap: &mut Cow<'_, Appearance>) {
             && s.brush.is_some()
         {
             s.brush_options.clear();
+            (s.pressure, s.tilt, s.bearing, s.rotation, s.wheel) = (None, None, None, None, None);
             if varying_profile(s).is_none() {
                 (s.profile, s.profile_start, s.brush_uses_width_profile) = (None, 0.0, false);
             }
