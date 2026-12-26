@@ -12731,8 +12731,23 @@ an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
 changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
-shows, the message is "Flatten Transparency: the symbol instances make too many objects". The objects the command
-flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+shows, the message is "Flatten Transparency: the symbol instances make too many objects".
+Visible type with inline graphics takes from the same limit, also in objects that the command then keeps, unless it is on
+a perspective plane or only clips. The objects of its graphics and the outlines of its letters both count. When they do
+not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with
+the message for symbol instances.
+When `textToOutlines` then outlines the type of the objects that the command keeps, type with inline graphics also has
+two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type, type at 0% opacity that
+draws nothing and, in EPS, PDF and print output, type outside the exported area. Except in that output, type that a
+clipping path around it hides by its bounding box takes from the second one too, unless a group or layer around the type
+has a fill or stroke of its own. Each counts the objects of the graphics and the outlines of the letters. Type in a
+clipping path that becomes only a region takes nothing from them. Past either
+limit, graphics become instances of their symbols. Type on a perspective plane that has a shape effect cannot use
+instances. Past the limit for visible type, visible type of that kind makes the command fail without changes: "Flatten
+Transparency: the inline graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF
+and print output, type of that kind stays type, without an error.
+The objects the command
+flattens take from the shared limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
@@ -13501,8 +13516,9 @@ The list must resolve to at least one paintable object. With `ids` omitted and `
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
 the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
-samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
-The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
+samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
+rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
+the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}
@@ -20001,6 +20017,14 @@ and those in field instructions counted) or runs of
 placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
+Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
+adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
+text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
+that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
+them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,
+and of the rows after 64 MiB of the paragraph, row and cell marks' properties. When a row's
+definitions start some sets of cells merged across with the `horzMerge` value 1 and others with 2 or 3, they merge no
+cells across, so these keep their text; the cells that they merge down are still blank.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets
@@ -23625,13 +23649,17 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
-  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
-  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  Type tagged with a region reads that region's pack first (`de-AT` reads `de-at`). A word with a letter that its
+  patterns don't have goes on to the pack without the region, which keeps the script of the tag (`sv-FI` reads `sv`
+  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). In German, Polish, Portuguese, Italian, Croatian, Czech,
+  Indonesian, Turkish, Bulgarian and Russian it goes on to the pack for the language alone, whatever script the tag
+  names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
+  VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
+  and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
   Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
   no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
-  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
   An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo

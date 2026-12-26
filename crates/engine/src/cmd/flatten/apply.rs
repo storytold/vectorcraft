@@ -7,10 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by, clips_nothing_shown,
-    clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
-    fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn,
-    overlapping, paint_around, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by,
+    clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite,
+    flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, paint_around, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -4574,7 +4574,12 @@ fn outline_kept(
                 Clips::Nothing => shows && !region_unpainted(d, id),
             };
             let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
+            let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
             let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
+            // Output draws such type live.
+            if graphics_show && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, out.as_ref())) {
+                return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+            }
             if incomplete && !keeps_effects {
                 if counts {
                     return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
