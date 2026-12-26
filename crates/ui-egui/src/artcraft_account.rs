@@ -30,9 +30,9 @@ mod desktop;
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
-    Login, Place, Reach, access, act_from_panel, answers, ask_sign_in, by_person, host, in_use, led_by, library_comes_by_automation, library_reach,
-    not_read, opened_by_person, panels_begin, panels_drawn, read_after_charge, read_anew, read_when_due, relays, saved_login, show_library,
-    signed_out, start_reading, tick,
+    Login, Place, Reach, access, act_from_panel, answers, ask_sign_in, by_person, host, in_use, led_by, library_comes_by_automation,
+    library_context_replaced, library_reach, not_read, opened_by_person, panels_begin, panels_drawn, read_after_charge, read_anew, read_when_due,
+    relays, saved_login, show_library, signed_out, start_reading, tick,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use desktop::{stand_in, turn};

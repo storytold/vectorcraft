@@ -137,6 +137,11 @@ impl VectorcraftApp {
             crate::dialogs::profile_mismatch::cancel_open(self);
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::artcraft_generate::context_replaced(self);
+                crate::artcraft_account::library_context_replaced(self);
+            }
             // The IME tracker's pass numbers are per context. A new context starts at pass 0; only
             // an explicit teardown guarantees it cannot look continuous with the old context's
             // last observed pass and reuse its owner/baseline generation.

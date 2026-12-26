@@ -1626,22 +1626,35 @@ pub(crate) fn unfinished(app: &VectorcraftApp) -> (bool, u32) {
     (making || runtime.sending > 0, u32::try_from(not_private).unwrap_or(u32::MAX))
 }
 
+/// Drops what went with a graphics context that was replaced: the previews, which the panel reads again, and the open
+/// question, whose dialog nobody can answer any more. A Quit it was about is canceled.
+pub(crate) fn context_replaced(app: &mut VectorcraftApp) {
+    let runtime = &mut app.artcraft_generate;
+    runtime.question = None;
+    if let Some(open) = &mut runtime.open {
+        open.previews.clear();
+        open.large = None;
+        open.previewing = false;
+    }
+}
+
 /// Whether the Quit that `by` asks for waits for the person's answer about a picture that is not done. The answer Quit
 /// goes on with [`crate::unsaved::quit_with_picture`], and a Quit under way is not asked about again.
 pub(crate) fn asks_to_quit(app: &mut VectorcraftApp, by: By) -> bool {
     if crate::unsaved::quitting(app) {
         return false;
     }
-    let (making, not_private) = unfinished(app);
-    if !making && not_private == 0 {
-        return false;
-    }
+    // An open question keeps its answer, also when the picture is done meanwhile.
     if let Some((_, Question::Quit(asked))) = &mut app.artcraft_generate.question {
         // A person's Quit counts, whoever asked first.
         if matches!(by, By::Person(_)) {
             *asked = by;
         }
         return true;
+    }
+    let (making, not_private) = unfinished(app);
+    if !making && not_private == 0 {
+        return false;
     }
     if let Some(ctx) = app.ui_ctx.clone() {
         close_question(app, &ctx);

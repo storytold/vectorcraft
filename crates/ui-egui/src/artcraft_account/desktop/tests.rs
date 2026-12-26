@@ -79,7 +79,7 @@ struct Service {
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
     arrives: Condvar,
-    /// What it answers for other paths, every time.
+    /// What it answers for other paths, every time. One that ends in `/` stands for every path under it.
     also: Mutex<HashMap<&'static str, Reply>>,
     /// Requests for the paths that start with this wait until it is open again.
     shut: Mutex<Option<&'static str>>,
@@ -147,7 +147,8 @@ impl Service {
             return next.remove(at).and_then(|(_, reply)| reply);
         }
         drop(next);
-        if let Some(reply) = self.also.lock().unwrap().get(path) {
+        let known = |at: &str| at == path || (at.ends_with('/') && path.starts_with(at));
+        if let Some((_, reply)) = self.also.lock().unwrap().iter().find(|(at, _)| known(at)) {
             return reply.clone();
         }
         match path {
@@ -1022,6 +1023,21 @@ fn an_account_that_left_the_list_pays_for_nothing() {
     assert!(rig.app.artcraft_account.login.is_none());
 }
 
+/// The reading loaded the first account before another Craft app signed someone else in.
+#[test]
+fn an_account_that_left_the_list_during_a_reading_is_replaced_after_it() {
+    let mut rig = Rig::signed_in();
+    let reply = rig.service.hold_at(CREDITS);
+    rig.app.artcraft_account.login = None;
+    rig.click("Refresh");
+    rig.until(|rig| rig.app.artcraft_account.login.is_some());
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.frame(0.1, true, vec![Event::WindowFocused(true)]);
+    assert!(rig.app.artcraft_account.read.is_some());
+    reply.send(broken()).unwrap();
+    rig.until(|rig| rig.app.artcraft_account.shown.as_deref() == Some("user_2") && rig.app.artcraft_account.read.is_none());
+}
+
 #[test]
 fn a_sign_out_that_removes_the_descriptions_clears_the_one_in_the_panel() {
     for (forget, left) in [(false, "A red fox"), (true, "")] {
@@ -1471,6 +1487,8 @@ fn a_balance_is_shown_with_the_account_whose_session_was_asked() {
     rig.open_page();
     assert!(rig.says("512 credits"));
     assert!(rig.says("@noor") && !rig.says("@mira"));
+    forget_if_changed(&mut rig.app);
+    assert!(rig.app.artcraft_account.login.is_some(), "the list has this account now");
 }
 
 /// The person can turn ArtCraft off while the sign-in they confirmed is being saved.
