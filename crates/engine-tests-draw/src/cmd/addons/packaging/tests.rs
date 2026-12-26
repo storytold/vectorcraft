@@ -751,6 +751,7 @@ fn removing_a_role_from_a_stale_mark_or_line_clears_the_kept_role() {
         set_role(&mut s, json!({"role": "none", "ids": [targets[1].id.0]}));
         redraw(&mut s, id);
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        assert_eq!(drawn.len(), targets.len());
         assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == color));
     }
@@ -1078,6 +1079,7 @@ fn removing_a_role_keeps_a_shown_roles_color_ahead_of_stale_strokes() {
         set_role(&mut s, json!({"role": "none", "ids": ids}));
         redraw(&mut s, id);
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        assert_eq!(drawn.len(), targets.len());
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == Paint::solid(color)));
         assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
     }
@@ -1096,7 +1098,9 @@ fn removing_shown_and_stale_axis_roles_preserves_a_painted_zero_weight() {
     assert!(node(&s, stale).appearance.stroke_paint().is_none());
     set_role(&mut s, json!({"role": "none", "ids": [shown.0, stale.0]}));
     redraw(&mut s, id);
-    assert!(axis_lines(&s, id).iter().all(|n| n.appearance.stroke_width() == 0.0));
+    let drawn = axis_lines(&s, id);
+    assert_eq!(drawn.len(), targets.len());
+    assert!(drawn.iter().all(|n| n.appearance.stroke_width() == 0.0));
 }
 
 #[test]
