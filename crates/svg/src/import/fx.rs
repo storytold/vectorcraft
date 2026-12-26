@@ -450,26 +450,29 @@ fn even_space(ts: Affine) -> bool {
     (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c))
 }
 
-/// `filters` (in the order they apply) imported in user space mapped to the document by `ts`: as
-/// the live effects they draw as ([`effects`]), else as SVG Filters effects that keep their XML
-/// ([`kept`]), else as the live effects nearest them (a blur that differs by direction drawn as
-/// an even one). With whether they are live effects. `None` when none of these takes them.
-pub(super) fn imported(
+/// `filters` (in the order they apply) as the live effects they draw as ([`effects`]), in user space
+/// mapped to the document by `ts`; `None` when they draw as none.
+pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>) -> Option<Vec<Effect>> {
+    effects(filters, ts, blends, Blurs::Exact)
+}
+
+/// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
+/// else as the live effects nearest them (a blur that differs by direction drawn as an even one). With
+/// whether they are live effects. `None` when neither takes them.
+pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
     blends: &HashMap<String, String>,
     sources: &HashMap<String, Source>,
 ) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = effects(filters, ts, blends, Blurs::Exact) {
-        return Some((fx, true));
-    }
     if let Some(fx) = kept(filters, ts, sources) {
         return Some((fx, false));
     }
     effects(filters, ts, blends, Blurs::Nearest).map(|fx| (fx, true))
 }
 
-/// Does [`imported`] make live effects of `filters`? No filter's XML is copied to find out.
+/// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
+/// XML is copied to find out.
 pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>, sources: &HashMap<String, Source>) -> bool {
     let draws = |blurs| effects(filters, ts, blends, blurs).is_some();
     draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)

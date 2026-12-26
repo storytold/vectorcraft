@@ -34,7 +34,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -273,6 +273,8 @@ impl FilterFile {
 
 /// The files that filters link to, as they are read.
 struct FilterFiles {
+    /// The SVG's absolute folder before resolving symbolic links.
+    given_folder: Option<PathBuf>,
     /// The SVG's folder, with its links and `..` resolved; `None` when there is none to read from.
     folder: Option<PathBuf>,
     /// The file at each path looked for, with links and `..` resolved; `None` when there is none in the
@@ -287,25 +289,88 @@ struct FilterFiles {
 impl FilterFiles {
     /// Those of an SVG in `folder`, none read yet.
     fn of(folder: Option<&str>) -> Self {
+        let given_folder = folder.and_then(|folder| {
+            let folder = Path::new(folder);
+            if folder.is_absolute() { Some(folder.to_path_buf()) } else { std::path::absolute(folder).ok() }
+        });
         let folder = folder.and_then(|folder| std::fs::canonicalize(folder).ok());
-        FilterFiles { folder, found: HashMap::new(), read: HashMap::new(), left: MAX_FILTER_FILES }
+        FilterFiles { given_folder, folder, found: HashMap::new(), read: HashMap::new(), left: MAX_FILTER_FILES }
     }
 
     /// The file at `path`, and its path in the SVG's folder; `None` when it isn't a file in that folder or
-    /// its subfolders, or when more than [`MAX_FILTER_PATHS`] paths are looked for.
+    /// its subfolders, or when more than [`MAX_FILTER_PATHS`] paths are looked for. A path that isn't in the
+    /// folder by its text isn't looked for, also when it names the folder by a short name or by a symbolic
+    /// link.
     fn find(&mut self, path: &str) -> Option<(PathBuf, Arc<str>)> {
         let folder = self.folder.as_deref()?;
         let looked_for = self.found.len();
         let file = match self.found.entry(path.to_string()) {
             Entry::Occupied(file) => file.into_mut(),
             Entry::Vacant(_) if looked_for >= MAX_FILTER_PATHS => return None,
-            Entry::Vacant(place) => place.insert(std::fs::canonicalize(path).ok().filter(|f| f.starts_with(folder) && f.is_file())),
+            Entry::Vacant(place) => {
+                let path = Path::new(path);
+                if !path_in_folder(path, self.given_folder.as_deref()?) && !path_in_folder(path, folder) {
+                    return None;
+                }
+                place.insert(std::fs::canonicalize(path).ok().filter(|f| f.starts_with(folder) && f.is_file()))
+            }
         };
         let file = file.clone()?;
         let steps: Vec<_> = file.strip_prefix(folder).ok()?.iter().map(|step| step.to_string_lossy()).collect();
         let name = Arc::from(steps.join("/"));
         Some((file, name))
     }
+}
+
+/// Is the absolute `path` in the absolute `folder` by its text, with `.` and `..` resolved? No file is
+/// looked for. The case of letters is ignored, as it is where file names have none: the path that
+/// [`FilterFiles::find`] resolves then decides.
+fn path_in_folder(path: &Path, folder: &Path) -> bool {
+    fn steps(path: &Path) -> Vec<Component<'_>> {
+        let mut steps = Vec::new();
+        for step in path.components() {
+            match step {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(steps.last(), Some(Component::Normal(_))) {
+                        steps.pop();
+                    }
+                }
+                _ => steps.push(step),
+            }
+        }
+        steps
+    }
+
+    fn same(a: Component<'_>, b: Component<'_>) -> bool {
+        fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
+
+        #[cfg(windows)]
+        if let (Component::Prefix(a), Component::Prefix(b)) = (a, b) {
+            use std::path::Prefix;
+
+            return match (a.kind(), b.kind()) {
+                (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => a == b,
+                (Prefix::UNC(a, share_a) | Prefix::VerbatimUNC(a, share_a), Prefix::UNC(b, share_b) | Prefix::VerbatimUNC(b, share_b)) => {
+                    same_name(a, b) && same_name(share_a, share_b)
+                }
+                (a, b) => a == b,
+            };
+        }
+        match (a, b) {
+            (Component::Normal(a), Component::Normal(b)) => same_name(a, b),
+            (a, b) => a == b,
+        }
+    }
+
+    if !path.is_absolute() || !folder.is_absolute() {
+        return false;
+    }
+    let path = steps(path);
+    let folder = steps(folder);
+    path.len() >= folder.len() && path.into_iter().zip(folder).all(|(a, b)| same(a, b))
 }
 
 /// Does the header of raster `bytes` give more pixels than the images of a filter may have
@@ -652,7 +717,11 @@ impl Files {
                     return None;
                 }
                 let (bytes, _) = reading.opts.read.and_then(|read| read(path))?;
-                *left = left.saturating_sub(bytes.len());
+                if bytes.len() > *left {
+                    *left = 0;
+                    return None;
+                }
+                *left -= bytes.len();
                 let format = image::guess_format(&bytes).ok()?;
                 if too_many_pixels(&bytes) {
                     return None;
@@ -1825,6 +1894,22 @@ fn leave_out(why: &AtomicBool, noted: bool) -> Option<ImageKind> {
 mod tests {
     use super::*;
 
+    /// A path is in a folder by its text, however its `..` and, on Windows, its prefix are written.
+    #[test]
+    fn filter_paths_stay_in_the_folder_lexically() {
+        #[cfg(windows)]
+        let (folder, inside, outside, back_inside) =
+            (r"\\?\C:\art\own\.", "C:/art/own/img/a.png", r"C:\art\own\..\other\a.png", r"C:\art\own\..\own\img\a.png");
+        #[cfg(not(windows))]
+        let (folder, inside, outside, back_inside) = ("/art/own/.", "/art/own/img/a.png", "/art/own/../other/a.png", "/art/own/../own/img/a.png");
+        let inside_folder = |path: &str| path_in_folder(Path::new(path), Path::new(folder));
+        assert!(inside_folder(inside));
+        assert!(!inside_folder(outside));
+        assert!(inside_folder(back_inside));
+        #[cfg(windows)]
+        assert!(path_in_folder(Path::new("C:/art/café/img/a.png"), Path::new("C:/art/cafÉ")));
+    }
+
     /// The warning for SVG images whose data can't be read as SVG.
     const NOT_SVG: &str = "SVG images were left out: they aren't well-formed SVG, or their entities expand to too much text";
 
@@ -2612,6 +2697,34 @@ mod tests {
         assert!(!holds("c.png", &mut held));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(log.into_inner().unwrap(), ["text.png", "a.png"]);
+    }
+
+    /// A file that the reader gives more bytes of than may still be read isn't held, though its size on
+    /// disk fits, and no more files are read.
+    #[test]
+    fn a_filter_read_larger_than_its_budget_uses_up_the_limit() {
+        let dir = folder_of(&[("a.png", vec![0])]);
+        let file = dir.join("a.png");
+        let path = file.to_str().unwrap();
+        let read = |path: &str| Some((png(), LinkInfo::new(path)));
+        let opts = ImportOptions { folder: dir.to_str(), read: Some(&read) };
+        let mut warnings = vec![];
+        let reading = Reading {
+            opts: &opts,
+            warnings: &mut warnings,
+            placeholder: None,
+            by_file: HashMap::new(),
+            active: vec![],
+            placed: false,
+            svg_reads: 0,
+            svg_text: 0,
+            measured: budget::Cost::default(),
+        };
+        let mut left = png().len() - 1;
+        let result = Files::default().filter_file(path, &file, Arc::from("a.png"), &reading, &mut left);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_none());
+        assert_eq!(left, 0);
     }
 
     /// The warning about the files embedded in filters names each once, and no more than [`MAX_NAMED`].

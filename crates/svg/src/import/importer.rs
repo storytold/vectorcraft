@@ -759,13 +759,16 @@ impl Importer {
         if filters.is_empty() {
             return vec![];
         }
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.blends) {
+            return effects;
+        }
         let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
         let held_before = self.files.held_by_objects();
         let fits = held == 0 || self.files.fits_object(held);
         if !fits {
             self.warn(super::files::LINKED_FROM_FILTER.into());
         }
-        let imported = fits.then(|| fx::imported(filters, ts, &self.blends, &self.filter_sources)).flatten();
+        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.blends, &self.filter_sources)).flatten();
         if !matches!(imported, Some((_, false))) {
             self.files.set_held_by_objects(held_before);
         }
