@@ -459,22 +459,50 @@ fn the_panel_takes_the_box_that_properties_set_for_its_trace() {
 }
 
 /// The box that Properties set for a picture stays as it is when the panel shows again after the drawing it showed was
-/// closed, also with a preset that has a box of its own.
+/// closed or left, also with a preset that has a box of its own.
 #[test]
 fn a_box_set_for_a_picture_outlives_the_object_that_is_gone() {
+    for closed in [true, false] {
+        let (mut app, _) = app(20, true, Does::Enlarges);
+        let picture = app.session.active().unwrap().uid;
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        place(&mut app, 20);
+        app.run("imageTrace.make", json!({"preset": "Mine"})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        assert!(on(&panel));
+        {
+            let mut app = panel.app();
+            if closed {
+                app.ui.image_trace_panel.retain_open_drawings(&[picture]);
+            }
+            let i = app.session.documents().iter().position(|st| st.uid == picture).unwrap();
+            app.session.set_active(i);
+            super::set(&mut app, false);
+        }
+        panel.frame();
+        assert!(target(&mut panel.app()).is_image);
+        assert!(!on(&panel), "closed: {closed}");
+    }
+}
+
+/// So does the box set for the picture that File › Revert brought back in place of the object the panel showed.
+#[test]
+fn a_box_set_for_a_picture_after_revert_stays() {
     let (mut app, _) = app(20, true, Does::Enlarges);
-    let picture = app.session.active().unwrap().uid;
     app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    place(&mut app, 20);
+    let dir = vectorcraft_testkit::TempDir::new("trace-enlarge-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Picture.vectorcraft")})).unwrap();
+    let picture = target(&mut app).object.unwrap().1;
     app.run("imageTrace.make", json!({"preset": "Mine"})).unwrap();
     let mut panel = Panel::new(app, super::super::show);
     assert!(on(&panel));
     {
         let mut app = panel.app();
-        app.ui.image_trace_panel.retain_open_drawings(&[picture]);
-        let i = app.session.documents().iter().position(|st| st.uid == picture).unwrap();
-        app.session.set_active(i);
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.set", json!({"ids": [picture.0]})).unwrap();
         super::set(&mut app, false);
     }
     panel.frame();
