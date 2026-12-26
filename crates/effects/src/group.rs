@@ -206,8 +206,10 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// and does not clip, adds nothing, and neither do further instances past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, where an evaluation
 /// that requires whole effects ([`crate::try_whole_effects`]) fails. A placed document takes part as
-/// its art, and in a clipping path as its frame. The swatches and patterns that live-effect plug-ins
-/// painting their pieces name are looked up in `doc` ([`shape_art`]).
+/// its art, and in a clipping path as its frame. A live object with geometry effects that is a
+/// clipping path takes part as the one outline the canvas clips to ([`crate::clip_outline`]). The
+/// swatches and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
+/// ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::default())
 }
@@ -238,7 +240,7 @@ fn empty_operand(n: &Node) -> Node {
 }
 
 /// Is `l`, one of [`leaves`], a path or compound path without points, or an [`empty_operand`]?
-fn has_no_points(l: &Node) -> bool {
+pub(crate) fn has_no_points(l: &Node) -> bool {
     match &l.kind {
         NodeKind::Path { path, .. } => path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().all(|c| has_no_points(c)),
@@ -370,6 +372,8 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 let start = out.len();
                 // The clipping path takes part below the members it clips, wherever it lies.
                 if let Some(c) = n.clipping_path() {
+                    let shaped = crate::clip::with_live_clip_shapes(c);
+                    let c: &Node = shaped.as_ref().unwrap_or(c);
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || operand_leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, paint, out));
@@ -845,7 +849,7 @@ fn stays_with_effects(doc: Option<&Document>, n: &Node, masked: &mut HashMap<Str
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
 /// not Normal. When `n` isolates its blending, that of `l`, of its fills and strokes and of their
 /// shadows and glows does not reach the art below `n`.
-fn within(l: &mut Node, n: &Node) {
+pub(crate) fn within(l: &mut Node, n: &Node) {
     if n.isolate {
         l.blend = BlendMode::Normal;
         l.isolate |= blends_inside(l);

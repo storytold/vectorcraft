@@ -120,24 +120,6 @@ pub(crate) fn bake_clip_appearance_reserving(n: &Node, reserve: Option<&dyn Fn(u
     if bakes { crate::clip::with_clip_effects_applied_reserving(n, || true, reserve) } else { None }
 }
 
-/// The hooks that evaluate a live object in a clipping path for the region it clips to: type as its
-/// glyphs alone in the paint of its characters, without its painted frame, no opacity masks and, with
-/// Distort Appearance, geometry effects that bend with the art. `symbols` lists the document's symbols.
-pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
-    Hooks {
-        outline: text_outliner(),
-        outline_clip: Some(&crate::clip::glyph_runs),
-        appearance: Some(&bake_clip_appearance),
-        clip_appearance: Some(&bake_clip_appearance),
-        symbols,
-        clipping: true,
-        visible_appearance_only: true,
-        without_masks: true,
-        takes_shapes: Some(crate::holds_pathfinder),
-        ..Default::default()
-    }
-}
-
 /// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
 /// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
 /// region and the paint alike.
@@ -318,7 +300,9 @@ pub(crate) fn left_out() -> usize {
 ///
 /// Nothing is baked once `reserve` refuses, nor for art whose shapes something else takes
 /// ([`crate::reshape::PathShapes`]), except the region of a live clipping path
-/// ([`Hooks::clip_region`]), whose art and path are charged to `reserve`. When the caller requires
+/// ([`Hooks::clip_region`]), whose art and path are charged to `reserve`. For a Pathfinder operation
+/// or a compound shape that takes the clip group, that region has the paint of the art it stands for
+/// ([`crate::clip::clip_operand`]). When the caller requires
 /// complete outlines ([`crate::try_live_outlines`]), a stroke too complex to outline in art that does
 /// not draw stays a stroke and is not reported ([`crate::HiddenArt`]). While strokes are marked for
 /// the effects of a symbol instance's fill and stroke, pattern fills stay as they are, so that each
@@ -345,16 +329,21 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
     let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n).or_else(|| container(n)));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
+    // An operation around the clip group takes the region with the paint of the art it stands for.
+    let region_of = |n: &Node, reserve: Option<&dyn Fn(usize) -> bool>| {
+        let taken = vectorcraft_doc::intertwine::MarkRaised::on();
+        crate::HiddenArt::bake(|| if taken { crate::clip::clip_operand(n, reserve) } else { crate::clip::live_clip_region_reserving(n, reserve) })
+    };
     let clip_region = |n: &Node| {
-        let Some(reserve) = reserve else { return crate::HiddenArt::bake(|| crate::clip::live_clip_region(n)) };
+        let Some(reserve) = reserve else { return region_of(n, None) };
         let made = Cell::new(0_usize);
         let charge = |nodes: usize| {
             let accepted = reserve(nodes);
             made.set(made.get().saturating_add(if accepted { nodes } else { 0 }));
             accepted
         };
-        let region = reserve(0).then(|| crate::HiddenArt::bake(|| crate::clip::live_clip_region_reserving(n, Some(&charge)))).flatten();
-        let region = region.filter(|_| reserve(1));
+        let region = reserve(0).then(|| region_of(n, Some(&charge))).flatten();
+        let region = region.filter(|region| reserve(region.count_with_masks()));
         let replaced = if region.is_some() { n.count_with_masks() } else { 0 };
         LEFT_OUT.set(LEFT_OUT.get().wrapping_add(made.get()).wrapping_add(replaced));
         region

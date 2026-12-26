@@ -121,7 +121,7 @@ fn item_transform_options(item: &AppearanceItem) -> bool {
 }
 
 /// Is `e` a visible Transform effect whose Transform Patterns or Scale Strokes & Effects is on?
-fn reaches_appearance(e: &Effect) -> bool {
+pub(crate) fn reaches_appearance(e: &Effect) -> bool {
     e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance()
 }
 

@@ -258,6 +258,7 @@ impl Node {
             visible_appearance_only: true,
             without_masks: true,
             reserve: hooks.reserve,
+            takes_shapes: Some(crate::intertwine::takes_shapes),
             ..Default::default()
         };
         with_generation_budget(MAX_GENERATED, || {
