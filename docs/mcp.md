@@ -20097,6 +20097,10 @@ copied art as it looks for one of these reasons or another the status bar notes,
 type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
+The Craft apps' objects have no symbols, so an instance is copied as the art it shows. One copy holds at most 262,144
+objects of such art, VectorCraft's own limit. Past it an object is copied as a PNG, unless it is too large for one or
+the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose its art, its
+effects or a group's own fill or stroke, Copy leaves out the Craft apps' objects and keeps the other formats.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
