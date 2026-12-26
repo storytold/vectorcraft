@@ -14,11 +14,12 @@ use super::{
 
 /// The warning for overprinting gradients that knock out.
 pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
-    "some overprinting gradients knock out what is below them: ones with RGB or Lab colors, ones in grays alone in an RGB document, ",
+    "some overprinting gradients knock out the process inks below them: ones with RGB or Lab colors, ones in grays alone in an RGB document, ",
     "contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
     "or in a clipped area, ones in the art of a brush stroke below 100% opacity, ",
-    "and ones with spot colors that are exported as images or without the spot inks"
+    "ones with spot colors that are exported as images or without the spot inks, ",
+    "and ones with spot colors along a stroke, in the parts that are written without the spot ink"
 );
 /// The warning for overprinting process colors in PDF/A, which has no nonzero overprint mode for them.
 pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out every process ink below them in PDF/A files";
@@ -394,7 +395,7 @@ impl Exporter<'_> {
     /// Whether what is drawn leaves the inks below it where its color space has none: it is in a
     /// form or a pattern cell marked to overprint. Never in opacity mask art, which has no inks to
     /// overprint, or a plain RGB file ([`Exporter::plain_rgb`]), which has no plates.
-    fn keeps_inks_below(&self) -> bool {
+    pub(super) fn keeps_inks_below(&self) -> bool {
         self.overprint && self.tiles_overprint && !self.plain_rgb
     }
 

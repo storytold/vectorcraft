@@ -9,7 +9,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 use crate::tags::Tagging;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
-use super::paint::CellOverprint;
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT};
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -1348,7 +1348,7 @@ impl Exporter<'_> {
         }
         let pushes = self.clip_area(s, ((geometry, clip), rule), (opacity, mode), page);
         if let Paint::Gradient(g) = p {
-            let outer_overprint = self.gradient_overprint(opacity < 1.0);
+            let outer_overprint = self.gradient_overprint(opacity < 1.0, false);
             self.gradient_area(s, g, bounds, area, fill);
             self.tiles_overprint = outer_overprint;
         }
@@ -1358,11 +1358,18 @@ impl Exporter<'_> {
         true
     }
 
-    /// Save the overprint state and disable gradient overprint when the gradient knocks out.
-    fn gradient_overprint(&mut self, knocks_out: bool) -> bool {
+    /// Saves the overprint state and disables gradient overprint when opacity or process colors
+    /// cause a knockout. An opacity group gives the same warning in every export standard.
+    fn gradient_overprint(&mut self, translucent: bool, process_knocks_out: bool) -> bool {
         let outer = self.tiles_overprint;
-        if knocks_out {
+        if translucent {
+            if self.keeps_inks_below() {
+                self.warn(GRADIENTS_KNOCK_OUT);
+            }
+        } else if process_knocks_out {
             self.warn_gradient_knocks_out();
+        }
+        if translucent || process_knocks_out {
             self.tiles_overprint = false;
         }
         outer
@@ -1745,7 +1752,7 @@ impl Exporter<'_> {
         // The line and its separate arrowheads take the stroke opacity once, as a group.
         let grouped = matches!(&w.shape, WrittenShape::Fill(outlines) if outlines.len() > 1) && st.path_gradient().is_none() && st.opacity < 1.0;
         let paint = if grouped && matches!(&st.paint, Paint::Gradient(_)) {
-            let outer_overprint = self.gradient_overprint(true);
+            let outer_overprint = self.gradient_overprint(true, false);
             let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
             self.tiles_overprint = outer_overprint;
             paint
@@ -1833,8 +1840,10 @@ impl Exporter<'_> {
     }
 
     /// Draw stroke `st` of `bp`, whose gradient `g` runs along or across it: slices clipped to its
-    /// `outlines`, under the stroke's opacity as a group. Where the gradient overprints, every slice is
-    /// written in the inks of the whole gradient ([`Self::slice_inks`]).
+    /// `outlines`, under the stroke's opacity as a group. Where a gradient of process colors overprints,
+    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]). One with a spot
+    /// ink overprints in the slices that print that ink; its other slices are in process colors and
+    /// knock out the process inks below them, with a warning.
     fn stroke_slices(
         &mut self,
         s: &mut Surface,
@@ -1863,13 +1872,7 @@ impl Exporter<'_> {
             && let Some(clip) = to_path(s, &ws.clip)
         {
             self.warn("gradients along or across strokes are exported as slices of linear gradients");
-            let outer_overprint = self.tiles_overprint;
-            if fallback {
-                if outer_overprint && !self.prints_spot(&g.gradient.unrolled()) {
-                    self.warn_gradient_knocks_out();
-                }
-                self.tiles_overprint = false;
-            } else {
+            if !fallback {
                 self.union_slice_inks(&mut inks, &ws.slices);
             }
             self.slice_inks = inks;
@@ -1880,12 +1883,18 @@ impl Exporter<'_> {
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
             for (shape, slice) in &ws.slices {
                 let b = shape.bounding_box();
+                let outer_overprint = self.tiles_overprint;
+                if fallback && Self::slice_is_transparent(slice) {
+                    self.tiles_overprint = false;
+                }
+                let process_knocks_out = !translucent && fallback && !self.slice_prints_spot(slice);
+                self.gradient_overprint(translucent, process_knocks_out);
                 if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
                     let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                     self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                 }
+                self.tiles_overprint = outer_overprint;
             }
-            self.tiles_overprint = outer_overprint;
             self.slice_inks = [false; 4];
             s.set_fill(None);
             s.pop();
@@ -1893,6 +1902,17 @@ impl Exporter<'_> {
                 s.pop();
             }
         }
+    }
+
+    /// Whether a stop of `slice` prints a spot ink ([`Self::prints_spot`]). A slice between two stops
+    /// has the mixed color of its ends, which is not linked to their swatches.
+    fn slice_prints_spot(&self, slice: &Paint) -> bool {
+        matches!(slice, Paint::Gradient(g) if self.prints_spot(&g.gradient))
+    }
+
+    /// Returns whether every stop in the slice is fully transparent.
+    fn slice_is_transparent(slice: &Paint) -> bool {
+        matches!(slice, Paint::Gradient(g) if g.gradient.stops.iter().all(|s| s.opacity <= 0.0))
     }
 
     /// Add to `inks` the process inks of the `slices` of an overprinting gradient: the ends of a slice

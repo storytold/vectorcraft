@@ -11021,7 +11021,9 @@ leaves the magenta below it, and an ink that is 0% at only some stops knocks out
 colors, gradients in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones
 along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as images or slices or in
 a clipped area still knock out, with a warning, and so do process gradients and meshes in the art of a brush stroke
-below 100% opacity. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning. These are
+below 100% opacity. A gradient with a spot color along a stroke is written in process colors where the stroke has no
+spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
+warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning. These are
 VectorCraft's own rules. In a PDF/A file every image colored with a spot color or [Registration] is written in process
 colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
 art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has

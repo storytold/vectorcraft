@@ -10,7 +10,9 @@ use vectorcraft_color::freeform::{Freeform, FreeformPoint};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::{Appearance, Arrowhead, CharStyle, ColorMode, Document, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, TextObject};
+use vectorcraft_doc::{
+    Appearance, Arrowhead, CharStyle, ColorMode, Document, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, TextObject,
+};
 
 use super::add;
 use crate::export::{GRADIENTS_KNOCK_OUT, PDFA_KNOCKS_OUT};
@@ -322,8 +324,77 @@ fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb_or_spot_in
         } else {
             assert!(!pdf.contains("/DeviceN"), "{pdf}");
         }
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), usize::from(!spot), "{:?}", r.warnings);
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "spot ink: {spot}: {:?}", r.warnings);
     }
+}
+
+/// Every slice across a stroke has all the stops, so it is written in the spot ink. Along a stroke, the
+/// sides of a square between two stops are in process colors.
+#[test]
+fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_translucent_one() {
+    for (case, mode, opacity, start, warnings) in [
+        ("across", StrokeGradientMode::Across, 1.0, CYAN, 0),
+        ("translucent across", StrokeGradientMode::Across, 0.5, CYAN, 1),
+        ("along, tints of the spot ink alone", StrokeGradientMode::Along, 1.0, YELLOW, 1),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(YELLOW), global: true, spot: true });
+        let mut gradient = ramp(start, YELLOW);
+        gradient.stops[1].swatch = Some("Stroke Ink".into());
+        if start == YELLOW {
+            gradient.stops[0].swatch = Some("Stroke Ink".into());
+        }
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint, stroke.opacity) = (mode, true, opacity);
+        add(&mut d, n);
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/Stroke#20Ink"), "{case}: {pdf}");
+        assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), mode == StrokeGradientMode::Along, "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{case}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_transparent_end_slice_of_an_overprinting_spot_stroke_does_not_warn() {
+    let mut d = magenta(ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(YELLOW), global: true, spot: true });
+    let mut gradient = ramp(YELLOW, YELLOW);
+    for stop in &mut gradient.stops {
+        stop.swatch = Some("Stroke Ink".into());
+    }
+    gradient.stops[1].opacity = 0.0;
+    let mut look = Appearance::basic(Paint::None, paint(gradient), 8.0);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint, stroke.cap) = (StrokeGradientMode::Along, true, LineCap::Round);
+    add(&mut d, Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look));
+
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/Stroke#20Ink"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+#[test]
+fn a_translucent_spot_gradient_across_a_stroke_warns_about_gradient_knockout_in_pdf_a() {
+    let mut d = magenta(ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(CYAN), global: true, spot: true });
+    let mut gradient = ramp(CYAN, TINT);
+    for stop in &mut gradient.stops {
+        stop.swatch = Some("Stroke Ink".into());
+    }
+    gradient.stops[1].tint = 0.25;
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint, stroke.opacity) = (StrokeGradientMode::Across, true, 0.5);
+    add(&mut d, n);
+
+    let r = export_with_report(&d, &pdf_a()).unwrap();
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+    assert_eq!(count(&r, PDFA_KNOCKS_OUT), 0, "{:?}", r.warnings);
 }
 
 #[test]
