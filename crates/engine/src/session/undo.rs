@@ -624,9 +624,10 @@ impl Session {
 
     /// [`Session::end_undo_scope`] without `cancel`, except that a scope whose edits ended where they began leaves no
     /// undo step: it is taken back, with its journal entries, and the redo steps and the selection from before it come
-    /// back. That needs the scope to have opened its own undo group, no interaction in progress, and the document, the
-    /// paint state, the active Appearance row and the character settings for new type to equal those the scope began
-    /// with; otherwise the scope keeps its edits. The document's content stays the same, so
+    /// back. That needs the scope to have opened its own undo group, no interaction in progress, the document to be back
+    /// at its start ([`Document::is_back_at`]), and the paint state, the active Appearance row and the character settings
+    /// for new type to equal those the scope began with; otherwise the scope keeps its edits. The document's content stays
+    /// the same, so
     /// [`crate::DocState::history_restores`] does too. Other session state is not compared, so a scope that ran a
     /// journaled command that changes any, such as Copy, ends with [`Session::end_undo_scope`]. Returns whether the step
     /// was dropped.
@@ -664,7 +665,7 @@ impl Session {
             && self.remembered_paints() == scope.remembered_paints
             && self.active_appearance_item == scope.appearance_item
             && st.new_type_attrs == scope.new_type.chosen
-            && (Arc::ptr_eq(&step.doc, &st.doc) || *step.doc == *st.doc)
+            && (Arc::ptr_eq(&step.doc, &st.doc) || st.doc.is_back_at(&step.doc))
     }
 
     /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm

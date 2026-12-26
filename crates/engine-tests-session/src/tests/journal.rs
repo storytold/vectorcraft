@@ -2238,6 +2238,56 @@ fn an_undo_scope_that_changed_nothing_leaves_no_step() {
     }
 }
 
+/// A path or compound path that a scope scales and puts back gains a port frame only while the scope is open: it leaves
+/// no step, whether the object had a frame at the start or not, and the object keeps the frame it began with.
+#[test]
+fn a_scope_that_scales_paths_and_puts_them_back_leaves_no_step() {
+    let triangle = |x: i32| json!({"anchors": [{"x": x, "y": 10}, {"x": x + 40, "y": 10}, {"x": x, "y": 50}], "closed": true});
+    for kind in ["path", "compound", "group"] {
+        for framed in [false, true] {
+            let case = format!("{kind}, framed {framed}");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let ids = [10, 80].map(|x| s.execute("path.create", &triangle(x)).unwrap()["id"].clone());
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            let mut target = ids[0].clone();
+            match kind {
+                "compound" => target = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].clone(),
+                "group" => _ = s.execute("object.group", &json!({})).unwrap(),
+                _ => {}
+            }
+            let scale = |s: &mut Session, percent: f64| {
+                s.execute("object.scale", &json!({"sx": percent, "sy": percent, "origin": [0, 0]})).unwrap();
+            };
+            if framed {
+                scale(&mut s, 200.0);
+                scale(&mut s, 50.0);
+            }
+            s.execute("connector.create", &json!({"start": [300, 200], "end": {"object": target, "port": "right"}, "select": false})).unwrap();
+            let st = s.doc().unwrap();
+            let (doc, undo, journal) = (st.doc.clone(), st.history.undo.len(), s.journal.len());
+            assert_eq!(doc.any_node(|n| n.extras().port_frame.is_some()), framed, "{case}");
+
+            // The product of the scales at 31% and its inverse is not quite 1, but the art comes back exactly.
+            for percent in [400.0, 31.0] {
+                let scope = s.begin_undo_scope().unwrap();
+                scale(&mut s, percent);
+                scale(&mut s, 10_000.0 / percent);
+                assert!(s.doc().unwrap().doc.any_node(|n| n.extras().port_frame.is_some()), "{case}: the scales leave a frame");
+                assert!(s.end_undo_scope_dropping_unchanged(scope), "{case}: the art and its connector are as they began, {percent}%");
+                let st = s.doc().unwrap();
+                assert_eq!((st.history.undo.len(), s.journal.len()), (undo, journal), "{case}");
+                assert_eq!(st.doc, doc, "{case}: the objects keep the frames they began with");
+            }
+
+            let scope = s.begin_undo_scope().unwrap();
+            scale(&mut s, 400.0);
+            assert!(!s.end_undo_scope_dropping_unchanged(scope), "{case}: a scale is a step");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+        }
+    }
+}
+
 #[test]
 fn canceling_an_undo_group_after_undoing_its_edit_preserves_redo_steps() {
     for new_edit in [false, true] {

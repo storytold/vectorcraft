@@ -28947,7 +28947,11 @@ and an optional arrowhead. A bound end follows its shape when it moves, scales, 
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
-released artwork. The connector reroutes when a retained port moves.
+released artwork. The connector reroutes when a retained port moves. The ports of a compound path, a line, a
+parametric shape or any other path that is not a live rectangle, ellipse, polygon or star turn with its box under
+Rotate Bounding Box until the path is scaled, rotated, reflected, sheared or resized. After that they stay where they
+are on the art, also when a later edit gives the path its first size again. A line lengthened from zero length starts
+over: its ports turn with its box again.
 Placing a file as editable art and Break Link keep a connector attached to the placed copies of its shapes,
 with the drawn route it has in the file. An end whose shape was not placed stays where it is, attached to nothing.
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.

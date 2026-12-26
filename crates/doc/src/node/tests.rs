@@ -2364,30 +2364,40 @@ fn transformed_plates_keep_the_composites_step_counts() {
     }
 }
 
-/// Dropping a plain port frame makes a path transformed and back equal to the path it was. A frame that is not plain,
-/// or that a turned box does not stand for, stays.
+/// A path transformed and back has a plain port frame, and equals the path it was without it. A scaled frame, and one
+/// that a turned box does not stand for, are not plain.
 #[test]
-fn a_plain_port_frame_is_dropped_and_any_other_stays() {
+fn a_plain_port_frame_is_one_along_the_bounding_box() {
     let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
     let mut scaled = path.clone();
     scaled.transform(Affine::scale_non_uniform(2.0, 1.0), false);
-    let frame = scaled.extras().port_frame;
-    assert!(frame.is_some(), "the scale gives the path a frame");
-    scaled.drop_plain_port_frame();
-    assert_eq!(scaled.extras().port_frame, frame, "a scaled frame stays");
+    assert!(scaled.extras().port_frame.is_some(), "the scale gives the path a frame");
+    assert!(!scaled.has_plain_port_frame(), "a scaled frame is not plain");
     scaled.transform(Affine::scale_non_uniform(0.5, 1.0), false);
-    scaled.drop_plain_port_frame();
+    assert!(scaled.has_plain_port_frame());
+    scaled.extras_mut().port_frame = None;
+    assert!(!scaled.has_plain_port_frame(), "there is no frame");
     assert_eq!(scaled, path);
+
+    let mut turned = path.clone();
+    turned.transform(Affine::rotate(0.5), false);
+    assert!(turned.has_plain_port_frame(), "the frame turns with the box");
+    let along_box = turned.box_port_frame();
+    turned.extras_mut().port_frame = Some(along_box * Affine::scale(1.0 + 1e-15));
+    turned.settle_port_frame();
+    assert_eq!(turned.extras().port_frame, Some(along_box), "settling takes the rounding off");
+    let scaled = Some(along_box * Affine::scale(2.0));
+    turned.extras_mut().port_frame = scaled;
+    turned.settle_port_frame();
+    assert_eq!(turned.extras().port_frame, scaled, "and leaves another frame");
 
     let mut reset = path.clone();
     reset.transform(Affine::rotate(0.5), false);
     reset.bbox_angle = 0.0;
     reset.transform(Affine::rotate(-0.5), false);
     assert_ne!(reset.bbox_angle, 0.0, "a box reset while the path was turned turns with it");
-    let frame = reset.extras().port_frame;
-    assert!(frame.is_some(), "the frame says where the path's sides are");
-    reset.drop_plain_port_frame();
-    assert_eq!(reset.extras().port_frame, frame, "a plain frame under a turned box stays");
+    assert!(reset.extras().port_frame.is_some(), "the frame says where the path's sides are");
+    assert!(!reset.has_plain_port_frame(), "a frame on the page's axes is not along a turned box");
 }
 
 /// A copy of a node is equal to it until any one field changes, and copies that share their
