@@ -136,17 +136,6 @@ impl ImageTraceUi {
             self.shown.forget_object();
         }
     }
-
-    /// The preset and the AI Enlarge setting the panel shows, for [`ImageTraceUi::enlarge_changed`].
-    pub(crate) fn enlarge_shown(&self) -> (String, Value) {
-        (self.shown.preset.clone(), self.shown.params["enlarge"].clone())
-    }
-
-    /// Whether the panel got another AI Enlarge setting since it showed `before`: its own box, or another preset. A change
-    /// of another setting makes the preset Custom.
-    pub(crate) fn enlarge_changed(&self, (preset, on): &(String, Value)) -> bool {
-        self.shown.params["enlarge"] != *on || (self.shown.preset != *preset && self.shown.preset != "Custom")
-    }
 }
 
 impl TraceUi {
@@ -1124,6 +1113,8 @@ fn delete_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64) {
 
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
     let mut retrace = false;
+    // The person chose a preset or AI Enlarge here.
+    let mut chosen = false;
 
     // A preset button chooses its preset as the Preset row does; the button of the panel's
     // preset shows as on.
@@ -1133,7 +1124,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             let mut on = was;
             ToggleButton::new(label, Bind::bound(&mut on)).tooltip(preset_label(name)).show(ui);
             if on && !was {
-                retrace |= choose_preset(st, &list.presets, name);
+                chosen |= choose_preset(st, &list.presets, name);
             }
         }
     });
@@ -1158,7 +1149,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
         match event {
             NamedPresetEvent::Apply(key) => {
                 if let Some(name) = st.keys.name(key).map(str::to_owned) {
-                    retrace |= choose_preset(st, &list.presets, &name);
+                    chosen |= choose_preset(st, &list.presets, &name);
                 }
             }
             NamedPresetEvent::Create { name, .. } => {
@@ -1202,7 +1193,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
                 } else if let Some(params) = st.params.as_object_mut() {
                     params.remove("enlarge");
                 }
-                retrace = true;
+                chosen = true;
             }
             Some(enlarge::Asked::SignIn) => crate::artcraft_account::ask_sign_in(app),
             Some(enlarge::Asked::TryAgain) => {
@@ -1214,6 +1205,10 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             None => {}
         }
         Divider::horizontal().show(ui);
+    }
+    if chosen {
+        retrace = true;
+        crate::trace_runs::keep_enlarge_of_panel(app, t.object, !t.is_trace);
     }
     let (mut picked, mut held) = (None, false);
     Row::new().show(ui, |ui, _| {

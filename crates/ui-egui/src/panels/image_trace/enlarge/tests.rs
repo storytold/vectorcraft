@@ -419,11 +419,16 @@ fn the_box_in_properties_keeps_the_preset_that_is_traced() {
 }
 
 /// The box changed in Properties while a trace from the panel runs is changed in the panel too once the trace has landed.
-/// Canceled, the panel keeps its own setting, and so it does with a preset chosen since.
+/// Canceled, the panel keeps its own setting, and so it does with a preset chosen since, also when another setting of it
+/// was changed then.
 #[test]
 fn the_panel_takes_the_box_that_properties_set_for_its_trace() {
-    for (canceled, preset, own) in [(false, None, false), (true, None, true), (false, Some("Custom"), false), (false, Some("Mine"), true)] {
+    for (canceled, chosen, custom, own) in
+        [(false, false, false, false), (true, false, false, true), (false, false, true, false), (false, true, false, true), (false, true, true, true)]
+    {
+        let case = format!("canceled: {canceled}, chosen: {chosen}, custom: {custom}");
         let (mut app, _) = app(20, true, Does::Takes);
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
         app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": false}})).unwrap();
         app.trace_runs.off_the_ui_thread = true;
         let mut panel = Panel::new(app, super::super::show);
@@ -436,13 +441,20 @@ fn the_panel_takes_the_box_that_properties_set_for_its_trace() {
             crate::trace_runs::cancel_all(&mut panel.app());
         }
         // With Preview off: the settings wait in the panel.
-        if let Some(preset) = preset {
-            panel.app().ui.image_trace_panel.shown.preset = preset.into();
+        panel.app().ui.image_trace_preview = false;
+        if chosen {
+            panel.click("Preset");
+            panel.click("Mine");
+            assert_eq!(panel.app().ui.image_trace_panel.shown.preset, "Mine");
+            assert!(on(&panel));
+        }
+        if custom {
+            panel.app().ui.image_trace_panel.shown.preset = "Custom".into();
         }
         assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
         crate::trace_runs::poll(&mut panel.app());
         panel.frame();
-        assert_eq!((&stored(&panel)["params"]["enlarge"], on(&panel)), (&json!(false), own), "{canceled}, {preset:?}");
+        assert_eq!((&stored(&panel)["params"]["enlarge"], on(&panel)), (&json!(false), own), "{case}");
     }
 }
 
