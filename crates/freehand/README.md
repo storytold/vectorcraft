@@ -20,7 +20,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
-| Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
+| Text on a path (`TFOnPath`) | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
@@ -31,8 +31,7 @@ Y-up page space is flipped so each page's top-left is the artboard's origin.
 
 These are skipped or approximated. Each kind is named once in the warnings, with a count.
 
-Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
-(`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
+Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
 Placed images are left out when the drawing only links to them, when they have no size, or when
@@ -69,16 +68,16 @@ warning. The path itself is not drawn. When the record names no path, names a sh
 plain path, or names a path with no length, the text is placed at the frame the record stores,
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
 top left of the first page. Both cases give a warning.
-`PathTextLineInfo`, stored for text on a path, is skipped in versions 9 to 11. The record is 46
-bytes in the FreeHand 9, 10 and MX files that were checked.
+`PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
+row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
-not drawn. Sizes that the description does not fix refuse the file instead of guessing.
+not drawn. A record whose size is not known refuses the file instead of guessing.
 
 ## Versions
 
-VectorCraft reads FreeHand 8, 9, 10 and 11 (MX). Those are the versions whose record sizes the
-format description fixes: `AGD3` is 8, `AGD4` is 9, `AGD5` is 10 and `AGD6` is 11. FreeHand 10
+VectorCraft reads FreeHand 8, 9, 10 and 11 (MX). Those are the versions whose record sizes
+are known: `AGD3` is 8, `AGD4` is 9, `AGD5` is 10 and `AGD6` is 11. FreeHand 10
 and 11 also put `FreeHand10` or `FreeHand11` in the first 24 bytes; when that text and an `AGD`
 digit disagree, the digit chooses the layout. Version 8 stores the record stream raw and uses
 the version-8 sizes (dictionary tail, transforms, block, list padding, colour tails). Versions
@@ -129,7 +128,6 @@ decompressor diagnostic:
 * `the FreeHand file claims more path geometry than can be read`
 * `the FreeHand file claims more entries than can be read`
 * `the FreeHand file has a record whose size is not known`
-* `the FreeHand file has text on a path, which cannot be read from this FreeHand version`
 * `the FreeHand file has text effects, which cannot be read`
 * `the FreeHand file has a contour gradient, which cannot be read from this FreeHand version`
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
@@ -158,24 +156,33 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   was written. No code was translated or copied.
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
   collection of MX files their owners supplied for local testing. The record sizes of version 8 were
-  checked against one drawing copied as clipboard data. Those files are not in this repository.
+  checked against 129 version 8 drawings, one of them copied as clipboard data, and all of them open.
+  Those files are not in this repository.
+* **Record sizes in version 8.** A version 8 file lists the fields of each record type it uses, so the
+  sizes below come from the files. They differ from the reference:
+  * `ElemPropLst` and `StylePropLst` start with the number of pairs there is room for, then the number
+    of pairs, as in version 9.
+  * A `LinePat` with no dashes is 10 bytes.
+  * `Color6` and `TintColor6` have 4 bytes for each ink amount. The base color of `TintColor6` is at
+    byte 14 in versions 8 and 9, and at byte 16 from version 10. The drawings of every version that
+    were checked have 3, 4 or 7 amounts in a `Color6` and 4 in a `TintColor6`.
+  * A row of `PathTextLineInfo` is four 2-byte numbers.
+  * `Block` is 11 ids and 16 bytes.
+  * The rows that `Paragraph`, `MDict`, `LineTable` and the lists have room for and do not use are
+    stored, and are skipped. No `Paragraph` or `MDict` with unused rows was available to check.
 * **MacBinary files.** The header is a public format, and nothing about it is specific to
   FreeHand. It was checked against 16 MX files stored with MacBinary II headers. No drawing with a
   MacBinary I header was available to check.
-* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
-  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
-  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
-  only with it. All of that drawing's lists are full. The room left in a list that is not full is
-  skipped, as it is in the other version 8 lists, but no such list was available to check.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
-  checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
-  image was available to check.
+  checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
+  images open, but the place of the pictures was not checked.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
-  repeat the paths of the first and the last object, with the same boxes and paint. No version 8
-  or MX file with a blend was available to check.
+  repeat the paths of the first and the last object, with the same boxes and paint. Version 8 drawings
+  with `NewBlend` records open. No version 8 file with a `MultiBlend` and no MX file with a blend was
+  available to check.
 * **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
   placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
   line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1

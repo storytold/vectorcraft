@@ -325,6 +325,11 @@ fn a_packs_message_keeps_the_warning_to_select_again() {
     assert!(both(&a), "shown before: {}", a.ui.status);
     announce_end(&mut a, "sv", None, None);
     assert!(both(&a) && a.ui.status.contains("Swedish"), "a second install ended: {}", a.ui.status);
+    // The list that the bar asked for has no pack for the language.
+    a.language_packs.wanted = Some("kok".into());
+    tick(&mut a, &egui::Context::default());
+    let kept = a.ui.status.contains("There is no Language pack for Konkani yet.") && a.ui.status.ends_with("Select them again.");
+    assert!(kept, "the list arrived: {}", a.ui.status);
     a.status("Saved");
     announce_end(&mut a, "kok", None, None);
     assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);

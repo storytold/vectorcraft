@@ -1192,7 +1192,13 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
-        let node = image.into_node(d);
+        let mut node = image.into_node(d);
+        // The image of one object takes that object's place in text wrap. The image of several has none.
+        if let [root] = roots.as_slice()
+            && let Some(source) = d.node(*root)
+        {
+            node.take_text_wrap(source);
+        }
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.
