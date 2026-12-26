@@ -748,7 +748,8 @@ fn a_stroke_takes_the_text_of_its_own_fill_among_those_at_one_origin() {
 /// stroke at another opacity is an object of its own. Those apart share an object for each opacity,
 /// also with stroked spaces between them. An opaque one stays on the filled line, unless it touches a
 /// see-through one before it and no glyph after it: then it is an object over that one. An opacity
-/// that comes after others in turn still has an object.
+/// that comes after others in turn still has an object. Replacement text its glyphs don't draw may be
+/// wider than they are.
 #[test]
 fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     const HALF: f32 = 128.0 / 255.0;
@@ -756,6 +757,7 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     const EIGHTH: f32 = 32.0 / 255.0;
     let (touching, apart) = ([20, 35, 50], [20, 90, 160]);
     let span = |state: &str, x: usize, text: &str| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText ({text}) >> BDC ({text}) Tj EMC ");
+    let wider = |state: &str, x: usize| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText (A) >> BDC (i) Tj EMC ");
     let spans = |states: [&str; 3], places: [usize; 3]| -> String { states.iter().zip(places).map(|(state, x)| span(state, x, "A")).collect() };
     let spaced = [("Q", 20, "A"), ("Q", 60, " "), ("H", 90, "A"), ("H", 130, " "), ("Q", 160, "A")];
     let in_turn: String = (0..8).map(|i| span(["H", "Q"][i % 2], 20 + 15 * i, "A")).collect();
@@ -776,6 +778,16 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
         // Strokes at one opacity that touch share an object, as other type at one opacity does.
         (spans(["H", "H", "O"], touching), vec![(1.0, vec![]), (HALF, vec![0, 1]), (1.0, vec![2])]),
         (format!("{in_turn}{}", span("E", 140, "A")), turns),
+        // An `A` in place of an `i` reaches the glyph after it, which the `i` doesn't: over the first
+        // stroke, the opaque one would cover that glyph's fill.
+        (format!("{}{}{}", span("H", 20, "A"), wider("O", 50), span("O", 65, "A")), vec![(1.0, vec![1, 2]), (HALF, vec![0])]),
+        // Set far from that glyph, it is an object over the first stroke, as a drawn `A` is.
+        (format!("{}{}{}", span("H", 20, "A"), wider("O", 35), span("H", 160, "A")), vec![(1.0, vec![]), (HALF, vec![0, 2]), (1.0, vec![1])]),
+        // See-through strokes of such letters touch too.
+        (
+            format!("{}{}{}", wider("Q", 20), wider("H", 35), wider("Q", 50)),
+            vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])],
+        ),
     ] {
         let content = format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET");
         let graphics = "/Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> /O << /CA 1 /TK false >> /E << /CA 0.125 /TK false >>";

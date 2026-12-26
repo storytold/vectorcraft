@@ -662,6 +662,7 @@ impl Builder<'_> {
         }
         if let Some(line) = &mut self.text {
             line.note_spaces(spaces);
+            line.note_span_glyph(&text, g.draws(spaces.is_some()));
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();
             }

@@ -328,6 +328,9 @@ pub(crate) struct TextLine {
     /// The last character of the line (its index) as each glyph of `ink` was added: the glyph's own,
     /// or for one with no text, the last of the replacement text it shares.
     ink_chars: Vec<usize>,
+    /// Each run of replacement text on the line, against what its glyphs draw
+    /// ([`note_span_glyph`](Self::note_span_glyph)).
+    replaced: Vec<ReplacedRun>,
     /// The gaps between adjacent glyphs that may read as spaces ([`finish`](Self::finish)
     /// decides).
     gaps: Vec<Gap>,
@@ -364,6 +367,19 @@ pub(crate) struct TextLine {
     /// as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
     /// be drawn in their place.
     pub textless: bool,
+}
+
+/// A run of replacement text: how far the glyphs of its ActualText span draw its own characters.
+#[derive(Clone, Copy, Debug)]
+struct ReplacedRun {
+    /// Its index in [`TextLine::runs`] as it was added.
+    run: usize,
+    /// The index of its first character on the line.
+    start: usize,
+    /// Its text up to this byte offset is drawn by the glyphs so far.
+    drawn: usize,
+    /// They drew no other character.
+    alike: bool,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -618,6 +634,7 @@ impl TextLine {
             ink: vec![],
             ink_areas: vec![],
             ink_chars: vec![],
+            replaced: vec![],
             gaps: vec![],
             drawn_spaces: vec![],
             drawn_space: None,
@@ -733,6 +750,22 @@ impl TextLine {
         self.ink.push(outline.bounding_box());
         self.ink_areas.push(OutlineArea::of(outline));
         self.ink_chars.push(self.authored.len().saturating_sub(1));
+    }
+
+    /// Note that the glyph of an ActualText span just added, with `text` of the replacement or none,
+    /// `draws` these characters itself.
+    pub fn note_span_glyph(&mut self, text: &str, draws: &str) {
+        if !text.is_empty() {
+            let start = self.authored.len().saturating_sub(text.chars().count());
+            self.replaced.push(ReplacedRun { run: self.runs.len().saturating_sub(1), start, drawn: 0, alike: true });
+        } else if !self.authored.last().copied().unwrap_or(false) {
+            return;
+        }
+        let Some(replaced) = self.replaced.last_mut().filter(|replaced| replaced.alike) else { return };
+        let text = self.runs.get(replaced.run).map_or("", |(.., text)| text.as_str());
+        let mut rest = text.get(replaced.drawn..).unwrap_or_default().chars();
+        replaced.alike = shown(draws).all(|c| rest.find(|next| !next.is_whitespace()) == Some(c));
+        replaced.drawn = text.len().saturating_sub(rest.as_str().len());
     }
 
     /// The paint the last glyph is filled with.
@@ -1110,20 +1143,69 @@ impl TextLine {
         clear
     }
 
-    /// The ink of each run's glyphs (document space): [`EVERYWHERE`] for a run whose ink isn't known,
-    /// [`NOWHERE`] for one of spaces.
+    /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
+    /// [`NOWHERE`] for one of spaces. Replacement text has the ink of the file's glyphs only where they
+    /// draw its characters: others, such as a `W` for an `i`, may be wider, and have the ink they are
+    /// [laid out with](Self::laid_inks).
     fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
+        let mut replaced = self.replaced.iter().peekable();
         let mut end = 0usize;
-        let run_ink = |(_, _, text): &(Look, f64, String)| {
+        let mut laid: Option<Vec<Rect>> = None;
+        let run_ink = |(i, (_, _, text)): (usize, &(Look, f64, String))| {
+            let replaces = !text.is_empty() && self.authored.get(end).copied().unwrap_or(false);
             end = end.saturating_add(text.chars().count());
             let mut ink: Option<Rect> = None;
             while let Some((glyph, _)) = inks.next_if(|(_, at)| **at < end) {
                 ink = Some(ink.map_or(*glyph, |all| all.union(*glyph)));
             }
-            ink.unwrap_or(if text.chars().all(is_space) { NOWHERE } else { EVERYWHERE })
+            let own = replaced.next_if(|run| run.start < end);
+            if text.chars().all(is_space) {
+                return NOWHERE;
+            }
+            let drawn = own.is_some_and(|run| run.alike && shown(text.get(run.drawn..).unwrap_or_default()).next().is_none());
+            if replaces && !drawn {
+                return laid.get_or_insert_with(|| self.laid_inks()).get(i).copied().unwrap_or(EVERYWHERE);
+            }
+            ink.unwrap_or(EVERYWHERE)
         };
-        self.runs.iter().map(run_ink).collect()
+        self.runs.iter().enumerate().map(run_ink).collect()
+    }
+
+    /// The ink of each run (document space) as the line's type is laid out, spacing included:
+    /// [`EVERYWHERE`] for a run that lays out without ink. None where that isn't known: the font isn't
+    /// kept with the document yet, or the type has the characters in another order.
+    fn laid_inks(&self) -> Vec<Rect> {
+        if self.file_font {
+            return vec![];
+        }
+        let Some((t, ..)) = self.clone().finish() else { return vec![] };
+        let set = t.plain_text();
+        if !shown(&set).eq(self.runs.iter().flat_map(|(.., text)| shown(text))) {
+            return vec![];
+        }
+        // Where each character that shows is in the type (bytes), and which run of the line it is of:
+        // the type's own runs are split and joined by its spacing.
+        let of = self.runs.iter().enumerate().flat_map(|(i, (.., text))| shown(text).map(move |_| i));
+        let chars: Vec<(usize, usize)> = set.char_indices().filter(|(_, c)| !c.is_whitespace()).map(|(byte, _)| byte).zip(of).collect();
+        let mut inks = vec![NOWHERE; self.runs.len()];
+        for g in &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs {
+            let ink = if g.image.is_some() || g.colour.is_some() {
+                EVERYWHERE
+            } else if g.outline.elements().is_empty() {
+                continue;
+            } else {
+                t.xf.transform_rect_bbox(g.outline.bounding_box())
+            };
+            let (from, to) = (g.byte, g.byte.saturating_add(g.len.max(1)));
+            let first = chars.partition_point(|(byte, _)| *byte < from);
+            for (_, run) in chars.iter().skip(first).take_while(|(byte, _)| *byte < to) {
+                if let Some(all) = inks.get_mut(*run) {
+                    *all = all.union(ink);
+                }
+            }
+        }
+        inks.into_iter().map(|ink| if ink == NOWHERE { EVERYWHERE } else { ink }).collect()
     }
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
@@ -2321,6 +2403,11 @@ fn tracked(runs: Vec<TextRun>, tracking: f64, spaces: &[(usize, f64)]) -> Vec<Te
 /// fixed-width spaces U+2000 to U+200A (en, em, thin, hair and the others).
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}')
+}
+
+/// The characters of `text` that show something: all but whitespace.
+fn shown(text: &str) -> impl Iterator<Item = char> {
+    text.chars().filter(|c| !c.is_whitespace())
 }
 
 fn round(v: f64) -> f64 {
