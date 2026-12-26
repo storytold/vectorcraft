@@ -749,4 +749,22 @@ fn a_hyphen_without_a_printable_character_requires_outlines() {
     assert_eq!(face.glyph_for('-'), 0);
     assert_eq!(face.glyph_for('\u{2010}'), 0);
     assert_eq!(drawn_hyphen(g), None);
+    assert!(lacks_printable_hyphen(g));
+}
+
+/// A tatweel the layout adds needs no outlines, but a soft hyphen drawn with the tatweel's glyph does.
+#[test]
+fn a_soft_hyphen_with_the_tatweels_glyph_requires_outlines() {
+    let db = FontDb::global();
+    for (family, characters, lacks) in [("Svg Tatweel", "\u{640}", false), ("Svg Tatweel Dash", "\u{640}\u{ad}", true)] {
+        db.add_font(vectorcraft_text::test_fonts::one_glyph_font(family, &family.replace(' ', ""), characters).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let mut lay = vectorcraft_text::layout(db, &point("a"));
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for('\u{640}');
+        assert_ne!(g.gid, 0, "{family}");
+        assert_eq!(lacks_printable_hyphen(g), lacks, "{family}");
+    }
 }

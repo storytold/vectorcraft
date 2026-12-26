@@ -2370,6 +2370,12 @@ pub fn limited_font(family: &str, postscript: &str, characters: &str) -> Option<
     remapped_source_sans(family, postscript, &mappings)
 }
 
+/// A Source Sans 3 face that maps each character of `characters`, and no other, to the hyphen's glyph.
+pub fn one_glyph_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<_> = characters.chars().map(|c| (c, '-')).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
 /// A limited Source Sans 3 face that also maps U+00AD to the space glyph.
 pub fn blank_soft_hyphen_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
     let mappings: Vec<_> = characters.chars().map(|c| (c, c)).chain([('\u{00AD}', ' ')]).collect();

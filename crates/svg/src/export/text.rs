@@ -162,13 +162,7 @@ impl Writer<'_> {
         if retained_boundaries {
             self.warn("type with retained PDF glyph boundaries is exported as outlines");
         }
-        // Justified Arabic type also adds glyphs of its own: the tatweels (U+0640) of a kashida.
-        let tatweel = |g: &vectorcraft_text::PositionedGlyph| db.face_by_id(g.font_id).is_some_and(|face| face.glyph_for('\u{640}') == g.gid);
-        let unwritable_hyphen = lay
-            .glyphs
-            .iter()
-            .enumerate()
-            .any(|(i, g)| g.len == 0 && g.gid != 0 && lay.marker_text(i).is_none() && drawn_hyphen(g).is_none() && !tatweel(g));
+        let unwritable_hyphen = lay.glyphs.iter().enumerate().any(|(i, g)| lay.marker_text(i).is_none() && lacks_printable_hyphen(g));
         if unwritable_hyphen {
             self.warn("type with a hyphen without a printable character is exported as outlines");
         }
@@ -1061,6 +1055,14 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
 fn drawn_hyphen(g: &vectorcraft_text::PositionedGlyph) -> Option<&'static str> {
     let face = FontDb::global().face_by_id(g.font_id)?;
     [("-", '-'), ("\u{2010}", '\u{2010}')].into_iter().find(|(_, c)| g.gid != 0 && face.glyph_for(*c) == g.gid).map(|(text, _)| text)
+}
+
+/// Whether `g`, a glyph of no list marker, is a hyphen the layout added whose face maps neither printable
+/// hyphen to it. Justified Arabic type also adds glyphs: the tatweels (U+0640) of a kashida. A face that
+/// gives its soft hyphen the tatweel's glyph doesn't tell the two apart, so that glyph counts as a hyphen.
+fn lacks_printable_hyphen(g: &vectorcraft_text::PositionedGlyph) -> bool {
+    let maps = |c| FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(c) == g.gid);
+    g.len == 0 && g.gid != 0 && drawn_hyphen(g).is_none() && (maps('\u{ad}') || !maps('\u{640}'))
 }
 
 /// The characters `text` is drawn as: mapped digits, capitals for All Caps, and no soft hyphens.
