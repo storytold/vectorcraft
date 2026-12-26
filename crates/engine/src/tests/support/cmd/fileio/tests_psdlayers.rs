@@ -75,7 +75,7 @@ fn block(key: &[u8; 4], data: &[u8], psb: bool) -> Vec<u8> {
     data.resize(data.len().next_multiple_of(2), 0);
     let mut b = b"8BIM".to_vec();
     b.extend(key);
-    if psb && matches!(key, b"Lr16" | b"Lr32") {
+    if psb && matches!(key, b"Lr16" | b"Lr32" | b"cinf") {
         b.extend((data.len() as u64).to_be_bytes());
     } else {
         b.extend((data.len() as u32).to_be_bytes());

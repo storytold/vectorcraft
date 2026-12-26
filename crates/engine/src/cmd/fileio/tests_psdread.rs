@@ -657,6 +657,16 @@ fn a_tagged_psd_exports_its_own_colors_and_saves_its_profile() {
     assert!(near(after, [40, 200, 90, 255], 1), "{after:?}");
 }
 
+#[test]
+fn a_cmyk_file_with_tagged_transparency_is_not_read_as_opaque_inks() {
+    let planes: [&[u8]; 5] = [&[255], &[255], &[255], &[255], &[128]];
+    let file = |layers: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &[], layers, &raw(&planes));
+    let read = |f: &[u8]| super::psdread::decode_cmyk(f, 1 << 30).unwrap();
+    assert!(read(&file(&tagged_layers(1, &[(b"8BIM", b"Mt32", &[])], false))).is_none());
+    // The fifth channel of a file without the tag is a saved selection.
+    assert!(read(&file(&tagged_layers(1, &[], false))).is_some());
+}
+
 /// The merged image of a CMYK file with transparency converts its inks through the CMYK profile the
 /// file embeds, and through the active color settings with a damaged one or none.
 #[test]
