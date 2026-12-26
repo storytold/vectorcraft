@@ -29,11 +29,8 @@ fn fill() -> Paint {
 fn letter(stroke_of: StrokeOf, stretch: f64) -> Session {
     let characters = stroke_of == StrokeOf::Characters;
     let style = CharStyle { size: 120.0, stroke_width: 3.0, ..CharStyle::default() };
-    let style = if characters {
-        CharStyle { fill: fill(), stroke: Paint::solid(Color::BLACK), ..style }
-    } else {
-        CharStyle { fill: Paint::None, ..style }
-    };
+    let style =
+        if characters { CharStyle { fill: fill(), stroke: Paint::solid(Color::BLACK), ..style } } else { CharStyle { fill: Paint::None, ..style } };
     let mut text = vectorcraft_text::test_fonts::overlap_type(Point::new(40.0, 150.0), "H", style).unwrap();
     text.xf *= Affine::scale_non_uniform(stretch, 1.0);
     let mut s = Session::new();
