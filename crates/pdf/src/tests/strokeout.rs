@@ -1,7 +1,7 @@
 //! Strokes a PDF stroke can't draw — width profiles, brushes — are written as the canvas's filled
 //! outlines; aligned strokes are clipped like on the canvas, open paths stroke centred.
 
-use craft_geom::{PathData, Point, Rect, SubPath};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineJoin, Node, NodeId, StrokeAlign, StrokeLayer, WidthProfile};
 use vectorcraft_testkit::raster::{render_artboard, render_region};
@@ -156,6 +156,138 @@ fn a_freeform_gradients_edge_in_a_tile_follows_the_scale_the_canvas_rounds_to() 
     let [want, got] = [&d, &back].map(|d| render_region(d, d.artboards[0].rect, 2.0).over_white(18, 86));
     assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
     assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The outer band of a stroke in a tile drawn ten times as large is 2 pt wide on the page: the image
+/// of its freeform gradient has pixels there at 72 ppi, in the colors the canvas gives the band.
+#[test]
+fn a_thin_band_in_an_enlarged_tile_has_the_colors_of_the_canvas() {
+    // The gradient's box starts at x 1.8, on the green point; the red one is half a unit farther in.
+    let points = [(1.8, Color::rgb(0.0, 1.0, 0.0)), (2.3, Color::rgb(1.0, 0.0, 0.0))];
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    g.freeform = Some(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 5.0), c)).to_vec(), ..Default::default() });
+    let mut st = StrokeLayer::new(Paint::Gradient(Box::new(g)), 0.4);
+    st.align = StrokeAlign::Outside;
+    let square = craft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0));
+    let art = Node::path(NodeId(0), square, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+    let d = scaled_tile(art, 10.0, Affine::scale(10.0));
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    // At x 17, in the band from 16 to 18, two pixels a point.
+    let [want, got] = [&d, &back].map(|d| render_region(d, d.artboards[0].rect, 2.0).over_white(34, 100));
+    assert!(want[1] > 200 && want[0] < 60, "the canvas shows the green point there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 35), "{got:?}, not {want:?}");
+}
+
+/// Fill a 100 by 100 page with a scaled square tile containing `art`.
+fn scaled_tile(art: Node, side: f64, xf: Affine) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let mut def = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, side, side);
+    d.patterns.push(def);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf };
+    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    with_art(d, Node::path(NodeId(0), page, Appearance::basic(paint, Paint::None, 0.0)))
+}
+
+/// `d` with `n` on its layer.
+fn with_art(mut d: Document, mut n: Node) -> Document {
+    n.id = d.alloc_id();
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, n).unwrap();
+    d
+}
+
+/// Gradient images match the size on the page for enlarged tiles and pages written in larger units.
+/// Reduced tiles keep their original image size.
+#[test]
+fn images_of_gradients_are_sized_as_they_lie_on_the_page() {
+    let filled = |kind: GradientKind, scale: f64| {
+        let stops = [(0.0, Color::BLACK), (1.0, Color::WHITE)].map(|(at, c)| vectorcraft_color::GradientStop::new(at, c));
+        let mut g = GradientPaint::new(Gradient::new(kind, stops.to_vec()));
+        if kind == GradientKind::Contour {
+            g.contour = Some(vectorcraft_color::ContourGradient { distance: 2.0 * scale, ..Default::default() });
+        }
+        let square = craft_geom::shapes::rectangle(Rect::new(scale, scale, 9.0 * scale, 9.0 * scale));
+        Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+    };
+    let widest = |d: &Document| {
+        let settings: PdfSettings = serde_json::from_value(serde_json::json!({"longPagesInPoints": false})).unwrap();
+        let pdf = export(d, &PdfOptions { settings, ..Default::default() }).unwrap();
+        super::compression::image_sizes(&pdf).into_iter().max().expect("an image")
+    };
+    for kind in [GradientKind::Freeform, GradientKind::Contour] {
+        let (plain, _) = widest(&with_art(Document::new(100.0, 100.0), filled(kind, 10.0)));
+        assert!(plain >= 79, "{kind:?}: {plain} pixels for 80 points");
+        let (tile, _) = widest(&scaled_tile(filled(kind, 1.0), 10.0, Affine::scale(10.0)));
+        let (long, _) = widest(&with_art(Document::new(144_000.0, 200.0), filled(kind, 10.0)));
+        assert!(tile.abs_diff(plain) <= 2 && long.abs_diff(plain) <= 2, "{kind:?}: {tile} in a tile and {long} on a long page, not {plain}");
+
+        let (full_w, full_h) = widest(&scaled_tile(filled(kind, 1.0), 10.0, Affine::IDENTITY));
+        let (small_w, small_h) = widest(&scaled_tile(filled(kind, 1.0), 10.0, Affine::scale(0.1)));
+        assert!(
+            small_w.abs_diff(full_w) <= 2 && small_h.abs_diff(full_h) <= 2,
+            "{kind:?}: {small_w} by {small_h} in a reduced tile, expected {full_w} by {full_h}"
+        );
+    }
+
+    let art = || filled(GradientKind::Freeform, 1.0);
+    let (_, full_h) = widest(&scaled_tile(art(), 10.0, Affine::IDENTITY));
+    let (_, stretched_h) = widest(&scaled_tile(art(), 10.0, Affine::scale_non_uniform(100.0, 0.5)));
+    assert!(stretched_h >= full_h, "the stretched tile has {stretched_h} rows, expected at least {full_h}");
+}
+
+fn contour_circle_grid(count: usize, spacing: f64, radius: f64) -> Node {
+    let at = |i: usize| 0.05 + spacing * i as f64;
+    let circle = |i: usize| {
+        let (x, y) = (at(i % count), at(i / count));
+        craft_geom::shapes::ellipse(Rect::new(x, y, x + 2.0 * radius, y + 2.0 * radius))
+    };
+    let circles = PathData::new((0..count * count).flat_map(|i| circle(i).subpaths).collect());
+    let stops = [(0.0, Color::BLACK), (1.0, Color::WHITE)].map(|(at, c)| vectorcraft_color::GradientStop::new(at, c));
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops.to_vec()));
+    g.contour = Some(vectorcraft_color::ContourGradient { distance: 6.0, ..Default::default() });
+    Node::path(NodeId(0), circles, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+}
+
+/// The export uses the tile stream's scale when rasterizing at page scale exceeds the edge limit.
+#[test]
+fn detailed_contour_art_in_an_enlarged_tile_keeps_its_gradient() {
+    // At ten times the tile's size, 576 circles need 8 edges each and exceed the 4,096-edge limit.
+    let art = contour_circle_grid(24, 0.4, 0.15);
+    let pdf = export(&scaled_tile(art, 10.0, Affine::scale(10.0)), &PdfOptions::default()).unwrap();
+    assert!(!super::compression::image_sizes(&pdf).is_empty(), "the gradient is written as an image");
+}
+
+/// The export uses the tile stream's raster to preserve a band that vanishes at page scale.
+#[test]
+fn a_contour_gradient_in_an_enlarged_tile_keeps_visible_samples() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, GradientStop};
+
+    // The stream samples the opaque band at 0.5. The page samples round to zero alpha.
+    let stops = [(0.4, 0.001), (0.4, 1.0), (0.6, 1.0), (0.6, 0.001)]
+        .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) });
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops.to_vec()));
+    g.contour = Some(ContourGradient { distance: 1.0, direction: ContourDirection::Inward });
+    let square = craft_geom::shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+    let art = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+    let mut d = scaled_tile(art, 10.0, Affine::scale(2.0));
+    d.raster_effects_ppi = 72.0;
+    let pdf = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(super::compression::image_sizes(&pdf).into_iter().max(), Some((8, 8)));
+}
+
+/// The export keeps at least as many contour pixels in an enlarged tile as in the original tile.
+#[test]
+fn an_enlarged_tile_keeps_at_least_as_many_contour_pixels() {
+    let [original, enlarged] = [Affine::IDENTITY, Affine::scale(4.0)].map(|xf| {
+        let art = contour_circle_grid(20, 5.0, 0.6);
+        let mut d = scaled_tile(art, 100.0, xf);
+        // At 70 ppi the circles flatten to 4 edges at 1x and 8 at 4x.
+        d.raster_effects_ppi = 70.0;
+        let pdf = export(&d, &PdfOptions::default()).unwrap();
+        super::compression::image_sizes(&pdf).into_iter().map(|(w, h)| w * h).max().expect("an image")
+    });
+    assert!(enlarged >= original, "{enlarged} pixels in the enlarged tile, expected at least {original}");
 }
 
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past

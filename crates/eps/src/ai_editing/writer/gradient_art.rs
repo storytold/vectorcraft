@@ -24,10 +24,14 @@ use crate::ai_editing::AiVersion;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
 
-/// The most patches along the longer side of the box a freeform gradient's mesh covers, and the
+/// The most even patches along the longer side of the box a freeform gradient's mesh covers, and the
 /// least size of one, in document units.
 const FREEFORM_PATCHES: f64 = 16.0;
 const LEAST_PATCH: f64 = 2.0;
+/// How far past the box a freeform gradient is placed on the shape it paints reaches, in document
+/// units, before the mesh gets a line where the colors start to run on ([`mesh_lines`]): more than
+/// the outline of a stroke is off by.
+const EDGE_PAST: f64 = 0.05;
 /// The most patches of all the freeform gradients in a file. Past it they are their average color.
 pub(super) const MAX_FREEFORM_PATCHES: usize = 262_144;
 /// Flattening tolerance of the path a stroke's pieces follow, how far they reach past the stroke's
@@ -88,17 +92,16 @@ impl Writer<'_> {
     /// A mesh over box `area` whose points take the colors freeform gradient `g` has there: mixed
     /// in the model its points share, in inks when they differ in a CMYK document, as the canvas
     /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's.
+    /// On a side where `area` reaches more than [`EDGE_PAST`] past the box `g` is placed on, the mesh
+    /// has a line where the colors start to run on, so none from farther in show past it.
     fn freeform_mesh(&self, area: Rect, g: &GradientPaint) -> Option<GradientMesh> {
         let on = g.geom.map_or(area, |at| Rect::from_points(at.start, at.end));
-        let area = painted_box(area)?;
-        let longer = area.width().max(area.height());
+        let shape = painted_box(area)?;
+        let longer = shape.width().max(shape.height());
         // A little past the shape, so its edge doesn't lie on the mesh's.
-        let area = area.inflate(longer * 0.01, longer * 0.01);
+        let area = shape.inflate(longer * 0.01, longer * 0.01);
         let across = (longer / LEAST_PATCH).ceil().clamp(2.0, FREEFORM_PATCHES);
-        let steps = |len: f64| {
-            let n = (across * len / area.width().max(area.height())).ceil().clamp(2.0, across) as u32;
-            (0..=n).map(|i| f64::from(i) / f64::from(n)).collect::<Vec<f64>>()
-        };
+        let steps = |len: f64| (across * len / area.width().max(area.height())).ceil().clamp(2.0, across) as u32;
         let (cms, model, intent) = (&self.cms, self.doc.color_mode.model(), self.cms.settings().intent);
         let mut freeform = g.freeform_on(on);
         if freeform.shared_model().is_none() && self.doc.color_mode == ColorMode::Cmyk {
@@ -111,8 +114,20 @@ impl Writer<'_> {
         // which masks and other art share, has the colors of the other art.
         let in_inks = self.doc.color_mode == ColorMode::Cmyk && self.mask_level.is_none();
         let field = freeform.model_field(spread_scale(on)).padded(on, freeform.page_grid(on, 1.0, in_inks));
+        // Just past the edge, where the colors are those that run on.
+        let edge = field.edge_box().unwrap_or(on).inflate(on.width() * 1e-6, on.height() * 1e-6);
+        let us = mesh_lines(
+            steps(area.width()),
+            [(shape.x0 < on.x0 - EDGE_PAST, edge.x0), (shape.x1 > on.x1 + EDGE_PAST, edge.x1)]
+                .map(|(past, x)| past.then(|| (x - area.x0) / area.width())),
+        );
+        let vs = mesh_lines(
+            steps(area.height()),
+            [(shape.y0 < on.y0 - EDGE_PAST, edge.y0), (shape.y1 > on.y1 + EDGE_PAST, edge.y1)]
+                .map(|(past, y)| past.then(|| (y - area.y0) / area.height())),
+        );
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
-        Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
+        Some(GradientMesh::from_grid(&us, &vs, &place, &|_, _, p| {
             let (color, opacity) = field.sample(p);
             let lab = matches!(color, Color::Lab { .. });
             (if lab { cms.convert(&color, model, intent) } else { color }, opacity)
@@ -238,6 +253,19 @@ pub(super) fn holds_gradient_art(n: &Node, version: AiVersion) -> bool {
             && !(!version.holds(15) && g.freeform.as_ref().is_some_and(see_through)));
         freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
     })
+}
+
+/// Where the lines of a mesh cross it, from 0 to 1: `n` even steps, and a line at each of `edges`
+/// inside the mesh. An even line less than a hundredth of a step from one of those is left out, as
+/// a patch between them could be too narrow to read back.
+fn mesh_lines(n: u32, edges: [Option<f64>; 2]) -> Vec<f64> {
+    let edges: Vec<f64> = edges.into_iter().flatten().filter(|at| *at > 0.0 && *at < 1.0).collect();
+    let near = 0.01 / f64::from(n);
+    let even = (0..=n).filter(|&i| i == 0 || i == n || edges.iter().all(|at| (f64::from(i) / f64::from(n) - at).abs() >= near));
+    let mut lines: Vec<f64> = even.map(|i| f64::from(i) / f64::from(n)).collect();
+    lines.extend(edges);
+    lines.sort_by(f64::total_cmp);
+    lines
 }
 
 /// Has freeform gradient `f` a point that isn't opaque, which version 14's meshes can't hold?
@@ -398,6 +426,16 @@ mod tests {
         let part = linked_span(&g, 0.0, 0.6);
         let stops: Vec<(Color, Option<&str>)> = part.stops.iter().map(|s| (s.color, s.swatch.as_deref())).collect();
         assert_eq!(stops, [(RED, Some("Red Ink")), (RED, Some("Red Ink")), (BLUE, None), (BLUE, None)]);
+    }
+
+    /// A mesh's edges are lines among its even ones, which stay beside them unless an edge is all but
+    /// on one; an edge that isn't inside the mesh adds none.
+    #[test]
+    fn a_mesh_has_lines_at_its_edges_among_the_even_ones() {
+        assert_eq!(mesh_lines(4, [None, None]), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(mesh_lines(4, [Some(0.1), Some(0.76)]), [0.0, 0.1, 0.25, 0.5, 0.75, 0.76, 1.0]);
+        assert_eq!(mesh_lines(4, [Some(0.001), Some(0.7501)]), [0.0, 0.001, 0.25, 0.5, 0.7501, 1.0]);
+        assert_eq!(mesh_lines(2, [Some(-0.1), Some(1.0)]), [0.0, 0.5, 1.0]);
     }
 
     /// In a copy of art, a stroke whose pieces have more anchors than there is room for is its outline

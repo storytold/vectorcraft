@@ -57,7 +57,8 @@ impl<'a> Exporter<'a> {
             mask_alphas: HashMap::new(),
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
-            cell_scale: 1.0,
+            cell_space: craft_geom::Affine::IDENTITY,
+            drawn_share: 1.0,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
@@ -111,6 +112,12 @@ impl<'a> Exporter<'a> {
             pattern_depth: 0,
             left_out: HashSet::new(),
         }
+    }
+
+    /// The current drawing space of `s` → points on the page, without the page's y flip: through the
+    /// cell of the tiling pattern being drawn and the page's unit. Images of gradients are sized by it.
+    pub(super) fn on_page(&self, s: &Surface) -> Affine {
+        Affine::scale(self.page_unit) * self.cell_space * ctm(s)
     }
 }
 

@@ -562,6 +562,12 @@ impl ModelField {
         Self { edge: Some((edge_cells(b, cells), cells)), ..self }
     }
 
+    /// The box of a padded field ([`Self::padded`]) past whose sides its colors run on: straight out
+    /// from a side they do not change. `None` for a field that isn't padded.
+    pub fn edge_box(&self) -> Option<Rect> {
+        self.edge.map(|(e, _)| e)
+    }
+
     /// Where the field is sampled for `p`: `p` itself, or, past the centers of the outer cells, the
     /// centers of the two outer cells nearest it. The field between those centers can hold a point
     /// whose color no cell has.

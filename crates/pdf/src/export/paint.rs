@@ -748,12 +748,12 @@ impl Exporter<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
-        let scale = self.cell_scale;
-        self.cell_scale = scale * (space * at).determinant().abs().sqrt();
+        let outer = self.cell_space;
+        self.cell_space = outer * space * at;
         let tagging = std::mem::take(&mut self.tagging);
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
         self.tagging = tagging;
-        self.cell_scale = scale;
+        self.cell_space = outer;
         self.tile_placement = placement;
         self.knockout = knockout;
         if clip.is_some() {
@@ -977,18 +977,29 @@ impl Exporter<'_> {
         if clear_contour(g, style.0) {
             return;
         }
-        let [a, b, c, d, _, _] = ctm(s).as_coeffs();
-        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        // Try the stream scale and any larger page scale.
+        let [on_page, here] = [self.on_page(s), ctm(s)].map(|space| {
+            let [a, b, c, d, _, _] = space.as_coeffs();
+            a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0
+        });
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let shown = self.ink_gradient(&shown);
-        let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
-        if matches!(raster, Ok(None)) {
-            return;
+        let mut rasters = Vec::new();
+        for scale in (here < on_page).then_some(on_page).into_iter().chain([here]) {
+            let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
+            let Ok(raster) = raster else { continue };
+            let Some(raster) = raster else { return };
+            rasters.push(raster);
         }
-        if let Ok(Some(raster)) = raster
-            && self.write_contour_image(s, paint, g, style, raster).is_some()
-        {
-            return;
+        // Prefer nonzero alpha bytes, then more pixels.
+        rasters.sort_by_cached_key(|raster| {
+            let visible = raster.rgba.iter().skip(3).step_by(4).any(|&a| a > 0);
+            std::cmp::Reverse((visible, u32::from(raster.width) * u32::from(raster.height)))
+        });
+        for raster in rasters {
+            if self.write_contour_image(s, paint, g, style, raster).is_some() {
+                return;
+            }
         }
         if let Some(incomplete) = &mut self.image_left_out {
             *incomplete = true;
@@ -1091,8 +1102,9 @@ impl Exporter<'_> {
     }
 
     /// Draw gradient `g`, placed on `bounds`, as an image over `area`, sampled at the document's
-    /// raster effects resolution where it is drawn (`area` as the current transform sizes it, so
-    /// scaled type gets its pixels too): a freeform gradient's color field (at most
+    /// raster effects resolution where it is drawn (each side of `area` at its size on the page, or in
+    /// the stream being drawn where that is larger, so scaled type and enlarged tiles get their pixels
+    /// and reduced tiles keep theirs): a freeform gradient's color field (at most
     /// [`MAX_FIELD_PX`] a side), whose colors at the edge of `bounds` run on past it as on the canvas
     /// ([`vectorcraft_color::freeform::ModelField::padded`]), or a linear, radial, conic or diamond
     /// gradient (at most [`MAX_GRADIENT_PX`] a side), with dither's noise when it paints a fill
@@ -1106,20 +1118,25 @@ impl Exporter<'_> {
         use vectorcraft_color::freeform::{painted_box, spread_scale};
         let Some(b) = painted_box(bounds) else { return };
         let area = area.abs();
-        // The area's sides in points on the page.
-        let on_page = ctm(s);
-        let [m0, m1, m2, m3, _, _] = on_page.as_coeffs();
-        let (w, h) = (area.width() * m0.hypot(m1), area.height() * m2.hypot(m3));
-        let long = w.max(h);
-        if !(long > 1e-9 && long.is_finite()) {
+        let on_page = self.on_page(s);
+        let sizes = [on_page, ctm(s)].map(|space| {
+            let [a, b, c, d, _, _] = space.as_coeffs();
+            (area.width() * a.hypot(b), area.height() * c.hypot(d))
+        });
+        if sizes.iter().any(|(w, h)| !w.is_finite() || !h.is_finite()) || sizes.iter().all(|&(w, h)| w.max(h) <= 1e-9) {
             return;
         }
         self.warn_spot_image(g);
         let freeform = g.gradient.kind == GradientKind::Freeform;
         let max = if freeform { MAX_FIELD_PX } else { MAX_GRADIENT_PX };
-        let k = (self.doc.raster_effects_ppi / 72.0).min(max / long);
-        let along = |len: f64| (len * k).ceil().clamp(1.0, max) as u16;
-        let (cols, rows) = (along(w), along(h));
+        // Cap each space separately so a tile keeps at least its stream resolution on each side.
+        let [(page_cols, page_rows), (stream_cols, stream_rows)] = sizes.map(|(w, h)| {
+            let long = w.max(h);
+            let k = (self.doc.raster_effects_ppi / 72.0).min(max / long);
+            let along = |len: f64| (len * k).ceil().clamp(1.0, max) as u16;
+            (along(w), along(h))
+        });
+        let (cols, rows) = (page_cols.max(stream_cols), page_rows.max(stream_rows));
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let shown = self.ink_gradient(&shown);
         // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
@@ -1128,9 +1145,9 @@ impl Exporter<'_> {
         // Points placed on each drawing mix the stops as they are, before they are separated.
         let field = freeform.then(|| {
             let mut points = g.freeform_on(b).into_owned();
-            // The canvas draws a pattern's tiles as an image sized from their size on the page, whose
-            // units may be larger than a point, and draws an opacity mask's art in screen colors.
-            let scale = on_page.determinant().abs().sqrt() * self.cell_scale * self.page_unit;
+            // The canvas draws a pattern's tiles as an image, which can be larger or smaller than they
+            // are on the page, and draws an opacity mask's art in screen colors.
+            let scale = on_page.determinant().abs().sqrt() * self.drawn_share;
             let cells = points.page_grid(b, scale, cmyk_doc && self.image_left_out.is_none());
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);

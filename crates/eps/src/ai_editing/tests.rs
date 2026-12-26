@@ -4785,6 +4785,44 @@ fn a_freeform_gradients_mesh_runs_its_edge_colors_on_past_the_box() {
     }
 }
 
+/// The outer band of a thin outside stroke on a large shape is much narrower than the mesh's even
+/// patches. The mesh has the colors at the box's edge all across the band on each side, and none
+/// that the gradient has farther in.
+#[test]
+fn a_freeform_gradients_mesh_holds_its_edge_colors_across_a_thin_band() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // By the middle of each side of the gradient's box, which the canvas draws in 256 by 256 cells,
+    // green points at the centers of two outer cells, a red one between them, which no cell shows,
+    // and a red one 20 pt in.
+    let on = Rect::new(56.0, 56.0, 464.0, 464.0);
+    let half = on.width() / 512.0;
+    let sides = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|(x, y)| craft_geom::Vec2::new(x, y));
+    let out = |side: craft_geom::Vec2, by: f64| on.center() + side * (on.width() / 2.0 + by);
+    let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let points = sides.iter().flat_map(|&side| {
+        let along = craft_geom::Vec2::new(side.y, side.x);
+        [(-half, -half, green), (-half, half, green), (-half, 0.0, red), (-20.0, 0.0, red)]
+            .map(|(by, aside, c)| FreeformPoint::new(out(side, by) + along * aside, c))
+    });
+    g.set_freeform(Freeform { points: points.collect(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g.clone())), 8.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 60.0, 460.0, 460.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let mesh = mesh_of(mesh);
+    for side in sides {
+        for by in [0.5, 3.5] {
+            let p = out(side, by);
+            let (r, c, u, v) = mesh.locate(p).expect("the mesh covers the band");
+            let (got, want) = (mesh.color_at(r, c, u, v).0.to_rgb(), freeform_shows(&g, on, p).0.to_rgb());
+            assert!(want[1] > 0.9, "{side:?}: the band is green: {want:?}");
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 0.03), "{side:?}, {by} pt out: {got:?}, not {want:?}");
+        }
+    }
+}
+
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
 /// the box come from farther in, and so do the mesh's.
 #[test]
