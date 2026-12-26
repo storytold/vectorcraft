@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::source_icc::{InkSource, watch_inks};
+use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
@@ -1617,9 +1617,9 @@ pub struct ReadFile {
     linked: Option<Box<LinkedInks>>,
 }
 
-/// A document of a file, other than a raster image file, that shows linked files whose inks became RGB
-/// as they were read, to read them again when the color settings the document opens with changed before
-/// it opens ([`ReadFile::read_links_again`]).
+/// A document of a file, other than a raster image file, that shows linked files whose inks became RGB,
+/// in their pixels or their preview, as they were read, to read them again when the color settings the
+/// document opens with changed before it opens ([`ReadFile::read_links_again`]).
 struct LinkedInks {
     /// The color settings the inks last went through.
     inks: InkSource,
@@ -1794,10 +1794,10 @@ impl TakenImages {
 
 /// Reads the linked files of `doc` ([`crate::cmd::links::resolve`]) with the color settings the document
 /// opens with, whatever document is in front → what became of them, and the settings noted when inks of
-/// a file became RGB as it was read.
+/// a file became RGB, in its pixels or its preview, as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
     let through = crate::cmd::colormgmt::doc_cms(doc);
-    watch_inks(|| vectorcraft_color::cms::with_active(through, || crate::cmd::links::resolve(doc, base, update, low_res_proxy_eps)))
+    watch_inks_and_previews(|| vectorcraft_color::cms::with_active(through, || crate::cmd::links::resolve(doc, base, update, low_res_proxy_eps)))
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
@@ -2580,7 +2580,7 @@ fn open_loaded(
     let Loaded {
         mut doc,
         format,
-        warnings,
+        mut warnings,
         restored,
         converted,
         preview_only,
@@ -2666,6 +2666,7 @@ fn open_loaded(
     let opened = &s.documents()[index];
     let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
     s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
+    warnings.extend(links.warnings.iter().cloned());
     Ok(super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),

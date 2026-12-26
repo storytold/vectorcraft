@@ -4053,10 +4053,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   as the file has them, the document is not assigned the profile, and the choice is saved with the image.
   `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
-  the one the image has. An embedded CMYK profile that can't convert leaves the document's CMYK profile in use, with a
-  warning. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such as an RGB
-  profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and `preserveNumbers`,
-  whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
+  the one the image has. The preview kept of a linked image, which shows while its file is missing, has the colors of the
+  choice its file was last read with. An embedded CMYK profile that can't convert leaves the document's CMYK profile in
+  use, with a warning. `links.embed`, `links.update` and `document.open` with automatic link updates name each linked
+  file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
+  as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
+  `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
   can't be used, an RGB one in a CMYK TIFF included. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
@@ -11593,7 +11595,8 @@ pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized ima
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
-with one gray channel, so a PDF writes it in gray.
+with one gray channel, so a PDF writes it in gray. They and `edit.colors.toIndexed` convert the colors an image shows: a
+CMYK image's inks through the CMYK profile it embeds when the object shows it that way, else through the document's.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and

@@ -235,6 +235,12 @@ pub(super) fn shown_through_own_profile<'a>(
     (own, notes)
 }
 
+/// The note for image `img`, which an RGB document is to show through the CMYK profile its file
+/// embeds, when that profile can't convert and the inks show through the document's instead.
+pub(crate) fn unusable_profile_note(img: &RasterImage) -> Option<String> {
+    shown_through_own_profile(DOCUMENT_PROFILE, [(&img.key, &img.blob)]).1.into_iter().next()
+}
+
 /// Set whether image object `n` shows its inks through the CMYK profile its image embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
 pub(crate) fn set_shown_profile(n: &mut Node, own: bool) {
@@ -293,7 +299,7 @@ impl ImagePolicies {
 
     /// Whether a CMYK image shows its inks through the profile it embeds: it keeps that profile and
     /// the document is RGB. A CMYK document shows them through its own.
-    pub(super) fn own_profiles(&self) -> bool {
+    pub(crate) fn own_profiles(&self) -> bool {
         self.keeps_cmyk_profiles() && self.mode != ColorMode::Cmyk
     }
 

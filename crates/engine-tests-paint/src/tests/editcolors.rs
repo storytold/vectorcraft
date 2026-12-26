@@ -1231,6 +1231,67 @@ fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
     assert_ne!(first_inks[0], first_inks[1], "the profiles use different inks for the same color");
 }
 
+/// Convert to Grayscale and Convert to Indexed Color take a CMYK image by the colors it shows. Two
+/// objects showing one image, one through the profile it embeds and one through the document's, become
+/// two images.
+#[test]
+fn gray_and_indexed_conversions_take_a_cmyk_image_as_each_object_shows_it() {
+    use tiff::encoder::colortype::CMYK8;
+    use vectorcraft_color::cms::{self, Model};
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    // Magenta, then no ink.
+    let file = tagged::<CMYK8>(&[0, 255, 0, 0, 0, 0, 0, 0], &icc);
+    for (command, mut params) in
+        [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({"reduction": "adaptive", "dither": "none"}))]
+    {
+        let mut s = session();
+        let own = place_blob(&mut s, file.clone());
+        s.edit("Use Embedded Profile", |d, _| {
+            d.node_mut(own).unwrap().extras_mut().embedded_profile = true;
+            Ok(())
+        })
+        .unwrap();
+        let documents = place_blob(&mut s, file.clone());
+        let shown = |embedded: bool| -> [u8; 3] {
+            let d = &s.doc().unwrap().doc;
+            let (_, _, px) =
+                cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(&file, embedded)).expect("a CMYK image");
+            [px[0], px[1], px[2]]
+        };
+        let shown = [shown(true), shown(false)];
+        assert!(shown[0].iter().zip(shown[1]).any(|(a, b)| a.abs_diff(b) > 10), "the profiles differ: {shown:?}");
+        params["ids"] = json!([own.0, documents.0]);
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(r["changed"], 2, "{command}: {r}");
+        assert_ne!(image_key(&s, own), image_key(&s, documents), "{command}");
+        for (id, shown) in [own, documents].into_iter().zip(shown) {
+            let want = if command == "edit.colors.toGrayscale" {
+                let gray = Color::from_display_rgb_in(shown.map(|v| f32::from(v) / 255.0), Model::Gray).to_rgba8(1.0);
+                [gray[0], gray[1], gray[2]]
+            } else {
+                shown
+            };
+            let [r, g, b, a] = pixels(&s, id)[0];
+            let near = [r, g, b].iter().zip(want).all(|(got, want)| got.abs_diff(want) <= 1);
+            assert!(near && a == 255, "{command}: {:?}, not {want:?}", [r, g, b]);
+        }
+    }
+}
+
+/// The two commands refuse a CMYK image there isn't enough memory to read.
+#[test]
+fn gray_and_indexed_conversions_without_the_memory_for_the_inks_are_errors() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    let key = image_key(&s, id);
+    for command in ["edit.colors.toGrayscale", "edit.colors.toIndexed"] {
+        let r = vectorcraft_doc::cmyk::with_image_room(15, || s.execute(command, &json!({})));
+        assert_eq!(r.unwrap_err().to_string(), "the image is too large to read", "{command}");
+        assert_eq!(image_key(&s, id), key, "{command}: the image stays");
+    }
+}
+
 /// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too
 /// faint for 8-bit inks. The image keeps its ICC profile and the resolution its file declares, and
 /// one without black stays as it is.

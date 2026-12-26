@@ -1399,7 +1399,7 @@ impl PlaceJob {
             self.bytes = None;
         }
         let reader_warnings = loaded.warnings.len();
-        PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken()
+        PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken(false)
     }
 
     /// The file's art and slices, with the document's color settings for the inks that become RGB, and
@@ -1428,15 +1428,25 @@ impl PlaceRead {
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
-        self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+        let now = policies.color_settings();
+        let before = self.job.policies.color_settings();
+        let preview_follows = match &self.loaded.art {
+            Art::Image(img, _) if self.loaded.link.is_some() && bool_or(&self.job.params, "link", true) && img.blob.is_cmyk() => {
+                if img.embedded_profile == Some(true) { before.settings().bpc == now.settings().bpc } else { before.shows_inks_as(now) }
+            }
+            _ => true,
+        };
+        self.inks.as_ref().is_none_or(|inks| inks.follows(now))
             && !(holds_images(&self.loaded) && self.job.policies.differ_from(policies))
+            && preview_follows
     }
 
     /// Decode the file again when its inks would become other colors in the color settings of the job's
     /// policies. When it can't be decoded again, such as for lack of memory, its art keeps the colors it
-    /// has, with a note ([`fileio::InkColors::kept`]). An error when the work is canceled.
-    fn decode_again(&mut self) -> Result<()> {
-        let Some(inks) = self.inks.clone() else { return Ok(()) };
+    /// has, with a note ([`fileio::InkColors::kept`]) → whether it was decoded again. An error when the
+    /// work is canceled.
+    fn decode_again(&mut self) -> Result<bool> {
+        let Some(inks) = self.inks.clone() else { return Ok(false) };
         let now = self.job.policies.color_settings().clone();
         if inks.changed(&now) && !inks.follows(&now) {
             let again = self.job.decode();
@@ -1451,13 +1461,13 @@ impl PlaceRead {
                 self.reader_warnings = loaded.warnings.len();
                 self.loaded = Loaded { link, ..loaded };
                 (self.slices, self.inks) = (slices, inks);
-                return Ok(());
+                return Ok(true);
             }
         }
         let inks = inks.kept(&now);
         self.loaded.warnings.extend(inks.note());
         self.inks = Some(inks);
-        Ok(())
+        Ok(false)
     }
 
     /// The art as `policies` take it into a document, made from what was read of the file, on any
@@ -1471,12 +1481,13 @@ impl PlaceRead {
         }
         self.loaded.warnings.truncate(self.reader_warnings);
         self.job.policies = policies;
-        self.decode_again()?;
-        self.taken()
+        let decoded_again = self.decode_again()?;
+        self.taken(!decoded_again)
     }
 
     /// The art, still as the file has it, taken in by the job's policies and checked to be readable.
-    fn taken(mut self) -> Result<Self> {
+    /// With `checked`, it was found readable before, and a linked CMYK image only gets its preview.
+    fn taken(mut self, checked: bool) -> Result<Self> {
         let policies = &self.job.policies;
         let linked = self.loaded.link.is_some() && bool_or(&self.job.params, "link", true);
         match &mut self.loaded.art {
@@ -1493,8 +1504,19 @@ impl PlaceRead {
                     note
                 };
                 self.loaded.warnings.extend(note);
-                let unread = super::links::kept_unread(&img.blob.bytes);
-                img.blob = super::links::readable_and_kept(img.blob.clone(), unread, linked)?;
+                let mut blob = img.blob.clone();
+                if linked {
+                    blob = super::links::ShownInks::taken_in(policies).preview(blob);
+                }
+                let linked_cmyk = linked && blob.is_cmyk();
+                img.blob = if linked_cmyk && checked && blob.proxy.is_none() {
+                    fileio::preview_with_clip(blob)
+                } else {
+                    // The inks decoded for its preview were the check.
+                    let previewed = linked_cmyk && blob.proxy.is_some();
+                    let unread = !previewed && super::links::kept_unread(&blob.bytes);
+                    super::links::readable_and_kept(blob, unread, linked)?
+                };
             }
             Art::Dcs(a) => a.img.blob = super::links::readable(a.img.blob.clone(), false, true)?,
             Art::Vector { src, nodes, .. } if matches!(self.loaded.format.id, "psd" | "psb") => {
