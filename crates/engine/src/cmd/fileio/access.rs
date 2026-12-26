@@ -236,7 +236,7 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     // The SVG draws the objects with effects it has no filters for as images of them, as the
     // encoder and the clipboard prepare them.
     let drawing_names = || {
-        let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        let (flat, _) = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
         let d = flat.as_ref().unwrap_or(d);
         names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
     };

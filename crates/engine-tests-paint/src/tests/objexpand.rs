@@ -776,11 +776,128 @@ fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
             assert!(has_frame, "the painted frame stays a vector path");
             assert!(has_image, "the blurred fill expands into an image");
         } else {
-            assert!(matches!(expanded.kind, NodeKind::Image(_)), "the fill and frame expand into one image");
+            let mut blends = vec![];
+            expanded.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    blends.push(n.blend);
+                }
+            });
+            assert_eq!(blends, [BlendMode::Normal, BlendMode::Multiply], "an image of the frame under one of the fill");
         }
         let diff = differing(&before, &render(&s), 24);
         assert!(diff < 100, "{blend:?}: {diff} pixels differ");
     }
+}
+
+/// A fill or stroke with a raster effect of type or of a path blends with the art behind the object
+/// after Expand Appearance as on the canvas: with its own blend mode when the effect changes it, and
+/// with that of its shadow.
+#[test]
+fn a_fill_with_a_raster_effect_expands_blended_with_the_art_behind_it() {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let cyan = || Paint::solid(Color::rgb(0.0, 1.0, 1.0));
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let mut blurred = vectorcraft_doc::FillLayer::new(cyan());
+    blurred.blend = BlendMode::Multiply;
+    blurred.effects.push(blur.clone());
+    let blurred = AppearanceItem::Fill(blurred);
+    let mut plain_blur = vectorcraft_doc::FillLayer::new(cyan());
+    plain_blur.effects.push(blur);
+    let plain_blur = AppearanceItem::Fill(plain_blur);
+    let mut cast = vectorcraft_doc::StrokeLayer::new(cyan(), 6.0);
+    cast.effects.push(shadow.clone());
+    let cast = AppearanceItem::Stroke(cast);
+    let cases = [
+        ("a blurred Multiply fill", vec![blurred.clone()], vec![]),
+        ("a stroke's Multiply shadow over a blurred fill", vec![blurred.clone(), cast.clone()], vec![]),
+        ("the object's Multiply shadow under a blurred fill", vec![plain_blur], vec![shadow.clone()]),
+        // The object's shadow falls from the stroke's shadow too.
+        ("the Multiply shadows of the object and of a stroke under a blurred fill", vec![cast, blurred], vec![shadow]),
+    ];
+    for on_type in [true, false] {
+        for (what, items, own) in &cases {
+            let mut s = session();
+            run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+            run(&mut s, "paint.setFill", json!({"color": "#ffff00"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let made = if on_type {
+                run(&mut s, "text.create", json!({"x": 30, "y": 130, "text": "HI", "size": 100}))
+            } else {
+                run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 50, "height": 70}))
+            };
+            let id = NodeId(made["id"].as_u64().unwrap());
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            s.edit("Appearance", |d, _| {
+                let n = d.node_mut(id).unwrap();
+                n.appearance.items.clone_from(items);
+                n.appearance.effects.clone_from(own);
+                n.appearance.set_contents_at(0);
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            let green = before.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] < 40 && p[1] > 215 && p[2] < 40).count();
+            assert!(green > 300, "type {on_type}, {what}: cyan multiplies with the yellow square on {green} pixels");
+            let out = run(&mut s, "effect.expandAppearance", json!({}));
+            assert!(out.get("warning").is_none(), "type {on_type}, {what}: {out}");
+            let mut live = 0;
+            selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+            assert_eq!(live, 0, "type {on_type}, {what}: the effects became images");
+            let diff = differing(&before, &render(&s), 40);
+            assert!(diff < 150, "type {on_type}, {what}: {diff} pixels differ");
+        }
+    }
+}
+
+#[test]
+fn a_path_with_a_blurred_multiply_fill_expands_as_one_knockout_element() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "object.setProps", json!({"id": group, "knockout": "on"}));
+    let mut blurred = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    blurred.blend = BlendMode::Multiply;
+    blurred.effects.push(vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap());
+    let base = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+    s.edit("Appearance", |d, _| {
+        d.raster_effects_ppi = 72.0;
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(base), AppearanceItem::Fill(blurred)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert_eq!(node(&s, id).knockout, vectorcraft_doc::Knockout::Off);
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
+/// shadow and a blur, on however many objects.
+#[test]
+fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
+    let mut s = session();
+    let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"});
+    let mut ids = vec![];
+    for x in [20, 110] {
+        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 40, "width": 50, "height": 50}))["id"].clone());
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": 0}));
+        run(&mut s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 3}, "item": 0}));
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let out = run(&mut s, "effect.expandAppearance", json!({}));
+    let lost = "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
+    assert_eq!(out["warningDetails"], json!([lost]));
 }
 
 /// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on

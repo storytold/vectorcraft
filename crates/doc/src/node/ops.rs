@@ -90,9 +90,16 @@ impl Node {
     /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
-        let mut text = self.clone();
+        let mut text = self.type_piece();
         let NodeKind::Text(t) = &mut text.kind else { return None };
         t.type_path_paint = None;
+        Some(self.group_of_type_pieces(vec![Arc::new(frame), Arc::new(text)]))
+    }
+
+    /// Type `self` as a member of the group that takes its place ([`Self::group_of_type_pieces`]):
+    /// without the name, transparency, attributes and object effects that the group carries.
+    pub fn type_piece(&self) -> Node {
+        let mut text = self.clone();
         text.name = None;
         text.opacity = 1.0;
         text.blend = BlendMode::Normal;
@@ -100,13 +107,19 @@ impl Node {
         text.appearance.effects.clear();
         text.extras_mut().mask = None;
         text.extras_mut().attrs = None;
+        text
+    }
+
+    /// The group of `pieces` of type `self` that takes its place, with its identity, transparency
+    /// and effects ([`Self::take_effects_on_pieces`]).
+    pub fn group_of_type_pieces(&self, pieces: Vec<Arc<Node>>) -> Node {
         let mut group = self.clone();
-        group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
-        // The frame and characters still composite as one element inside a knockout group.
+        group.kind = NodeKind::Group { children: pieces, clip: false };
+        // The pieces still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
         group.appearance = Appearance::default().into();
         group.take_effects_on_pieces(self);
-        Some(group)
+        group
     }
 
     /// The effects that a plain group carries when it takes the place of this object, which is no

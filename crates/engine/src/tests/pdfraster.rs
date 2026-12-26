@@ -7,7 +7,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject,
+};
 use vectorcraft_render::{Rendered, Renderer, effects};
 
 use crate::*;
@@ -406,6 +408,218 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
     add(&mut d, t);
 
     assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
+}
+
+/// A blue square, and over it type "H" without paint on its characters or a path.
+fn over_blue_square(on_type: bool) -> (Document, Node) {
+    let mut d = Document::new(200.0, 200.0);
+    let square = rect(&mut d, Rect::new(5.0, 5.0, 195.0, 195.0), Color::rgb(0.0, 0.0, 1.0));
+    add(&mut d, square);
+    let n = if on_type {
+        let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 140.0), "H", style))))
+    } else {
+        rect(&mut d, Rect::new(50.0, 50.0, 110.0, 130.0), Color::BLACK)
+    };
+    (d, n)
+}
+
+/// A fill or stroke with a raster effect, of type or of a path, blends with the art behind the
+/// object in PDF: with its own blend mode when the effect changes it, and with that of its shadow.
+#[test]
+fn pdf_blends_a_fill_with_a_raster_effect_with_the_art_behind_the_object() {
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let shadow = || Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100}),
+        visible: true,
+    };
+    for on_type in [true, false] {
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects.push(blur());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, blurred Multiply fill"));
+
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), red(), 6.0).into();
+        n.appearance.fill_mut().unwrap().effects.push(blur());
+        n.appearance.stroke_mut().unwrap().effects.push(shadow());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, Multiply shadow of the stroke"));
+
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+        n.appearance.fill_mut().unwrap().effects.push(blur());
+        n.appearance.effects.push(shadow());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, Multiply shadow of the object"));
+    }
+}
+
+/// The characters, and the plain stroke next to them, stay type between the images of the fills
+/// that blend with the art behind. Without a blend mode, one image holds all the type.
+#[test]
+fn the_characters_stay_type_beside_a_blended_blurred_fill() {
+    for blend in [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Normal] {
+        let (mut d, mut n) = over_blue_square(true);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.fill = Paint::solid(Color::rgb(1.0, 1.0, 1.0));
+        let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 2.0);
+        let (mut lower, stroke) = (plain.items[0].clone(), plain.items[1].clone());
+        let AppearanceItem::Fill(fill) = &mut lower else { panic!("the fill comes first") };
+        fill.blend = blend;
+        fill.effects.push(blur());
+        let upper = lower.clone();
+        n.appearance.items = vec![lower, stroke, upper];
+        n.appearance.set_contents_at(2);
+        add(&mut d, n);
+
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut art = vec![];
+        flat.layers[0].walk(&mut |n| match &n.kind {
+            NodeKind::Text(_) => art.push(("type", n.blend, n.appearance.items.len(), n.appearance.contents_at())),
+            NodeKind::Image(_) => art.push(("image", n.blend, 0, 0)),
+            _ => {}
+        });
+        let want = if blend == vectorcraft_color::BlendMode::Multiply {
+            vec![("image", blend, 0, 0), ("type", vectorcraft_color::BlendMode::Normal, 1, 1), ("image", blend, 0, 0)]
+        } else {
+            vec![("image", blend, 0, 0)]
+        };
+        assert_eq!(art, want, "{blend:?}");
+    }
+}
+
+#[test]
+fn over_budget_type_rows_stay_in_one_image_and_warn_about_blends() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, split_at};
+
+    let (mut d, mut n) = over_blue_square(true);
+    n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    fill.blend = vectorcraft_color::BlendMode::Multiply;
+    fill.effects.push(blur());
+    let id = n.id;
+    assert_eq!(split_at(&d, &n), 0);
+    add(&mut d, n);
+
+    vectorcraft_doc::live::with_copy_room(1, || {
+        let n = d.node(id).unwrap();
+        assert_eq!(split_at(&d, n), n.appearance.items.len());
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings, [BLENDS_LOST]);
+    });
+}
+
+#[test]
+fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    for on_fill in [true, false] {
+        for (opacity, stop_opacity, mode) in [(1.0, 1.0, "multiply"), (0.5, 1.0, "multiply"), (1.0, 0.5, "multiply"), (0.5, 1.0, "normal")] {
+            let (mut d, mut n) = over_blue_square(false);
+            let mut gradient = Gradient::default();
+            gradient.stops[0].opacity = stop_opacity;
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let (fill, stroke) = if on_fill { (paint, Paint::None) } else { (Paint::None, paint) };
+            n.appearance = Appearance::basic(fill, stroke, 6.0).into();
+            let inner = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}),
+                visible: true,
+            };
+            if on_fill {
+                n.appearance.fill_mut().unwrap().opacity = opacity;
+            } else {
+                n.appearance.stroke_mut().unwrap().opacity = opacity;
+            }
+            let warns = mode == "multiply" && (opacity < 1.0 || stop_opacity < 1.0);
+            for (on_object, isolate, opaque_fill) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+                let mut art = n.clone();
+                art.isolate = isolate;
+                if on_object {
+                    art.appearance.effects.push(inner.clone());
+                } else if on_fill {
+                    art.appearance.fill_mut().unwrap().effects.push(inner.clone());
+                } else {
+                    art.appearance.stroke_mut().unwrap().effects.push(inner.clone());
+                }
+                let mut two_rows = art.clone();
+                two_rows.appearance.items.push(Appearance::default_art().items[0].clone());
+                assert!(!splits_for_blends(&two_rows));
+                add(&mut d, if opaque_fill { two_rows } else { art });
+
+                let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+                assert_eq!(
+                    pdf.warnings.iter().any(|w| w == BLENDS_LOST),
+                    warns && !isolate && !opaque_fill,
+                    "fill {on_fill}, opacity {opacity}, stop {stop_opacity}, mode {mode}, object {on_object}, isolate {isolate}, opaque {opaque_fill}"
+                );
+                d.remove(n.id).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blended_row_splits_only_if_its_inner_glow_can_share_the_image_blend() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
+    use vectorcraft_color::BlendMode;
+
+    for on_fill in [true, false] {
+        for (mode, opacity, splits) in [("screen", 75, false), ("multiply", 75, true), ("screen", 0, true)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let white = Paint::solid(Color::WHITE);
+            let (fill, stroke) = if on_fill { (white, Paint::None) } else { (Paint::None, white) };
+            n.appearance = Appearance::basic(fill, stroke, 6.0).into();
+            let inner = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": opacity}),
+                visible: true,
+            };
+            if on_fill {
+                let row = n.appearance.fill_mut().unwrap();
+                row.blend = BlendMode::Multiply;
+                row.effects.push(inner);
+            } else {
+                let row = n.appearance.stroke_mut().unwrap();
+                row.blend = BlendMode::Multiply;
+                row.effects.push(inner);
+            }
+            assert_eq!(splits_for_blends(&n), splits, "fill {on_fill}, mode {mode}, opacity {opacity}");
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), !splits, "fill {on_fill}, mode {mode}, opacity {opacity}");
+        }
+    }
+}
+
+/// One image holds the blur and the Multiply shadow of a fill, or of an object, so the export says
+/// that the shadow does not blend with the art behind, once for all such objects.
+#[test]
+fn pdf_warns_once_of_blend_modes_an_image_loses() {
+    let shadow = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for on_fill in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        for x in [20.0, 110.0] {
+            let mut n = rect(&mut d, Rect::new(x, 40.0, x + 50.0, 90.0), Color::rgb(0.2, 0.4, 0.9));
+            let both = vec![shadow.clone(), blur()];
+            if on_fill {
+                n.appearance.fill_mut().unwrap().effects = both;
+            } else {
+                n.appearance.effects = both;
+            }
+            add(&mut d, n);
+        }
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(r.warnings, [crate::cmd::rasterfx::BLENDS_LOST], "on the fill: {on_fill}");
+    }
 }
 
 #[test]

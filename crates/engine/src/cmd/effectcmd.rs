@@ -1451,17 +1451,21 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
         return Ok(None);
     }
     let mut lower = std::borrow::Cow::Borrowed(n);
-    // The others are part of the silhouette that casts its own.
+    // The others are part of the silhouette that casts its own, without their shadows in the image.
     let casts_own = !effects::raster_effects(&n.appearance.effects).is_empty();
-    if row < n.appearance.items.len() && !(casts_own && vectorcraft_render::casts_alone(n, row)) {
-        rasterfx::strip_raster_rows(lower.to_mut(), row);
+    if row < n.appearance.items.len() {
+        if !(casts_own && vectorcraft_render::casts_alone(n, row)) {
+            rasterfx::strip_raster_rows(lower.to_mut(), row);
+        } else if rasterfx::shadows_hold_row(n, row) {
+            lower = std::borrow::Cow::Owned(rasterfx::casting_group(d, n));
+        }
     }
     let n = &*lower;
     check_envelope_outlines(d, n, false);
     if effects::live_outlines_failed() {
         return Ok(None);
     }
-    let below = fx.iter().all(effects::RasterFx::is_below) && !effects::type_rows_need_frame(n);
+    let below = fx.iter().all(effects::RasterFx::is_below);
     let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
     budget.take(images, pixels)?;
     let mut image = rasterfx::raster_image(d, n, below, true);
@@ -1472,11 +1476,17 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     // Rendered alone, over nothing, the shadows and glows can't blend with the art below the
     // object, so the image does, as the canvas draws them.
     let mut modes = fx.iter().filter_map(effects::RasterFx::mode);
-    if below
-        && let (Some(mode), Some(image)) = (modes.next(), image.as_mut())
-        && modes.all(|m| m == mode)
-    {
-        image.blend = mode;
+    if let Some(image) = image.as_mut() {
+        if !below {
+            budget.blends_lost |= rasterfx::loses_blend(n);
+        } else if let Some(mode) = modes.next() {
+            if modes.all(|m| m == mode) {
+                image.blend = mode;
+            } else {
+                // One of the modes at least is not Normal.
+                budget.blends_lost = true;
+            }
+        }
     }
     Ok(image.map(|image| (image, below)))
 }
@@ -1520,11 +1530,21 @@ pub(crate) struct RasterBudget {
     pub(crate) patterns_left: usize,
     /// Objects left as they are because a geometry effect could not be applied in full.
     pub(crate) effects_left: usize,
+    /// Whether an expanded image loses a blend mode against the art behind it ([`rasterfx::loses_blend`]).
+    pub(crate) blends_lost: bool,
 }
 
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
+        Self {
+            images: MAX_RASTER_IMAGES,
+            pixels: MAX_RASTER_PIXELS,
+            left: 0,
+            strokes_left: 0,
+            patterns_left: 0,
+            effects_left: 0,
+            blends_lost: false,
+        }
     }
 
     fn left_counts(&self) -> (usize, usize, usize, usize) {
@@ -1763,7 +1783,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         return None;
     }
     let art = vectorcraft_render::instance_art(&sym.art, c);
-    let row = rasterfx::split_at(c);
+    let row = rasterfx::split_at(d, c);
     let image = if has_raster { raster_image(d, c, row, raster).ok()? } else { None };
     *budget -= count;
     let mut v = c.clone();
@@ -2184,14 +2204,14 @@ fn expanded_parts(
         let before = out.len();
         let painted = clip.is_some() && n.children()?.first().is_some_and(|c| effects::clip_paints(c));
         let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
-        let budget = (raster.images, raster.pixels);
+        let budget = (raster.images, raster.pixels, raster.blends_lost);
         let left = raster.left_counts();
         let restore = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
             out.truncate(before);
             if let Some(keys) = &images {
                 d.images.retain(|key, _| keys.contains(key));
             }
-            (raster.images, raster.pixels) = budget;
+            (raster.images, raster.pixels, raster.blends_lost) = budget;
         };
         let mut reserved = vec![];
         if let Some(clip) = clip
@@ -2283,12 +2303,12 @@ pub(crate) fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// unless its raster effects need the frame or a 3D effect draws it as one object
-/// ([`effects::separate_type_path`]). The clipping path of a clip group becomes its region and the
-/// art of what it paints ([`expanded_clipping`]), with the id of that clipping path.
+/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]). The clipping path of
+/// a clip group becomes its region and the art of what it paints ([`expanded_clipping`]), with the id
+/// of that clipping path.
 fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
     if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
-        return Some((effects::separate_type_path(d, n, true)?, None));
+        return Some((effects::separate_type_path(d, n)?, None));
     }
     let clip = n.children()?.first()?.id;
     Some((expanded_clipping(n, skip)?, Some(clip)))
@@ -2385,7 +2405,7 @@ fn expanded_art(
         || holds_seeded(d, &n))
     .then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
     // What the raster budget had left before those expansions: it gets back what they took.
-    let budget_before = (raster.images, raster.pixels);
+    let budget_before = (raster.images, raster.pixels, raster.blends_lost);
     let left_before = raster.left_counts();
     // `n` stays as it is: `out` lists nothing of it, and the document and the raster budget lose
     // what expanding it added and took.
@@ -2394,7 +2414,7 @@ fn expanded_art(
         if let Some(keys) = &images_before {
             d.images.retain(|k, _| keys.contains(k));
         }
-        (raster.images, raster.pixels) = budget_before;
+        (raster.images, raster.pixels, raster.blends_lost) = budget_before;
         raster.leave_parent(left_before);
     };
     if effects::has_adjustment(&n) {
@@ -2446,7 +2466,7 @@ fn expanded_art(
     // a surviving fill can produce an image even after its stroke failed.
     let image = raster.try_complete(|raster| {
         changed |= copied && copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
-        let row = rasterfx::split_at(&n);
+        let row = rasterfx::split_at(d, &n);
         raster_image(d, &n, row, raster).map(|image| (row, image))
     });
     let Some(Ok((row, image))) = image else {
@@ -2502,7 +2522,8 @@ fn expanded_art(
                     && !effects::has_transform_art(&v)
                     && !effects::has_transform_copies(&v)
                 {
-                    Ok(effects::expand_leaf(d, &v, &mut stroke_art))
+                    let blends = splits && !rasterfx::raster_fx(&n).iter().all(effects::RasterFx::is_below) && rasterfx::splits_for_blends(&n);
+                    Ok(rasterfx::expand_split_path(d, &v, &mut stroke_art, blends))
                 } else {
                     // Type, images, symbol instances, live objects (and paths whose Transform effect copies
                     // them, each copy an object of its own, or changes their fills and strokes): through
@@ -2538,10 +2559,19 @@ fn expanded_art(
             // A 3D effect's shadow blurred by the light's Softness keeps its blur in the art: it
             // expands in turn, to an image.
             let m = if effects::has_solid(&v) || effects::has_revolve(&v) { m.map(|m| expand_raster_pieces(d, m, brushes, skip, raster)) } else { m };
-            // So do the fills and strokes whose shadows fall on the art under them (a group's or
-            // layer's did in `expand_pieces`).
+            // So do the fills and strokes whose shadows fall on the art under them, and those that
+            // blend with the art behind the object (a group's or layer's did in `expand_pieces`). A
+            // path with one of them is that piece itself.
             let left = raster.left_counts();
-            let m = if splits && !container { m.map(|m| expand_raster_pieces(d, m, brushes, skip, raster)) } else { m };
+            let m = match m {
+                Some(m) if splits && !container && matches!(m.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) => {
+                    let mut piece = Arc::new(m);
+                    expand_raster_piece(d, &mut piece, brushes, skip, raster);
+                    Some(Arc::unwrap_or_clone(piece))
+                }
+                Some(m) if splits && !container => Some(expand_raster_pieces(d, m, brushes, skip, raster)),
+                m => m,
+            };
             if raster.left_counts() != left {
                 leave(d, out, raster);
                 return None;
@@ -2831,6 +2861,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         .chain((raster.strokes_left > 0).then_some(STROKES_LEFT))
         .chain((raster.patterns_left > 0).then_some(PATTERNS_LEFT))
         .chain((raster.effects_left > 0).then_some(EFFECTS_LEFT))
+        .chain(raster.blends_lost.then_some(rasterfx::BLENDS_LOST))
         .collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));

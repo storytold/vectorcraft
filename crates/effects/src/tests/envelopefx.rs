@@ -969,10 +969,10 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     doc.raise_next_id(10_000);
     let layer = doc.layers[0].id;
 
-    assert!(crate::separate_type_path(&doc, &area, false).is_some());
+    assert!(crate::separate_type_path(&doc, &area).is_some());
     let mut hidden = extruded(&area, false);
     hidden.appearance.effects[0].visible = false;
-    assert!(crate::separate_type_path(&doc, &hidden, false).is_some());
+    assert!(crate::separate_type_path(&doc, &hidden).is_some());
 
     // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
     // characters stay flat, and no Pathfinder effect joins them.
@@ -981,14 +981,14 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     let NodeKind::Text(t) = &mut tall.kind else { panic!("type") };
     t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
     let flat = with_effects(&tall, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
-    let group = crate::separate_type_path(&doc, &flat, false).expect("no faces are built");
+    let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
     assert_eq!(group.appearance.effects, [roughen, revolve]);
     assert!(!group.extras().object_pieces);
 
     for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
         let without = extruded(&area, on_fill);
         let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
-        assert!(crate::separate_type_path(&doc, &with, false).is_none(), "{what}");
+        assert!(crate::separate_type_path(&doc, &with).is_none(), "{what}");
         let (canvas, apart) = (painted_faces(&doc, &with), painted_faces(&doc, &without));
         assert!(!canvas.is_empty() && canvas.len() < apart.len(), "{what}: {} and {}", canvas.len(), apart.len());
 

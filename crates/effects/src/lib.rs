@@ -79,11 +79,10 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
-    bake_copies_again, bake_document, bake_document_before_raster, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance,
-    bake_whole_appearance, builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
-    group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path,
-    settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, type_rows_need_frame,
-    with_copied_anchor_limit, written_anchors,
+    bake_copies_again, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance,
+    builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
+    holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -130,8 +129,8 @@ pub use reshape::{
     outline_art_with_complete_inlines, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines,
     outline_text_with_instances, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group, project_leaves,
     project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_for_proof, reshape_type_with_inline_art_checked,
-    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip,
-    try_separate_type_clip_reserving, unmark_inlines,
+    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, split_type_rows, stroke_boundary, try_separate_type_clip,
+    try_separate_type_clip_reserving, type_row_split_fits, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

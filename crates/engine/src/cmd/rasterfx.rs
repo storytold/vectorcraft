@@ -17,6 +17,7 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -26,7 +27,8 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, RasterColorModel,
+    StrokeLayer,
 };
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 pub(crate) use vectorcraft_render::effects::raster_fx_below;
@@ -598,7 +600,7 @@ fn make_raster_image(
     if !below && let Some(image) = rasterize_effect_image(d, n, report.as_deref_mut()) {
         return Some(image);
     }
-    let whole = effect_art(n, below, members);
+    let whole = effect_art(d, n, below, members);
     let scale = image_scale(d, n);
     if !below {
         let image = effect_image(d, &whole, Holds::Everything, scale, compression)?;
@@ -607,7 +609,7 @@ fn make_raster_image(
         }
         return Some(image);
     }
-    if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
+    if vectorcraft_render::casts_alone(&whole, split_at(d, &whole)) {
         let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
         return effect_image_with_cache(d, &whole, Holds::Shadows, scale, compression, cache);
     }
@@ -621,9 +623,9 @@ fn make_raster_image(
 /// only where the group's or layer's shadows and glows draw alone ([`vectorcraft_render::casts_alone`]):
 /// the silhouette that casts those holds what the members' effects paint, as on the canvas, and the
 /// image does not.
-fn effect_art(n: &Node, below: bool, members: bool) -> Node {
+fn effect_art(doc: &Document, n: &Node, below: bool, members: bool) -> Node {
     let mut whole = effect_source(n);
-    if below && members && is_container(&whole) && !vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
+    if below && members && is_container(&whole) && !vectorcraft_render::casts_alone(&whole, split_at(doc, &whole)) {
         for c in whole.children_mut().into_iter().flatten() {
             strip_raster(Arc::make_mut(c), true);
         }
@@ -647,7 +649,7 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 /// The most images [`raster_image`] makes of the raster effects of `n` in `d` with `below` and
 /// `members`: one, or the images that keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
-    if below { 1 } else { spots::Spots::of(d, &effect_art(n, below, members)).map_or(1, |s| s.images()) }
+    if below { 1 } else { spots::Spots::of(d, &effect_art(d, n, below, members)).map_or(1, |s| s.images()) }
 }
 
 /// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
@@ -692,7 +694,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
             return (w * h) as u64;
         }
     }
-    effect_region(d, &effect_art(n, below, members), image_scale(d, n))
+    effect_region(d, &effect_art(d, n, below, members), image_scale(d, n))
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
@@ -943,17 +945,20 @@ fn over_art(n: &Node) -> usize {
 
 /// The place of the lowest fill or stroke of `n` whose shadows and outer glows Expand Appearance
 /// makes into images with the object that fill or stroke becomes, as they fall on the art under
-/// it; the number of fills and strokes when there is none. All the raster effects of `n` must
-/// paint below what has them.
-pub(crate) fn split_at(n: &Node) -> usize {
+/// it; the number of fills and strokes when there is none. With raster effects that do not paint
+/// below what has them, every fill and stroke becomes an object where one image of them all would
+/// lose a blend mode ([`splits_for_blends`]), and none does otherwise.
+pub(crate) fn split_at(doc: &Document, n: &Node) -> usize {
     let items = &n.appearance.items;
-    if effects::type_rows_need_frame(n) {
-        return items.len();
-    }
     let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
     let three_d = effects::has_solid(n) || effects::has_revolve(n);
-    if three_d || !raster_fx(n).iter().all(RasterFx::is_below) {
+    if three_d {
         return items.len();
+    }
+    if !raster_fx(n).iter().all(RasterFx::is_below) {
+        // An image that Transform effects move is made of the art before them.
+        let splits = splits_for_blends(n) && effects::item_image_group(n).is_none() && casts_apart(n) && effects::type_row_split_fits(doc, n);
+        return if splits { 0 } else { items.len() };
     }
     let over = over_art(n);
     let at = match n.kind {
@@ -990,14 +995,154 @@ pub(crate) fn stroke_piece(d: &mut Document, path: &PathData, rule: FillRule, st
     p
 }
 
+/// The warning for objects whose image keeps a blend mode from the art behind them ([`loses_blend`]).
+pub(crate) const BLENDS_LOST: &str =
+    "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
+
+/// Does an image of all that `n` paints lose a blend mode: that of a fill or stroke of its own, or of
+/// a shadow, outer glow or inner glow over translucent paint? The image is rendered over nothing
+/// and composited with the blend mode of the object alone, where the canvas blends each of these
+/// with the art behind the object. An object that isolates its blending blends them within itself on
+/// the canvas too, and so do the fills and strokes of one whose own effects draw its content as pixels.
+pub(crate) fn loses_blend(n: &Node) -> bool {
+    loses_row_or_shadow_blend(n) || loses_inner_glow(n)
+}
+
+fn loses_row_or_shadow_blend(n: &Node) -> bool {
+    let blends = |fx: &RasterFx| fx.is_below() && fx.mode().is_some_and(|mode| mode != BlendMode::Normal);
+    let row_blends =
+        |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || effects::raster_effects(i.effects()).iter().any(blends));
+    let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
+    !n.isolate && (effects::raster_effects(&n.appearance.effects).iter().any(blends) || rows())
+}
+
+fn loses_inner_glow(n: &Node) -> bool {
+    if n.isolate {
+        return false;
+    }
+    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let translucent =
+        |i: &AppearanceItem| i.opacity() < 1.0 || matches!(i.paint(), Paint::Pattern { .. }) || effects::opaque_paint(i.paint()).1.is_some();
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
+        && effects::raster_effects(&n.appearance.effects).iter().any(blends)
+    {
+        let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i));
+        return rows.next().is_some_and(translucent) && rows.all(translucent);
+    }
+    row_blends_reach_backdrop(n)
+        && n.appearance
+            .items
+            .iter()
+            .any(|i| effects::paints(i) && effects::raster_effects(i.effects()).iter().any(blends) && translucent(i))
+}
+
+fn row_blends_reach_backdrop(n: &Node) -> bool {
+    !n.isolate && own_below(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
+}
+
+/// Do the raster effects on `n` itself all paint below its art?
+fn own_below(n: &Node) -> bool {
+    effects::raster_effects(&n.appearance.effects).iter().all(RasterFx::is_below)
+}
+
+/// Do the fills and strokes of `n`, a path, a compound path or type, become objects of their own so
+/// that they keep the blend modes that one image of them all loses ([`loses_blend`])? A path needs
+/// something to take apart: several fills and strokes, or one under a shadow of the object or with a
+/// blend mode, which goes on the object it becomes. A stroke of no weight whose raster effects draw
+/// becomes no object, so what has one stays whole, and so does an object whose own effects draw its
+/// content as pixels, or with a fill or stroke whose image would mix blend modes ([`mixes_blends`]).
+pub(crate) fn splits_for_blends(n: &Node) -> bool {
+    let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
+    let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
+    let apart = || {
+        items().count() > 1 || items().any(|i| i.blend() != BlendMode::Normal) || !effects::raster_effects(&n.appearance.effects).is_empty()
+    };
+    let unpainted = || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && !effects::paints(i) && raster(i));
+    loses_row_or_shadow_blend(n)
+        && own_below(n)
+        && items().any(raster)
+        && !unpainted()
+        && !mixes_blends(n)
+        && match n.kind {
+            NodeKind::Text(_) => true,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => apart(),
+            _ => false,
+        }
+}
+
+/// Does one image hold a fill or stroke with a non-Normal blend mode and a visible shadow or glow
+/// with a different mode? Effects that paint only below can use a separate image.
+fn mixes_blends(n: &Node) -> bool {
+    n.appearance.items.iter().filter(|i| effects::paints(i) && i.blend() != BlendMode::Normal).any(|i| {
+        let fx = effects::raster_effects(i.effects());
+        let paints = |fx: &&RasterFx| match fx {
+            RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0,
+            _ => true,
+        };
+        fx.iter().filter(paints).any(|fx| !fx.is_below()) && fx.iter().filter(paints).filter_map(RasterFx::mode).any(|mode| mode != i.blend())
+    })
+}
+
+/// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
+/// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
+/// object change its shadows too, and the group has none.
+fn casts_apart(n: &Node) -> bool {
+    let own = &n.appearance.effects;
+    effects::raster_effects(own).is_empty()
+        || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
+}
+
+/// `n`, a path, a compound path or type, in a group that has the raster effects of `n` itself. The
+/// pass that draws shadows alone ([`Holds::Shadows`]) draws those that the group casts, from all that
+/// `n` paints, without the shadows of its fills and strokes.
+pub(crate) fn casting_group(d: &mut Document, n: &Node) -> Node {
+    let mut art = effect_source(n);
+    strip_raster_below(&mut art, 0);
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art)], clip: false });
+    group.appearance.effects = n.appearance.effects.iter().filter(|e| effects::is_raster(&e.id)).cloned().collect();
+    group
+}
+
+/// Does the pass that draws the shadows of `n` alone ([`Holds::Shadows`]) draw those of a fill or
+/// stroke from `row` up too, the lowest one that paints?
+pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
+    let Some(lowest) = n.appearance.items.iter().position(effects::paints) else { return false };
+    let drawn = match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Text(_) => lowest < n.appearance.contents_at() && !effects::has_painted_type_frame(n),
+        _ => false,
+    };
+    drawn && lowest >= row && n.appearance.items.get(lowest).is_some_and(|i| effects::raster_effects(i.effects()).iter().any(RasterFx::is_below))
+}
+
 /// A path or compound path with several fills and strokes, some of them with raster effects, as a
 /// group of one path per fill and stroke (each keeping its own effects, so each gets an image of
-/// its own) under the object's transparency and effects. `None` for other objects.
+/// its own) under the object's transparency and effects. Also one with a single fill or stroke, and
+/// type ([`effects::split_type_rows`]), where that keeps their blend modes ([`splits_for_blends`]).
+/// `None` for other objects.
 fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
-    if !splits_items(n) {
+    let blends = splits_for_blends(n);
+    if matches!(n.kind, NodeKind::Text(_)) {
+        return if blends { effects::split_type_rows(out, n) } else { None };
+    }
+    if !blends && !splits_items(n) {
         return None;
     }
-    effects::expand_leaf(out, n, &mut |d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer| Some(stroke_piece(d, path, rule, st)))
+    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends)
+}
+
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool) -> Option<Node> {
+    let mut expanded = effects::expand_leaf(d, n, stroke_art)?;
+    // The split rows composite as one element in an enclosing knockout group.
+    if blends
+        && n.knockout == Knockout::Neutral
+        && matches!(expanded.kind, NodeKind::Group { clip: false, .. })
+        && !effects::has_solid(n)
+        && !effects::has_revolve(n)
+    {
+        expanded.knockout = Knockout::Off;
+    }
+    Some(expanded)
 }
 
 fn splits_items(n: &Node) -> bool {
@@ -1175,7 +1320,7 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
     }
     // The artwork bounds already cover Rasterize on its own grid. The fallback image
     // also includes padding from Document Raster Effects Settings.
-    let art = effect_art(n, below_only(n), false);
+    let art = effect_art(doc, n, below_only(n), false);
     effect_region(doc, &art, image_scale(doc, n)).is_none_or(|(region, _)| over(region))
 }
 
@@ -1219,7 +1364,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     }
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
-        && let Some(group) = effects::separate_type_path(out, n, imaged(n, which))
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1244,7 +1389,13 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     }
     let below = below_only(n);
     if !below && let Some(g) = split_items(out, n) {
-        return Some(walk(out, &g, report).unwrap_or(g));
+        let prepared = walk(out, &g, report);
+        if let Some(art) = &prepared
+            && (mixes_blends(n) || loses_inner_glow(n))
+        {
+            report.record_blend_loss(out, art);
+        }
+        return Some(prepared.unwrap_or(g));
     }
     let undecoded = vectorcraft_render::decode_failures();
     // An image that can't be made leaves the object as it is (the writer reports its effects).
@@ -1269,6 +1420,9 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
         report.record_lost(n, undecoded);
         report.record(n, &image);
+        if loses_blend(n) {
+            report.record_blend_loss(out, &image);
+        }
         replace_with_image(v, image)
     };
     walk_mask(out, &mut m, report);
@@ -1321,7 +1475,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = effects::separate_type_path(out, n, imaged(n, report.which))
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
@@ -1398,6 +1552,9 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
         _ => &image,
     };
     report.record(n, first);
+    if loses_blend(n) {
+        report.record_blend_loss(out, &image);
+    }
     vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
         if let NodeKind::Image(im) = &n.kind
             && let Some(blob) = out.image_blob(im)
@@ -1527,21 +1684,27 @@ thread_local! {
 /// Mask…) or Rasterize are images as [`flatten_raster_effects`] makes them (SVG export: its
 /// filters draw the other raster effects live), or `None` when there are none.
 pub fn flatten_pixel_effects(doc: &Document) -> Option<Document> {
-    flatten_pixel_effects_for(doc, true)
+    flatten_pixel_effects_for(doc, true).0
 }
 
+/// The keys and pixels of generated images that lose a blend mode.
+pub(in crate::cmd) type BlendLosses = BTreeMap<String, Arc<Vec<u8>>>;
+
 /// [`flatten_pixel_effects`] for SVG that has filters (`filters`) or not (SVG Tiny 1.2): without
-/// them an SVG filter (Effect › SVG Filters) also makes its object an image.
-pub fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> Option<Document> {
-    flatten(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+/// them an SVG filter (Effect › SVG Filters) also makes its object an image. Reports whether an
+/// image loses a blend mode.
+pub(in crate::cmd) fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> (Option<Document>, BlendLosses) {
+    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+    let flat = flatten(doc, &mut report);
+    (flat, report.blends_lost)
 }
 
 /// SVG Images: Link still uses saved pixels when effects turn artwork into generated images.
-pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>) {
+pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, BlendLosses, Option<report::SvgPreviews>) {
     let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
     report.track_svg_previews(doc);
     let flat = flatten(doc, &mut report);
-    (flat, report.svg_previews)
+    (flat, report.blends_lost, report.svg_previews)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -1560,7 +1723,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
-    let baked = effects::bake_document_before_raster(doc, move |n| imaged(n, which));
+    let baked = effects::bake_document(doc);
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     inks_for(&mut out, which);

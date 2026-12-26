@@ -232,6 +232,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         if raster.effects_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
         }
+        if raster.blends_lost {
+            note(&mut enc.warnings, super::super::rasterfx::BLENDS_LOST);
+        }
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
