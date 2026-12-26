@@ -2080,6 +2080,91 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
+fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "{name} shows the preference");
+    }
+}
+
+/// While the Width tool is active, the Control bar has the switch of the start arrow preference; with another tool it
+/// does not.
+#[test]
+fn the_width_tools_start_arrow_switch_sets_its_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find(name).is_none(), "the Selection tool has no start arrow");
+    bar.app().select_tool("width");
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
+/// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
+#[test]
+fn the_interpolate_switch_shows_with_selected_anchor_points() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Interpolate Control Points When Moving Anchors";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find("Convert Selected Anchor Points to Corner").is_some(), "the whole path shows the convert buttons");
+    assert!(bar.find(name).is_none(), "the whole path has no switch");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.interpolate_control_points);
+
+    let seen = control_bar_widths(&mut bar, &[name, "Remove Anchor Points"]);
+    assert!(seen.iter().all(|shown| !shown[0] || shown[1]), "the switch leaves before the anchor buttons");
+    assert!(seen.iter().any(|shown| shown[1] && !shown[0]), "some width shows the anchor buttons without the switch");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
+}
+
 /// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
 /// it, and a second click turns it off and unchecks it.
 #[test]
