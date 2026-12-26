@@ -21258,6 +21258,7 @@ fn a_styled_group_keeps_its_style_without_room_for_a_pattern() {
     let out = export_within(&doc, &opts(), 20).unwrap();
     let (text, styled) = with_a_style(&out.program);
     assert!(styled, "{text}");
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{:?}", out.warnings);
     for w in [writer::OBJECT_LIMIT, writer::PATTERNS] {
         assert!(out.warnings.iter().any(|x| x == w), "{w}: {:?}", out.warnings);
     }
@@ -27773,6 +27774,389 @@ fn a_series_paint_opens_from_a_graphs_records_alone() {
     assert_eq!((ink(&slot.fill), ink(&slot.stroke), slot.stroke_width), (half.clone(), half, Some(2.0)));
     let swatch = read.swatches.iter().find(|s| s.name == "Gold").expect("the spot color's swatch");
     assert!(swatch.spot);
+}
+
+/// `doc` with the pattern `Dots`.
+fn dotted(mut doc: Document) -> Document {
+    let dot = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+    doc
+}
+
+/// The paint of the pattern of [`dotted`], moved by 3, 4.
+fn dots() -> Paint {
+    Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }
+}
+
+/// Whether `p` is [`dots`], placed to a thousandth of a point.
+fn is_dots(p: Option<&Paint>) -> bool {
+    let Some(Paint::Pattern { pattern, xf }) = p else { return false };
+    let want = Affine::translate((3.0, 4.0)).as_coeffs();
+    pattern == "Dots" && xf.as_coeffs().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// How many paint styles in `program` fill with a pattern: `doFill doStroke fillStyle strokeStyle isAMask Gf`, whose
+/// style 2 is a pattern.
+fn pattern_styles(program: &str) -> usize {
+    program.lines().filter(|l| l.ends_with(" Gf") && l.split(' ').nth(2) == Some("2")).count()
+}
+
+/// A graph with a series filled with a pattern opens live with it, beside a series in a solid color: on columns, wedges
+/// and the marks of a line, whose records give the pattern as the series' paint style.
+#[test]
+fn a_graph_with_a_pattern_on_a_series_opens_live_with_it() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    for kind in [GraphKind::Column, GraphKind::Pie, GraphKind::Line] {
+        let doc = dotted(sample::inked(kind, &dots(), false));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS || w == writer::SERIES_PAINT), "{kind:?}: {:?}", out.warnings);
+        assert_eq!(pattern_styles(&program(&doc)), 1, "{kind:?}");
+        let read = read_back(&doc);
+        let graphs = sample::graphs(&read);
+        assert_eq!(graphs.len(), 1, "{kind:?}");
+        assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0), "{kind:?}: {:#?}", graphs[0].0);
+        let slots = &graphs[0].0.series_paints;
+        assert!(is_dots(slots[0].fill.as_ref()), "{kind:?}: {:?}", slots[0]);
+        assert!(!matches!(slots[1].fill, Some(Paint::Pattern { .. })), "{kind:?}: {:?}", slots[1]);
+        assert!(read.patterns.iter().any(|p| p.name == "Dots"), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_graph_with_a_series_tile_that_rounds_flat_is_written_as_art() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    for tile in [Rect::new(0.0, 0.0, 0.00001, 10.0), Rect::new(0.0, 0.0, 10.0, 0.00001)] {
+        let mut doc = sample::inked(GraphKind::Column, &dots(), false);
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8_lossy(&out.program);
+        assert!(!text.contains("%AI3_BeginPattern: (Dots)"));
+        assert!(!text.contains("%_Gs"), "{tile:?}");
+        assert_eq!(out.warnings.len(), 2, "{tile:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{tile:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{tile:?}: {:?}", out.warnings);
+        let read = crate::ai_alone(&out.program).unwrap().0;
+        assert!(sample::graphs(&read).is_empty(), "{tile:?}");
+        assert!(!read.layers[0].children().unwrap().is_empty());
+        let mut before = vec![];
+        let mut after = vec![];
+        paths(&doc.layers, &mut before);
+        paths(&read.layers, &mut after);
+        let marks: Vec<_> = before.iter().filter(|n| n.appearance.fill().is_some_and(|f| is_dots(Some(&f.paint)))).collect();
+        assert!(!marks.is_empty());
+        for mark in marks {
+            let bounds = mark.visual_bounds().unwrap();
+            let drawn = after
+                .iter()
+                .find(|n| {
+                    n.visual_bounds().is_some_and(|b| {
+                        (b.x0 - bounds.x0).abs() + (b.y0 - bounds.y0).abs() + (b.x1 - bounds.x1).abs() + (b.y1 - bounds.y1).abs() < 0.01
+                    })
+                })
+                .expect("the series mark is written");
+            assert_eq!(paint(&drawn.appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+        }
+    }
+}
+
+#[test]
+fn a_graph_with_a_series_tile_past_the_readers_coordinate_limit_is_written_as_art() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    let mut doc = dotted(sample::inked(GraphKind::Column, &dots(), false));
+    doc.patterns[0].tile.x1 = crate::import::MAX_AI_ART_COORD + 1.0;
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(!text.contains("%AI3_BeginPattern: (Dots)"));
+    assert!(!text.contains("%_Gs"));
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS));
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED));
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    assert!(sample::graphs(&read).is_empty());
+    assert!(!read.layers[0].children().unwrap().is_empty());
+}
+
+#[test]
+fn a_valid_pattern_without_room_for_its_definition_keeps_the_pattern_warning() {
+    let mut doc = dotted(Document::new(100.0, 100.0));
+    filled_with(&mut doc, "Dots", Rect::new(10.0, 10.0, 90.0, 90.0));
+    let out = export_within(&doc, &opts(), 2).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{:?}", out.warnings);
+    assert!(!String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Dots)"));
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    let mut all = vec![];
+    paths(&read.layers, &mut all);
+    assert_eq!(all.len(), 1);
+    assert_eq!(paint(&all[0].appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+}
+
+#[test]
+fn a_path_with_a_tile_that_rounds_flat_uses_solid_paint() {
+    for tile in [Rect::new(0.0, 0.0, 0.00001, 10.0), Rect::new(0.0, 0.0, 10.0, 0.00001)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        let layer = doc.layers[0].id;
+        let path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::basic(dots(), dots(), 2.0));
+        doc.insert(Some(layer), 0, path).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::PATTERN_UNDEFINED]);
+        assert!(!String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Dots)"));
+        let read = crate::ai_alone(&out.program).unwrap().0;
+        assert!(read.patterns.is_empty());
+        let mut all = vec![];
+        paths(&read.layers, &mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(paint(&all[0].appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+        assert_eq!(paint(&all[0].appearance.stroke().unwrap().paint), paint(&solid(Color::gray(0.5))));
+    }
+}
+
+#[test]
+fn patterns_with_flat_written_tiles_warn_once_per_file() {
+    let mut doc = Document::new(100.0, 100.0);
+    for (name, tile) in [("Narrow", Rect::new(0.0, 0.0, 0.00001, 10.0)), ("Short", Rect::new(0.0, 0.0, 10.0, 0.00001))] {
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]) });
+        filled_with(&mut doc, name, Rect::new(10.0, 10.0, 90.0, 90.0));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::PATTERN_UNDEFINED]);
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    let mut all = vec![];
+    paths(&read.layers, &mut all);
+    assert_eq!(all.len(), 2);
+    for path in all {
+        assert_eq!(paint(&path.appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+    }
+}
+
+#[test]
+fn a_graph_keeps_its_series_pattern_beside_unused_patterns() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    let mut doc = dotted(sample::inked(GraphKind::Column, &dots(), false));
+    for i in 0..crate::import::MAX_PATTERNS {
+        doc.patterns.push(vectorcraft_doc::PatternDef::new(&format!("Unused {i}"), vec![]));
+    }
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS || w == writer::SERIES_PAINT), "{:?}", out.warnings);
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    let graphs = sample::graphs(&read);
+    assert_eq!(graphs.len(), 1);
+    assert!(is_dots(graphs[0].0.series_paints[0].fill.as_ref()));
+    assert_eq!(read.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dots"]);
+}
+
+#[test]
+fn a_gradient_filled_series_needs_its_stroke_pattern_within_the_readers_limit() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{GraphKind, SeriesPaint};
+
+    let stops = [(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)];
+    let fill = gradient_paint(ramp(GradientKind::Linear, &stops), None, None);
+    let slot = SeriesPaint { fill: Some(fill.clone()), stroke: Some(dots()), stroke_width: Some(2.0), ..Default::default() };
+    let mut doc = dotted(sample::painted_in_records(sample::spec(GraphKind::Column), vec![slot]));
+    let graph = &mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0];
+    let series = Arc::make_mut(graph).children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+    for mark in Arc::make_mut(series).children_mut().unwrap() {
+        Arc::make_mut(mark).appearance = Appearance::basic(fill.clone(), dots(), 2.0).into();
+    }
+    assert!(program(&doc).contains("%_Gs"));
+    let read = read_back(&doc);
+    let graphs = sample::graphs(&read);
+    assert_eq!(graphs.len(), 1);
+    let slot = &graphs[0].0.series_paints[0];
+    assert!(matches!(&slot.fill, Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Linear));
+    assert!(is_dots(slot.stroke.as_ref()), "{slot:?}");
+
+    for i in 0..crate::import::MAX_PATTERNS {
+        fill_with_pattern(&mut doc, &format!("P{i}"));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let program = String::from_utf8_lossy(&out.program);
+    assert!(program.contains("%AI3_BeginPattern: (Dots)"));
+    assert!(!program.contains("%_Gs"));
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS));
+}
+
+#[test]
+fn a_graph_keeps_its_art_when_the_series_pattern_uses_the_object_budget() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    let mut drawing = sample::inked(GraphKind::Column, &Paint::solid(Color::gray(0.5)), false);
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let options = opts();
+    let plain = export_ai_editing(&drawing, &options).unwrap();
+    let art_objects = crate::import::objects_read(&plain.program).unwrap();
+    let max = (1..=art_objects + 8).find(|&max| export_within(&drawing, &options, max).unwrap().program == plain.program).unwrap();
+
+    let mut doc = sample::inked(GraphKind::Column, &dots(), false);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let dot = Rect::new(0.0, 0.0, 4.0, 4.0);
+    // The tile's backing box and its paths fill the budget on their own.
+    let art = (1..max).map(|_| Arc::new(square(&mut doc, dot, Color::BLACK))).collect();
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", art) });
+
+    let out = export_within(&doc, &options, max).unwrap();
+    assert!(!String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Dots)"));
+    assert_eq!(crate::import::objects_read(&out.program).unwrap(), art_objects);
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS));
+}
+
+/// A pattern the records alone give a series, over art drawn by default, is the series' paint. An undefined pattern or
+/// missing or malformed placement operands leave the graph live with the paint of its art and add a warning. The export leaves a
+/// pattern that the art doesn't show out of the records, and says so.
+#[test]
+fn a_pattern_in_a_series_paint_style_is_read_when_the_file_defines_it() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    let mut drawn = 0;
+    let text: String = program(&dotted(sample::inked(GraphKind::Column, &dots(), false)))
+        .lines()
+        .map(|l| {
+            let marks = l.starts_with("(Dots) 0 0 1 1 ") && l.ends_with(" p");
+            drawn += usize::from(marks);
+            // The first series' default black.
+            format!("{}\n", if marks { "0 g" } else { l })
+        })
+        .collect();
+    assert!(drawn > 0, "{text}");
+    assert_eq!((pattern_styles(&text), text.matches("%_(Dots) 0 0 1 1 ").count()), (1, 1), "{text}");
+    let fill = |text: &str, unread: bool| {
+        let (doc, notes) = crate::ai_alone(text.as_bytes()).unwrap();
+        let expected: &[_] = if unread { &["graphs stay editable, but some pattern customizations could not be read"] } else { &[] };
+        assert_eq!(notes, expected);
+        let graphs = sample::graphs(&doc);
+        assert_eq!(graphs.len(), 1);
+        graphs[0].0.series_paints[0].fill.clone()
+    };
+    let read = fill(&text, false);
+    assert!(is_dots(read.as_ref()), "{read:?}");
+    let gone = fill(&text.replace("%_(Dots) 0 0 1 1 ", "%_(Gone) 0 0 1 1 "), true);
+    assert!(matches!(gone, Some(Paint::Solid { .. })), "{gone:?}");
+    let style = text.lines().find(|l| l.starts_with("%_(Dots) 0 0 1 1 ")).unwrap();
+    let (operands, _) = style.split_once('[').unwrap();
+    let malformed = fill(&text.replace(style, &format!("{operands}[1 0 0 1 0] p")), true);
+    assert_eq!(malformed, gone);
+    let truncated = fill(&text.replace(style, "%_(Dots) p"), true);
+    assert_eq!(truncated, gone);
+
+    let slot = vectorcraft_doc::SeriesPaint { fill: Some(dots()), ..Default::default() };
+    let doc = dotted(sample::painted_in_records(sample::spec(GraphKind::Column), vec![slot]));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count(), 1, "{:?}", out.warnings);
+    assert_eq!(pattern_styles(&program(&doc)), 0);
+    assert_eq!(sample::graphs(&read_back(&doc)).len(), 1);
+}
+
+/// A graph with a series painted with a gradient opens live with it, beside a series in a solid color. The gradient is
+/// read from the art, where each mark has it fitted to its box, as the records have no paint style for it: the export
+/// says so.
+#[test]
+fn a_graph_with_a_gradient_on_a_series_opens_live_with_it() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    let stops = [(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 0.5, 0.5)];
+    for (kind, ramp_kind, stroke) in [
+        (GraphKind::Column, GradientKind::Linear, false),
+        (GraphKind::Column, GradientKind::Radial, false),
+        (GraphKind::Column, GradientKind::Linear, true),
+        (GraphKind::Pie, GradientKind::Linear, false),
+        (GraphKind::Line, GradientKind::Linear, false),
+    ] {
+        let what = format!("{kind:?}, {ramp_kind:?}, on the stroke: {stroke}");
+        let doc = sample::inked(kind, &gradient_paint(ramp(ramp_kind, &stops), None, None), stroke);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count(), 1, "{what}: {:?}", out.warnings);
+        let graphs = sample::graphs(&read_back(&doc));
+        assert_eq!(graphs.len(), 1, "{what}");
+        assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0), "{what}: {:#?}", graphs[0].0);
+        let slots = &graphs[0].0.series_paints;
+        let paint = if stroke { &slots[0].stroke } else { &slots[0].fill };
+        let Some(Paint::Gradient(g)) = paint else { panic!("{what}: {:?}", slots[0]) };
+        assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.geom, g.angle), (ramp_kind, 2, None, 0.0), "{what}");
+        assert!(!slots[0].fill_unit_box && !slots[0].stroke_unit_box, "{what}");
+        assert!(!matches!(slots[1].fill, Some(Paint::Gradient(_))), "{what}: {:?}", slots[1]);
+    }
+    // A gradient the editing data doesn't hold as it is leaves the graph its art.
+    let conic = gradient_paint(ramp(GradientKind::Conic, &stops), None, None);
+    let out = export_ai_editing(&sample::inked(GraphKind::Column, &conic, false), &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+}
+
+#[test]
+fn a_graph_reopens_with_nearly_vertical_radial_gradients() {
+    use craft_geom::Point;
+
+    use crate::ai_graph::sample;
+    use vectorcraft_color::GradientGeom;
+    use vectorcraft_doc::GraphKind;
+
+    let paint = |tilt| {
+        let geom = GradientGeom { start: Point::new(120.0, 200.0), end: Point::new(120.0 + tilt, 220.0), aspect: 0.5, focal: None };
+        let ramp = Gradient::new(GradientKind::Radial, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
+        gradient_paint(ramp, Some(geom), None)
+    };
+    let mut doc = sample::inked(GraphKind::Column, &paint(0.002), false);
+    let layer = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let members = Arc::make_mut(&mut layer[0]).children_mut().unwrap();
+    let series = members.iter_mut().find(|member| member.extras().series_index == Some(0)).unwrap();
+    let marks = Arc::make_mut(series).children_mut().unwrap();
+    // The reader gives these nearly vertical axes opposite directions.
+    Arc::make_mut(&mut marks[0]).appearance.fill_mut().unwrap().paint = paint(-0.002);
+
+    let written = crate::export_ai_editing(&doc, &crate::AiEditingOptions::default()).unwrap();
+    let reopened = crate::ai_alone(&written.program).unwrap().0;
+    let graphs = sample::graphs(&reopened);
+    assert_eq!(graphs.len(), 1, "{:?}", written.warnings);
+    assert!(matches!(&graphs[0].0.series_paints[0].fill, Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Radial));
+}
+
+#[test]
+fn a_graph_warns_when_its_series_gradient_changes_anchoring() {
+    use crate::ai_graph::{SERIES_GRADIENT_ANCHORING, sample};
+    use vectorcraft_color::GradientGeom;
+    use vectorcraft_doc::{GraphKind, SeriesPaint};
+
+    let stops = [(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)];
+    let placed = GradientGeom { start: (120.0, 200.0).into(), end: (125.0, 225.0).into(), aspect: 1.0, focal: None };
+    for (geom, warn) in [(Some(placed), true), (None, false)] {
+        let paint = gradient_paint(ramp(GradientKind::Linear, &stops), geom, None);
+        let mut spec = sample::spec(GraphKind::Column);
+        spec.set_cells(vec![vec![Some(5.0), Some(3.0)], vec![None, Some(4.0)], vec![None, Some(6.0)]]);
+        spec.series_paints = vec![SeriesPaint { fill: Some(paint.clone()), ..SeriesPaint::default() }];
+        let mut doc = sample::document(spec);
+        let graph = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+        let members = Arc::make_mut(&mut graph[0]).children_mut().unwrap();
+        let series = members.iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+        let marks = Arc::make_mut(series).children_mut().unwrap();
+        assert_eq!(marks.len(), 1);
+        Arc::make_mut(&mut marks[0]).appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+
+        let editing = export_ai_editing(&doc, &opts()).unwrap();
+        let legacy = crate::export_legacy_ai(&doc, &crate::LegacyAiOptions::default()).unwrap();
+        for warnings in [&editing.warnings, &legacy.warnings] {
+            assert_eq!(warnings.iter().filter(|w| *w == SERIES_GRADIENT_ANCHORING).count(), usize::from(warn), "{warnings:?}");
+        }
+        for reopened in [read_back(&doc), crate::import(&legacy.bytes).unwrap().document] {
+            let graphs = sample::graphs(&reopened);
+            assert_eq!(graphs.len(), 1);
+            assert_eq!(graphs[0].0.series_paints[0].fill_unit_box, warn);
+        }
+    }
 }
 
 /// A graph stays live when a legend swatch has a fill or stroke with an opacity of its own, or
