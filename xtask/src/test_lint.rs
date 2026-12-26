@@ -919,7 +919,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed = changed_lines(root, &base)?;
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
-    let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
+    let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
+    let helper_files: Vec<String> =
+        files.iter().filter(|p| crates.contains(&crate_of(p)) || (engine_tests && is_engine_test_helper(p))).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
@@ -2820,8 +2822,8 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
     contains(body, b"panic!") || rejects(body) || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
 }
 
-/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder, and
-/// `crates/testkit`.
+/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
+/// `crates/testkit`, and the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
@@ -2830,6 +2832,7 @@ fn is_test_file(path: &str) -> bool {
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
         || path.starts_with("crates/testkit/")
+        || path.starts_with(ENGINE_TEST_CRATES)
 }
 
 /// Whether a `cfg` predicate holds only in test builds: `test`, or an `all(…)` with such a
@@ -2901,11 +2904,31 @@ type Def = (String, bool, Vec<String>);
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
+/// An engine test crate also reaches the helpers of the files it includes, and those of
+/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own.
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
+    let sources: HashMap<&str, &str> = files.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     // Each file's path, its definitions, and the names its own definitions decide.
     let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
-        let m = mask(src);
+        let mut m = mask(src);
+        if path.starts_with(ENGINE_TEST_CRATES) {
+            // Scan included helpers at the same brace depth as the include.
+            let mut expanded = String::new();
+            let mut copied = 0;
+            for (start, end, included) in included_files(path, src, &m) {
+                if let Some(text) = sources.get(included.as_str()) {
+                    expanded.push_str(&src[copied..start]);
+                    expanded.push_str(text);
+                    expanded.push('\n');
+                    copied = end;
+                }
+            }
+            if copied != 0 {
+                expanded.push_str(&src[copied..]);
+                m = mask(&expanded);
+            }
+        }
         let regions = test_regions(path, &m, &tests_in(&m));
         let depths = brace_depths(&m);
         let mut nested = HashSet::new();
@@ -2935,9 +2958,16 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     // `wait_until` panics when a wait takes too long, which checks nothing about the result.
     let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
     testkit.retain(|(name, ..)| name != "wait_until");
+    let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
-        .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
+        .map(|(krate, own)| {
+            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let engine = if krate.starts_with(ENGINE_TEST_CRATES) { &engine[..] } else { &[][..] };
+            let names: HashSet<&str> = own.iter().map(|d| d.0.as_str()).collect();
+            let shared = engine.iter().filter(|d| !names.contains(d.0.as_str()));
+            (krate.clone(), checking(HashSet::new(), own.iter().chain(testkit).chain(shared)))
+        })
         .collect();
     for (path, own, names) in by_file {
         if names.is_empty() {
@@ -3030,6 +3060,48 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
 
 /// The crate whose test helpers every crate can call.
 const TESTKIT: &str = "crates/testkit";
+
+/// The start of the paths of the crates that hold only the engine's tests
+/// (`crates/engine-tests-*`) and of the crate with the helpers they share
+/// (`crates/engine-test-support`).
+const ENGINE_TEST_CRATES: &str = "crates/engine-test";
+
+/// The crate whose helpers every engine test crate can call.
+const ENGINE_TEST_SUPPORT: &str = "crates/engine-test-support";
+
+/// Whether an engine test crate can use helpers of the file at `path`: it is in
+/// [`ENGINE_TEST_SUPPORT`], or in the folder of the files that the engine and those crates both
+/// `include!`.
+fn is_engine_test_helper(path: &str) -> bool {
+    crate_of(path) == ENGINE_TEST_SUPPORT || path.starts_with("crates/engine/src/tests/support/")
+}
+
+/// The line ranges and target paths of standalone `include!` calls.
+fn included_files(path: &str, src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut offset = 0;
+    src.split_inclusive('\n')
+        .filter_map(|line| {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim_start();
+            let at = start + line.len() - trimmed.len();
+            let file = trimmed.trim_end().strip_prefix("include!(\"")?.strip_suffix("\");")?;
+            if !m[at..].starts_with(b"include!(") {
+                return None;
+            }
+            let mut parts: Vec<&str> = folder.split('/').collect();
+            for part in file.split('/') {
+                if part == ".." {
+                    parts.pop();
+                } else {
+                    parts.push(part);
+                }
+            }
+            Some((start, offset, parts.join("/")))
+        })
+        .collect()
+}
 
 /// `known` and the names among `defs` that check something, directly or through another of
 /// `defs` or a name of `known`. Calls do not say which of several functions with one name they
@@ -17526,6 +17598,32 @@ mod tests {
     }
 
     #[test]
+    fn the_engines_test_crates_reach_the_helpers_they_share() {
+        let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
+        let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
+        let path = "crates/engine-tests-draw/src/cmd/align.rs";
+        let of = |shared: &str, src: &str| {
+            let files = [(shared, helper), (path, src), ("crates/y/src/tests.rs", test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+            Ctx { helpers: asserting_helpers(&files), ..Ctx::default() }
+        };
+        let including = format!("{test}include!(\"../../../engine/src/tests/support/cmd/align.rs\");\n");
+        let included = "crates/engine/src/tests/support/cmd/align.rs";
+        for (shared, src) in [("crates/engine-test-support/src/history.rs", test), (included, including.as_str())] {
+            let ctx = of(shared, src);
+            assert_eq!(hits_in(path, src, &ctx), [], "{shared}");
+            assert_eq!(hits_in("crates/y/src/tests.rs", test, &ctx), [(2, "no-assertion")], "{shared} is not a helper of another crate");
+        }
+        assert_eq!(hits_in(path, test, &of(included, test)), [(2, "no-assertion")], "a file that the crate does not include");
+        let files =
+            [(included, helper), (path, including.as_str()), ("crates/engine-tests-draw/src/cmd/sibling.rs", "pub fn same(a: u8, b: u8) {}\n")]
+                .map(|(p, s)| (p.to_owned(), s.to_owned()));
+        let ctx = Ctx { helpers: asserting_helpers(&files), ..Ctx::default() };
+        assert_eq!(hits_in(path, &including, &ctx), [], "the included `same` wins in its own module");
+        let own = format!("{test}fn same(a: u8, b: u8) {{\n    f(a, b);\n}}\n");
+        assert_eq!(hits_in(path, &own, &of("crates/engine-test-support/src/history.rs", &own)), [(2, "no-assertion")], "the crate's own `same` wins");
+    }
+
+    #[test]
     fn generic_asserting_calls_count_for_functions_and_methods() {
         for call in ["check_round_trip::<u8>()", "check_round_trip::<A, Vec<B>>(x)", "value.check::<T>()", "value.check :: <Vec<Vec<T>>> ()"] {
             let src = format!("#[test]\nfn t() {{\n    {call};\n}}\n");
@@ -17690,6 +17788,8 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/engine-tests-draw/src/cmd/live/mesh.rs",
+            "crates/engine-test-support/src/history.rs",
         ] {
             assert_eq!(hits_in(test_file, shipped, &ctx()), [(2, "sleep")], "{test_file}");
         }

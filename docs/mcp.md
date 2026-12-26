@@ -6675,7 +6675,8 @@ through `$`:
   and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
   text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
-  through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
+  through edits made through the story's ranges, and through `duplicate`, `move`, `changeCaseTo`, `app.cut()` and
+  `app.paste()` on the text of one of its frames. It throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
 - A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
@@ -8962,7 +8963,10 @@ with the workspace, and toolbars saved before command buttons existed load witho
 that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
 a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary` and `cut.export` as `ui.cutDialog`,
 and `window.toolbar.list` reports those ids. When several saved buttons load as one, it takes the first of their labels
-that is valid. Command buttons are VectorCraft's own.
+that is valid. A toolbar whose command buttons all show an icon alone widens until its tools, the Edit Toolbar button,
+the command buttons and the + button stand in one row; narrower, the command buttons and the + button stand under the
+tools, side by side in the toolbar's columns. A button that shows a label or a slot number has a line of its own at
+every width. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are

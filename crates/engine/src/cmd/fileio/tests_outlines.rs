@@ -11,8 +11,8 @@ use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol,
-    SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
+    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol, SymbolNineSlice,
+    SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
 use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
@@ -21,23 +21,11 @@ use super::load::outlined_if_asked;
 use super::*;
 use crate::tests_typeclip::same_look;
 
+include!("../../tests/support/cmd/fileio/tests_outlines.rs");
+
 const HELD: &str =
     "type that would look different as outlines, such as type in a repeat, blend, symbol or opacity mask, was not converted to outlines";
 const TOO_MANY: &str = "type in a clipping path that makes too many objects was not converted to outlines";
-
-fn is_type(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_))
-}
-
-/// Point type at (`x`, `y`), 40 pt.
-fn label(d: &mut Document, text: &str, (x, y): (f64, f64), color: Color) -> Node {
-    let style = CharStyle { size: 40.0, fill: Paint::solid(color), ..CharStyle::default() };
-    Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(x, y), text, style))))
-}
-
-fn square(d: &mut Document, r: Rect, color: Color) -> Node {
-    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
-}
 
 fn group(d: &mut Document, children: Vec<Node>) -> Node {
     Node::group(d.alloc_id(), children.into_iter().map(Arc::new).collect())
@@ -57,36 +45,10 @@ fn bent(d: &mut Document, n: Node) -> Node {
     Node::new(d.alloc_id(), envelope)
 }
 
-fn masked(n: Node, art: Node) -> Node {
-    n.with_mask(Some(Box::new(OpacityMask::new(art, true))))
-}
-
-fn add(d: &mut Document, n: Node) {
-    let layer = d.layers[0].id;
-    d.insert(Some(layer), usize::MAX, n).unwrap();
-}
-
-fn add_symbol(d: &mut Document, name: &str, art: Node) {
-    d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
-}
-
-fn instance(d: &mut Document, name: &str, x: f64, y: f64) -> Node {
-    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, y)) })
-}
-
 /// `d` opened with its type as outlines, and the notes on it.
 fn outlined(d: &Document) -> (Document, Vec<String>) {
     let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
     outlined_if_asked(d.clone(), vec![], &opts)
-}
-
-/// How many objects of `d`'s art, opacity masks included, `wants` holds for.
-fn count(d: &Document, wants: impl Fn(&Node) -> bool) -> usize {
-    let mut found = 0;
-    for root in d.art_roots() {
-        walk_with_masks(root, &mut |n| found += usize::from(wants(n)));
-    }
-    found
 }
 
 /// The page of `d`, 200 × 200 pt, which draws black pixels.
@@ -851,35 +813,4 @@ fn clipping_type_past_the_object_limit_in_symbols_gives_one_warning() {
     let (out, warnings) = vectorcraft_doc::live::with_generation_budget(1, || outlined(&d));
     assert_eq!(warnings, [TOO_MANY]);
     assert_eq!(count(&out, is_type), 2, "the repeats keep their type");
-}
-
-/// A `.ai` saved without PDF compatibility placed with its type as outlines brings no live type
-/// in the opacity masks and symbols it uses.
-#[test]
-fn an_ai_without_pdf_part_places_its_masks_and_symbols_with_type_as_outlines() {
-    let mut d = Document::new(200.0, 200.0);
-    let art = label(&mut d, "Hi", (0.0, 40.0), Color::BLACK);
-    add_symbol(&mut d, "Word", art);
-    let word = instance(&mut d, "Word", 20.0, 20.0);
-    add(&mut d, word);
-    let art = label(&mut d, "MASK", (20.0, 170.0), Color::WHITE);
-    let block = square(&mut d, Rect::new(0.0, 100.0, 200.0, 200.0), Color::BLACK);
-    add(&mut d, masked(block, art));
-    let file = encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1;
-    let data = vectorcraft_format::base64_encode(&file);
-
-    let place = |text_as: &str| {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        let r = s.execute("file.place", &json!({"name": "word.ai", "dataBase64": data, "link": false, "textAs": text_as})).unwrap();
-        let id = NodeId(r["ids"][0].as_u64().unwrap());
-        let doc = Document::clone(&s.doc().unwrap().doc);
-        assert!(doc.node(id).is_some(), "{r}");
-        doc
-    };
-    assert_eq!(count(&place("text"), is_type), 2);
-    let placed = place("outlines");
-    assert_eq!(count(&placed, is_type), 0, "no type left");
-    assert_eq!(count(&placed, |n| n.extras().type_outlines), 2, "the outlines are there");
-    assert!(placed.symbols.iter().any(|s| s.name == "Word"), "the symbol is still a definition");
 }

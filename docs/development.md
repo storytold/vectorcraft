@@ -698,10 +698,13 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   (opening, saving, placing, exporting, links, color management, print and type) and `-session`
   (commands in general, selection, layers, history, preferences, libraries, plug-ins and scripts).
   Add a new test to the crate of its area. A test that needs a private item of the engine, or a
-  counter that only the engine's test build has, goes in `crates/engine/src/tests`. Helpers that more
-  than one of the four crates uses are in `crates/engine-test-support`. After a change to the engine,
-  run its own tests and those of the four crates; `cargo nextest run -p vectorcraft-engine-tests-draw`
-  runs one of them.
+  counter that only the engine's test build has, stays in the engine: beside the code it tests, or in
+  `crates/engine/src/tests`. In the four crates, the tests of `crates/engine/src/cmd/wand.rs` are in
+  `src/cmd/wand.rs` or `src/cmd/wand/tests.rs`, and the same goes for the other files of the engine.
+  Helpers that more than one of the four crates uses are in `crates/engine-test-support`; helpers that
+  the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
+  engine, run its own tests and those of the four crates;
+  `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
