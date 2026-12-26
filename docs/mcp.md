@@ -23556,8 +23556,10 @@ Repeater, the envelope's own shape and a blend's spine do not take part. A blend
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
 
-The result of a Pathfinder command other than Trap or of Expand Compound Shape, and the instance that replaces the art of
+The result of a Pathfinder command other than Trap, and the instance that replaces the art of
 a new, duplicated or redefined symbol, have the options that all the shown objects they are made of have, or else none.
+The result of Expand Compound Shape has the compound shape's own options. When the shape has none, the result has the
+options that all its shown members have, or else none. The outline limit below applies in both cases.
 The group of traps that Trap adds has none, and the objects it traps keep theirs. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
 Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs

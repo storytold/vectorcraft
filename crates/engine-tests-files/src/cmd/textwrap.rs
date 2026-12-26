@@ -901,6 +901,23 @@ mod tests {
         }
     }
 
+    /// Expand Compound Shape gives its result the options set on the shape, whatever its members have.
+    #[test]
+    fn expanding_a_compound_shape_keeps_its_own_text_wrap() {
+        for members in [[Some(WRAP), Some(WRAP)], [Some(WRAP), None], [None, None]] {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &[(sources[0], members[0]), (sources[1], members[1])]);
+            apply(&mut s, &sources, "object.compoundShape.make", &json!({}));
+            let shape = above_type(&s).0[0];
+            wrap_each(&mut s, &[(shape, Some(OTHER))]);
+            apply(&mut s, &[shape], "object.compoundShape.expand", &json!({}));
+            let (ids, wraps) = above_type(&s);
+            let [made] = ids[..] else { panic!("{members:?}: one object, got {ids:?}") };
+            assert_eq!(wraps, [(made, OTHER)], "{members:?}");
+        }
+    }
+
     /// The boundary of a Repeater does not count among the objects it repeats, and keeps its own text
     /// wrap options through Make and Release.
     #[test]
