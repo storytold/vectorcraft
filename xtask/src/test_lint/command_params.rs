@@ -912,7 +912,8 @@ fn named(m: &[u8], arg: Span) -> Option<(&str, usize)> {
 fn local(m: &[u8], all: &[Callable], arg: Span) -> Option<Span> {
     let (name, at) = named(m, arg)?;
     let Some(Source::Let(value)) = source(m, all, name, at) else { return None };
-    words(m, b"mut", statement_start(m, 0, value.0), value.0).is_empty().then_some(value)
+    // Neither `let mut p = …` nor `let p = &mut …`.
+    words(m, b"mut", statement_start(m, 0, value.0), unborrowed(m, value).0).is_empty().then_some(value)
 }
 
 /// The keys written in the object of a `json!`, with where each is. `None` for another expression.
@@ -1154,6 +1155,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }
         for body in [
             format!("let mut p = json!({{\"tracking\": 1}});\np = json!({{}});\n{run}"),
+            format!("let p = &mut json!({{\"tracking\": 1}});\n*p = json!({{}});\n{}", run.replace("&p", "p")),
             format!("let p = json!({{\"tracking\": 1}});\nlet p = json!({{\"align\": 1}});\n{run}"),
             format!("let p = json!({{\"tracking\": 1}});\nlet p = only_listed(p);\n{run}"),
             format!("let p = json!({{\"tracking\": 1}});\n{}", run.replace("unwrap", "unwrap_err")),
