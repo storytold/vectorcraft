@@ -1834,6 +1834,27 @@ fn a_moved_brushed_strokes_clipped_image_holds_its_brush_art() {
     assert_eq!(pixel(&drawn, 115, 180)[3], 0, "inside the image padding past the brush art");
 }
 
+/// The image of an inside or outside stroke's own Rasterize with Create Clipping Mask is cut to the side
+/// of the path that the stroke paints, in place and moved by a Transform effect: its white background
+/// doesn't show on the other side.
+#[test]
+fn an_aligned_strokes_clipped_image_stays_on_its_side() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true})));
+    for (align, painted, clear) in [(vectorcraft_doc::StrokeAlign::Outside, 90, 110), (vectorcraft_doc::StrokeAlign::Inside, 110, 90)] {
+        for moved in [false, true] {
+            let fx = [raster.clone(), ("distort.transform", json!({"moveH": 6}))];
+            let mut d = on_item(stroked(&fx[..1 + usize::from(moved)]), &[]);
+            let l = d.layers[0].id;
+            Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().align = align;
+            let drawn = draw(&d, 10.0, 400);
+            // The left side of the path is at x 10, and the stroke is 2 pt wide on one side of it.
+            let right = if moved { 60 } else { 0 };
+            assert!(pixel(&drawn, painted + right, 180)[3] > 200, "{align:?} moved {moved}: the stroke");
+            assert_eq!(pixel(&drawn, clear + right, 180)[3], 0, "{align:?} moved {moved}: the other side of the path");
+        }
+    }
+}
+
 /// A stroke's own Rasterize with Create Clipping Mask, Feather and Inner Glow keep its arrowhead, in
 /// place and moved by a Transform effect.
 #[test]

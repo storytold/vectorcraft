@@ -73,7 +73,7 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     });
     let outline = brushed.unwrap_or_else(|| {
         let width = effects::stroke::aligned_width(st, effects::stroke::is_closed(&path));
-        crate::stroke::painted_outline(&path, st, width, effects::stroke::OUTLINE_TOL)
+        crate::stroke::painted_outline(&path, GeomContext::of(n).rule, st, width, effects::stroke::OUTLINE_TOL)
     });
     Some((outline, FillRule::NonZero))
 }

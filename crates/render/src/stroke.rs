@@ -3,21 +3,29 @@
 
 use crate::effects;
 use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Shape, Vec2};
-use craft_geom::BezPath;
 use craft_geom::bez::has_length;
+use craft_geom::{BezPath, FillRule, PathData};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean_checked};
 use vectorcraft_doc::{StrokeAlign, StrokeLayer};
 
 /// The outline, to fill non-zero, of what plain stroke `st` paints along `path` at `width`: its line
 /// ([`outline`]) and its arrowheads, all turned the same way round. Outlines of opposite turns would
-/// leave a hole where they overlap.
-pub(crate) fn painted_outline(path: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+/// leave a hole where they overlap. A stroke aligned inside or outside a closed path, filled with
+/// `rule`, is cut to its side, but kept whole when that fails or loses a thin part of it.
+pub(crate) fn painted_outline(path: &BezPath, rule: FillRule, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
     let pieces = effects::stroke::stroke_pieces(path, st);
     let mut all = outline(&pieces.line, st, width, tol);
     for head in pieces.heads {
         let opposite = all.area() * head.outline.area() < 0.0;
         all.extend(if opposite { head.outline.reverse_subpaths() } else { head.outline });
     }
-    all
+    let op = match st.align {
+        StrokeAlign::Inside if effects::stroke::is_closed(path) => BoolOp::Intersect,
+        StrokeAlign::Outside if effects::stroke::is_closed(path) => BoolOp::Difference,
+        _ => return all,
+    };
+    let (whole, area) = (PathData::from_bezpath(&all), PathData::from_bezpath(path));
+    try_boolean_checked(&whole, FillRule::NonZero, &area, rule, op, DEFAULT_PRECISION).map_or(all, |cut| cut.to_bezpath())
 }
 
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
