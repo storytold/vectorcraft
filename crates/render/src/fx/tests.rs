@@ -7987,10 +7987,8 @@ fn inner_glow_clips_feathered_type_to_the_reduced_grid() {
     use super::pixels::PIXEL_CONTENT_BUDGET;
 
     let _fonts = fonts_steady();
-    let effects = [
-        ("stylize.feather", json!({"radius": 2})),
-        ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})),
-    ];
+    let effects =
+        [("stylize.feather", json!({"radius": 2})), ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}))];
     let baseline = 40.61_f64;
     let d = type_page(Point::new(10.37, baseline), "H", false, &effects);
     let opts = page_options(crate::AntiAlias::Type);
