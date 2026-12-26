@@ -4,7 +4,7 @@
 //! layer, its clipping path a copy of the mask's.
 
 use super::containers::TypePaint;
-use super::document::is_wrap_object;
+use super::document::holds_wrap_object;
 use super::types::{Frame, GState, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
@@ -439,7 +439,7 @@ impl Reader<'_> {
                 self.doc.text_threads.push(story);
             }
             // Area type below the mask's copy flows around it.
-            let wraps = is_wrap_object(&mask);
+            let wraps = holds_wrap_object(&mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
             let strokes = self.multi_mask.as_ref().map(|m| m.strokes.clone()).unwrap_or_default();

@@ -23553,6 +23553,18 @@ fn a_multi_layer_mask_can_be_linked_area_type() {
     assert_ne!(threads[0], threads[1], "each layer has a copy of its own");
 }
 
+/// Later area type flows around the frames of a multi-layer mask of linked type with wrap options, so as a mask it clips its
+/// own group alone, with a warning. After such a mask without the options it clips the whole layer.
+#[test]
+fn linked_type_with_wrap_options_as_a_multi_layer_mask_is_a_wrap_object() {
+    let (linked, area, square) = (linked_type("7"), wrapped_area("7"), masked(15.0));
+    for (own, wraps) in [(String::new(), false), (wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]), true)] {
+        let r = read7(&format!("{}Mb\n{linked}{own}Md\n{square}MB\n*w\n{area}{square}*W\n{END7}", begin7("A", 1)));
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{:?}", r.warnings);
+        assert!(matches!(r.doc.layers[0].kind, NodeKind::Layer { clip, .. } if clip != wraps), "{:?}", r.doc.layers[0]);
+    }
+}
+
 /// Each layer's copy of a mask of type counts its characters and the points of its frames against the reader's limit of
 /// objects.
 #[test]

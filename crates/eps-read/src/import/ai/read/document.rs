@@ -20,6 +20,11 @@ pub(super) fn is_wrap_object(n: &Node) -> bool {
     n.visible && n.extras().wrap.is_some() && has_wrap_outline(n)
 }
 
+/// Is `n` a wrap object, or a visible group that holds one, such as the group of a linked text object's frames?
+pub(super) fn holds_wrap_object(n: &Node) -> bool {
+    is_wrap_object(n) || (n.visible && matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| holds_wrap_object(c))))
+}
+
 /// Does this object's geometry supply a wrap outline?
 fn has_wrap_outline(n: &Node) -> bool {
     match &n.kind {
@@ -3130,6 +3135,23 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
+    #[test]
+    fn a_group_holds_the_wrap_objects_shown_in_it() {
+        let group = |n: Node, visible: bool| {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(n)]);
+            group.visible = visible;
+            group
+        };
+        let outline = kurbo::Shape::to_path(&Rect::new(0.0, 0.0, 10.0, 10.0), 0.1);
+        let plain = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&outline), Default::default());
+        let mut wraps = plain.clone();
+        wraps.extras_mut().wrap = Some(TextWrap::default());
+        assert!(!holds_wrap_object(&group(plain, true)));
+        assert!(holds_wrap_object(&wraps) && holds_wrap_object(&group(group(wraps.clone(), true), true)));
+        assert!(!holds_wrap_object(&group(group(wraps, false), true)), "the group in it is hidden");
+    }
 
     /// The names in art are those of its objects and of what their paints are linked to: a swatch, a
     /// gradient, the swatches of its stops, and a pattern, in a mask's art and in what a group holds

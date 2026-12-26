@@ -1,5 +1,5 @@
 use super::directives::{holds_text_slot, masks_with_text_slot, pair_ids};
-use super::document::{BindingRef, is_wrap_object, slot_of};
+use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_of};
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
@@ -101,7 +101,7 @@ impl<'a> Reader<'a> {
                 // Legacy text passes its clipping paths to the parent below any lifted type.
                 let wraps = can_wrap
                     && (f.wraps.any()
-                        || (!matches!(f.kind, Kind::LegacyText) && f.clips.iter().any(|&i| f.children.get(i).is_some_and(is_wrap_object))));
+                        || (!matches!(f.kind, Kind::LegacyText) && f.clips.iter().any(|&i| f.children.get(i).is_some_and(holds_wrap_object))));
                 let closed = self.pop_frame().ok_or_else(|| format!("`{what}` closes nothing"));
                 if let Some(parent) = self.frames.last_mut().filter(|_| wraps) {
                     parent.wraps.note(parent.children.len());
@@ -349,7 +349,7 @@ impl<'a> Reader<'a> {
     /// Area type below a visible container flows around lifted type with wrap options from its stand-in.
     fn note_lifted_wraps(&mut self, kids: &[Node], clips: &[usize], visible: bool) {
         if visible
-            && clips.iter().any(|&i| kids.get(i).is_some_and(is_wrap_object))
+            && clips.iter().any(|&i| kids.get(i).is_some_and(holds_wrap_object))
             && let Some(parent) = self.frames.last_mut()
         {
             parent.wraps.note(parent.children.len());
