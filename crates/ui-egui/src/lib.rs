@@ -182,7 +182,8 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
-    pub canvas: CanvasCache,
+    /// What the canvas keeps between frames. Boxed: it is large, and this struct can lie on the stack.
+    pub canvas: Box<CanvasCache>,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,

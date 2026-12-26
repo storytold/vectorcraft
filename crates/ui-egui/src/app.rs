@@ -132,7 +132,7 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
-            canvas: CanvasCache {
+            canvas: Box::new(CanvasCache {
                 contour_fallback: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
@@ -209,6 +209,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
+                typed_first_text: false,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -255,7 +256,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
-            },
+            }),
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),
@@ -648,6 +649,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
+            self.canvas.typed_first_text = false;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
