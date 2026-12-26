@@ -179,6 +179,9 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
+//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -316,6 +319,7 @@ mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
+mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
@@ -406,6 +410,7 @@ pub enum Rule {
     ExactRounding,
     CacheKey,
     UnlistedParam,
+    UnknownCommand,
     SessionFonts,
     BareRefusal,
     SetCompare,
@@ -477,6 +482,7 @@ impl Rule {
         Rule::ExactRounding,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
         Rule::SetCompare,
@@ -548,6 +554,7 @@ impl Rule {
             Rule::ExactRounding => "exact-rounding",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
@@ -659,6 +666,9 @@ impl Rule {
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::UnknownCommand => {
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -930,7 +940,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let beside = read_all(root, &helper_files)?;
     let sources = read_all(root, &present)?;
     // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
-    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    // A test of the app can also run a command of the app.
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };

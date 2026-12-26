@@ -495,7 +495,7 @@ fn local_runs(file: &File, all: &[Callable], start: usize, end: usize, steps: us
 }
 
 /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
-fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
+pub(super) fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
     let m = &file.m;
     let text = norm(&m[from..to]);
     let std = |path: &str| matches!(path, "std::mem::drop" | "core::mem::drop");
