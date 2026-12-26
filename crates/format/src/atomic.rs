@@ -960,13 +960,13 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         }
         let from_verbatim = verbatim_if_long(from);
         let to_verbatim = verbatim_if_long(to);
-        tempfile::TempPath::try_from_path(from_verbatim.as_deref().unwrap_or(from))?
-            .persist_noclobber(to_verbatim.as_deref().unwrap_or(to))
-            .map_err(|mut e| {
+        tempfile::TempPath::try_from_path(from_verbatim.as_deref().unwrap_or(from))?.persist_noclobber(to_verbatim.as_deref().unwrap_or(to)).map_err(
+            |mut e| {
                 // `from` stays: its content can still be copied.
                 e.path.disable_cleanup(true);
                 e.error
-            })
+            },
+        )
     }
     #[cfg(not(windows))]
     {
