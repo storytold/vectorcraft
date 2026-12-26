@@ -1589,14 +1589,21 @@ impl Writer<'_> {
     /// [`crate::import::MAX_DASH_CHECKS`], and leaves the drawn look where it fails or none is left. Of the
     /// objects written, only type takes one of those checks: no other object is written with such a
     /// stroke in its style ([`object_reads`]). A brushed stroke beside it fails the comparison: the look
-    /// holds the brush's art, and the type is compared without the document's brushes.
+    /// holds the brush's art, and the type is compared without the document's brushes. Type with a
+    /// stroke that no style holds ([`Self::stroke_filter`]) isn't compared: it is written as its outlines.
     fn dashes_read(&mut self, n: &Node, orig: &Node, t: &TextObject) -> bool {
         // Version 14 data is older than the setting ([`Self::stroke_filter`]).
         if !self.version.holds(15) || self.dash_checks_left == 0 || self.dash_compares_left == 0 {
             return false;
         }
-        let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
-        if orig.appearance.items.iter().any(brushed) {
+        let unread = |i: &AppearanceItem| match i {
+            AppearanceItem::Stroke(s) if !s.paint.is_none() => {
+                let unwritten = s.overprint || s.dash.as_ref().is_some_and(|d| d.is_dashed() && ai_ops::written_dashes(d).is_none());
+                unwritten || s.visible && s.brush.is_some()
+            }
+            _ => false,
+        };
+        if orig.appearance.items.iter().any(unread) {
             return false;
         }
         let live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t))), ..orig.clone() };

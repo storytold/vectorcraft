@@ -13580,26 +13580,30 @@ fn type_past_the_checks_of_aligned_dashes_is_written_as_its_outlines() {
     assert_eq!(saved(&doc), (most, 1, most as u64, false));
 }
 
-/// Type whose dashes are too fine to compare isn't drawn to compare it, so however much of it comes
-/// first, type after it with dashes the reader would keep is written as type.
+/// Type whose dashes are too fine to compare, or of more lengths than a style holds, isn't drawn to
+/// compare it, so however much of it comes first, type after it with dashes the reader would keep is
+/// written as type.
 #[test]
 fn type_with_dashes_too_fine_to_compare_leaves_room_for_other_type() {
-    let mut doc = one_swatch_document(400.0, 100.0);
-    let mut add = |width: f64, text: &str| {
-        let mut n = label(&mut doc, 20.0, 60.0, text);
-        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(width, &[3.0, 2.0]))], ..Appearance::default() }.into();
-        put(&mut doc, n);
-    };
-    for _ in 0..=2 * crate::import::MAX_DASH_CHECKS {
-        add(0.25, "l");
+    let long = [3.0, 2.0].repeat(4);
+    for (what, first) in [("too fine", corner_dashes(0.25, &[3.0, 2.0])), ("eight lengths", corner_dashes(1.5, &long))] {
+        let mut doc = one_swatch_document(400.0, 100.0);
+        let mut add = |stroke: StrokeLayer, text: &str| {
+            let mut n = label(&mut doc, 20.0, 60.0, text);
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+            put(&mut doc, n);
+        };
+        for _ in 0..=2 * crate::import::MAX_DASH_CHECKS {
+            add(first.clone(), "l");
+        }
+        add(corner_dashes(1.5, &[3.0, 2.0]), "Kept");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let kept: Vec<&Node> = back.layers[0].children().unwrap().iter().map(|n| &**n).filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+        let [kept] = kept.as_slice() else { panic!("{what}, one text object: {kept:?}") };
+        assert_eq!(kept.name.as_deref(), Some("Kept"), "{what}");
     }
-    add(1.5, "Kept");
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    let back = read_back(&doc);
-    let kept: Vec<&Node> = back.layers[0].children().unwrap().iter().map(|n| &**n).filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
-    let [kept] = kept.as_slice() else { panic!("one text object: {kept:?}") };
-    assert_eq!(kept.name.as_deref(), Some("Kept"));
 }
 
 /// A graphic style with dashes aligned to corners is written in the panel with them, and type linked to
