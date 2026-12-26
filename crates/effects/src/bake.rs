@@ -1001,10 +1001,11 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
 /// The placed files that the layers of `d` show, a file after those placed in it, each with the
 /// deepest level ([`LEVEL`]) at which its art takes the place of a placed document: also in the art of
 /// symbols, as their instances and the inline graphics in type show it. What the export does not write is
-/// left out ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend. So
-/// are clipping paths, in which a placed document clips by its frame. `clear`: also those at 0% opacity
+/// left out ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend.
+/// Placed documents used as clipping geometry are left out. `clear`: also those at 0% opacity
 /// ([`undrawn`]), those among the original shapes of a Shaper group, those in a Repeater that makes no
-/// copies and those among the sources of a Template Repeater that no area draws. `masks`: also those in enabled opacity masks.
+/// copies and those among the sources of a Template Repeater that no area draws. `masks`: also those
+/// in enabled opacity masks, including masks on the parts a clipping path paints.
 fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
     /// ([`symbol_overrides::SymbolOverride::path`]), and whether that hides them. Without them where
@@ -1089,15 +1090,36 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             self.shows(part, shown, level);
         }
 
-        /// Looks through `n`, `level` deep in the art of `part`.
-        fn add(&mut self, n: &Node, in_blend: bool, part: usize, level: usize) {
+        fn leaves_out(&self, n: &Node, in_blend: bool) -> bool {
             let left_out = if PLACING.with_borrow(Option::is_some) { unwritten(n) } else { !n.visible };
-            if (left_out || !self.clear && n.opacity <= 0.0) && !in_blend || n.is_template() {
-                return;
-            }
+            (left_out || !self.clear && n.opacity <= 0.0) && !in_blend || n.is_template()
+        }
+
+        fn add_mask(&mut self, n: &Node, part: usize, level: usize) {
             if let Some(mask) = n.extras().mask.as_ref().filter(|m| self.masks && !m.disabled) {
                 self.add(&mask.drawn_art(), false, part, level + 1);
             }
+        }
+
+        /// Look through masks on a painted part and the members of any group of paint pieces.
+        fn add_clip_masks(&mut self, n: &Node, part: usize, level: usize) {
+            if self.leaves_out(n, false) {
+                return;
+            }
+            self.add_mask(n, part, level);
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                for child in children {
+                    self.add_clip_masks(child, part, level + 1);
+                }
+            }
+        }
+
+        /// Looks through `n`, `level` deep in the art of `part`.
+        fn add(&mut self, n: &Node, in_blend: bool, part: usize, level: usize) {
+            if self.leaves_out(n, in_blend) {
+                return;
+            }
+            self.add_mask(n, part, level);
             let members: Cow<[Arc<Node>]> = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
                     let file = if let Some(&file) = self.files.get(&p.key) {
@@ -1131,6 +1153,15 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             let live = matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
             let inside = level + if live { 3 } else { 1 };
             let blend = shows_hidden_members(n, in_blend);
+            if self.masks
+                && n.clips()
+                && let Some(clip) = members.first()
+            {
+                let paint = clip.clip_paint();
+                for painted in [paint.background, paint.fill, paint.stroke].iter().flatten() {
+                    self.add_clip_masks(painted, part, inside);
+                }
+            }
             // The original shapes that a Shaper group keeps at 0% opacity do not draw, and the steps of a
             // blend do not show them either.
             let first = usize::from(n.clips() || !self.clear && n.extras().shaper.is_some());

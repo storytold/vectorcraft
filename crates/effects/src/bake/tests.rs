@@ -2831,6 +2831,32 @@ fn placed_documents_that_do_not_draw_take_the_allowance_last() {
     }
 }
 
+/// A clipping path's mask draws when the path paints and the writer includes opacity masks.
+#[test]
+fn placed_documents_in_masks_on_painted_clipping_paths_are_baked() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let key = "repeater-in-painted-clip-mask";
+    for (painted, no_masks) in [(true, false), (true, true), (false, false)] {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let look = if painted { Appearance::default_art() } else { Appearance::basic(Paint::None, Paint::None, 0.0) };
+        let mut clip = Node::path(NodeId(702), path.clone(), look);
+        clip.set_clipping_path(true);
+        clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+        let art = Node::path(NodeId(703), path, Appearance::default_art());
+        let group = Node::new(NodeId(704), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let layers = WrittenLayers { no_masks, ..WrittenLayers::default() };
+        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        let draws = painted && !no_masks;
+        assert_eq!(out.baked_placed_art(key).is_some(), draws, "painted: {painted}, no masks: {no_masks}");
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), draws);
+    }
+}
+
 /// A placed document in the art of a symbol draws as the instances show it: one that every instance
 /// gives 0% opacity takes the allowance last, and the hidden root of the art is shown.
 #[test]
