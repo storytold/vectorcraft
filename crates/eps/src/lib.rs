@@ -60,8 +60,8 @@ pub use vectorcraft_eps_read::import::import;
 pub use vectorcraft_eps_read::{
     AiLayers, DOS_HEADER, DOS_MAGIC, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, Raster,
     STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with,
-    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, dcs,
-    decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
+    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    dcs, decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
     is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, metafile_preview, native, page, page_widths_note,
     sections, thumbnail,
 };

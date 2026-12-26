@@ -338,6 +338,7 @@ use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
+mod program;
 mod read_symbols;
 mod writer;
 mod zstd;
@@ -345,6 +346,7 @@ pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
+use program::Program;
 use writer::Writer;
 
 /// The version comment's value: the creator version of the newest files users sent.
@@ -474,7 +476,15 @@ pub fn export_ai_editing(doc: &Document, o: &AiEditingOptions) -> Result<AiEditi
 
 /// [`export_ai_editing`] writing at most `max_objects` objects, counted as the reader counts them.
 fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Result<AiEditingOutput, String> {
-    export_held(doc, o, max_objects, true, None)
+    let Written { program, header, warnings } = export_held(doc, o, max_objects, true, None)?;
+    Ok(AiEditingOutput { program: program.to_vec().map_err(|e| e.to_string())?, header, warnings })
+}
+
+/// [`AiEditingOutput`] before its program is one run of bytes.
+struct Written {
+    program: Program,
+    header: Vec<u8>,
+    warnings: Vec<String>,
 }
 
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
@@ -483,13 +493,7 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art.
-fn export_held(
-    source: &Document,
-    o: &AiEditingOptions,
-    max_objects: usize,
-    keep_wraps: bool,
-    eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
@@ -513,7 +517,7 @@ fn export_held_inner(
     max_objects: usize,
     (keep_wraps, designs_live, image_effects): (bool, bool, writer::ImageEffects),
     eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+) -> Result<Written, String> {
     let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages, until the document is baked.
@@ -742,39 +746,10 @@ fn export_held_inner(
         s.push_str(&w.texts.section(doc));
     }
     s.push_str("%%EndSetup\n");
-    s.push_str(&w.body);
-    s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n");
-    // Lines end in CR LF, as in the files users sent; line breaks inside strings are escaped.
-    let program = splice(&crlf(&s), &w.payloads);
-    Ok(AiEditingOutput { program, header: crlf(&header), warnings: w.warnings })
-}
-
-/// `s` with each line ending in CR LF.
-fn crlf(s: &str) -> Vec<u8> {
-    s.replace('\n', "\r\n").into_bytes()
-}
-
-/// `text` with each payload's mark (`\u{1}`, its index in `payloads`, `\u{1}`) replaced by its
-/// bytes. Strings are written with that byte escaped, so a mark is never part of one.
-fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
-    let mark = writer::PAYLOAD as u8;
-    if payloads.is_empty() {
-        return text.to_vec();
-    }
-    let mut out = Vec::with_capacity(text.len() + payloads.iter().map(Vec::len).sum::<usize>());
-    let mut parts = text.split(|b| *b == mark);
-    if let Some(first) = parts.next() {
-        out.extend_from_slice(first);
-    }
-    // The parts alternate: an index, then the text up to the next mark.
-    while let (Some(index), Some(rest)) = (parts.next(), parts.next()) {
-        let payload = std::str::from_utf8(index).ok().and_then(|i| i.parse::<usize>().ok()).and_then(|i| payloads.get(i));
-        if let Some(p) = payload {
-            out.extend_from_slice(p);
-        }
-        out.extend_from_slice(rest);
-    }
-    out
+    let end = "%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n".to_string();
+    let program = Program { text: vec![s, w.body, end], payloads: w.payloads };
+    // Lines end in CR LF, as in the program.
+    Ok(Written { program, header: header.replace('\n', "\r\n").into_bytes(), warnings: w.warnings })
 }
 
 /// `doc` with its geometry effects and group paint baked ([`vectorcraft_effects::bake_document`]),
@@ -1494,40 +1469,57 @@ fn with_parts(n: &Node, art: Option<Arc<Node>>, members: Vec<Option<Arc<Node>>>)
 /// version's files), its header as the `AIMetaData`, and the version numbers that go with that form; and what
 /// it couldn't hold.
 pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData, Vec<String>), String> {
-    let out = export_ai_editing(doc, o)?;
+    let Written { program, header, warnings } = export_held(doc, o, crate::import::MAX_EDITING_OBJECTS, true, None)?;
+    let program = program.reader();
     let p = match o.version.number() {
-        None => {
-            let mut data = ZSTD_MARKER.to_vec();
-            data.extend(zstd::compress(&out.program));
-            PrivateData {
-                data,
-                metadata: out.header,
-                container_version: CONTAINER_VERSION,
-                creator_version: CREATOR,
-                roundtrip_version: ROUNDTRIP_VERSION,
-                roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
-                editable_pdf: false,
-            }
-        }
+        None => PrivateData {
+            data: zstd::compress(program, ZSTD_MARKER.to_vec()).map_err(|e| e.to_string())?,
+            metadata: header,
+            container_version: CONTAINER_VERSION,
+            creator_version: CREATOR,
+            roundtrip_version: ROUNDTRIP_VERSION,
+            roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
+            editable_pdf: false,
+            active_artboard: active_artboard(doc),
+        },
         Some(number) => PrivateData {
-            data: zlib_data(&out.program).map_err(|e| e.to_string())?,
-            metadata: out.header,
+            data: zlib_data(program).map_err(|e| e.to_string())?,
+            metadata: header,
             container_version: CONTAINER_VERSION_OLDER,
             creator_version: number,
             roundtrip_version: number,
             roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE_OLDER,
             editable_pdf: false,
+            active_artboard: active_artboard(doc),
         },
     };
-    Ok((p, out.warnings))
+    Ok((p, warnings))
 }
 
 /// `program` compressed with zlib after [`ZLIB_MARKER`].
-fn zlib_data(program: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write as _;
+fn zlib_data(mut program: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut z = flate2::write::ZlibEncoder::new(ZLIB_MARKER.to_vec(), flate2::Compression::default());
-    z.write_all(program)?;
+    std::io::copy(&mut program, &mut z)?;
     z.finish()
+}
+
+/// A reader that ends where `inner` fails, and why it did: the Zstandard encoder panics on a
+/// source that fails.
+struct EndsAtError<'a, R> {
+    inner: R,
+    error: &'a mut Option<std::io::Error>,
+}
+
+impl<R: std::io::Read> std::io::Read for EndsAtError<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.error.is_some() {
+            return Ok(0);
+        }
+        self.inner.read(buf).or_else(|e| {
+            *self.error = Some(e);
+            Ok(0)
+        })
+    }
 }
 
 /// The editing section of an EPS, encoded as PostScript comments.
@@ -1536,14 +1528,23 @@ pub struct EpsEditingData(pub(crate) String);
 
 /// Write the editing program for an EPS printed over `page`, in document coordinates.
 pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions, page: Rect) -> Result<(EpsEditingData, Vec<String>), String> {
+    use std::io::Read as _;
+
     let options = AiEditingOptions { version: AiVersion::Current, ..options.clone() };
     let out = export_held(doc, &options, crate::import::MAX_EDITING_OBJECTS, true, Some(page))?;
     let bounding_box = b"\n%%BoundingBox:";
     let split = out.header.windows(bounding_box.len()).position(|line| line == bounding_box).ok_or("editing data has no bounding box")? + 1;
-    let (header, program) = out.program.split_at(split);
-    let header = std::str::from_utf8(header).map_err(|_| "editing data has an invalid header")?;
+    let mut program = out.program.reader();
+    let mut header = vec![0; split];
+    program.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let header = std::str::from_utf8(&header).map_err(|_| "editing data has an invalid header")?;
     let header = header.strip_prefix(PS_HEADER).ok_or("editing data has an invalid version line")?;
-    let compressed = ruzstd::encoding::compress_to_vec(program, ruzstd::encoding::CompressionLevel::Fastest);
+    let mut error = None;
+    let compressed =
+        ruzstd::encoding::compress_to_vec(EndsAtError { inner: program, error: &mut error }, ruzstd::encoding::CompressionLevel::Fastest);
+    if let Some(e) = error {
+        return Err(e.to_string());
+    }
     let mut section = String::from("%AI9_PrivateDataBegin\n%!PS-Adobe-3.0 EPSF-3.0"); // brand-ok: DSC EPS header
     section.push_str(header);
     section.push_str("%AI24_DataStream\n");
@@ -1713,6 +1714,12 @@ fn ruler_units(u: Unit) -> u8 {
     }
 }
 
+/// The index of the artboard the editing data of `doc` names as its active one: the one
+/// [`Document::opened_artboard`] names, else the first.
+fn active_artboard(doc: &Document) -> usize {
+    doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0)
+}
+
 /// The `colr` number of the color model and background of `doc`'s raster effects: the document's
 /// model on white (0 RGB, 1 CMYK) or transparent (4 RGB, 5 CMYK), 6 grayscale, transparent. The
 /// numbers of the others aren't known: Bitmap is written as the document's model on its background
@@ -1748,12 +1755,12 @@ fn raster_settings(s: &mut String, doc: &Document) {
 
 /// The `/Document` dictionary: Document Raster Effects Settings ([`raster_settings`]), the artboards
 /// ([`artboards`], or in version 14 data [`crop_areas`]), then the index of the active artboard
-/// (`CropAreaActive`: the one [`Document::opened_artboard`] names, else the first), the canvas's size
+/// (`CropAreaActive`, [`active_artboard`]), the canvas's size
 /// and the `library` of variables, with the entries of the Asset Export collection and the Objects on
 /// Path groups after it. They are written in the `/Recorded` part of the dictionary, followed by the
 /// `/NotRecorded` part, which holds the document's ICC `profile`, if any ([`assigned_profile`]).
 fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
-    let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
+    let active = active_artboard(doc);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n");
     raster_settings(s, doc);
     s.push_str("%_/Array :\n");

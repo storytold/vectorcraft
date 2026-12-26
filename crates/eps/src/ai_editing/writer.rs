@@ -18,6 +18,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::{TileWork, TileWriter, stroke};
 use vectorcraft_eps_read::ai_editing::PATTERN_SPACE_KEY;
 
+use super::program::{PAYLOAD, Payloads};
 use crate::ai_ops::{self, unit};
 use crate::ps;
 
@@ -70,7 +71,6 @@ pub(super) use variables::marked_objects;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
-pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
     COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED,
@@ -473,8 +473,8 @@ pub(super) struct Writer<'a> {
     canvas_origin: (f64, f64),
     /// The binary parts of the program (images' samples, placed files' previews), each in the
     /// text as a mark ([`PAYLOAD`], its index, [`PAYLOAD`]).
-    pub(super) payloads: Vec<Vec<u8>>,
-    /// How many bytes [`Self::payloads`] holds.
+    pub(super) payloads: Payloads,
+    /// How many bytes [`Self::payloads`] puts in the program.
     payload_bytes: usize,
     /// How many parts of the data written on `%_` lines (opacity masks' art, patterns' tiles) the
     /// art being written is in.
@@ -676,11 +676,10 @@ pub(super) struct Writer<'a> {
     /// The pixels read last that were written colorized, what colorized them, and the pixels
     /// written ([`Self::colorized`]).
     last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
-    /// The images written whole so far, by the address of their data (which each entry keeps), each
-    /// with the indices of its copies' samples in [`Self::payloads`].
-    whole_images: images::Written,
-    /// The images written as placed files so far, in the same way, each with the indices of its
-    /// previews.
+    /// The images written whole so far, by the address of their data.
+    whole_images: HashMap<usize, images::Whole>,
+    /// The images written as placed files so far, by the address of their data (which each entry
+    /// keeps), each with the indices of its previews in [`Self::payloads`].
     placed_images: images::Written,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
@@ -764,7 +763,7 @@ impl<'a> Writer<'a> {
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
-            payloads: vec![],
+            payloads: Payloads::default(),
             payload_bytes: 0,
             hidden: 0,
             mask_level: None,
@@ -1162,18 +1161,19 @@ impl<'a> Writer<'a> {
         }
         let mut emptied = HashSet::new();
         for index in lines.split(PAYLOAD).skip(1).step_by(2) {
-            if let Some((i, p)) = index.parse::<usize>().ok().and_then(|i| Some((i, self.payloads.get_mut(i)?))) {
-                self.payload_bytes -= std::mem::take(p).len();
+            let Ok(i) = index.parse::<usize>() else { continue };
+            let size = self.payloads.size(i);
+            if self.payloads.empty(i) {
+                self.payload_bytes -= size;
                 emptied.insert(i);
             }
         }
         if !emptied.is_empty() {
-            for written in [&mut self.whole_images, &mut self.placed_images] {
-                written.retain(|_, (_, copies)| {
-                    copies.retain(|i| !emptied.contains(i));
-                    !copies.is_empty()
-                });
-            }
+            self.whole_images.retain(|_, whole| whole.keeps_a_copy(&emptied));
+            self.placed_images.retain(|_, (_, copies)| {
+                copies.retain(|i| !emptied.contains(i));
+                !copies.is_empty()
+            });
         }
     }
 
