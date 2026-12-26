@@ -455,13 +455,7 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
     /// Adds the copies after the definitions of `d`, a clone of the document of `masks`, and after
     /// `placed`, the art of the files placed in it ([`MaskBrushes::used_placed_art`]). With
     /// `spot_ink`, the art of both has the modes of [`tree_blends_on_spot_ink`] already.
-    fn add(
-        d: &mut Document,
-        placed: &mut Vec<(String, Arc<Node>)>,
-        masks: &'m mut MaskArt<'a>,
-        discard_white: &'m DiscardWhite,
-        spot_ink: bool,
-    ) {
+    fn add(d: &mut Document, placed: &mut Vec<(String, Arc<Node>)>, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite, spot_ink: bool) {
         let mut copies = Self {
             masks,
             discard_white,

@@ -17,7 +17,7 @@ use super::analysis::{
     Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
     clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
     has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
-    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
+    painted, painted_clips, reach, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, grown_clip,
@@ -4325,7 +4325,8 @@ fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> b
     if !o.shows_transparency(d, n) || !effects::needs_bake(n) {
         return o.shows_transparency(d, n);
     }
-    effects::bake_document(&isolated_doc(d, vec![n.clone()])).is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l)))
+    effects::bake_document(&isolated_doc(d, vec![n.clone()]))
+        .is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l) || shows_see_through_pixels(l, o)))
 }
 
 /// `art`, the members of layer `n` of `d`, in the sets that the fills and strokes of `n` can paint one
@@ -7043,6 +7044,75 @@ mod tests {
                 });
                 // A repeat in the plan is its copies.
                 assert_eq!((images > 0, paths > 0), (image, !image), "{what} in a {holder}");
+            }
+        }
+    }
+
+    /// A 3D object in Rendered mode over a path counts as transparent by the pixels around it in its
+    /// image, on its own and in a group, where the file has no transparency. An image with a white
+    /// background is opaque, and see-through pixels do not count without that option.
+    #[test]
+    fn flatten_counts_the_see_through_pixels_of_a_rendered_3d_object() {
+        for (background, option, grouped, counts) in [
+            ("transparent", true, false, true),
+            ("transparent", true, true, true),
+            ("white", true, false, false),
+            ("transparent", false, false, false),
+        ] {
+            let what = format!("{background} background, option {option}, grouped {grouped}");
+            let mut d = Document::new(200.0, 200.0);
+            let filled = |d: &mut Document, r: Rect, color| {
+                Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+            };
+            let below = filled(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.9, 0.2, 0.1));
+            let mut solid = filled(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), Color::rgb(0.0, 0.3, 0.9));
+            let render = json!({"mode": "rendered", "quality": "low", "background": background});
+            let params = json!({"depth": 60, "position": "isometricTop", "render": render});
+            solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+            if grouped {
+                solid = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
+            }
+            let roots = [below.id, solid.id];
+            let layer = d.layers[0].id;
+            for (i, n) in [below, solid].into_iter().enumerate() {
+                d.insert(Some(layer), i, n).unwrap();
+            }
+            let o = FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() };
+
+            let plan = plan(&d, &roots, &o, false, None).unwrap();
+
+            assert_eq!(plan.transparent, if counts { vec![roots[1]] } else { vec![] }, "{what}");
+            let flattened: Vec<_> = plan.flat.iter().map(|f| f.roots.clone()).collect();
+            assert_eq!(flattened, if counts { vec![roots.to_vec()] } else { vec![] }, "{what}");
+        }
+    }
+
+    /// A layer whose clipping path paints a 3D object in Rendered mode is flattened for the see-through
+    /// pixels of its image where the file has no transparency, whether or not the path is marked as a
+    /// clipping path. With a white background, or without that option, it is not.
+    #[test]
+    fn a_clipping_layer_counts_the_see_through_pixels_of_a_rendered_clipping_path() {
+        for (background, option, counts) in [("transparent", true, true), ("white", true, false), ("transparent", false, false)] {
+            for marked in [false, true] {
+                let mut d = Document::new(200.0, 200.0);
+                let filled = |d: &mut Document, r: Rect| {
+                    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+                };
+                let mut clip = filled(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0));
+                clip.set_clipping_path(marked);
+                let render = json!({"mode": "rendered", "quality": "low", "background": background});
+                let params = json!({"depth": 60, "position": "isometricTop", "render": render});
+                clip.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+                let art = filled(&mut d, Rect::new(60.0, 60.0, 80.0, 80.0));
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+                layer.set_clips(true);
+                let layer = layer.id;
+                let o = FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() };
+
+                let layers = see_through_clip_layers(&d, &[layer], &o).unwrap();
+
+                assert_eq!(layers, if counts { vec![layer] } else { vec![] }, "{background} background, option {option}, marked {marked}");
             }
         }
     }
