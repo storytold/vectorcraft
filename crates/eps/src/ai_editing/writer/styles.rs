@@ -2508,4 +2508,39 @@ mod tests {
             assert_eq!(w.image_shapes, left, "defined: {defined}");
         }
     }
+
+    /// An image without room for its shadow beside another image's Transform makes the Transforms be
+    /// applied: before a graph is written as its art for the limit on image data, and after it for the
+    /// object limit. Not when an image with a Transform has a shadow too, nor for an image taken out
+    /// again, except one in a definition.
+    #[test]
+    fn a_shadow_without_room_is_counted_for_the_limit_it_lacks() {
+        let doc = Document::new(200.0, 100.0);
+        let writer = || {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.image_shapes_written = true;
+            w
+        };
+        for (data, before, after) in [(true, Some(ImageEffects::Raster), None), (false, None, Some(ImageEffects::Raster))] {
+            let mut w = writer();
+            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}");
+            w.count_short(data);
+            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (before, after), "data: {data}");
+            w.shaped_effects_written = true;
+            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}, its own shadow");
+            for defined in [false, true] {
+                let mut w = writer();
+                let c = w.charges();
+                w.count_short(data);
+                if defined {
+                    w.keep_since(c);
+                }
+                w.count_short(data);
+                w.give_back(c, "");
+                let left = usize::from(defined);
+                let counted = if data { (left, 0) } else { (0, left) };
+                assert_eq!((w.image_effects_short, w.image_effects_crowded), counted, "data: {data}, defined: {defined}");
+            }
+        }
+    }
 }
