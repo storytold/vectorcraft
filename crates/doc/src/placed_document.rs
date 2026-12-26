@@ -1251,15 +1251,25 @@ impl std::fmt::Debug for PlacedReads {
 struct Entry {
     e: Arc<ReadDocument>,
     used: u64,
-    /// What it was read for and what the caller that read it may read. `None` when the caller made no
-    /// difference: the file holds no images, or it is a preview.
-    scope: Option<(PlacedDocument, Arc<dyn ReadScope>)>,
+    /// What it was read for. `None` for a preview.
+    placed: Option<PlacedDocument>,
+    /// What the caller that read it may read. `None` when none is registered ([`set_read_scope`]).
+    scope: Option<Arc<dyn ReadScope>>,
+    /// Whether a read of the same bytes by any caller shows the same: a preview, or a file without
+    /// images, which could be linked ones.
+    shared: bool,
 }
 
 impl Entry {
-    /// Whether the calling thread's own read of the file finds the same linked files.
+    /// Whether the caller that read it may read the same files as the calling thread. The art is
+    /// given to another caller only as [`read_for_caller`] allows.
+    fn same_caller(&self) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope.same_here())
+    }
+
+    /// Whether the calling thread's own read of the same bytes finds the same linked files.
     fn is_here(&self) -> bool {
-        self.scope.as_ref().is_none_or(|(_, scope)| scope.same_here())
+        self.shared || self.same_caller()
     }
 
     /// Whether it is what the calling thread's own read of the file in the color settings `now` shows.
@@ -1267,10 +1277,9 @@ impl Entry {
         self.is_here() && (self.e.inks.through.is_none() || !self.e.inks.changed(now))
     }
 
-    /// What the file is read again for: the placed document its links are found from.
-    fn read_for(&self) -> Option<PlacedDocument> {
-        let scoped = self.scope.as_ref().map(|(p, _)| p);
-        scoped.or_else(|| self.e.inks.through.as_ref().map(|read| &read.0)).cloned()
+    /// It as [`Cache::last`] gives it.
+    fn kept(&self) -> KeptRead {
+        KeptRead { read: self.e.clone(), placed: self.placed.clone(), here: self.same_caller(), cached: true }
     }
 
     /// The most recent read for this caller when none of its reads show the current inks.
@@ -1300,10 +1309,14 @@ pub fn unread_links(d: &Document) -> usize {
     d.images.values().filter(|b| b.is_proxy()).count()
 }
 
-/// A kept read, its source, and what it was read for if made for another caller.
+/// A kept read, as [`kept_read`] finds it.
 struct KeptRead {
     read: Arc<ReadDocument>,
-    read_for: Option<PlacedDocument>,
+    /// What it was read for ([`Entry::placed`]).
+    placed: Option<PlacedDocument>,
+    /// Whether it was made for a caller that may read the same files as this one.
+    here: bool,
+    /// Whether it is from the cache, not from the reads prepared for output.
     cached: bool,
 }
 
@@ -1387,15 +1400,13 @@ impl Cache {
     }
 
     /// [`Self::get`] from any bytes, else the read used last, preferring reads for the calling thread.
-    /// For a read made for a caller that may read other files, also return what it was read for.
     fn last(&mut self, key: &str, preview: bool) -> Option<KeptRead> {
         self.clock += 1;
         let kept = self.entries.get_mut(&(key.to_string(), preview))?;
         let now = LazyCell::new(cms::active);
-        let x = kept.iter_mut().max_by_key(|x| (x.shows(&now), x.is_here(), x.used))?;
+        let x = kept.iter_mut().max_by_key(|x| (x.shows(&now), x.same_caller(), x.used))?;
         x.used = self.clock;
-        let read_for = if x.is_here() { None } else { x.read_for() };
-        Some(KeptRead { read: x.e.clone(), read_for, cached: true })
+        Some(x.kept())
     }
 
     /// Keep `e`, made on this thread for `p` (`None`: a preview). A preview replaces a read of the
@@ -1437,8 +1448,9 @@ impl Cache {
         drop_oldest(kept, COLOR_READS, Entry::is_here);
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
-        let scope = p.filter(|_| !e.doc.images.is_empty()).zip(READ_SCOPE.get()).map(|(p, capture)| (p.clone(), capture()));
-        kept.push(Entry { e: e.clone(), used: self.clock, scope });
+        let shared = e.preview || e.doc.images.is_empty();
+        let scope = READ_SCOPE.get().map(|capture| capture());
+        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope, shared });
         // The least recently used go while over both limits.
         let mut count: usize = self.entries.values().map(Vec::len).sum();
         let mut total: usize = self.entries.values().flatten().map(|x| x.e.bytes.len()).sum();
@@ -1466,11 +1478,7 @@ impl Cache {
     /// inks. Nested reads are ordered by nesting depth and then by key, with fewer than
     /// [`MAX_DEPTH`] levels and at most [`MAX_PLACED_READS`] files.
     fn outdated(&self, key: &str, now: &Cms) -> (Option<KeptRead>, Vec<(PlacedDocument, Arc<ReadDocument>)>) {
-        let file = self.entries.get(&(key.to_string(), false)).and_then(|kept| {
-            let x = Entry::outdated(kept, now, true)?;
-            let read_for = if x.is_here() { None } else { Some(x.read_for()?) };
-            Some(KeptRead { read: x.e.clone(), read_for, cached: true })
-        });
+        let file = self.entries.get(&(key.to_string(), false)).and_then(|kept| Entry::outdated(kept, now, true)).map(Entry::kept);
         let mut nested_prefix = prefix(key);
         let mut children = Vec::new();
         for _ in nesting(key).saturating_add(1)..MAX_DEPTH {
@@ -1478,9 +1486,9 @@ impl Cache {
             for ((_, preview), kept) in nested {
                 if !*preview
                     && let Some(x) = Entry::outdated(kept, now, false)
-                    && let Some(p) = x.read_for()
+                    && let Some(p) = &x.placed
                 {
-                    children.push((p, x.e.clone()));
+                    children.push((p.clone(), x.e.clone()));
                     if children.len() == MAX_PLACED_READS {
                         return (file, children);
                     }
@@ -1539,7 +1547,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
 
 /// Refreshes the kept read of `p` for live art when the active color settings change its inks or
 /// only another caller's reads are kept. For another caller's read, use the full bytes in `blob`
-/// or the kept bytes if the caller may read both paths ([`read_cached`]), falling back to a preview.
+/// or the kept bytes if the caller may read both paths ([`read_cached`]), else the preview in `blob`.
 /// Refreshes this caller's outdated nested reads by depth and then by key, within [`MAX_DEPTH`]
 /// and [`MAX_PLACED_READS`].
 /// Nested reads for another caller are handled by [`Document::with_read_resources`] or [`read_cached`].
@@ -1550,10 +1558,10 @@ pub fn read_in_active_colors(p: &PlacedDocument, blob: Option<&ImageBlob>) {
     let now = cms::active();
     let (file, nested) = cache().outdated(&p.key, &now);
     if let Some(old) = file {
-        if old.read_for.is_some() {
-            let _ = read_for_caller(old, blob, Some(p));
-        } else {
+        if old.here {
             let _ = read(p, &old.read.bytes);
+        } else {
+            let _ = read_for_caller(old, blob, Some(p));
         }
     }
     for (p, old) in nested {
@@ -1681,7 +1689,7 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 /// when only reads for callers that may read other files are kept. For estimates such as how long the
 /// art takes to draw.
 pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bool) -> bool {
-    kept_read(&p.key).is_some_and(|kept| kept.read_for.is_none() && check(&kept.read.art, &kept.read.doc))
+    kept_read(&p.key).is_some_and(|kept| kept.here && check(&kept.read.art, &kept.read.doc))
 }
 
 /// [`read_cached`] when only the placement key is known, using the kept read's placement.
@@ -1691,7 +1699,7 @@ fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
 
 /// Find a kept read without reading any files, using the prepared selection when present.
 fn kept_read(key: &str) -> Option<KeptRead> {
-    let prepared = |read| KeptRead { read, read_for: None, cached: false };
+    let prepared = |read| KeptRead { read, placed: None, here: true, cached: false };
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
@@ -1707,9 +1715,10 @@ fn kept_read(key: &str) -> Option<KeptRead> {
 
 /// Use a kept read for this caller, or read again using `blob` and the bytes allowed for this caller.
 /// When supplied, `placement` gives the new read's link base and its path must also be readable
-/// before reusing another caller's bytes.
+/// before reusing another caller's bytes. A preview kept for another caller is never given: only the
+/// one saved in `blob`.
 fn read_for_caller(
-    KeptRead { read: kept, read_for, cached }: KeptRead,
+    KeptRead { read: kept, placed, here, cached }: KeptRead,
     blob: Option<&ImageBlob>,
     placement: Option<&PlacedDocument>,
 ) -> Option<Arc<ReadDocument>> {
@@ -1717,7 +1726,10 @@ fn read_for_caller(
         let frame = placement.map_or(kept.frame, PlacedDocument::natural);
         return read_preview(&kept.key, frame, bytes);
     }
-    let Some(p) = read_for else { return Some(kept) };
+    if here {
+        return Some(kept);
+    }
+    let p = placed?;
     let shown = placement.unwrap_or(&p);
     let file = if let Some(blob) = blob.filter(|blob| !blob.is_proxy()) {
         read(shown, &blob.bytes)
@@ -1726,10 +1738,7 @@ fn read_for_caller(
     } else {
         None
     };
-    file.or_else(|| match blob {
-        Some(blob) => read_preview(&kept.key, kept.frame, saved_preview(blob)?),
-        None => cache().last(&kept.key, true).map(|preview| preview.read),
-    })
+    file.or_else(|| read_preview(&kept.key, kept.frame, saved_preview(blob?)?))
 }
 
 /// `p`'s full file as read already from these exact `bytes`, without reading or parsing it. A read
@@ -3590,6 +3599,9 @@ mod tests {
         assert!(!Arc::ptr_eq(&inner_read, &first[1]));
         assert!(Arc::ptr_eq(&inner_read, &read_cached_file(inner, &files[1].1).unwrap()));
         assert!(Arc::ptr_eq(&read_cached_file(&plain.0, &plain.1).unwrap(), &shared), "no images, one read");
+        assert!(Arc::ptr_eq(&read_cached(&plain.0).unwrap(), &shared), "a file this caller may read");
+        let denied = PlacedDocument { link: LinkInfo::new(DENIED_PATH), ..plain.0.clone() };
+        assert!(read_cached(&denied).is_none(), "one it may not read, without images either");
         let bytes = &files[0].1;
 
         CALLER.set(2);
@@ -3615,6 +3627,8 @@ mod tests {
         assert_eq!(again, first.each_ref().map(|e| Some(Arc::as_ptr(e))), "the first caller keeps its reads");
     }
 
+    /// A caller that can't read the file again is given the preview that its own document holds, and
+    /// not the one kept from another caller's document.
     #[test]
     fn a_proxy_supplies_its_saved_preview_when_another_caller_cannot_read_the_file() {
         set_loader(stub_loader);
@@ -3622,18 +3636,21 @@ mod tests {
         let p = placed("read-scope-proxy");
         let bytes = Arc::new(b"leaf".to_vec());
         assert!(read(&p, &bytes).is_some());
-        let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
-        blob.proxy = Some(blob.bytes.clone());
+        let saved = || {
+            let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+            blob.proxy = Some(blob.bytes.clone());
+            blob
+        };
+        read_saved_preview(&p, &saved()).unwrap();
         let mut d = Document::new(100.0, 100.0);
-        d.images.insert(p.key.clone(), blob);
-        let blob = &d.images[&p.key];
+        d.images.insert(p.key.clone(), saved());
 
         CALLER.set(1);
         with_previews(|| {
-            assert!(read_cached(&p).is_none(), "no preview is cached");
-            read_in_active_colors(&p, Some(blob));
-            let preview = read_cached(&p).unwrap();
-            assert!(preview.preview && Arc::ptr_eq(&preview.bytes, &blob.bytes));
+            assert!(read_cached(&p).is_none(), "the preview is another caller's");
+            read_in_active_colors(&p, d.images.get(&p.key));
+            let preview = p.art_read(Some(&d)).0.unwrap();
+            assert!(preview.preview && Arc::ptr_eq(&preview.bytes, &d.images[&p.key].bytes));
         });
         CALLER.set(0);
     }
