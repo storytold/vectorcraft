@@ -4651,15 +4651,8 @@ mod tests {
         };
         let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         brushed.stroke_mut().unwrap().brush = Some("Dots".into());
-        let image = ImageObject {
-            key: "photo".into(),
-            width: 10,
-            height: 10,
-            xf: Affine::IDENTITY,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        };
+        let image =
+            ImageObject { key: "photo".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
         let clip = square(Appearance::basic(Paint::None, Paint::None, 0.0));
         let mut piece = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(image.clone())]);
