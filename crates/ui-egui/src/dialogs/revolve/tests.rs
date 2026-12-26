@@ -238,6 +238,77 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
 }
 
+/// The line Map Art shows under Symbol while the document has no symbols.
+const NO_SYMBOLS: &str = "Add artwork to the Symbols panel to map it here.";
+
+/// The Symbol select of Map Art.
+fn symbol_select(h: &ThreeD) -> craft::ui::testing::Target {
+    let tree = h.fixture.tree();
+    let selects = h.fixture.by_role(craft::ui::contract::Role::COMBO_BOX);
+    selects.into_iter().find(|t| tree.name_of(t.node) == Some("Symbol")).expect("Map Art shows the Symbol select")
+}
+
+#[test]
+fn map_art_says_how_to_add_a_symbol_only_while_the_document_has_none() {
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for (app, listed) in [(app_with(SQUARE), false), (with_symbol(SQUARE), true)] {
+            let mut h = opened(app, json!({"effect": effect, "item": null}));
+            h.set("__page", json!("mapArt"));
+            assert_eq!(doc(&h).listed_symbols().next().is_some(), listed);
+            let shown = h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count();
+            assert_eq!(shown, usize::from(!listed), "{effect}: the line with a symbol listed: {listed}");
+            let described = h.fixture.tree().description_of(symbol_select(&h).node);
+            let expected = if listed { "None" } else { NO_SYMBOLS };
+            assert_eq!(described, Some(expected), "{effect}: what a screen reader reads with Symbol");
+        }
+    }
+}
+
+#[test]
+fn map_arts_line_about_symbols_fits_a_narrow_window_and_a_larger_ui_scale() {
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for (window, scale) in [(vec2(1440.0, 900.0), 1.0_f32), (vec2(500.0, 900.0), 1.0), (vec2(1440.0, 900.0), 1.25), (vec2(625.0, 1125.0), 1.25)] {
+            let mut h = ThreeD::new(app_with(SQUARE));
+            h.app().session.prefs.ui_scaling = f64::from(scale);
+            h.fixture.ctx().set_zoom_factor(scale);
+            h.fixture.window(window / scale);
+            h.settle();
+            reopen(&mut h, json!({"effect": effect, "item": null}));
+            h.set("__page", json!("mapArt"));
+            let case = format!("{effect} in {window:?} at {scale}");
+            let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+            let line = h.fixture.texts().iter().find(|t| t.text == NO_SYMBOLS).unwrap_or_else(|| panic!("{case}: the line shows"));
+            assert!(!line.elided, "{case}: the line is whole");
+            assert!(line.clip.expand(0.5).contains_rect(line.rect), "{case}: the line {:?} is not clipped by {:?}", line.rect, line.clip);
+            assert!(dialogs[0].rect.contains_rect(line.rect), "{case}: the line {:?} is inside the dialog {:?}", line.rect, dialogs[0].rect);
+            let select = symbol_select(&h).rect;
+            assert!(line.rect.top() >= select.bottom(), "{case}: the line {:?} is under Symbol {select:?}", line.rect);
+            let surface = h.fixture.by_role(craft::ui::contract::Role::CANVAS);
+            let tree = h.fixture.tree();
+            let surface = surface.iter().find(|t| tree.name_of(t.node) == Some("Surface")).expect("the surface shows");
+            assert!(line.rect.bottom() <= surface.rect.top(), "{case}: the line {:?} is above the surface {:?}", line.rect, surface.rect);
+        }
+    }
+}
+
+#[test]
+fn map_art_offers_no_symbol_line_on_a_surface_that_takes_no_map() {
+    let mut h = opened(app_with(&many_surfaces()), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
+    h.set("preview", json!(false));
+    h.set("__page", json!("mapArt"));
+    let max = vectorcraft_effects::MAX_MAPS;
+    // Maps of a symbol that is no longer in the document.
+    let full: Vec<Value> = (1..=max).map(|surface| json!({"surface": surface, "symbol": "Mark"})).collect();
+    h.set("mapArt", json!(full));
+    h.set("__mapSurface", json!(max + 1));
+    let selects = h.fixture.by_role(craft::ui::contract::Role::COMBO_BOX);
+    assert!(!selects.iter().any(|t| h.fixture.tree().name_of(t.node) == Some("Symbol")), "Symbol is read-only with every map in use");
+    assert_eq!(h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count(), 0, "a new symbol could not be mapped here");
+    // A surface that has a map keeps the select, so the line shows there.
+    h.set("__mapSurface", json!(max));
+    assert_eq!(h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count(), 1);
+}
+
 /// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
 /// Ambient Light's does, in the 3D effects and in the classic ones.
 #[test]
@@ -526,17 +597,21 @@ fn map_art_surface_preview_takes_the_themes_plot_size() {
     assert!(surface.rect.width() >= plot.x, "the preview is at least as wide as the theme's plot: {:?}", surface.rect);
 }
 
-#[test]
-fn map_art_maps_no_more_surfaces_than_an_object_takes() {
-    let max = vectorcraft_effects::MAX_MAPS;
-    // A star with 36 points has 72 corners, so its solid has two caps and 72 walls.
+/// The path of a star with 36 points: it has 72 corners, so its solid has two caps and 72 walls.
+fn many_surfaces() -> String {
     let corners: Vec<String> = (0..72)
         .map(|i| {
             let (r, a) = (if i % 2 == 0 { 100.0 } else { 60.0 }, f64::from(i) * std::f64::consts::TAU / 72.0);
             format!("{:.3} {:.3}", 150.0 + r * a.cos(), 150.0 + r * a.sin())
         })
         .collect();
-    let mut h = opened(with_symbol(&format!("M{}Z", corners.join(" L"))), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
+    format!("M{}Z", corners.join(" L"))
+}
+
+#[test]
+fn map_art_maps_no_more_surfaces_than_an_object_takes() {
+    let max = vectorcraft_effects::MAX_MAPS;
+    let mut h = opened(with_symbol(&many_surfaces()), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
     h.set("__page", json!("mapArt"));
     assert!(h.surfaces().map_or(0, |s| s.len()) > max);
     // Every map the object takes is used, and the surface shown has none.
