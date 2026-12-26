@@ -22279,6 +22279,82 @@ fn a_brushed_path_with_effects_keeps_its_brush_without_the_stroke_warning() {
     assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
 }
 
+/// Zig Zag of 4 pt with three ridges a segment and corner points.
+fn ridges() -> vectorcraft_doc::Effect {
+    fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false, "ridges": 3, "points": "corner"}))
+}
+
+/// A path or compound path with an Art brush, in Tints or in Tints and Shades, comes back with its
+/// brush and its effects for Drop Shadow, Zig Zag, both together, Pucker & Bloat, and Gaussian Blur.
+#[test]
+fn art_brushed_paths_with_effects_come_back_with_both() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    for colorization in [Colorization::Tints, Colorization::TintsAndShades] {
+        let art = ArtBrush { art: brush_art_node(), colorization, ..ArtBrush::default() };
+        let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(art) };
+        // Pucker & Bloat moves even a straight line's endpoints toward the center.
+        let pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 20.0}));
+        let blur = fx("blur.gaussian", serde_json::json!({"radius": 6.0}));
+        for effects in [vec![drop_shadow()], vec![ridges()], vec![ridges(), drop_shadow()], vec![pucker], vec![blur]] {
+            for compound in [false, true] {
+                let what = format!("{colorization:?}, compound: {compound}, {effects:?}");
+                let (n, warned) = own_settings_line(board, &ribbon, &serde_json::json!({}), &|doc, line| {
+                    line.appearance.effects.clone_from(&effects);
+                    if compound {
+                        let member = |doc: &mut Document, y: f64| {
+                            Arc::new(Node::path(doc.alloc_id(), shapes::line((20.0, y).into(), (280.0, y).into()), Appearance::default()))
+                        };
+                        line.kind = NodeKind::Compound { children: vec![member(doc, 50.0), member(doc, 120.0)], rule: FillRule::NonZero };
+                    }
+                });
+                assert!(!warned, "{what}");
+                assert_eq!(matches!(n.kind, NodeKind::Compound { .. }), compound, "{what}: {n:#?}");
+                assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"), "{what}");
+                let ids = |effects: &[vectorcraft_doc::Effect]| effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+                assert_eq!(ids(&n.appearance.effects), ids(&effects), "{what}");
+            }
+        }
+    }
+}
+
+/// A path with a Calligraphic brush and Zig Zag comes back with both, not as its drawn look.
+#[test]
+fn a_calligraphic_brushed_path_with_zig_zag_comes_back_with_both() {
+    let nib = &brush_library()[0];
+    let (n, warned) =
+        own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), nib, &serde_json::json!({}), &|_, line| line.appearance.effects = vec![ridges()]);
+    assert!(!warned && matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Nib"));
+    let [zig_zag] = n.appearance.effects.as_slice() else { panic!("{:?}", n.appearance.effects) };
+    assert_eq!(zig_zag.id, "distort.zigZag");
+}
+
+/// A save writes no more paths with an Art brush and an effect than an import checks against their
+/// looks: the next are written as their brush's art, with a warning, and those before come back with
+/// the brush and the effect.
+#[test]
+fn art_brushed_paths_with_effects_past_the_readers_checks_are_written_as_art() {
+    let n = crate::import::MAX_BRUSH_CHECKS + 1;
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    for i in 0..n {
+        let y = 20.0 + 0.5 * i as f64;
+        brushed(&mut doc, "Ribbon", (20.0, y), (280.0, y), 1.0);
+    }
+    for line in Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() {
+        Arc::make_mut(line).appearance.effects = vec![drop_shadow()];
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let kept = |n: &Arc<Node>| n.appearance.stroke().is_some_and(|s| s.brush.is_some()) && n.appearance.effects.len() == 1;
+    let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(kept).collect();
+    let first = live.iter().take_while(|l| **l).count();
+    assert!((1..n).contains(&first), "{first}");
+    assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
+}
+
 /// A brushed stroke that paints nothing isn't kept by an art style: a path with only such a stroke is
 /// written without a style, and a document whose brushes are a new document's writes no brushes.
 #[test]

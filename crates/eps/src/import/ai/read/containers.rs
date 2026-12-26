@@ -2660,7 +2660,7 @@ impl<'a> Reader<'a> {
         (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
         super::perspective::take_plane(&mut envelope, drawn);
         let layer = self.doc.alloc_id();
-        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, ppi: self.styles_ppi };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();

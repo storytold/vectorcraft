@@ -80,7 +80,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ART_SCALE, ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
 use vectorcraft_brush::{marks_a_point, points_alone, strokes_draw};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -605,8 +605,8 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 /// `art`: [`note_art`].
 ///
 /// A path with settings of its own opens with them only where the brush draws its drawn look
-/// ([`as_drawn`]). In Tints and Shades, the look must have the brush's colors too
-/// ([`drawn_paints`]), which `read::ops`' `shaded_as_look` checks.
+/// ([`as_drawn`]), its effects included. In Tints and Shades, a look with vector paint must have the
+/// brush's colors too ([`drawn_paints`]), which `read::ops`' `shaded_as_look` checks.
 pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashMap<String, BrushArt>) -> Option<Map<String, Value>> {
     let mut own = Map::new();
     match (&draft.kind, settings) {
@@ -700,14 +700,33 @@ fn guide_lengths(s: &ArtSettings) -> (f64, f64) {
 }
 
 /// Does stroke `s` draw with a brush at settings of its own ([`own_settings`]), at a width that varies
-/// along the path, or with a brush that scales its art proportionately ([`proportional`]), whose size
-/// at the stroke's weight is VectorCraft's own? A path with such a stroke opens with it only where the
+/// along the path, with a brush that scales its art proportionately ([`proportional`]), whose size
+/// at the stroke's weight is VectorCraft's own, or under `effects`, the object's, that a stroke of its
+/// brush is checked with ([`checks_effects`])? A path with such a stroke opens with it only where the
 /// brush draws the path's drawn look ([`as_drawn`]). `brush` gives a brush by its name.
-pub(super) fn drawn_apart<'a>(s: &StrokeLayer, brush: impl Fn(&str) -> Option<&'a BrushDraft>) -> bool {
+pub(super) fn drawn_apart<'a>(s: &StrokeLayer, effects: &[Effect], brush: impl Fn(&str) -> Option<&'a BrushDraft>) -> bool {
     let Some(name) = s.brush.as_deref() else { return false };
     let varies = s.brush_uses_width_profile && s.profile.is_some();
-    let scales = || matches!(brush(name).map(|d| &d.kind), Some(DraftKind::Art { settings: Some(d), .. }) if proportional(d));
-    !s.brush_options.is_empty() || varies || scales()
+    let kind = brush(name).map(|d| &d.kind);
+    let scales = matches!(kind, Some(DraftKind::Art { settings: Some(d), .. }) if proportional(d));
+    !s.brush_options.is_empty() || varies || scales || checks_effects(effects, matches!(kind, Some(DraftKind::Art { .. })))
+}
+
+/// Do `effects`, those of a path, need its brushed stroke checked against its drawn look? Any does
+/// for an Art brush, hidden ones included. Its art is drawn along the path the visible effects leave. Another brush is
+/// checked with Zig Zag and Pucker & Bloat, hidden or not, as `read::ops`' `styled` leaves the outlines
+/// of their looks to this check.
+fn checks_effects(effects: &[Effect], art: bool) -> bool {
+    let places = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+    effects.iter().any(|e| art || places(e))
+}
+
+/// `appearance` with only the effects that reshape a path, as a drawn look without an image shows it:
+/// the look then holds no shadow, glow, feather or blur.
+pub(super) fn reshaping_only(appearance: &Appearance) -> Appearance {
+    let mut out = appearance.clone();
+    out.effects.retain(|e| vectorcraft_effects::is_geometry(&e.id));
+    out
 }
 
 /// Do Art brush settings `s` scale the art proportionately?
@@ -769,15 +788,20 @@ pub(super) struct Drawn {
 }
 
 impl Drawn {
-    /// Weigh the comparison by what the brushes add when there is other paint.
+    /// Weigh the comparison by what the brushes add when there is other paint, or a shadow, glow,
+    /// feather or blur, whose pixels aren't the brushes'.
     pub(super) fn weighed(&self) -> Option<super::envelope::WeighedStroke> {
-        if !self.has_other_paint {
+        if !self.has_other_paint && self.group.appearance.effects.is_empty() {
             return None;
         }
-        let mut without = self.group.clone();
+        let mut with = self.group.clone();
+        if !with.appearance.effects.is_empty() {
+            with.appearance.effects.clear();
+        }
+        let mut without = with.clone();
         let mut brushed = self.brushed.iter().copied();
         without.children_mut()?.retain(|_| brushed.next() != Some(true));
-        Some(super::envelope::WeighedStroke { with: self.group.clone(), without, least: f64::INFINITY })
+        Some(super::envelope::WeighedStroke { with, without, least: f64::INFINITY })
     }
 
     /// Can the reader compare this group and see what the brushes add over the other paint?
@@ -792,17 +816,20 @@ impl Drawn {
 
 /// Path or compound path `object` as it draws with `appearance`: a group of the pieces the brush of
 /// each brushed stroke draws, and a copy of the object for each other fill and stroke, in their
-/// order, without the object's opacity mask, with each brush piece marked for comparison.
+/// order, without the object's opacity mask, with each brush piece marked for comparison. The effects
+/// of `appearance` that reshape the object do so before its fills and strokes are drawn, and its other
+/// effects are the group's.
 /// A brushed stroke draws opaque and in the Normal mode, as `read::ops`' `styled` reads none with an
 /// opacity, blend mode or effects of its own. `brush` gives a brush by its name, `sections` has the
 /// brushes' art and `art` is what [`note_art`] worked out about it. Each node has its own ID, from
 /// `first` on.
 ///
-/// The work comes off `left` (from [`ChecksLeft::work`], [`MAX_PATH_WORK`] at most): the
-/// [`art_weight`] of the object for each fill and stroke and of the brush's art, and what the brush
-/// can work out to draw the stroke, counted before it draws ([`vectorcraft_brush::draw_count`]), of
-/// which a Calligraphic brush takes only what it drew, but at least an eighth. `None` when `left`
-/// isn't enough, for another object, or for a stroke whose brush `brush` doesn't give.
+/// The estimated reshaping work ([`reshaping_work`]) comes off `left` only if it fits. The remaining
+/// budget covers the [`art_weight`] of the reshaped object for each fill and stroke, the weight of
+/// the brush's art, and the estimated cost of drawing the stroke ([`vectorcraft_brush::draw_count`]).
+/// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate.
+/// Returns `None` when the budget is insufficient, the object is unsupported, an effect is Scribble
+/// or a Transform with copies, or `brush` cannot supply a stroke's brush.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
@@ -811,15 +838,30 @@ pub(super) fn as_drawn<'a>(
     first: NodeId,
     left: &mut usize,
 ) -> Option<Drawn> {
-    let outline = vectorcraft_brush::node_bezpath(object)?;
-    let weight = art_weight(object);
     // Holds nothing the pieces need: only the brush's name seeds its random values.
-    let doc = Document::new(1.0, 1.0);
+    let mut doc = Document::new(1.0, 1.0);
     let plain = |mut n: Node| {
         (n.visible, n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
             (true, 1.0, vectorcraft_color::BlendMode::Normal, false, vectorcraft_doc::Knockout::Neutral, false);
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
         n
     };
+    let mut reshaped = None;
+    if vectorcraft_effects::has_geometry(&appearance.effects) {
+        if super::envelope::copies(appearance) > 0 {
+            return None;
+        }
+        let work = reshaping_work(art_weight(object), &appearance.effects)?;
+        *left = left.checked_sub(work)?;
+        let mut live = plain(object.clone());
+        live.appearance = appearance.clone().into();
+        reshaped = Some(vectorcraft_effects::bake_art(&mut doc, &live)?);
+    }
+    let (object, appearance) = reshaped.as_ref().map_or((object, appearance), |n| (n, &*n.appearance));
+    let outline = vectorcraft_brush::node_bezpath(object)?;
+    let weight = art_weight(object);
     let mut children = vec![];
     let mut brushed = vec![];
     let mut has_other_paint = false;
@@ -856,17 +898,37 @@ pub(super) fn as_drawn<'a>(
         } else {
             let mut copy = plain(object.clone());
             copy.appearance = Appearance { items: vec![item.clone()], ..Appearance::default() }.into();
-            if copy.extras().mask.is_some() {
-                copy.extras_mut().mask = None;
-            }
             children.push(Arc::new(copy));
             brushed.push(false);
             has_other_paint |= item.opacity() > 0.0;
         }
     }
     let mut group = Node::group(first, children);
+    let effects: Vec<Effect> = appearance.effects.iter().filter(|e| e.visible).cloned().collect();
+    if !effects.is_empty() {
+        group.appearance = Appearance { effects, ..Appearance::default() }.into();
+    }
     number(&mut group, &mut { first.0 });
     Some(Drawn { group, brushed, has_other_paint })
+}
+
+/// Sums the estimated output weights of the visible geometry effects, starting from [`art_weight`]
+/// `weight`. Pucker & Bloat, Tweak, and Transform without copies preserve the weight. Zig Zag grows
+/// it by the ridge count plus two, and other effects use a growth factor of 64. Returns `None` for
+/// Scribble because the weight of its output does not account for the work of generating its rows.
+fn reshaping_work(mut weight: usize, effects: &[Effect]) -> Option<usize> {
+    let mut work = 0usize;
+    for e in effects.iter().filter(|e| e.visible && vectorcraft_effects::is_geometry(&e.id)) {
+        let growth = match e.id.as_str() {
+            "distort.puckerBloat" | "distort.tweak" | "distort.transform" => 1,
+            "distort.zigZag" => e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 2,
+            "stylize.scribble" => return None,
+            _ => 64,
+        };
+        weight = weight.saturating_mul(growth);
+        work = work.saturating_add(weight);
+    }
+    Some(work)
 }
 
 /// Remove from the groups in `n` the paths and compound paths that are one point and draw nothing
@@ -1659,9 +1721,9 @@ impl BrushesRead {
     /// settings on `object`, a path or compound path of `parts` subpaths with the style's fills and
     /// strokes. `accepts` sees the settings the reader gives the strokes ([`own_settings`]), in
     /// style order, and can refuse them before any budget is spent. Returns `None` if `accepts`
-    /// refuses, the style can't be read, or a brush is missing. A style with effects also fails for
-    /// an Art brush or for a stroke that needs a check ([`drawn_apart`]). A stroke in Tints and Shades
-    /// needs comparison budget ([`shades_compare`]). A stroke that needs a check also fails if the
+    /// refuses, the style can't be read, or a brush is missing. A stroke in Tints and Shades
+    /// needs comparison budget ([`shades_compare`]). A stroke that needs a check, on its own
+    /// ([`drawn_apart`]) or for the style's effects ([`checks_effects`]), also fails if the
     /// check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to compare
     /// ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when there
     /// is other paint. Asked once for each path written, and
@@ -1685,10 +1747,7 @@ impl BrushesRead {
             let own = own_settings(self.draft(name)?, settings, &self.art)?;
             let scales = matches!(settings, PathBrush::Art(s) if proportional(s));
             let apart = !own.is_empty() || profile.is_some() || scales;
-            if !st.effects.is_empty() && (apart || matches!(settings, PathBrush::Art(_))) {
-                return None;
-            }
-            checked |= apart;
+            checked |= apart || checks_effects(&st.effects, matches!(settings, PathBrush::Art(_)));
             if let PathBrush::Calligraphic(c) = settings {
                 random |= c.modes().iter().zip(c.variation).any(|(m, by)| *m == Variation::Random && by != 0.0);
             }
@@ -1709,7 +1768,9 @@ impl BrushesRead {
             checks.paths = checks.paths.checked_sub(1)?;
             let room = checks.work.min(self.drawing).min(MAX_PATH_WORK - MAX_PATH_WORK / 16);
             let mut rest = room;
-            let drawn = as_drawn(object, &object.appearance, |name| self.draft(name), (&self.sections, &self.art), NodeId(2), &mut rest);
+            // The look is written without the object's shadows, glows, feathers and blurs.
+            let shown = reshaping_only(&object.appearance);
+            let drawn = as_drawn(object, &shown, |name| self.draft(name), (&self.sections, &self.art), NodeId(2), &mut rest);
             self.drawing -= room - rest;
             checks.work -= room - rest;
             let mut drawn = drawn?;

@@ -374,8 +374,9 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 /// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
 /// image that can't be compared takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
+    let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None));
-    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
+    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi));
     if alike == Some(false) {
         *checks_left = checks_left.saturating_sub(1);
     }
@@ -1216,7 +1217,7 @@ impl Writer<'_> {
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
         // Type takes any style the reader reads ([`object_reads`]).
-        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig) || live_effects_image(orig);
+        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(orig) || warped_image(orig) || live_effects_image(orig);
         if !styled || !held {
             return None;
         }
@@ -2093,12 +2094,24 @@ fn filled_even_odd(n: &Node) -> bool {
     object_rule(n) == FillRule::EvenOdd && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && !i.paint().is_none())
 }
 
-/// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
+/// Can the appearance of `n` be written as a style of its own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
-/// [`live_effects_image`]).
-fn own_style_holds(ap: &Appearance) -> bool {
-    let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
+/// [`live_effects_image`]) and Zig Zag, Pucker & Bloat, or Gaussian Blur with a brushed stroke.
+/// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::puckers_whole`]).
+/// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
+/// option. [`object_reads`] checks that the style preserves the effect's settings, and
+/// [`Writer::brushed_style_reads`] checks the brushed stroke with its effects.
+fn own_style_holds(n: &Node) -> bool {
+    let ap = &n.appearance;
+    let brushed = brushed(n);
+    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let panel_only = |e: &Effect| match e.id.as_str() {
+        "distort.zigZag" if brushed => false,
+        "distort.puckerBloat" if brushed && path => !crate::import::puckers_whole(n, ap),
+        "blur.gaussian" if brushed && path => e.params["linear"].as_bool() == Some(true),
+        id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
+    };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
 }
 
