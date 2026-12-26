@@ -66,6 +66,16 @@ impl WrapRefreshBudget {
         Ok(())
     }
 
+    /// Whether the refreshes after an edit of `before` to `doc` fit in one budget. They can write the
+    /// art of a symbol being edited back, and reflow its layer, a second time.
+    pub(crate) fn fits(before: &Document, doc: &Document) -> bool {
+        let (mut budget, mut doc) = (Self::new(), doc.clone());
+        let editing = doc.symbol_edit.is_some();
+        (!editing || super::symboledit::sync(before, &mut doc, &mut budget).is_ok())
+            && vectorcraft_doc::text::resolve_wrap_bounded(before, &mut doc, &mut budget.0).is_some()
+            && (!editing || budget.0 >= MAX_WRAP_WORK / 2)
+    }
+
     fn charge(&mut self, units: usize, message: &str) -> Result<()> {
         self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
         Ok(())
@@ -491,6 +501,13 @@ mod tests {
     fn lines(s: &Session, id: u64) -> Vec<(f64, f64)> {
         let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| n.kind.clone()) else { panic!() };
         vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.iter().map(|l| l.avail).collect()
+    }
+
+    /// The baseline and the span of each line: an object as wide as the frame moves lines down and
+    /// leaves their spans as they are.
+    fn placed_lines(s: &Session, id: u64) -> Vec<(f64, (f64, f64))> {
+        let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| n.kind.clone()) else { panic!() };
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.iter().map(|l| (l.baseline, l.avail)).collect()
     }
 
     /// Invalid explicit ids must not turn a requested multi-object edit into a partial one.
@@ -1234,7 +1251,7 @@ mod tests {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 600, "height": 600}));
             let t = area_type(&mut s);
-            let plain = lines(&s, t);
+            let plain = placed_lines(&s, t);
             s.edit("Add", |d, sel| {
                 let path = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
                 let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(path)]);
@@ -1248,17 +1265,17 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_ne!(lines(&s, t), plain, "{anchors} anchors: before");
+            assert_ne!(placed_lines(&s, t), plain, "{anchors} anchors: before");
 
             run(&mut s, "effect.expandAppearance", json!({}));
             let (ids, wraps) = above_type(&s);
             let [made] = ids.as_slice() else { panic!("{anchors} anchors: one object, got {ids:?}") };
             assert_eq!(s.doc().unwrap().doc.node(NodeId(*made)).unwrap().children().map(Vec::len), Some(3), "{anchors} anchors");
             assert_eq!(wraps, wrapped.then_some((*made, wrap)).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
-            assert_eq!(lines(&s, t) != plain, wrapped, "{anchors} anchors: after");
+            assert_eq!(placed_lines(&s, t) != plain, wrapped, "{anchors} anchors: after");
             if wrapped {
                 run(&mut s, "object.textWrap.release", json!({"ids": [made]}));
-                assert_eq!(lines(&s, t), plain, "{anchors} anchors: released");
+                assert_eq!(placed_lines(&s, t), plain, "{anchors} anchors: released");
             }
         }
     }
