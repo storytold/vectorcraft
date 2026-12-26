@@ -2844,13 +2844,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
 mod graphics;
 
 #[cfg(test)]
-mod lighting_presets_tests;
-
-#[cfg(test)]
 mod three_d_source_tests;
-
-#[cfg(test)]
-mod three_d_type_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;

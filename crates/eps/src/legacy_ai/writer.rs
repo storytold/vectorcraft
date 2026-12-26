@@ -526,7 +526,8 @@ impl<'a> Writer<'a> {
     /// The records of graph `n`, with the definitions of the graph designs it uses made
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, None)?;
+        // These files don't say that the document is in CMYK.
+        let mut records = crate::ai_graph::records(n, self.to_art, false, &mut self.designs, None)?;
         if !records.labels_as_text(n, &|_, t| !self.outline_text && writable(self.doc, t)) {
             self.designs.give_back(&records);
             return None;
