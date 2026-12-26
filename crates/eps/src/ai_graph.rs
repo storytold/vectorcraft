@@ -47,7 +47,7 @@ use vectorcraft_doc::{
 
 pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
-use crate::ai_ops::{as_written, plain_stroke};
+use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
 use crate::ps;
 
 /// Most cells of a graph's table, its label row and column included.
@@ -81,6 +81,13 @@ const CELLS_PER_RECORD: usize = 15;
 
 /// Widest `lineShapeWidth` the records give, in points (appendix A, `Gy`).
 const MAX_LINE_WIDTH: f64 = 100.0;
+
+/// The most a rich black shows of a display channel, uncalibrated ([`outlines_band`]).
+const RICH_BLACK: f32 = 0.05;
+
+/// The most a color read from a CMYK document's file may show off a series' default color in a channel
+/// and be taken as it ([`cmyk_default`]).
+pub(crate) const NEAR_DEFAULT: f32 = 0.05;
 
 /// The last line of a graph's customizations.
 const END_CUSTOM: &str = "%_GT\n";
@@ -144,12 +151,14 @@ pub(crate) const END: &str = "%_GS";
 /// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `kept_instances`:
 /// for the editing data, which keeps the art's opacity, the symbol instances in `n` that stay instances
 /// there, where the graph keeps a stroke for its axis lines; `None` for the version 7 form, which has none.
-pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_instances: Option<&HashSet<NodeId>>) -> Option<Records> {
+/// `cmyk`: the file says it is a CMYK document's, so its colors are in CMYK ([`in_mode`]).
+pub(crate) fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, kept_instances: Option<&HashSet<NodeId>>) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
     let ty = kind_code(g.kind)?;
-    let labels = settings_kept(g).then(|| labels::kept(n, g)).flatten()?;
+    let cmyk = cmyk.then(|| designs.document());
+    let labels = settings_kept(g, cmyk).then(|| labels::kept(n, g)).flatten()?;
     let mut values = [axis(g.ticks, g.axis_min, g.axis_max)?, axis(g.right_ticks, g.right_axis_min, g.right_axis_max)?];
     if g.value_axis == ValueAxisSide::Right {
         // The graph's one scale is on the right.
@@ -185,7 +194,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_inst
     let edges = axis_edges(g, series);
     let step = columns_per_series(g.kind);
     (0..series).all(|s| kind_code(g.series_kind(s)).is_some()).then_some(())?;
-    let (tags, paint_left_out) = series_groups(children, g, &right, first_col)?;
+    let (tags, paint_left_out) = series_groups(children, g, &right, first_col, cmyk)?;
     if g.kind == GraphKind::Pie {
         let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
         (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
@@ -912,8 +921,8 @@ fn tick(t: TickLength) -> u8 {
 /// as the bands' outline ([`band_outline`]), which the reader reads as bands, a pie position and sort
 /// only on a pie graph (where the art gives them, [`pie_layout`]), column and cluster widths of 1% to
 /// 1000%, at most [`MAX_TICK_MARKS`] tick marks a division, and no category tick marks on a scatter graph,
-/// which draws none.
-fn settings_kept(g: &GraphSpec) -> bool {
+/// which draws none. `cmyk`: as [`paint_as_written`] takes it.
+fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
     let pie = if g.kind == GraphKind::Pie {
         g.legend || !g.pie_legend_in_wedges
@@ -922,7 +931,8 @@ fn settings_kept(g: &GraphSpec) -> bool {
     };
     let category_ticks = g.category_tick_length == TickLength::None && g.category_tick_marks <= 1;
     let outlined = |(s, p): (usize, &SeriesPaint)| {
-        draws_lines(g.series_kind(s)) && p.stroke.as_ref().zip(p.stroke_width).is_some_and(|(paint, width)| outlines_band(paint, width))
+        draws_lines(g.series_kind(s))
+            && p.stroke.clone().zip(p.stroke_width).is_some_and(|(paint, width)| outlines_band(&paint_as_written(paint, cmyk), width, cmyk.is_some()))
     };
     pie && (g.kind != GraphKind::Scatter || category_ticks)
         && g.series_kinds.iter().all(|k| k.is_none_or(|k| k.combines_with(g.kind)))
@@ -1059,6 +1069,15 @@ fn plain_layers(p: &Node) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> 
     Some((fill, line))
 }
 
+/// `paint` as the reader reads it back. `cmyk`: the CMYK document whose file says it is one, whose
+/// colors are written in CMYK ([`paint_in_mode`]); `None` when the file doesn't say so.
+fn paint_as_written(paint: Paint, cmyk: Option<&Document>) -> Paint {
+    match cmyk {
+        Some(doc) => paint_in_mode(doc, paint),
+        None => paint,
+    }
+}
+
 /// Whether path `p` is a column of no length, which a column graph draws as a plain rectangle in a
 /// series with a column design too.
 pub(crate) fn flat(p: &Node) -> bool {
@@ -1077,8 +1096,15 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
 /// first of the columns the series takes ([`columns_per_series`]), after the label column when there is
 /// one (`first_col`). True beside the lines when the graph keeps a paint for a series drawn with a
-/// design that none of its other marks shows. `None` when a series has no such group.
-fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool], first_col: usize) -> Option<(HashMap<NodeId, String>, bool)> {
+/// design that none of its other marks shows. `None` when a series has no such group. The lines are
+/// compared in the colors written for them ([`paint_as_written`], which takes `cmyk`).
+fn series_groups(
+    children: &[std::sync::Arc<Node>],
+    g: &GraphSpec,
+    right: &[bool],
+    first_col: usize,
+    cmyk: Option<&Document>,
+) -> Option<(HashMap<NodeId, String>, bool)> {
     let mut left_out = false;
     let step = columns_per_series(g.kind);
     let mut tags = HashMap::new();
@@ -1105,7 +1131,8 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
             }
             held_by_series(p).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
-            if bands && fill.is_some() && band_outline(outline.as_ref()) {
+            let outline = outline.map(|(paint, width, style)| (paint_as_written(paint, cmyk), width, style));
+            if bands && fill.is_some() && band_outline(outline.as_ref(), cmyk.is_some()) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
                 drawn_line_style(p).then_some(())?;
             } else if fill.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
@@ -1128,7 +1155,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
                 ((p.fill.is_some() || p.fill_overprint) && fill.is_none()) || (paints.is_empty() && stroke)
             });
         // A design's copies are groups, which have no line of their own.
-        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks);
+        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.map(|_| 0.0));
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
@@ -1139,14 +1166,27 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
 /// keeps none: each of its `lines` (the strokes of its paths without a fill) in the series' default
 /// color of either color mode, as written, and 1 pt wide, and no stroke on its `marks` (those of its
 /// filled paths). The caps, joins, miter limit and dashes are not looked at ([`drawn_line_style`]).
-pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>]) -> bool {
+/// `cmyk`: the lines are as the editing data of a CMYK document holds them, which has the RGB default
+/// colors in CMYK, taken as [`cmyk_default`] takes them within this much of a channel.
+pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>], cmyk: Option<f32>) -> bool {
     let colors = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| as_written(default_series_color(series, mode)));
-    lines.iter().all(|line| {
-        line.as_ref().is_some_and(|(paint, width, _)| {
-            matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
-                && (width - SERIES_LINE_WIDTH).abs() < 5e-5
-        })
-    }) && marks.iter().all(Option::is_none)
+    let default = |paint: &Paint| {
+        matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
+            || cmyk.is_some_and(|within| cmyk_default(series, paint, within))
+    };
+    lines.iter().all(|line| line.as_ref().is_some_and(|(paint, width, _)| default(paint) && (width - SERIES_LINE_WIDTH).abs() < 5e-5))
+        && marks.iter().all(Option::is_none)
+}
+
+/// Whether `paint` is the CMYK equivalent of the default color of series `series` in an RGB document,
+/// as the editing data of a CMYK document holds it ([`in_mode`]): that color, or one of cyan, magenta
+/// and yellow with any black that shows within `within` of it in each channel. The equivalent depends
+/// on the CMYK profile, and a file can be read with another one than it was written with.
+pub(crate) fn cmyk_default(series: usize, paint: &Paint, within: f32) -> bool {
+    let Paint::Solid { color, swatch: None, .. } = paint else { return false };
+    let default = in_mode(default_series_color(series, ColorMode::Rgb), ColorMode::Cmyk);
+    let near = || color.to_rgb().iter().zip(default.to_rgb()).all(|(a, b)| (a - b).abs() <= within);
+    *color == default || (matches!(color, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0) && near())
 }
 
 /// Whether path `p`'s strokes have butt caps, miter joins and no dashes, as the lines a graph draws.
@@ -1190,14 +1230,23 @@ pub(crate) fn one_stroke(lines: &[Option<Line>], marks: &[Option<Line>]) -> Opti
 }
 
 /// Whether `stroke`, a path's line, has the paint and weight of the thin black outline Draw Filled
-/// Lines draws around a band, whatever the series' own line.
-pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
-    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width))
+/// Lines draws around a band, whatever the series' own line. `cmyk`: the line is as the editing data
+/// of a CMYK document holds it.
+pub(crate) fn band_outline(stroke: Option<&Line>, cmyk: bool) -> bool {
+    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width, cmyk))
 }
 
-/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]).
-fn outlines_band(paint: &Paint, width: f64) -> bool {
-    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3])
+/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]): black, or with
+/// `cmyk` also a rich black (cyan, magenta and yellow with any black, showing at most [`RICH_BLACK`]
+/// of a channel), the CMYK equivalent of black that the editing data of a CMYK document holds
+/// ([`crate::ai_ops::in_mode`]).
+fn outlines_band(paint: &Paint, width: f64, cmyk: bool) -> bool {
+    let black = |c: &Color| {
+        let shown = c.to_rgb_uncalibrated();
+        let rich = cmyk && matches!(c, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0);
+        shown == [0.0; 3] || (rich && shown.iter().all(|v| *v <= RICH_BLACK))
+    };
+    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| black(&c))
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
@@ -2345,7 +2394,7 @@ mod tests {
 
     /// The records of a graph of a document without graph designs.
     fn records(n: &Node, to_art: Affine) -> Option<Records> {
-        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
+        super::records(n, to_art, false, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
     }
 
     /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
@@ -2369,7 +2418,7 @@ mod tests {
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
+            let r = super::records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
             assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
         }
     }
@@ -2798,6 +2847,25 @@ mod tests {
             open.line_to(p);
         }
         assert!(!square(&node(craft_geom::PathData::from_bezpath(&open))), "an open path");
+    }
+
+    /// A series' lines are the graph's own in the default color of either color mode, and in a CMYK
+    /// document's file also in the CMYK equivalent of the RGB default or a mix of inks that shows close
+    /// to it, as another profile gives.
+    #[test]
+    fn default_lines_in_a_cmyk_documents_file() {
+        let default = |color: Color, cmyk: Option<f32>| default_strokes(1, &[Some((Paint::solid(color), 1.0, None))], &[None], cmyk);
+        let [rgb, ink] = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| default_series_color(1, mode));
+        for color in [rgb, ink] {
+            assert!([None, Some(0.0), Some(NEAR_DEFAULT)].into_iter().all(|cmyk| default(color, cmyk)), "{color:?}");
+        }
+        let written = in_mode(rgb, ColorMode::Cmyk);
+        assert!(default(written, Some(0.0)) && default(written, Some(NEAR_DEFAULT)), "{written:?}");
+        let Color::Cmyk { c, m, y, k } = written else { panic!("{written:?}") };
+        let off = |by: f32| Color::cmyk(c + 0.01, m + 0.01, y + 0.01, (k + by).min(1.0));
+        assert!(!default(off(0.01), Some(0.0)) && default(off(0.01), Some(NEAR_DEFAULT)), "{:?}", off(0.01));
+        assert!(!default(off(0.4), Some(NEAR_DEFAULT)), "a darker gray");
+        assert!(!default(off(0.01), None), "in an RGB document's file");
     }
 
     /// A table's cells go fifteen to a record, with one string at most in each.
