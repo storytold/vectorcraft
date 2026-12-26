@@ -8394,6 +8394,43 @@ fn a_rasterize_image_has_room_for_letters_in_symbols_and_not_for_hidden_template
     }
 }
 
+#[test]
+fn the_output_image_grid_omits_guides_and_template_layers() {
+    use vectorcraft_doc::NodeKind;
+
+    let _fonts = fonts_steady();
+    let mut d = barred_group(10.5);
+    let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut guide = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(-5.25, -6.75, -2.0, -2.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let square = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(-2.75, -3.25, -1.0, -1.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let mut template = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        *children = vec![Arc::new(square)];
+        *template = true;
+    }
+
+    with_fonts_unchanged(|| {
+        let symbols = d.symbol_boxes();
+        let expected = super::own_image_grid(&symbols, &group).unwrap();
+        for item in [&guide, &template] {
+            let mut with_item = (*group).clone();
+            with_item.children_mut().unwrap().push(Arc::new(item.clone()));
+            assert_eq!(super::own_image_grid(&symbols, &with_item), Some(expected));
+        }
+    });
+}
+
 /// A repeat of `source` that draws it and one copy, `pitch` to the right.
 fn repeated(d: &mut Document, source: Arc<Node>, pitch: f64) -> Arc<Node> {
     use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
@@ -8769,6 +8806,38 @@ fn an_output_clip_of_rasterized_type_uses_the_grid_of_its_clip_paint() {
         });
     }
     assert!(distinct, "the whole text and its clip paint can put the letters on different grids");
+}
+
+#[test]
+fn an_output_clip_uses_the_glyphs_in_a_transformed_white_rasterize_image() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+    let t = TextObject::point(Point::new(10.37, 40.61), "H", style);
+    let mut d = type_clip_page((60.0, 60.0), t, Point::ZERO, &[]);
+    let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+    let (id, mut params) = point_pixels("type", false);
+    params["addAround"] = json!(3);
+    params["background"] = json!("transparent");
+    clip.appearance.effects = vec![
+        Effect { id: id.into(), params, visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+    ];
+    let transparent = Arc::clone(group);
+    let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+    clip.appearance.effects[0].params["background"] = json!("white");
+
+    with_fonts_unchanged(|| {
+        let outline = |n: &Node| crate::drawn_outline_on_pixels(&d, n, Affine::IDENTITY, crate::AntiAlias::Art).unwrap();
+        let group = &d.layers[0].children().unwrap()[0];
+        let glyphs = outline(&transparent);
+        assert_eq!(outline(group), glyphs);
+        let painted = outline(&group.children().unwrap()[0]).0.bounding_box();
+        assert!(painted.width() > glyphs.0.bounding_box().width(), "the painted white image includes the space around the glyphs");
+    });
 }
 
 /// `d`, a page with one object, with that object in a group with `effect`.

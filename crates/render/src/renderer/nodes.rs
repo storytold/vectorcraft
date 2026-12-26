@@ -838,7 +838,7 @@ impl Renderer {
             Some(art)
         };
         if snap.grids.is_none()
-            && let Some((outline, rule)) = image.and_then(|n| fx::placed_type_outline_on_pixels(snap.symbols, n, grid))
+            && let Some((outline, rule)) = image.and_then(|n| fx::placed_type_outline_on_pixels(snap.symbols, n, grid, clip))
         {
             let mut glyphs = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
             if let NodeKind::Path { rule: fill_rule, .. } = &mut glyphs.kind {

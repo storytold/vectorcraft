@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
-use vectorcraft_doc::live::{generation_refusals, without_second_charge};
+use vectorcraft_doc::live::{generation_refusals, undoing_failed_work, without_second_charge};
 use vectorcraft_doc::symbol_overrides::instance_art;
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
+use vectorcraft_doc::{Appearance, AppearanceItem, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout};
 
 use crate::raster::drawn_rasterize;
@@ -244,7 +244,7 @@ impl<'a, 'd> FindType<'a, 'd> {
             return;
         }
         let doc = self.drawing.symbols.document();
-        let art = self.charged(symbol.art.count() as u64, || {
+        let art = self.charged(symbol.art.count() as u64, |_| {
             let art = doc.place_symbol_art(name, &instance_art(&symbol.art, n), xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
@@ -264,13 +264,18 @@ impl<'a, 'd> FindType<'a, 'd> {
             return;
         }
         let doc = self.drawing.symbols.document();
-        let copies = self.charged(0, || {
-            let refusals = generation_refusals();
-            // Copies made here are measured, not drawn: the budget of an evaluation around this one keeps
-            // what it has left.
-            let copies = without_second_charge(refusals, || crate::expand_live_for_drawing(Some(doc), n));
-            let count = copies.iter().map(|c| c.count() as u64).sum();
-            ((generation_refusals() == refusals).then_some(copies), count)
+        let copies = self.charged(1, |remaining| {
+            let mut left = remaining as usize;
+            // Measuring copies keeps the enclosing evaluation's budget and refusals intact.
+            let copies = undoing_failed_work(|| {
+                let refusals = generation_refusals();
+                let copies = without_second_charge(refusals, || crate::live::expand_live_charged(Some(doc), n, &mut left));
+                Err::<(), _>(copies.filter(|_| generation_refusals() == refusals))
+            })
+            .err()
+            .flatten();
+            let spent = if copies.is_some() { remaining - left as u64 } else { remaining };
+            (copies, spent)
         });
         for c in copies.flatten().iter().flatten().filter(|c| c.visible) {
             self.member(c);
@@ -278,9 +283,10 @@ impl<'a, 'd> FindType<'a, 'd> {
     }
 
     /// [`charge_symbol_art`] of the objects that this drawing has made.
-    fn charged<T>(&self, most: u64, make: impl FnOnce() -> (T, u64)) -> Option<T> {
+    fn charged<T>(&self, most: u64, make: impl FnOnce(u64) -> (T, u64)) -> Option<T> {
         let mut placed = self.drawing.placed.get();
-        let made = charge_symbol_art(&mut placed, most, make);
+        let remaining = MAX_SYMBOL_NODES - placed;
+        let made = charge_symbol_art(&mut placed, most, || make(remaining));
         self.drawing.placed.set(placed);
         made
     }
@@ -361,4 +367,39 @@ fn moved_glyphs(symbols: &SymbolBoxes, (n, t): (&Node, &TextObject), (laid, move
 fn row(n: &Node, item: &AppearanceItem) -> (Appearance, Vec<RasterFx>) {
     let fx = raster_effects_of(&item_effects_in(&n.appearance.effects, item.effects(), n.id.0), n.id.0);
     (Appearance { items: vec![item.clone()], ..Default::default() }, fx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use craft_geom::Point;
+    use vectorcraft_doc::live::{generation_left, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::text::CharStyle;
+    use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, TextObject};
+
+    use super::{Arc, Drawing, FindType};
+
+    #[test]
+    fn a_repeat_that_does_not_fit_uses_the_rest_of_the_measuring_budget() {
+        let mut doc = Document::new(60.0, 60.0);
+        let text = TextObject::point(Point::new(3.0, 40.0), "H", CharStyle::default());
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut spec = RepeatSpec::grid(vec![Arc::new(text)], 4.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let symbols = doc.symbol_boxes();
+        let placed = Cell::new(MAX_SYMBOL_NODES - 1);
+        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+        with_generation_budget(1, || {
+            let refusals = generation_refusals();
+            live.copies(&repeat);
+            assert_eq!(placed.get(), MAX_SYMBOL_NODES);
+            assert!(live.found.is_empty());
+            assert_eq!(generation_left(), Some(1));
+            assert_eq!(generation_refusals(), refusals);
+        });
+    }
 }

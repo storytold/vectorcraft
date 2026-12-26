@@ -54,8 +54,20 @@ fn first_image(n: &Node, bounds: Rect, ppi: f64) -> Option<(effects::Rasterize, 
 /// draw in bands on that same grid. `None` when `n` has no such effect or draws nothing.
 pub(crate) fn own_image_grid(symbols: &SymbolBoxes, n: &Node) -> Option<(Affine, crate::AntiAlias)> {
     let ppi = doc_raster_ppi(symbols.document());
-    let (r, rect) = first_image(n, rasterize_bounds(symbols, n)?, ppi)?;
+    let items = ViewItems::EXPORT;
+    let bounds = if holds_view_items(symbols, n, items) {
+        shown_image_bounds(symbols, n, items, drawn_bounds_without(&symbols.unmeasured(), n, items))
+    } else {
+        rasterize_bounds(symbols, n)
+    };
+    let (r, rect) = first_image(n, bounds?, ppi)?;
     Some(image_grid(&r, rect, 72.0 / ppi))
+}
+
+/// The shown bounds with room for visible brush art and letters on the image's grid.
+fn shown_image_bounds(symbols: &SymbolBoxes, n: &Node, items: ViewItems, shown: Option<Rect>) -> Option<Rect> {
+    let b = craft_geom::union_opt(shown, brush_art_bounds_before_raster_without(symbols, n, items))?;
+    Some(effects::with_letters_room(symbols, n, b, &|n| items.hold(n)))
 }
 
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
@@ -1513,10 +1525,7 @@ impl Renderer {
     fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, shown: Option<(ViewItems, Option<Rect>)>, cache: bool) -> Option<Rect> {
         let symbols = f.symbols;
         let measure = || match shown {
-            Some((items, shown)) => {
-                let b = craft_geom::union_opt(shown, brush_art_bounds_before_raster_without(symbols, a, items))?;
-                Some(effects::with_letters_room(symbols, a, b, &|n| items.hold(n)))
-            }
+            Some((items, shown)) => shown_image_bounds(symbols, a, items, shown),
             None => rasterize_bounds(symbols, a),
         };
         if !cache {

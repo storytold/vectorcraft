@@ -1365,26 +1365,36 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> 
 }
 
 /// The outline of a text object's Rasterize image in each place its Transform effects draw it.
-/// The letters take their positions from their image's own grid. A white Rasterize around the
-/// placed image gives the box of that outer image.
-pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias)) -> Option<Outline> {
+/// The letters take their positions from their image's own grid. A clipping path uses the glyph
+/// contours. Painted text on a white Rasterize background uses the image box.
+pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
     if !matches!(n.kind, NodeKind::Text(_)) {
         return None;
     }
     if let Some(group) = effects::placed_image_group(n) {
         let image = one_image(&group)?;
-        return white_image_box(symbols, &group).or_else(|| placed_type_outline_on_pixels(symbols, image, grid));
+        if !clip
+            && let Some(outline) = white_image_box(symbols, &group)
+        {
+            return Some(outline);
+        }
+        return placed_type_outline_on_pixels(symbols, image, grid, clip);
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
-    Some(effects::placed_outline(&drawn_outline_on_pixels(symbols, &stage, grid)?, &maps))
+    Some(effects::placed_outline(&outline_on_pixels(symbols, &stage, grid, clip)?, &maps))
 }
 
 /// [`drawn_outline`] of `n` in an output image with the view and anti-aliasing in `grid`.
 pub(crate) fn drawn_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias)) -> Option<Outline> {
+    outline_on_pixels(symbols, n, grid, false)
+}
+
+fn outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
     if let Some(art) = effects::crop_marks_art(n) {
-        return drawn_outline_on_pixels(symbols, art.children()?.first()?, grid);
+        return outline_on_pixels(symbols, art.children()?.first()?, grid, clip);
     }
-    if let Some(outline) = placed_type_outline_on_pixels(symbols, n, grid).or_else(|| drawn_image_outline(symbols, n)) {
+    let placed = placed_type_outline_on_pixels(symbols, n, grid, clip);
+    if let Some(outline) = placed.or_else(|| if clip { None } else { drawn_image_outline(symbols, n) }) {
         return Some(outline);
     }
     let grid = if effects::draws_type_live(n) {
