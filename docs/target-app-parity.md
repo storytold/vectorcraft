@@ -1125,7 +1125,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths and groups; Pattern and Bristle brushes; styles with gradient or pattern fills; bar, stacked bar and radar graphs, stacked pies, and other graphs with settings or art the version 7 records don't give; Repeat, 3D and other live objects; brushes, and styles in symbols and patterns, on a large canvas;
+- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths and groups; Pattern and Bristle brushes; styles with gradient or pattern fills; bar, stacked bar and radar graphs, stacked pies, and other graphs with settings or art the version 7 records don't give; Repeat, 3D and other live objects; brushes, and styles in the opacity masks of symbols and patterns, on a large canvas;
 
 - `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a path's own brush settings; and graphs of the types and with the settings, customizations or art that a live graph doesn't keep, such as bar, stacked bar and radar graphs ([conditions](file-format-parity.md)). Dynamic symbol changes from other apps other than solid paints, opacity and blend are left out with a note;
 

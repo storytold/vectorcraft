@@ -13195,13 +13195,7 @@ fn an_instance_on_a_large_canvas_leaves_its_symbols_type_as_type() {
 fn a_symbols_type_keeps_its_lengths_on_a_large_canvas() {
     use serde_json::json;
     use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject};
-    let set = CharStyle {
-        style_name: Some("Small".into()),
-        leading: Some(20.0),
-        tracking: 50.0,
-        baseline_shift: 2.0,
-        ..style(16.0, Color::BLACK)
-    };
+    let set = CharStyle { style_name: Some("Small".into()), leading: Some(20.0), tracking: 50.0, baseline_shift: 2.0, ..style(16.0, Color::BLACK) };
     let mut doc = one_swatch_document(300.0, 200.0);
     doc.char_styles = in_character_styles((300.0, 200.0), &[("Small", json!({"size": 16.0}))], vec![]).char_styles;
     let kinds = [
