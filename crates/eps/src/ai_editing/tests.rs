@@ -30718,10 +30718,8 @@ fn meshes_share_what_the_reader_keeps_of_swatch_names() {
         let symbol = back.symbols.iter().find(|s| s.name == "Patch").unwrap();
         let page = meshes_in(&back);
         assert_eq!(page.len(), page_count);
-        let mut linked: Vec<_> = std::iter::once(&symbol.art)
-            .chain(&page)
-            .map(|n| mesh_of(n).points.iter().filter(|p| p.swatch.is_some()).count())
-            .collect();
+        let mut linked: Vec<_> =
+            std::iter::once(&symbol.art).chain(&page).map(|n| mesh_of(n).points.iter().filter(|p| p.swatch.is_some()).count()).collect();
         linked.sort_unstable();
         let mut expected = vec![m.points.len(); 3];
         if loses_links {

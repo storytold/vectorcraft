@@ -299,8 +299,7 @@ impl Writer<'_> {
             swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
         }
         let swatch_of = |p: &MeshPoint| p.swatch.as_deref().and_then(|name| swatches.get(name));
-        let mut inks: Vec<Option<&MeshInk>> =
-            m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();
+        let mut inks: Vec<Option<&MeshInk>> = m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();
         let (need, mut link_bytes, space_bytes) = ink_bytes(m, &inks);
         let mut link_spare = need.saturating_sub(link_bytes);
         // Any mesh can be read last, so reserve the largest excess over the kept bytes.
@@ -357,8 +356,12 @@ impl Writer<'_> {
         s.push_str("/End X!\n");
         let read = mesh_reads(s.as_bytes(), to_art.inverse())?;
         let tol = SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0);
-        (same_mesh(&read, &held, tol) && same_between(&read, m, &inks, self.doc.color_mode))
-            .then_some(MeshRecord { text: s, lost_links, link_bytes, link_spare })
+        (same_mesh(&read, &held, tol) && same_between(&read, m, &inks, self.doc.color_mode)).then_some(MeshRecord {
+            text: s,
+            lost_links,
+            link_bytes,
+            link_spare,
+        })
     }
 
     /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its

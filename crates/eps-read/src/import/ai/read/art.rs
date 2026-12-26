@@ -21,8 +21,7 @@ use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
-pub(super) const MESH_LINKS_LIMIT: &str =
-    "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
+pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
      the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \
      without them";
 

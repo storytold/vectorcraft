@@ -215,17 +215,12 @@ impl Space {
         match self {
             // Its component is lightness: 1 is white.
             Space::Gray if c.iter().any(|v| *v < 1.0) => vec![(0, "Black", Some(false))],
-            Space::Cmyk => PROCESS_PLATES
-                .iter()
-                .zip(c)
-                .enumerate()
-                .filter(|(_, (_, t))| **t > 0.0)
-                .map(|(at, (p, _))| (at, *p, Some(false)))
-                .collect(),
+            Space::Cmyk => {
+                PROCESS_PLATES.iter().zip(c).enumerate().filter(|(_, (_, t))| **t > 0.0).map(|(at, (p, _))| (at, *p, Some(false))).collect()
+            }
             Space::Inks(inks) => {
                 let linked_at = self.link(c).map(|(at, _, _)| at);
-                inks
-                    .iter()
+                inks.iter()
                     .rev()
                     .zip(c)
                     .enumerate()
