@@ -1191,7 +1191,8 @@ fn page_basis(p: &Value, cmd: &str) -> Result<bool> {
 /// ([`page_basis`]): with `page`, the page's axes; else the bounding box of `ids`, turned with
 /// rotated objects until Reset Bounding Box ([`Document::bbox_angle`]). Anchors selected with
 /// Direct Selection (with no copy and Transform Objects on) transform along the page's axes, as
-/// their own box does. The basis joins the journal entry, so a replay acts in the same frame.
+/// their own box does. The journal records the step's explicit or default basis. Replay resolves
+/// that basis against the selection at the time.
 fn basis_frame(s: &mut Session, p: &Value, ids: &[NodeId], page: bool) -> Result<OrientedBox> {
     let st = s.doc()?;
     let anchors = !bool_or(p, "copy", false)
