@@ -9924,7 +9924,7 @@ fn a_drag_over_a_reduced_contour_gradient() {
     let contour = ContourGradient { distance: 40.0, ..Default::default() };
     let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
     let node = doc.node_mut(red).unwrap();
-    node.appearance = vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    node.appearance = vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
     node.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
     let drag = || {
         let (mut r, mut kept) = (vectorcraft_render::Renderer::new(), None);
