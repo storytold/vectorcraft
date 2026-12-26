@@ -38,8 +38,8 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{blend_expand, blend_steps, depends_on_start, member_pairs_of};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, GradientMesh};
+use vectorcraft_doc::blend::{Lerp, blend_expand, blend_steps, depends_on_start, member_pairs_of};
+use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
     SymbolOverride, TextKind, TextObject,
@@ -77,6 +77,8 @@ thread_local! {
     static TYPE_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The points of subpaths [`run_line`] made on this thread.
     static RUN_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The key pairs prepared to measure step work on this thread.
+    static STEP_PAIRS_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The entries of text threads and variable bindings [`forget`] looked at on this thread.
     static FORGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -169,8 +171,12 @@ fn record_ids(words: &[u32]) -> Option<Vec<String>> {
 /// `budget`: how many more objects blends may lay out in this import; a blend that would lay out
 /// more isn't made live (each blend is laid out twice, once per orientation, and checked against
 /// its drawn steps, so a file of huge blends mustn't stall the import). In a blend of type an object
-/// counts as more than one by the type, members and anchors in it ([`blend_cost`]). What it lays out
-/// is taken from it.
+/// counts as more than one by the type, members and anchors in it ([`blend_cost`]), and in other blends
+/// by the members and anchors past those drawn ([`paths_cost`]). Once a blend without type matches
+/// the drawn step count, it spends at least two units per drawn object, capped by the remaining
+/// budget. This pays for counting the steps even if the drawn steps cannot be compared. A budget
+/// refusal charges the keys and any prepared samples once, with the same drawn-work credit as an
+/// accepted layout.
 ///
 /// The text objects hold their type: a blend read before its type is waits for it ([`TypedBlend`]).
 pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Roles, budget: &mut usize) -> Option<NodeKind> {
@@ -241,12 +247,21 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     let spec = BlendSpec { spacing, spine, key_anchors, ..BlendSpec::default() };
     // As many objects as the spacing lays out between each pair of keys (the orientation doesn't
     // change how many), counted before anything is laid out: as many as are drawn.
-    if blend_steps(&keys, &spec).into_iter().fold(keys.len(), usize::saturating_add) != drawn.len() {
+    let steps = blend_steps(&keys, &spec);
+    if steps.iter().copied().fold(keys.len(), usize::saturating_add) != drawn.len() {
         return None;
     }
-    *budget -= cost;
-    // The drawn steps as the check compares them, once.
-    let drawn: Vec<Drawn> = drawn.iter().map(|d| drawn_as(d)).collect::<Option<_>>()?;
+    // Prepare the drawn steps for comparison before sampling the key pairs.
+    let Some(compared) = drawn.iter().map(|d| drawn_as(d)).collect::<Option<Vec<_>>>() else {
+        *budget -= cost;
+        return None;
+    };
+    if keys.iter().chain(&drawn).any(|n| holds_type(n)) {
+        *budget -= cost;
+    } else {
+        paths_cost(&keys, &steps, &drawn, budget)?;
+    }
+    let drawn = compared;
     // The orientations that lay the steps out as drawn (the check compares the steps' centers, which
     // turning the steps along the spine leaves in place). Of those that also lay them out at their
     // drawn sizes and turned as drawn, the record's, else the closest; when none does, the closest
@@ -517,6 +532,11 @@ fn text_work(t: &TextObject) -> usize {
 /// ([`look_work`]): the steps between two width profiles or gradients take samples between their points.
 const LOOK_SAMPLES: usize = 32;
 
+/// How many times the work of its drawn steps a blend without type lays out without counting for more
+/// than their number ([`paths_cost`]): it is laid out once per orientation, and a step can have twice the
+/// anchors of a drawn one, those of both its key objects.
+const DRAWN_TIMES: usize = 4;
+
 /// The work of the names and lists that paint `p` holds: one for each byte of the name of a swatch or
 /// pattern, and `samples` for each stop of a gradient and each point, each line and each point of a line
 /// of a freeform one.
@@ -562,11 +582,23 @@ fn overrides_work(n: &Node) -> usize {
     n.extras().symbol_overrides.iter().map(|o| paints(o).saturating_add(o.path.len())).fold(0, usize::saturating_add)
 }
 
-/// The work of `n` without its members: its anchors, its type, the lists of its fills and strokes
+/// The work of the points of the grid or outline that an envelope of `kind` bends its art to.
+fn envelope_work(kind: &EnvelopeKind) -> usize {
+    match kind {
+        EnvelopeKind::Warp { .. } => 0,
+        EnvelopeKind::Mesh { points, .. } => points.len().saturating_mul(ANCHOR_WORK),
+        EnvelopeKind::TopObject { path, .. } => path_work(path),
+    }
+}
+
+/// The work of `n` without its members: its anchors, those of the grid or outline of an envelope
+/// ([`envelope_work`]) or of the spine of a blend, its type, the lists of its fills and strokes
 /// ([`look_work`]), its changes to a symbol's art ([`overrides_work`]) and its opacity mask.
 fn own_work(n: &Node) -> usize {
     let own = match &n.kind {
         NodeKind::Path { path, .. } => MEMBER_WORK.saturating_add(path_work(path)),
+        NodeKind::Envelope { kind, .. } => MEMBER_WORK.saturating_add(envelope_work(kind)),
+        NodeKind::Blend { spec, .. } => MEMBER_WORK.saturating_add(spec.spine.as_ref().map_or(0, path_work)),
         NodeKind::Mesh(m) => MEMBER_WORK.saturating_add(m.points.len().saturating_mul(ANCHOR_WORK)),
         NodeKind::Text(t) => text_work(t),
         _ => MEMBER_WORK,
@@ -619,7 +651,8 @@ fn step_work(a: &Node, b: &Node) -> usize {
 /// of it is laid out or measured: once per orientation, each key and as many steps as are drawn, each
 /// as the heaviest step between two keys ([`step_work`]), and the drawn steps that hold type, which
 /// is measured. An object counts as one and more by what is in it ([`OBJECT_WORK`]); in a blend
-/// without type, as one. `None` when it is more than `budget`.
+/// without type, as one ([`paths_cost`] counts what is in it once its steps are counted). `None` when it
+/// is more than `budget`.
 fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<usize> {
     // Each drawn step counts as one object at least: past the budget, none is gone through.
     let least = Some(drawn.len().saturating_mul(2)).filter(|cost| *cost <= budget)?;
@@ -635,6 +668,109 @@ fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<
     within(type_drawn)?;
     let step = keys.windows(2).filter_map(|w| <&[Arc<Node>; 2]>::try_from(w).ok()).map(|[a, b]| laid(step_work(a, b))).max().unwrap_or(0);
     within(type_drawn.saturating_add(step.saturating_mul(drawn.len().saturating_sub(keys.len())).saturating_mul(2)))
+}
+
+/// The contours of a path without a live shape or of a compound path, in pairing order.
+fn step_contours(n: &Node) -> Option<Vec<&SubPath>> {
+    Some(match &n.kind {
+        NodeKind::Path { path, live: None, .. } => path.subpaths.iter().collect(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|p| &p.subpaths).collect(),
+        _ => return None,
+    })
+}
+
+/// Whether all contours of a key draw the same point, ignoring handles that draw no segment.
+fn contours_draw_one_point(contours: &[&SubPath]) -> bool {
+    let point = |sp: &SubPath| sp.anchors.first().map_or(Point::ZERO, |a| a.p);
+    let Some(first) = contours.first().map(|sp| point(sp)) else {
+        return false;
+    };
+    contours.iter().all(|sp| {
+        point(sp) == first
+            && (sp.segment_count() == 0
+                || sp.anchors.iter().enumerate().all(|(i, a)| {
+                    a.p == first
+                        && (a.h_in == first || (!sp.closed && i == 0))
+                        && (a.h_out == first || (!sp.closed && i + 1 == sp.anchors.len()))
+                }))
+    })
+}
+
+/// The minimum work a step between two keys holds, counting paired members and contours.
+fn least_step_work(a: &Node, b: &Node) -> usize {
+    if let Some(pairs) = member_pairs_of(a, b) {
+        return pairs
+            .into_iter()
+            .map(|pair| match pair {
+                (Some(a), Some(b)) => least_step_work(a, b),
+                (Some(_), None) | (None, Some(_)) => MEMBER_WORK,
+                (None, None) => 0,
+            })
+            .fold(MEMBER_WORK, usize::saturating_add);
+    }
+    let [Some(a), Some(b)] = [a, b].map(step_contours) else {
+        return MEMBER_WORK;
+    };
+    let count = |sp: Option<&&SubPath>| sp.map_or(0, |sp| sp.anchors.len());
+    let anchors = if contours_draw_one_point(&a) != contours_draw_one_point(&b) {
+        // A point paired with a non-point can lose later contours. Count only the first pair.
+        match [count(a.first()), count(b.first())] {
+            [0, _] | [_, 0] => 0,
+            [a, b] => a.max(b),
+        }
+    } else {
+        // Missing contours grow to match their partners, but an existing empty contour stays empty.
+        let paired = |i| match (a.get(i), b.get(i)) {
+            (Some(a), Some(b)) if a.anchors.is_empty() || b.anchors.is_empty() => 0,
+            (a, b) => count(a).max(count(b)),
+        };
+        (0..a.len().max(b.len())).map(paired).fold(0, usize::saturating_add)
+    };
+    MEMBER_WORK.saturating_add(anchors.saturating_mul(ANCHOR_WORK))
+}
+
+/// The work of the heavier sample step and the total work of both samples, one nearer each key.
+/// Steps between two keys have the same members and anchors apart from what they copy from the nearer key.
+fn made_step_work(a: &Node, b: &Node) -> (usize, usize) {
+    #[cfg(test)]
+    STEP_PAIRS_PREPARED.set(STEP_PAIRS_PREPARED.get() + 1);
+    let pair = Lerp::new(a, b, (None, None));
+    let [near_a, near_b] = [0.25, 0.75].map(|t| object_work(&pair.at(t)));
+    (near_a.max(near_b), near_a.saturating_add(near_b))
+}
+
+/// Charge a blend without type whose step count matches the drawing. The cost is the work past
+/// [`DRAWN_TIMES`] the drawn work, rounded up in units of [`OBJECT_WORK`], with a minimum of two
+/// units per drawn object to also cover counting the steps. Apply that rule to the keys and steps
+/// for two layouts, one per orientation, and to the keys and both samples per prepared pair before
+/// preparing another pair. Charge the layout cost on acceptance or the keys and samples once on
+/// refusal, capped by the remaining budget.
+fn paths_cost(keys: &[Arc<Node>], steps: &[usize], drawn: &[Arc<Node>], budget: &mut usize) -> Option<()> {
+    let add = usize::saturating_add;
+    let available = *budget;
+    let least = drawn.len().saturating_mul(2);
+    let free = drawn.iter().map(|d| object_work(d)).fold(0, add).saturating_mul(DRAWN_TIMES);
+    let cost_of = |work: usize| work.saturating_sub(free).div_ceil(OBJECT_WORK).max(least);
+    let within = |work| Some(cost_of(work)).filter(|cost| *cost <= available);
+    let own = keys.iter().map(|k| object_work(k)).fold(0, add);
+    let mut probe_work = 0usize;
+    let mut pairs = keys.windows(2).filter_map(|w| <&[Arc<Node>; 2]>::try_from(w).ok()).zip(steps).filter(|(_, n)| **n > 0);
+    let work = pairs.try_fold(own.saturating_mul(2), |work, ([a, b], &n)| {
+        within(own.saturating_add(probe_work))?;
+        // Check the minimum work of both layouts for this pair before preparing its samples.
+        let both_orientations = |step_work: usize| step_work.saturating_mul(n).saturating_mul(2);
+        within(work.saturating_add(both_orientations(least_step_work(a, b))))?;
+        let (heaviest, samples) = made_step_work(a, b);
+        probe_work = probe_work.saturating_add(samples);
+        Some(work.saturating_add(both_orientations(heaviest)))
+    });
+    if let Some(cost) = work.and_then(within) {
+        *budget -= cost;
+        Some(())
+    } else {
+        *budget = budget.saturating_sub(cost_of(own.saturating_add(probe_work)));
+        None
+    }
 }
 
 /// Does `n` hold type?
@@ -1964,10 +2100,9 @@ mod tests {
         assert_eq!(hex_bytes(b"4a4B"), Some(vec![0x4a, 0x4b]));
     }
 
-    /// A blend that would lay out more than the import's budget has left isn't made live, and
-    /// takes nothing from it.
+    /// An edit group without keys takes nothing from the budget.
     #[test]
-    fn a_blend_past_the_budget_isnt_made_live() {
+    fn a_blend_without_keys_takes_nothing_from_the_budget() {
         let edit = Node::new(NodeId(1), NodeKind::Group { children: vec![], clip: false });
         let drawn = Node::new(NodeId(2), NodeKind::Group { children: vec![], clip: false });
         let mut budget = 1;
@@ -1997,12 +2132,10 @@ mod tests {
         (edit, drawn, roles)
     }
 
-    /// The budget: a blend whose two layouts (one per orientation, five objects each) fit in what
-    /// is left is made live and takes ten; one that doesn't fit, or whose spacing lays out another
-    /// number of steps than are drawn, isn't made live and takes nothing.
+    /// Five drawn squares cost ten once the step count matches, even if a drawn step lacks bounds.
     #[test]
-    fn a_blend_takes_from_the_budget_only_when_it_is_laid_out() {
-        let (edit, drawn, roles) = two_keys();
+    fn a_blend_of_squares_charges_the_budget_after_its_step_count_matches() {
+        let (edit, mut drawn, roles) = two_keys();
         let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
         let mut budget = 10;
         assert!(matches!(live_blend(&edit, &drawn, &steps, &roles, &mut budget), Some(NodeKind::Blend { .. })));
@@ -2010,10 +2143,15 @@ mod tests {
         let mut budget = 9;
         assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none());
         assert_eq!(budget, 9, "a blend past the budget takes nothing");
-        let nine = Record { spacing: Some(BlendSpacing::Distance(10.0)), ..steps };
+        let nine = Record { spacing: Some(BlendSpacing::Distance(10.0)), ..steps.clone() };
         let mut budget = 10;
         assert!(live_blend(&edit, &drawn, &nine, &roles, &mut budget).is_none());
         assert_eq!(budget, 10, "a spacing that lays out nine steps where three are drawn takes nothing");
+        let children = drawn.children_mut().expect("drawn steps");
+        children[2] = Arc::new(Node::path(children[2].id, PathData::default(), Default::default()));
+        let before = STEP_PAIRS_PREPARED.get();
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none());
+        assert_eq!((budget, STEP_PAIRS_PREPARED.get()), (0, before), "a step without bounds is charged without preparing a pair");
     }
 
     /// [`two_keys`] with its keys and steps as point type "Word", and one step reading `odd`.
@@ -3114,13 +3252,146 @@ mod tests {
         assert_eq!(object_work(&named), MEMBER_WORK + 1 + 5_000);
     }
 
-    /// An object of a blend without type counts as one however many anchors it has, twice.
+    /// A path of `anchors` anchors, two or more, that fills the 20 pt square of [`two_keys`] whose left
+    /// side is at `x`.
+    fn zigzag(id: u64, x: f64, anchors: u32) -> Arc<Node> {
+        let at = |i: u32| Point::new(x + 20.0 * f64::from(i % 2), 40.0 + 20.0 * f64::from(i) / f64::from(anchors - 1));
+        let points: Vec<Point> = (0..anchors).map(at).collect();
+        Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
+    }
+
+    /// An object of a blend without type whose steps are drawn as heavy as they are laid out counts as
+    /// one, twice, however many anchors it has: key objects of 5,000 anchors with three or 200 steps
+    /// between them and of 20 anchors with 1,000.
     #[test]
-    fn a_blend_of_paths_counts_its_objects_alone() {
-        let points: Vec<Point> = (0..10_000u32).map(|i| Point::new(f64::from(i), f64::from(i % 7))).collect();
-        let path = |id: u64| Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, false)), Default::default()));
-        let (keys, drawn) = ([path(1), path(2)], [3, 4, 5, 6, 7].map(path));
-        assert_eq!((blend_cost(&keys, &drawn, 10), blend_cost(&keys, &drawn, 9)), (Some(10), None));
+    fn a_blend_of_paths_drawn_as_laid_out_counts_its_objects_alone() {
+        for (anchors, objects) in [(5_000, 5), (5_000, 202), (20, 1_002)] {
+            let keys = [zigzag(1, 0.0, anchors), zigzag(2, 100.0, anchors)];
+            let drawn = vec![zigzag(3, 50.0, anchors); objects];
+            let cost = 2 * objects;
+            let counted = |mut budget| {
+                let type_cost = blend_cost(&keys, &drawn, budget);
+                let paths = paths_cost(&keys, &[objects - 2], &drawn, &mut budget);
+                (type_cost, paths, budget)
+            };
+            assert_eq!(counted(cost), (Some(cost), Some(()), 0), "{anchors} anchors");
+            assert_eq!(counted(cost - 1), (None, None, 0), "{anchors} anchors");
+        }
+    }
+
+    /// Key objects of many anchors or members count against the budget by what the steps hold past what
+    /// is drawn, before any is laid out: 1,000 anchors in each of two paths drawn as five squares count
+    /// as 49 objects. Two such blends that each fit in what is left don't fit together.
+    #[test]
+    fn a_blend_of_heavier_paths_than_it_draws_counts_their_anchors() {
+        let (mut edit, drawn, roles) = two_keys();
+        for (key, x) in edit.children_mut().into_iter().flatten().zip([0.0, 100.0]) {
+            *key = zigzag(key.id.0, x, 1_000);
+        }
+        let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let (mut budget, before) = (48, blend_work());
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none());
+        assert_eq!((budget, blend_work()), (38, before), "nothing is laid out");
+        let mut budget = 60;
+        assert!(matches!(live_blend(&edit, &drawn, &steps, &roles, &mut budget), Some(NodeKind::Blend { .. })), "one fits");
+        assert_eq!(budget, 11);
+        let before = blend_work();
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none(), "the second doesn't");
+        assert_eq!((budget, blend_work()), (1, before), "nothing more is laid out");
+    }
+
+    /// Two key objects of 5,000 anchors drawn as 1,102 squares take more than a whole import may lay out,
+    /// but not when all the steps are between squares beside one of them. The members of a group count
+    /// too: 100 squares in each of two groups drawn as five squares are 119 objects.
+    #[test]
+    fn the_anchors_and_members_of_a_blend_of_paths_have_a_limit() {
+        let square = zigzag(3, 50.0, 4);
+        let heavy = zigzag(1, 0.0, 5_000);
+        let mut budget = crate::import::BLEND_BUDGET;
+        let drawn = vec![square.clone(); 1_102];
+        let before = STEP_PAIRS_PREPARED.get();
+        assert_eq!(paths_cost(&[heavy.clone(), square.clone()], &[1_100], &drawn, &mut budget), None);
+        assert_eq!(STEP_PAIRS_PREPARED.get(), before, "the refused pair is not prepared");
+        assert_eq!(budget, crate::import::BLEND_BUDGET - 2_204);
+        assert_eq!(paths_cost(&[heavy, square.clone(), square.clone()], &[0, 1_099], &drawn, &mut budget), Some(()));
+        assert_eq!(budget, crate::import::BLEND_BUDGET - 2 * 2_204);
+        let group = |id: u64| Arc::new(Node::group(NodeId(id), vec![square.clone(); 100]));
+        let (keys, drawn) = ([group(1), group(2)], vec![square.clone(); 5]);
+        let (mut exact, mut short) = (119, 118);
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut exact), Some(()));
+        assert_eq!(exact, 0);
+        let before = STEP_PAIRS_PREPARED.get();
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut short), None);
+        assert_eq!((short, STEP_PAIRS_PREPARED.get()), (96, before));
+
+        let dense = |id, x| Arc::new(Node::group(NodeId(id), vec![zigzag(id + 10, x, 500)]));
+        let mut budget = 12;
+        assert_eq!(paths_cost(&[dense(1, 0.0), dense(2, 100.0)], &[3], &drawn, &mut budget), None);
+        assert_eq!((budget, STEP_PAIRS_PREPARED.get()), (2, before), "the member anchors alone put the steps over budget");
+
+        let mut multi = zigzag(1, 0.0, 4);
+        let dense = zigzag(2, 0.0, 500);
+        let contour = dense.path_data().expect("dense path").subpaths[0].clone();
+        Arc::make_mut(&mut multi).path_data_mut().expect("two-contour key").subpaths.push(contour);
+        let mut budget = 12;
+        let result = paths_cost(&[multi, square], &[3], &drawn, &mut budget);
+        assert_eq!((result, budget, STEP_PAIRS_PREPARED.get()), (None, 2, before), "the second contour puts the steps over budget");
+    }
+
+    /// Folded open members add anchors to the samples. A refusal charges for samples it prepares.
+    #[test]
+    fn refused_group_blends_spend_the_budget_on_samples() {
+        let (mut edit, drawn, roles) = two_keys();
+        for (key, x) in edit.children_mut().into_iter().flatten().zip([0.0, 100.0]) {
+            let mut member = zigzag(key.id.0 + 100, x, 6);
+            Arc::make_mut(&mut member).path_data_mut().expect("member path").subpaths[0].closed = x != 0.0;
+            *key = Arc::new(Node::group(key.id, vec![member; 25]));
+        }
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let mut budget = 33;
+        let before = STEP_PAIRS_PREPARED.get();
+        for (remaining, prepared) in [(21, 1), (11, 1), (1, 1), (1, 1)] {
+            assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none());
+            assert_eq!((budget, STEP_PAIRS_PREPARED.get() - before), (remaining, prepared));
+        }
+    }
+
+    /// The grid or outline of an envelope and the spine of a blend count in the step that copies them.
+    #[test]
+    fn the_points_of_envelopes_and_spines_count() {
+        let line = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(9.0, 9.0)], false);
+        let lines = |n: usize| PathData::new(vec![line.clone(); n]);
+        let envelope = |kind: EnvelopeKind| {
+            let kind = NodeKind::Envelope {
+                content: vec![],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Default::default(),
+            };
+            object_work(&Node::new(NodeId(1), kind))
+        };
+        let grid = EnvelopeKind::Mesh { rows: 9, cols: 9, points: vec![Point::ZERO; 100], handles: vec![] };
+        assert_eq!(envelope(grid), MEMBER_WORK + 100 * ANCHOR_WORK);
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: lines(30), corners: None }), MEMBER_WORK + 60 * ANCHOR_WORK);
+        let spec = Box::new(BlendSpec { spine: Some(lines(30)), ..BlendSpec::default() });
+        let blend = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec });
+        assert_eq!(object_work(&blend), MEMBER_WORK + 60 * ANCHOR_WORK);
+    }
+
+    /// The anchors a step gains count: an open path of 50 anchors blended with a closed one of 10 runs
+    /// along itself and back, through 98. What is counted for a step is what one that is laid out holds.
+    #[test]
+    fn the_anchors_that_the_steps_of_a_blend_gain_count() {
+        let points: Vec<Point> = (0..50u32).map(|i| Point::new(f64::from(i), f64::from(i % 3))).collect();
+        let open = Arc::new(Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), Default::default()));
+        let keys = [open, zigzag(2, 100.0, 10)];
+        let (counted, _) = made_step_work(&keys[0], &keys[1]);
+        assert_eq!(counted, MEMBER_WORK + 98 * ANCHOR_WORK);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        let laid: Vec<usize> = blend_expand(&keys, &spec).iter().map(object_work).collect();
+        assert_eq!(laid.get(1..4), Some(&[counted; 3][..]));
     }
 
     /// A step counts as at least as much as it holds, whatever its keys pair: groups of as many
