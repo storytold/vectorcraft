@@ -1826,13 +1826,14 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        // The slices of a gradient along or across the stroke meet at colors that are no ink's.
-        let outer = self.shown_colors;
-        self.shown_colors |= st.path_gradient().is_some();
-        let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
-        self.shown_colors = outer;
-        let Some(paint) = paint else { return };
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
+        // Each slice of a gradient along or across the stroke gets a paint of its own piece below.
+        let sliced = st.path_gradient().filter(|_| matches!(&w.shape, WrittenShape::Fill(_)));
+        let paint = if sliced.is_some() { None } else { self.paint(s, &st.paint, st.paint_bounds(bounds)) };
+        // A gradient without stops draws nothing.
+        if sliced.map_or(paint.is_none(), |g| g.gradient.stops.is_empty()) {
+            return;
+        }
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1864,8 +1865,8 @@ impl Exporter<'_> {
             }
             _ => {}
         }
-        match &w.shape {
-            WrittenShape::Stroke { width } => {
+        match (&w.shape, paint) {
+            (WrittenShape::Stroke { width }, Some(paint)) => {
                 let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
@@ -1896,7 +1897,7 @@ impl Exporter<'_> {
                 };
                 self.draw_stroke(s, (bp, path), written, opaque_paint(&st.paint), page);
             }
-            WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
+            (WrittenShape::Fill(outlines), None) => {
                 // A gradient along or across the stroke: slices clipped to its outlines, under
                 // the stroke's opacity as a group.
                 if let Some(ws) = stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement)
@@ -1908,6 +1909,7 @@ impl Exporter<'_> {
                         pushes += 1;
                     }
                     self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
+                    // The slices meet at colors that are no ink's.
                     let outer = std::mem::replace(&mut self.shown_colors, true);
                     for (shape, slice) in &ws.slices {
                         let b = shape.bounding_box();
@@ -1921,7 +1923,7 @@ impl Exporter<'_> {
                     s.pop();
                 }
             }
-            WrittenShape::Fill(outlines) => {
+            (WrittenShape::Fill(outlines), Some(paint)) => {
                 // The line and its arrowheads overlap: they take the opacity once, as a group.
                 let grouped = outlines.len() > 1 && st.opacity < 1.0;
                 if grouped {
@@ -1937,6 +1939,7 @@ impl Exporter<'_> {
                 }
                 s.set_fill(None);
             }
+            (WrittenShape::Stroke { .. }, None) => {}
         }
         for _ in 0..pushes {
             s.pop();

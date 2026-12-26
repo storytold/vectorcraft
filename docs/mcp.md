@@ -4018,7 +4018,8 @@ Method (the Gradient panel's menu): `classic` (the default) mixes the colours be
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
 freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
 evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
-write for the gradient itself, such as an SVG export's image of a dithered fill. A color image a raster effect makes
+write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF shading that can't keep the spot
+inks, as in PDF/A or with more inks than the PDF version allows, shows it too. A color image a raster effect makes
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as

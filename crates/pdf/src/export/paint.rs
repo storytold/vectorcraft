@@ -220,6 +220,19 @@ fn ink_mixed_stops(stops: Vec<(f32, Color, f32)>, kind: GradientKind) -> Vec<(f3
     out
 }
 
+/// `stops` without the ones that change the colors least, where there are more than a shading of a
+/// `kind` gradient takes ([`MAX_SWEEP_STOPS`] for a conic one, else
+/// [`vectorcraft_color::gradient::MAX_SPREAD_STOPS`]).
+fn fitted_stops(stops: Vec<(f32, Color, f32)>, kind: GradientKind) -> Vec<(f32, Color, f32)> {
+    use vectorcraft_color::{Gradient, GradientStop, gradient::MAX_SPREAD_STOPS};
+    let most = if kind == GradientKind::Conic { MAX_SWEEP_STOPS } else { MAX_SPREAD_STOPS };
+    if stops.len() <= most {
+        return stops;
+    }
+    let stops = stops.into_iter().map(|(offset, color, opacity)| GradientStop { opacity, ..GradientStop::new(offset, color) }).collect();
+    Gradient::new(GradientKind::Linear, stops).fitted(most).stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect()
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -483,7 +496,8 @@ impl Exporter<'_> {
     /// ([`vectorcraft_color::Gradient::drawn_stops`]) name inks: the others are written with no
     /// ink. `None`, with a warning, in a PDF/A file, for a stop written in RGB or Lab where the
     /// file keeps the colors shown ([`Self::device_n_keeps`]), or when the spot inks can't share a
-    /// DeviceN space; the gradient is then written in the colors of its stops.
+    /// DeviceN space; the gradient is then written in the colors that the canvas shows
+    /// ([`Self::shown_gradient`]).
     fn device_n_inks<C>(
         &mut self,
         g: &vectorcraft_color::Gradient,
@@ -614,6 +628,59 @@ impl Exporter<'_> {
         Some((space, stops))
     }
 
+    /// Gradient `g` as the canvas draws it, with two spot inks side by side printed over each other
+    /// ([`vectorcraft_doc::inks::shown_gradient`]); `None` when it draws `g` as it is. The canvas
+    /// takes an opacity mask from the colors on screen, so the art of a mask in a CMYK document mixes
+    /// two inks as an RGB document does.
+    fn shown_gradient(&self, g: &vectorcraft_color::Gradient) -> Option<vectorcraft_color::Gradient> {
+        use vectorcraft_doc::inks::{SpotInks, shown_gradient, spot_color};
+        if self.image_left_out.is_none() {
+            return shown_gradient(self.doc, g);
+        }
+        if !g.links_two_inks() {
+            return None;
+        }
+        SpotInks::among(g, false, |name| spot_color(self.doc, name))?.mixed(g)
+    }
+
+    /// Gradient paint `g` with its gradient as [`Self::shown_gradient`] gives it.
+    fn shown_gradient_paint<'g>(&self, g: &'g vectorcraft_color::GradientPaint) -> Cow<'g, vectorcraft_color::GradientPaint> {
+        match self.shown_gradient(&g.gradient) {
+            Some(gradient) => Cow::Owned(vectorcraft_color::GradientPaint { gradient, ..g.clone() }),
+            None => Cow::Borrowed(g),
+        }
+    }
+
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
+    /// ([`vectorcraft_color::Gradient::padded_over`]). Where the shading can't keep its spot inks, the
+    /// stops the canvas shows between two of them ([`Self::shown_gradient`]) are added before that, so
+    /// they are worked out once and count toward the limit on repeated stops. The mixed ramp keeps
+    /// the resulting colors and clears the swatch links, tints, and process plates. If adding the
+    /// stops changes the run placement or count, [`Self::paint_in`] adds them after repetition.
+    fn repeated(
+        &mut self,
+        g: &vectorcraft_color::Gradient,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+    ) -> Option<vectorcraft_color::gradient::Padded> {
+        let own = g.padded_over(geom, area)?;
+        if g.links_two_inks()
+            && self.spot_stops(&own.gradient).is_none()
+            && let Some(mut shown) = self.shown_gradient(g).and_then(|shown| shown.padded_over(geom, area))
+            && shown.geom == own.geom
+            && shown.first == own.first
+            && shown.runs == own.runs
+        {
+            for stop in &mut shown.gradient.stops {
+                stop.swatch = None;
+                stop.tint = 1.0;
+                stop.plates = None;
+            }
+            return Some(shown);
+        }
+        Some(own)
+    }
+
     /// Warn when `effects` (an object's, a fill's or a stroke's) has a visible raster effect: the
     /// app renders them to images before export (`vectorcraft_engine::export_pdf`), so the ones
     /// still here (on `what`) can't be written.
@@ -647,7 +714,7 @@ impl Exporter<'_> {
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
                 if matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && g.gradient.is_spread() {
-                    let paint = match g.gradient.padded_over(&geom, bounds) {
+                    let paint = match self.repeated(&g.gradient, &geom, bounds) {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
                             padded_paint(g, padded)
@@ -669,14 +736,17 @@ impl Exporter<'_> {
                 let colored = match spot {
                     Some(v) => v,
                     None => {
-                        // Without spot inks in the file, two of them side by side are drawn as the
-                        // canvas shows them, printed over each other.
-                        let shown = if self.plain_rgb { vectorcraft_doc::inks::shown_gradient(self.doc, &g.gradient) } else { None };
-                        let shown = shown.as_ref().unwrap_or(&g.gradient);
+                        // Without the spot inks in the shading, two of them side by side are drawn as
+                        // the canvas shows them, printed over each other.
+                        let mixed_inks = self.shown_gradient(&g.gradient);
+                        let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
                         let black = if in_mask { None } else { shown.with_black_midpoints() };
                         let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
+                        if mixed_inks.is_some() {
+                            stops = fitted_stops(stops, g.gradient.kind);
+                        }
                         if self.ink_colors {
                             for (_, c, _) in &mut stops {
                                 *c = self.ink_color(c);
@@ -1045,7 +1115,7 @@ impl Exporter<'_> {
         }
         // A diamond that repeats or reflects: its stops repeated over the levels the area reaches
         // from the center, then split into quadrants, each of which runs those levels.
-        let (diamond, geom, capped) = match g.gradient.padded_over(&g.resolve(bounds), area.abs()) {
+        let (diamond, geom, capped) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
             Some(padded) => (padded.gradient, padded.geom, padded.capped),
             None => (g.gradient.clone(), g.resolve(bounds), false),
         };
@@ -1090,7 +1160,7 @@ impl Exporter<'_> {
         if !matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) {
             return false;
         }
-        let Some(padded) = g.gradient.padded_over(&g.resolve(bounds), area.abs()) else { return false };
+        let Some(padded) = self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) else { return false };
         // A Perceptual gradient of spot inks whose ink curve no longer fits once its stops are
         // repeated is an image, as one with too many stops is.
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {
@@ -1142,7 +1212,7 @@ impl Exporter<'_> {
         }
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
-        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.shown_gradient_paint(g);
         let shown = self.ink_gradient(&shown);
         let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
         if matches!(raster, Ok(None)) {
@@ -1262,12 +1332,10 @@ impl Exporter<'_> {
     /// ([`Self::spot_image`]). In PDF/A and where the file keeps the colors shown, it is an image
     /// in process colors with a warning. One that prints no spot ink and whose stops are all CMYK is a
     /// CMYK image unless its Perceptual curve has too many stops. Other gradients use RGB, with
-    /// neighboring spot inks printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// neighboring spot inks printed over each other ([`Self::shown_gradient`]).
     /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
-        use vectorcraft_color::cms::Model;
-        use vectorcraft_color::freeform::{painted_box, spread_scale};
-        let Some(b) = painted_box(bounds) else { return };
+        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return };
         let area = area.abs();
         // The area's sides in points on the page.
         let [m0, m1, m2, m3, _, _] = ctm(s).as_coeffs();
@@ -1285,19 +1353,6 @@ impl Exporter<'_> {
         if spot_image.is_none() {
             self.warn_spot_image(g);
         }
-        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let shown = self.ink_gradient(&shown);
-        // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
-        let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
-        // Points placed on each drawing mix the stops as they are, before they are separated.
-        let field = freeform.then(|| {
-            let mut points = g.freeform_on(b).into_owned();
-            for p in &mut points.points {
-                p.color = self.ink_color(&p.color);
-            }
-            points.model_field(spread_scale(b))
-        });
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if g.gradient.kind == GradientKind::Conic {
             self.warn("conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), in a PDF/A file or with more than 97 stops are exported as images");
         } else if g.gradient.kind == GradientKind::Diamond {
@@ -1305,13 +1360,47 @@ impl Exporter<'_> {
         } else if !freeform {
             self.warn("linear and radial gradients drawn as pixels are exported as images");
         }
-        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { own.ink_pixels(b, area, cols, rows, fill) };
+        let img = spot_image.or_else(|| self.process_image(g, b, area, (cols, rows), fill));
+        let (Some(img), Some(size)) = (img, Size::from_wh(area.width() as f32, area.height() as f32)) else {
+            return;
+        };
+        s.push_transform(&xf(Affine::translate(area.origin().to_vec2())));
+        s.draw_image(img, size);
+        s.pop();
+    }
+
+    /// Gradient `g`, placed on `bounds`, over `area` as an image of `cols` × `rows` pixels in process
+    /// colors, for [`Self::field_image`]: a CMYK image, or an RGB one of the colors the canvas shows
+    /// ([`Self::shown_gradient`]).
+    fn process_image(
+        &self,
+        g: &vectorcraft_color::GradientPaint,
+        bounds: Rect,
+        area: Rect,
+        (cols, rows): (u16, u16),
+        fill: bool,
+    ) -> Option<krilla::image::Image> {
+        use vectorcraft_color::cms::Model;
+        let shown = self.shown_gradient_paint(g);
+        let shown = self.ink_gradient(&shown);
+        // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
+        let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
+        let freeform = g.gradient.kind == GradientKind::Freeform;
+        // Points placed on each drawing mix the stops as they are, before they are separated.
+        let field = freeform.then(|| {
+            let mut points = g.freeform_on(bounds).into_owned();
+            for p in &mut points.points {
+                p.color = self.ink_color(&p.color);
+            }
+            points.model_field(vectorcraft_color::freeform::spread_scale(bounds))
+        });
+        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { own.ink_pixels(bounds, area, cols, rows, fill) };
         let ink_image = |inks, alpha| {
             let convert = if self.convert { self.out.cmyk_pixels() } else { None };
             crate::images::from_inks(inks, alpha, cols.into(), rows.into(), self.interpolate, convert)
         };
-        let img = match (&field, ramp_inks) {
-            _ if spot_image.is_some() => spot_image,
+        match (&field, ramp_inks) {
             (Some(field), _) if field.model() == Some(Model::Cmyk) || (cmyk_doc && field.model() == Some(Model::Gray)) => {
                 let (mut inks, mut alpha) = (Vec::new(), Vec::new());
                 for (color, a) in field.grid(area, cols, rows) {
@@ -1332,18 +1421,12 @@ impl Exporter<'_> {
             _ => {
                 let rgba: Vec<u8> = match &field {
                     Some(field) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
-                    None => shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
+                    None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
             }
-        };
-        let (Some(img), Some(size)) = (img, Size::from_wh(area.width() as f32, area.height() as f32)) else {
-            return;
-        };
-        s.push_transform(&xf(Affine::translate(area.origin().to_vec2())));
-        s.draw_image(img, size);
-        s.pop();
+        }
     }
 }
 
@@ -1508,6 +1591,21 @@ mod tests {
             let out = ink_mixed_stops(many, GradientKind::Conic);
             assert!((n..=MAX_SWEEP_STOPS).contains(&out.len()), "{n}: {}", out.len());
         }
+    }
+
+    /// Stops past what a sweep shading holds lose the ones nearest the line between the others, and
+    /// the ends and a corner stay. Other shadings hold them all.
+    #[test]
+    fn a_conic_gradient_keeps_the_stops_that_shape_it() {
+        let ink = |c: f32| Color::cmyk(c, 0.0, 0.0, 0.0);
+        // Up to full cyan at stop 40 and back down.
+        let amount = |i: usize| if i <= 40 { i as f32 / 40.0 } else { (200 - i) as f32 / 160.0 };
+        let stops: Vec<_> = (0..=200).map(|i| (i as f32 / 200.0, ink(amount(i)), 1.0)).collect();
+        assert_eq!(fitted_stops(stops.clone(), GradientKind::Radial), stops);
+        let fitted = fitted_stops(stops.clone(), GradientKind::Conic);
+        assert_eq!(fitted.len(), MAX_SWEEP_STOPS);
+        assert_eq!((fitted[0], fitted[MAX_SWEEP_STOPS - 1]), (stops[0], stops[200]));
+        assert!(fitted.contains(&stops[40]), "the corner: {fitted:?}");
     }
 
     /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
