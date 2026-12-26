@@ -7,7 +7,7 @@ use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
 use super::state::{Builder, GlyphRun, GlyphText, HeldStroke};
 use super::{Affine, HashMap, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
-use crate::import_text::{TextContent, same_opacity};
+use crate::import_text::{TextContent, draws_spaces, same_opacity};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -419,21 +419,21 @@ struct Stroked<'a> {
 }
 
 impl<'a> Stroked<'a> {
-    /// Where glyph `g` is next to the one before it, which `start` tells without the `stroke` over
-    /// it: a glyph that shows something under another stroke starts another style.
-    fn start(&mut self, start: Start, g: &SpanGlyph, stroke: Option<&'a SpanGlyph>) -> Start {
+    /// Where a glyph is next to the one before it, which `start` tells without the `stroke` over it:
+    /// one that `shows` something under another stroke starts another style.
+    fn start(&mut self, start: Start, shows: bool, stroke: Option<&'a SpanGlyph>) -> Start {
         let unlike = self.stroke.is_some_and(|before| match (before, stroke) {
             (Some(before), Some(stroke)) => !before.strokes_like(stroke),
             (before, stroke) => before.is_some() || stroke.is_some(),
         });
-        let start = if start == Start::No && unlike && !g.blank() { Start::Along } else { start };
+        let start = if start == Start::No && unlike && shows { Start::Along } else { start };
         if start != Start::No {
             self.shown = false;
         }
         // The spaces drawn first have a stroke too, though they don't show it.
         if !self.shown {
             self.stroke = Some(stroke);
-            self.shown = !g.blank();
+            self.shown = shows;
         }
         start
     }
@@ -534,7 +534,8 @@ impl Builder<'_> {
         if let Some(line) = &mut self.text {
             line.start_span();
         }
-        let mut parts = self.span_parts(&waiting).into_iter().peekable();
+        let shows = self.glyphs_shown(&waiting);
+        let mut parts = self.span_parts(&waiting, &shows).into_iter().peekable();
         for (i, g) in waiting.into_iter().enumerate() {
             if let Some((_, part)) = parts.next_if(|(glyph, _)| *glyph == i) {
                 self.actual.pending = Some(part);
@@ -543,20 +544,38 @@ impl Builder<'_> {
         }
     }
 
-    /// The part of the replacement each line and style of the glyphs `waiting` takes ([`divide`]).
-    fn span_parts(&self, waiting: &[SpanGlyph]) -> Vec<(usize, Range<usize>)> {
+    /// Which of the glyphs `waiting` show something, in a span with strokes a space too if the file gives
+    /// it an outline and the font it is set in [draws one](draws_spaces): a stroke may go over it alone.
+    /// The spaces of right-to-left text count as blank, since they stay with its letters.
+    fn glyphs_shown(&mut self, waiting: &[SpanGlyph]) -> Vec<bool> {
+        let strokes = waiting.iter().any(|g| g.look.stroke.is_some()) && vectorcraft_text::logical_order(&self.actual.replacement).is_none();
+        // What was found for each glyph of a font.
+        let mut found: HashMap<(u128, Option<u32>), bool> = HashMap::new();
+        let shows = waiting.iter().map(|g| {
+            let Some(o) = g.outline.as_ref().filter(|_| strokes && g.space() && g.paint().is_some()) else { return !g.blank() };
+            *found.entry((g.font, g.glyph)).or_insert_with(|| {
+                !o.glyph.outline().elements().is_empty() && draws_spaces(self.file_font(g.font, &o.glyph, &g.look).is_some(), &g.look, &g.own)
+            })
+        });
+        shows.collect()
+    }
+
+    /// The part of the replacement each line and style of the glyphs `waiting` takes ([`divide`]), of
+    /// which those that `shows` tells show something ([`Self::glyphs_shown`]).
+    fn span_parts(&self, waiting: &[SpanGlyph], shows: &[bool]) -> Vec<(usize, Range<usize>)> {
         let text = &self.actual.replacement;
-        let starts = self.span_starts(waiting);
-        // One line in one style takes it whole: the glyphs after the first that shows something
-        // don't matter.
+        let starts = self.span_starts(waiting, shows);
+        // One line in one style takes it whole: the glyphs after the first that shows something, any
+        // space aside, don't matter.
         let whole = starts.iter().skip(1).flatten().all(|start| *start == Start::No);
         let mut done = false;
         let marks: Vec<Mark<'_>> = waiting
             .iter()
+            .zip(shows)
             .zip(starts)
-            .map(|(g, start)| match start {
+            .map(|((g, shows), start)| match start {
                 Some(start) => {
-                    let blank = g.blank();
+                    let blank = if whole { g.blank() } else { !*shows };
                     Mark { own: g.draws(blank), start, blank }
                 }
                 None => Mark { own: "", start: Start::No, blank: true },
@@ -568,9 +587,10 @@ impl Builder<'_> {
 
     /// Where each of the glyphs `waiting` stands next to the one before it, on the lines they will
     /// make from the open one on. A stroke over a glyph filled is of its style, as a stroke of its
-    /// own look is. `None` for a glyph that strokes one of them filled before it.
-    fn span_starts(&self, waiting: &[SpanGlyph]) -> Vec<Option<Start>> {
-        let probe = |line: &mut TextLine, g: &SpanGlyph| line.probe_glyph(&g.look, g.at, g.opacity, g.advance, g.top, g.space());
+    /// own look is. `None` for a glyph that strokes one of them filled before it. `shows` tells which
+    /// show something ([`Self::glyphs_shown`]).
+    fn span_starts(&self, waiting: &[SpanGlyph], shows: &[bool]) -> Vec<Option<Start>> {
+        let probe = |line: &mut TextLine, g: &SpanGlyph, blank: bool| line.probe_glyph(&g.look, g.at, g.opacity, g.advance, g.top, blank);
         // A line of strokes over fills takes no glyph of a span ([`Self::push_span_glyph`]), and one
         // of strokes with no text none that takes a part.
         let mut line = self.text.as_ref().filter(|line| !line.over_fill && !line.textless).map(TextLine::probe);
@@ -580,8 +600,8 @@ impl Builder<'_> {
         // Whether a glyph showed something yet, and the look of the last blank one before that.
         let (mut shown, mut lead): (bool, Option<&Look>) = (false, None);
         let mut stroked = Stroked::default();
-        for (g, stroke) in waiting.iter().zip(strokes_over(waiting)) {
-            let place = g.place();
+        for ((g, shows), stroke) in waiting.iter().zip(shows.iter().copied()).zip(strokes_over(waiting)) {
+            let (place, blank) = (g.place(), g.space() && !shows);
             if g.strokes() && filled.contains(&place) {
                 starts.push(None);
                 continue;
@@ -591,24 +611,24 @@ impl Builder<'_> {
             }
             // A line of spaces takes the first glyph that shows something wherever it is.
             let moves = line.as_ref().is_some_and(|line| !line.has_text()) && row.as_ref().is_some_and(|row| row.start(g) == Start::Line);
-            let start = match line.as_mut().and_then(|line| probe(line, g)) {
+            let start = match line.as_mut().and_then(|line| probe(line, g, blank)) {
                 Some(_) if moves => Start::Line,
                 // The text may start with the spaces drawn first, which keep their own looks.
                 Some(false) if lead.is_some_and(|look| !look.takes(&g.look)) => Start::Along,
                 Some(true) => Start::Along,
                 Some(false) => Start::No,
                 None => {
-                    probe(line.insert(TextLine::new(g.at, g.opacity)), g);
+                    probe(line.insert(TextLine::new(g.at, g.opacity)), g, blank);
                     row.as_ref().map_or(Start::Line, |row| row.start(g))
                 }
             };
-            let start = stroked.start(start, g, stroke.and_then(|i| waiting.get(i)));
+            let start = stroked.start(start, shows, stroke.and_then(|i| waiting.get(i)));
             match &mut row {
                 Some(row) if start != Start::Line => row.last = g.at.origin,
                 row => *row = Some(Row::new(g)),
             }
             starts.push(Some(start));
-            shown = shown || !g.blank();
+            shown |= shows;
             lead = (!shown).then_some(g.look.as_ref());
         }
         starts

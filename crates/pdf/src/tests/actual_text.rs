@@ -677,24 +677,20 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
 }
 
 /// The space of a font kept with the document may have an outline, here that of a `W`. A see-through
-/// stroke on it stays between the strokes at another opacity before and after it that it touches. In
-/// the substitute font of an import that keeps no fonts, the space shows nothing and touches none.
+/// stroke on it is an object of its own between the strokes at another opacity before and after it that
+/// it touches, and one on such a space after a span is kept too. In the substitute font of an import
+/// that keeps no fonts, the space shows nothing and has none.
 #[test]
 fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     const HALF: f32 = 128.0 / 255.0;
     const QUARTER: f32 = 64.0 / 255.0;
     let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
     let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
-    let spans: String = [("Q", 20, letter, "M"), ("H", 34, space, " "), ("Q", 48, letter, "M")]
-        .map(|(state, x, glyph, text)| format!("/{state} gs 1 0 0 1 {x} 700 Tm /Span << /ActualText ({text}) >> BDC <{glyph:04X}> Tj EMC "))
-        .concat();
-    let states = "/ExtGState << /Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> >>";
-    let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {spans}"), states, "Identity-H", 2, &mappings);
-    let line = |opacity, strokes| (opacity, "M M".to_string(), strokes);
-    for (embedded_fonts, want) in [
-        (true, vec![line(1.0, vec![]), line(QUARTER, vec![0]), line(HALF, vec![1]), line(QUARTER, vec![2])]),
-        (false, vec![line(1.0, vec![]), line(QUARTER, vec![0, 2]), line(HALF, vec![1])]),
-    ] {
+    let show = |state: &str, x: usize, glyph: u32| format!("/{state} gs 1 0 0 1 {x} 700 Tm <{glyph:04X}> Tj ");
+    let states = "/ExtGState << /Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> /O << /CA 1 /TK false >> >>";
+    // Each type object of `content`: its opacity, its text and which characters it strokes.
+    let stroked = |content: &str, embedded_fonts: bool| {
+        let bytes = kept_cid_pdf(&format!("1 w 0 0 1 RG {content}"), states, "Identity-H", 2, &mappings);
         let report = import_with_report(&bytes, &ImportOptions { embedded_fonts, ..Default::default() }).unwrap();
         let mut stroked: Vec<(f32, String, Vec<usize>)> = vec![];
         report.document.walk(|node| {
@@ -703,8 +699,22 @@ fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
                 stroked.push((node.opacity, t.plain_text(), strokes.enumerate().filter(|(_, stroke)| *stroke).map(|(i, _)| i).collect()));
             }
         });
-        assert_eq!(stroked, want, "fonts kept: {embedded_fonts}, {:?}", report.warnings);
-    }
+        stroked
+    };
+    let line = |opacity, text: &str, strokes| (opacity, text.to_string(), strokes);
+    // One span draws them, since type after a span that its see-through stroke reaches starts a line.
+    let shown = show("Q", 20, letter) + &show("H", 34, space) + &show("Q", 48, letter);
+    let one_span = format!("1 j 2 Tr /Span << /ActualText (M M) >> BDC {shown}EMC");
+    let want = [line(1.0, "M M", vec![]), line(QUARTER, "M", vec![0]), line(HALF, " ", vec![0]), line(QUARTER, "M", vec![0])];
+    assert_eq!(stroked(&one_span, true), want, "{one_span}");
+    let mut texts: Vec<String> = stroked(&one_span, false).into_iter().map(|(_, text, _)| text).collect();
+    texts.dedup();
+    assert_eq!(texts, ["M M"], "{one_span}");
+    // The corners of the stroke before the space may reach the opaque one on it.
+    let (span, after) = (show("H", 20, letter), show("O", 42, space));
+    let after_span = format!("2 Tr /Span << /ActualText (M) >> BDC {span}EMC {after}0 Tr {}", show("O", 72, letter));
+    let want = [line(1.0, "M M", vec![]), line(HALF, "M", vec![0]), line(1.0, " ", vec![0])];
+    assert_eq!(stroked(&after_span, true), want, "{after_span}");
 }
 
 /// The union of the bounds of the paths `report` imported that draw.

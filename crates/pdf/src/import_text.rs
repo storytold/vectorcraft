@@ -339,6 +339,9 @@ pub(crate) struct TextLine {
     /// the first of them, without the spaces read from its gaps ([`LineStrokes::finish`]). `None` for
     /// a line with all the text of its own.
     over_from: Option<usize>,
+    /// How many characters of a line whose strokes come off it, or of such strokes, end in a space its
+    /// font draws, which isn't trimmed off the end ([`drawn_end`](Self::drawn_end)); 0 for others.
+    drawn_to: usize,
     /// The [`letter_spacing`] of that line, so that the same gaps read as spaces here.
     letter_spacing: Option<f64>,
     /// The first of [`filled`](Self::filled) a stroke may still be drawn over: a stroke matches
@@ -525,6 +528,7 @@ impl Piece {
         self.line.actual_starts = starts.filter_map(|&(index, at)| Some((index.saturating_sub(self.from), glyph(at)?))).collect();
         (self.line.file_font, self.line.has_type3) = (of.file_font, of.has_type3);
         self.line.over_from = Some(self.from);
+        self.line.drawn_to = self.line.drawn_end();
         self.line
     }
 }
@@ -939,6 +943,7 @@ impl TextLine {
             spans: 0,
             strokes_over: vec![],
             over_from: None,
+            drawn_to: 0,
             letter_spacing: None,
             stroked: 0,
             pending: None,
@@ -1457,8 +1462,9 @@ impl TextLine {
             goes_on.push(found);
         }
         let layers = StrokeLayers { opacities: over.into_iter().map(|(opacity, _)| opacity).collect(), runs: goes_on };
-        // Whitespace shows no stroke.
-        let mut shown_on = self.runs.iter().zip(&layers.runs).filter(|((.., text), _)| !text.trim().is_empty()).map(|(_, on)| *on);
+        self.drawn_to = self.drawn_end();
+        let runs = self.runs.iter().zip(&inks).zip(&layers.runs);
+        let mut shown_on = runs.filter(|(((.., text), ink), _)| shows_stroke(text, **ink)).map(|(_, on)| *on);
         let first = shown_on.next().flatten();
         let strokes = match first.filter(|_| shown_on.all(|on| on == first)) {
             Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], of: None },
@@ -1497,9 +1503,9 @@ impl TextLine {
     }
 
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
-    /// [`NOWHERE`] for one of spaces, unless its font [draws them](Self::draws_spaces). Replacement text
-    /// has the ink of the file's glyphs only where they draw its characters: others, such as a `W` for
-    /// an `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks).
+    /// [`NOWHERE`] for one of spaces, unless its font [draws them](draws_spaces). Replacement text has
+    /// the ink of the file's glyphs only where they draw its characters: others, such as a `W` for an
+    /// `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks).
     fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut replaced = self.replaced.iter().peekable();
@@ -1515,7 +1521,7 @@ impl TextLine {
             let own = replaced.next_if(|run| run.start < end);
             let drawn = own.is_some_and(|run| run.alike && shown(text.get(run.drawn..).unwrap_or_default()).next().is_none());
             if text.chars().all(is_space) {
-                return ink.filter(|_| (!replaces || drawn) && self.draws_spaces(look, text)).unwrap_or(NOWHERE);
+                return ink.filter(|_| (!replaces || drawn) && draws_spaces(self.file_font, look, text)).unwrap_or(NOWHERE);
             }
             if replaces && !drawn {
                 return laid.get_or_insert_with(|| self.laid_inks()).get(i).copied().unwrap_or(EVERYWHERE);
@@ -1525,15 +1531,19 @@ impl TextLine {
         self.runs.iter().enumerate().map(run_ink).collect()
     }
 
-    /// Whether the spaces of `text`, whose glyphs have ink in the file, have it in the font `look` is
-    /// set in too: one kept with the document has the file's glyphs, an installed one its own.
-    fn draws_spaces(&self, look: &Look, text: &str) -> bool {
-        let db = vectorcraft_text::FontDb::global();
-        (self.file_font && !db.overrides_file_font(&look.family, &look.style))
-            || db.face_version(&look.family, &look.style, look.version.as_deref()).is_some_and(|face| {
-                let mut glyphs = text.chars().map(|c| face.glyph_for(c)).filter(|glyph| *glyph != 0);
-                glyphs.any(|glyph| !db.outline(&face, glyph).elements().is_empty())
-            })
+    /// How many characters the line has up to the last one with ink, where that one is a space its font
+    /// [draws](draws_spaces), and 0 otherwise ([`drawn_to`](Self::drawn_to)).
+    fn drawn_end(&self) -> usize {
+        let Some(&last) = self.ink_chars.last() else { return 0 };
+        let mut from = 0usize;
+        for (look, _, text) in &self.runs {
+            if let Some(c) = text.chars().nth(last.saturating_sub(from)) {
+                let drawn = c.is_whitespace() && draws_spaces(self.file_font, look, c.encode_utf8(&mut [0; 4]));
+                return if drawn { last.saturating_add(1) } else { 0 };
+            }
+            from = from.saturating_add(text.chars().count());
+        }
+        0
     }
 
     /// The ink of each run (document space) as the line's type is laid out, spacing included:
@@ -1614,24 +1624,26 @@ impl TextLine {
     /// those characters and those strokes alone ([`split_strokes`](Self::split_strokes)), each with its
     /// layer, the lowest layer first. A layer whose strokes would show through each other so
     /// ([`layers_that_touch`](Self::layers_that_touch)) is one line with all the text. The work is in
-    /// proportion to the length of the line. Whitespace alone makes no line.
+    /// proportion to the length of the line. Whitespace that shows no stroke ([`shows_stroke`]) makes no
+    /// line alone.
     fn stroked_pieces(&self, layers: &StrokeLayers, inks: &[Rect]) -> Vec<(usize, Self)> {
         let touch = self.layers_that_touch(layers, inks);
         let whole = |layer: usize| touch.get(layer).copied().unwrap_or(false);
-        let runs = self.runs.iter().zip(&layers.runs).filter(|((.., text), _)| !text.is_empty());
-        let runs: Vec<(Option<usize>, &Look, &str)> = runs.map(|((look, _, text), on)| (*on, look, text.as_str())).collect();
-        let text: String = runs.iter().map(|(.., text)| *text).collect();
+        let runs = self.runs.iter().zip(&layers.runs).zip(inks).filter(|(((.., text), _), _)| !text.is_empty());
+        let runs: Vec<(Option<usize>, &Look, &str, bool)> =
+            runs.map(|(((look, _, text), on), ink)| (*on, look, text.as_str(), shows_stroke(text, *ink))).collect();
+        let text: String = runs.iter().map(|(_, _, text, _)| *text).collect();
         let common = letter_spacing(&self.gaps, !self.drawn_spaces.is_empty(), &text);
         let one_line = (0..layers.opacities.len()).filter(|layer| whole(*layer));
         let mut lines: Vec<(usize, Self)> = one_line.map(|layer| (layer, self.stroked_whole(layers, layer))).collect();
         let mut to = 0usize;
         for piece in runs.chunk_by(|a, b| a.0 == b.0) {
             let from = to;
-            to = to.saturating_add(piece.iter().map(|(.., text)| text.chars().count()).sum());
+            to = to.saturating_add(piece.iter().map(|(_, _, text, _)| text.chars().count()).sum());
             let Some(layer) = piece.first().and_then(|(on, ..)| *on) else { continue };
             let Some(opacity) = layers.opacities.get(layer).copied() else { continue };
-            if !whole(layer) && piece.iter().any(|(.., text)| !text.trim().is_empty()) {
-                let piece = self.stroked_piece(opacity, from..to, piece.iter().map(|&(_, look, text)| (look, text)));
+            if !whole(layer) && piece.iter().any(|(.., shows)| *shows) {
+                let piece = self.stroked_piece(opacity, from..to, piece.iter().map(|&(_, look, text, _)| (look, text)));
                 lines.extend(piece.into_iter().map(|line| (layer, line)));
             }
         }
@@ -2033,18 +2045,20 @@ impl TextLine {
         if !self.authored.last().copied().unwrap_or(false)
             && let Some((.., last)) = self.runs.last_mut()
         {
-            // Trim only ordinary trailing spaces, never authored replacement characters.
+            // Trim only ordinary trailing spaces, never authored replacement characters nor a stroked
+            // space its font draws.
             let trim = last
                 .chars()
                 .rev()
-                .zip(self.authored.iter().rev())
-                .take_while(|(c, authored)| c.is_whitespace() && !**authored)
+                .zip(self.authored.iter().enumerate().rev())
+                .take_while(|(c, (i, authored))| c.is_whitespace() && !**authored && *i >= self.drawn_to)
                 .map(|(c, _)| c.len_utf8())
                 .sum::<usize>();
             last.truncate(last.len().saturating_sub(trim));
         }
         self.runs.retain(|(.., t)| !t.is_empty());
-        if self.runs.iter().all(|(.., t)| t.is_empty()) || (!self.authored.contains(&true) && self.runs.iter().all(|(.., t)| t.trim().is_empty())) {
+        let kept = self.drawn_to > 0 || self.authored.contains(&true);
+        if self.runs.iter().all(|(.., t)| t.is_empty()) || (!kept && self.runs.iter().all(|(.., t)| t.trim().is_empty())) {
             return None;
         }
         // The spaces trimmed off the end have no place either.
@@ -2174,8 +2188,9 @@ impl TextLine {
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
         let gaps: Vec<(usize, f64)> =
             if path.is_none() && t.para.direction.is_none() { gaps.into_iter().filter(|(b, _)| *b < total).collect() } else { vec![] };
+        let keeps_end = self.drawn_to > 0 || self.authored.last() == Some(&true);
         let s = Spacing {
-            undrawn: undrawn_end(&t, &self.authored, self.end_spaces, self.visible_spaces),
+            undrawn: if keeps_end { undrawn_end(&t, self.end_spaces, self.visible_spaces) } else { 0 },
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
             along: t.para.direction.is_none().then_some(along),
@@ -2305,11 +2320,9 @@ pub(crate) struct Spacing {
 /// How much of the whitespace `t` ends with its length leaves out ([`Spacing::undrawn`]), when its
 /// glyphs draw `end` characters of it and `visible` of them before a horizontal line's length ends:
 /// a column, and type on a path, is measured to the end of its last glyph. Whitespace the file's
-/// mappings give at the end was dropped, so only that of an ActualText (`authored`) is left.
-fn undrawn_end(t: &TextObject, authored: &[bool], end: usize, visible: usize) -> usize {
-    if authored.last() != Some(&true) {
-        return 0;
-    }
+/// mappings give at the end was dropped, so only that of an ActualText is left, or a stroked space its
+/// font draws ([`TextLine::drawn_to`]).
+fn undrawn_end(t: &TextObject, end: usize, visible: usize) -> usize {
     let measured = if t.vertical || matches!(t.kind, TextKind::OnPath { .. }) { end } else { visible };
     t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count().saturating_sub(measured)
 }
@@ -2983,6 +2996,23 @@ fn tracked(runs: Vec<TextRun>, tracking: f64, spaces: &[(usize, f64)]) -> Vec<Te
 /// fixed-width spaces U+2000 to U+200A (en, em, thin, hair and the others).
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}')
+}
+
+/// Whether the spaces of `text`, whose glyphs have ink in the file, have it in the font `look` is set
+/// in too: one kept with the document (`file_font`) has the file's glyphs, an installed one its own.
+pub(crate) fn draws_spaces(file_font: bool, look: &Look, text: &str) -> bool {
+    let db = vectorcraft_text::FontDb::global();
+    (file_font && !db.overrides_file_font(&look.family, &look.style))
+        || db.face_version(&look.family, &look.style, look.version.as_deref()).is_some_and(|face| {
+            let mut glyphs = text.chars().map(|c| face.glyph_for(c)).filter(|glyph| *glyph != 0);
+            glyphs.any(|glyph| !db.outline(&face, glyph).elements().is_empty())
+        })
+}
+
+/// Whether a run of `text` whose ink is `ink` ([`TextLine::run_inks`]) shows a stroke: whitespace does
+/// only where its ink is known.
+fn shows_stroke(text: &str, ink: Rect) -> bool {
+    !text.trim().is_empty() || (!text.is_empty() && ink != NOWHERE && ink != EVERYWHERE)
 }
 
 /// The characters of `text` that show something: all but whitespace.
