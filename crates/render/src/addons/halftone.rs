@@ -143,7 +143,8 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
     if vectorcraft_effects::render_allowance::is_active() {
         let (width, height) = region_pixels(region, scale);
-        let passes = 1 + u64::from(!ht.mono) + u64::from(outline.is_some());
+        let display_passes = 1 + u64::from(Renderer::blends_in_cmyk(doc, &RenderOptions::default()));
+        let passes = if ht.mono { display_passes } else { 2 } + u64::from(outline.is_some()) * display_passes;
         let pixels = (u64::from(width) * u64::from(height)).saturating_mul(passes);
         if !vectorcraft_effects::render_allowance::take_image(pixels) {
             return None;

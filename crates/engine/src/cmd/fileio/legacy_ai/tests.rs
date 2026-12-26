@@ -884,3 +884,18 @@ fn symbols_on_a_clear_layer_are_not_expanded() {
     assert_eq!((symbols.any, symbols.left), (false, false));
     assert_eq!(count(&d, is_instance), 1);
 }
+
+#[test]
+fn nested_instances_give_back_the_room_of_the_replaced_node() {
+    let mut d = Document::new(200.0, 100.0);
+    let art = square(&mut d, 0.0, 0.0, two_fills(RED, GREEN));
+    symbol(&mut d, "Inner", art);
+    let inner = instance(&mut d, "Inner", Affine::IDENTITY);
+    symbol(&mut d, "Outer", inner);
+    let outer = instance(&mut d, "Outer", Affine::IDENTITY);
+    d.layers = vec![Arc::new(layer(&mut d, "Art", vec![outer]))];
+    let (_, placed) = place_within(&mut d, symbols::Limits { placed: 3, ..symbols::Limits::FILE });
+    assert_eq!((placed.any, placed.left), (true, false));
+    assert_eq!(count(&d, is_instance), 0);
+    assert_eq!(d.layers[0].count_with_masks() - 1, 3);
+}

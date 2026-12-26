@@ -10,8 +10,8 @@ use super::{
     TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED,
-    TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, OMITTED_SYMBOL, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD,
+    SPREAD_CAPPED, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
@@ -495,6 +495,8 @@ impl<'a> Writer<'a> {
                     self.nest += 1;
                     self.node(&art, locked);
                     self.nest -= 1;
+                } else {
+                    self.warn(OMITTED_SYMBOL);
                 }
             }
             NodeKind::Blend { .. }

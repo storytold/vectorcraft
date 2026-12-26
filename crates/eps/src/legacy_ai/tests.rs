@@ -4574,3 +4574,26 @@ fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
         assert_eq!(found, [(true, Some(paint))]);
     }
 }
+
+#[test]
+fn oversized_sliced_symbol_reports_the_omitted_instance() {
+    use vectorcraft_doc::{OpacityMask, Symbol, SymbolNineSlice};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let leaf = Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), red(), Paint::None));
+    let inner = Arc::new(Node::group(doc.alloc_id(), vec![leaf; 1_500]));
+    let mask = OpacityMask::new(Node::group(doc.alloc_id(), vec![inner; 1_500]), true);
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut art = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), gradient, Paint::None);
+    art.extras_mut().mask = Some(Box::new(mask));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.set_symbol_nine_slice("S", Some(SymbolNineSlice::default()));
+    let xf = Affine::scale_non_uniform(2.0, 1.5);
+    assert!(doc.place_symbol_art("S", &doc.symbols[0].art, xf).is_none());
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+    doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == OMITTED_SYMBOL));
+    assert!(!out.warnings.iter().any(|w| w == DEEP_ART));
+    assert_eq!(String::from_utf8(out.bytes).unwrap().matches("\nf\n").count(), 0);
+}

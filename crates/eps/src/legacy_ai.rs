@@ -146,6 +146,7 @@ const IMAGE_INK: &str = "colorized images other than black-and-white masks are w
 pub const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
+const OMITTED_SYMBOL: &str = "a symbol instance is left out because its sliced art exceeds the object limit";
 const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
 const SERIES_PAINT: &str = "the fill and stroke kept for graph series that are drawn with a graph design are left out";

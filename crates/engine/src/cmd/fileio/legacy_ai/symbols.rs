@@ -3,7 +3,7 @@
 //! with its appearances expanded at the instance's placement. The writer writes the other instances
 //! as their symbols' art.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::{MAX_DEPTH, RESOURCE_PREFIX};
@@ -38,6 +38,19 @@ pub(crate) struct Placed {
     /// Some stay instances because of [`Limits`], [`MAX_NEST`], a random Transform effect in their art, or
     /// their placement in a blend, repeat or other live object.
     pub(crate) left: bool,
+    /// The name budget leaves some symbols unchecked.
+    pub(crate) unchecked: bool,
+}
+
+impl Placed {
+    pub(super) fn warnings(self, warnings: &mut Vec<String>) {
+        if self.left {
+            super::note(warnings, super::SYMBOLS_LEFT);
+        }
+        if self.unchecked {
+            super::note(warnings, super::SYMBOLS_UNCHECKED);
+        }
+    }
 }
 
 /// The limits of the symbol expansions in one file.
@@ -47,12 +60,14 @@ pub(super) struct Limits {
     pub(super) placed: usize,
     /// [`MAX_MADE_OBJECTS`].
     pub(super) made: usize,
+    /// The budget for cached placed files and symbol name visits.
+    pub(super) names: usize,
     /// [`MAX_RENDERS`].
     pub(super) renders: Renders,
 }
 
 impl Limits {
-    pub(super) const FILE: Self = Self { placed: MAX_PLACED_OBJECTS, made: MAX_MADE_OBJECTS, renders: MAX_RENDERS };
+    pub(super) const FILE: Self = Self { placed: MAX_PLACED_OBJECTS, made: MAX_MADE_OBJECTS, names: 100_000, renders: MAX_RENDERS };
 }
 
 /// The instance's art exceeds the room left or expansion has used up its work budget.
@@ -71,9 +86,10 @@ pub(super) fn place(
     limits: Limits,
 ) -> Placed {
     raster.renders = Some(limits.renders);
-    let dressed = dressed_symbols(d, symbols);
+    let mut looked = Looked::new(limits.names);
+    let dressed = dressed_symbols(d, symbols, &mut looked);
     if dressed.is_empty() {
-        return Placed::default();
+        return Placed { unchecked: looked.full, ..Placed::default() };
     }
     let mut art = HashMap::new();
     for s in symbols {
@@ -84,6 +100,7 @@ pub(super) fn place(
         dressed,
         refused: HashSet::new(),
         counts: HashMap::new(),
+        looked,
         images: Arc::new(d.images.keys().cloned().collect()),
         room: limits.placed,
         work: limits.made,
@@ -103,7 +120,7 @@ pub(super) fn place(
     }
     d.layers = layers;
     d.drop_lookup_cache();
-    placer.placed
+    Placed { unchecked: placer.looked.full, ..placer.placed }
 }
 
 /// The members of layer or group `n` that are written as they are: not its clipping path, and none
@@ -117,48 +134,117 @@ fn members(n: &Node) -> &[Arc<Node>] {
     }
 }
 
-/// Visit the symbol names in art that stays inside a live object, including placed file art.
-fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: usize, f: &mut impl FnMut(&str)) {
-    n.walk(&mut |n| match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            if let Some(p) = within {
-                f(&format!("{RESOURCE_PREFIX}{}/{symbol}", p.key));
-            } else {
-                f(symbol);
-            }
+#[cfg(test)]
+thread_local! {
+    static FILES_LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NODES_LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct Looked {
+    files: HashMap<(String, usize), BTreeSet<Arc<str>>>,
+    left: usize,
+    full: bool,
+}
+
+impl Looked {
+    fn new(left: usize) -> Self {
+        Self { files: HashMap::new(), left, full: false }
+    }
+
+    /// Charge entries and name visits, including visits served from the cache.
+    fn take(&mut self) -> bool {
+        if self.full || self.left == 0 {
+            self.full = true;
+            return false;
         }
-        NodeKind::PlacedDocument(p) if depth < MAX_DEPTH => {
-            let p = within.map_or_else(|| (**p).clone(), |outer| p.within(outer));
-            if let (Some(read), _) = p.art_read(Some(d)) {
-                live_symbols(d, &read.art, Some(&p), depth + 1, f);
-            }
+        self.left -= 1;
+        true
+    }
+
+    fn emit(&mut self, name: Arc<str>, f: &mut dyn FnMut(Arc<str>)) {
+        if self.take() {
+            f(name);
         }
-        _ => {}
+    }
+}
+
+/// Visit shared symbol names in live art. A single budget bounds cache storage and repeated visits.
+fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: usize, looked: &mut Looked, f: &mut dyn FnMut(Arc<str>)) {
+    let _ = n.try_walk(&mut |n| {
+        #[cfg(test)]
+        NODES_LOOKED.with(|count| count.set(count.get() + 1));
+        if looked.full {
+            return std::ops::ControlFlow::Break(());
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let name = within.map_or_else(|| Arc::from(symbol.as_str()), |p| Arc::from(format!("{RESOURCE_PREFIX}{}/{symbol}", p.key)));
+                looked.emit(name, f);
+            }
+            NodeKind::PlacedDocument(p) if depth < MAX_DEPTH => {
+                let p = within.map_or_else(|| (**p).clone(), |outer| p.within(outer));
+                let key = (p.key.clone(), depth);
+                if !looked.files.contains_key(&key) {
+                    if !looked.take() {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    #[cfg(test)]
+                    FILES_LOOKED.with(|count| count.set(count.get() + 1));
+                    let mut names = BTreeSet::new();
+                    if let (Some(read), _) = p.art_read(Some(d)) {
+                        live_symbols(d, &read.art, Some(&p), depth + 1, looked, &mut |name| {
+                            names.insert(name.clone());
+                            f(name);
+                        });
+                    }
+                    looked.files.insert(key.clone(), names);
+                } else if let Some(names) = looked.files.remove(&key) {
+                    // Move the set out while cached visits charge the shared budget.
+                    for name in &names {
+                        looked.emit(name.clone(), f);
+                        if looked.full {
+                            break;
+                        }
+                    }
+                    looked.files.insert(key, names);
+                }
+            }
+            _ => {}
+        }
+        if looked.full { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
     });
 }
 
 /// Visit the symbol names in `n`, including those that stay inside live objects.
-fn shown_symbols(d: &Document, n: &Node, f: &mut impl FnMut(&str)) {
+fn shown_symbols(d: &Document, n: &Node, looked: &mut Looked, f: &mut impl FnMut(&str)) {
+    if looked.full {
+        return;
+    }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-        f(symbol);
+        if looked.take() {
+            f(symbol);
+        }
     } else if members(n).is_empty() {
-        live_symbols(d, n, None, 0, f);
+        live_symbols(d, n, None, 0, looked, &mut |name| f(&name));
     } else {
         for c in members(n) {
-            shown_symbols(d, c, f);
+            shown_symbols(d, c, looked, f);
+            if looked.full {
+                break;
+            }
         }
     }
 }
 
 /// The names of the symbols whose art has appearances to expand, itself or in the symbols it shows.
-fn dressed_symbols(d: &Document, symbols: &[Symbol]) -> HashSet<String> {
+fn dressed_symbols(d: &Document, symbols: &[Symbol], looked: &mut Looked) -> HashSet<String> {
     let mut shown_by: HashMap<String, Vec<&str>> = HashMap::new();
     let mut found = vec![];
     for s in symbols {
         if expandable(&s.art) {
             found.push(s.name.as_str());
         }
-        shown_symbols(d, &s.art, &mut |inside| shown_by.entry(inside.to_owned()).or_default().push(&s.name));
+        shown_symbols(d, &s.art, looked, &mut |inside| shown_by.entry(inside.to_owned()).or_default().push(&s.name));
     }
     let mut dressed = HashSet::new();
     while let Some(name) = found.pop() {
@@ -195,6 +281,8 @@ struct Placer<'a> {
     refused: HashSet<String>,
     /// The objects of a symbol's art with those of so many levels of the symbols in it.
     counts: HashMap<(String, u32), usize>,
+    /// Symbol names in each scoped placed file at each remaining depth.
+    looked: Looked,
     /// The image keys as of the last snapshot.
     images: Arc<HashSet<String>>,
     /// What is left of [`MAX_PLACED_OBJECTS`].
@@ -230,7 +318,14 @@ impl Placer<'_> {
                 continue;
             }
             if let NodeKind::SymbolInstance { symbol, xf } = &c.kind {
-                match self.art_of(d, c, symbol, *xf, nest) {
+                let room = self.room;
+                // Nested instances already take one object in their containing art.
+                self.room += usize::from(nest > 0);
+                let art = self.art_of(d, c, symbol, *xf, nest);
+                if !matches!(art, Ok(Some(_))) {
+                    self.room = room;
+                }
+                match art {
                     Ok(Some(art)) => {
                         *c = Arc::new(art);
                         self.placed.any = true;
@@ -242,7 +337,7 @@ impl Placer<'_> {
             } else if !members(c).is_empty() {
                 self.place_in(d, Arc::make_mut(c), nest)?;
             } else if !self.placed.left {
-                live_symbols(d, c, None, 0, &mut |symbol| self.placed.left |= self.dressed.contains(symbol));
+                live_symbols(d, c, None, 0, &mut self.looked, &mut |symbol| self.placed.left |= self.dressed.contains(symbol.as_ref()));
             }
         }
         Ok(())
@@ -388,7 +483,7 @@ impl Placer<'_> {
             }
         });
         for symbol in &inside {
-            objects = objects.saturating_add(self.count(symbol, levels - 1));
+            objects = objects.saturating_add(self.count(symbol, levels - 1).saturating_sub(1));
         }
         self.counts.insert(key, objects);
         objects
@@ -412,4 +507,226 @@ fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool)
     }
     art.take_text_wrap(inst);
     art
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{LinkInfo, NodeId};
+
+    fn placed(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            key: key.into(),
+            link: LinkInfo::new("/placed.vectorcraft"),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cache_miss_delivers_names_before_the_scan_limit() {
+        let mut d = Document::new(100.0, 100.0);
+        let file = placed("many");
+        let children =
+            (0..5).map(|i| Arc::new(Node::new(NodeId(i), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY }))).collect();
+        let art = Node::group(NodeId(10), children);
+        let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.keep_placed_read(&file, Arc::new(vec![]), (Document::new(100.0, 100.0), art, frame));
+        let _scope = d.use_prepared_placed_reads();
+        let node = Node::new(NodeId(11), NodeKind::PlacedDocument(Box::new(file)));
+        let mut looked = Looked::new(3);
+        let mut names = vec![];
+        live_symbols(&d, &node, None, 0, &mut looked, &mut |name| names.push(name.to_string()));
+        assert_eq!(names, [format!("{RESOURCE_PREFIX}many/S0"), format!("{RESOURCE_PREFIX}many/S1")]);
+        assert!(looked.full);
+        assert_eq!(looked.left, 0);
+        live_symbols(&d, &node, None, 0, &mut looked, &mut |name| names.push(name.to_string()));
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn live_walk_stops_when_the_name_budget_is_full() {
+        let d = Document::new(100.0, 100.0);
+        let children =
+            (0..20).map(|i| Arc::new(Node::new(NodeId(i), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY }))).collect();
+        let art = Node::group(NodeId(30), children);
+        let mut looked = Looked::new(1);
+        NODES_LOOKED.with(|count| count.set(0));
+        let mut names = vec![];
+        live_symbols(&d, &art, None, 0, &mut looked, &mut |name| names.push(name.to_string()));
+        assert_eq!(names, ["S0"]);
+        assert!(looked.full);
+        // The root, the delivered name and the refused name are the only visits.
+        assert_eq!(NODES_LOOKED.with(std::cell::Cell::get), 3);
+    }
+
+    #[test]
+    fn nested_placements_are_looked_into_once_per_scoped_key_and_depth() {
+        let mut d = Document::new(100.0, 100.0);
+        let outer = placed("outer");
+        let inner = placed("inner");
+        let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let leaf = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        d.keep_placed_read(&inner.within(&outer), Arc::new(vec![]), (Document::new(100.0, 100.0), leaf, frame));
+        let child = Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner.clone()))));
+        let art = Node::group(NodeId(3), vec![child; 20]);
+        d.keep_placed_read(&outer, Arc::new(vec![]), (Document::new(100.0, 100.0), art, frame));
+        let _scope = d.use_prepared_placed_reads();
+        let node = Node::new(NodeId(4), NodeKind::PlacedDocument(Box::new(outer.clone())));
+        let mut looked = Looked::new(Limits::FILE.names);
+        FILES_LOOKED.with(|count| count.set(0));
+        for _ in 0..20 {
+            let mut names = HashSet::new();
+            live_symbols(&d, &node, None, 0, &mut looked, &mut |name| {
+                names.insert(name.to_string());
+            });
+            assert_eq!(names, HashSet::from([format!("{RESOURCE_PREFIX}{}/S", inner.within(&outer).key)]));
+        }
+        assert_eq!(FILES_LOOKED.with(std::cell::Cell::get), 2);
+        let outer_names = &looked.files[&(outer.key.clone(), 0)];
+        let inner_names = &looked.files[&(inner.within(&outer).key, 1)];
+        assert!(Arc::ptr_eq(outer_names.iter().next().unwrap(), inner_names.iter().next().unwrap()));
+    }
+
+    #[test]
+    fn cached_names_use_stable_order_at_the_name_limit() {
+        let mut d = Document::new(100.0, 100.0);
+        let file = placed("many");
+        let children = (0..20)
+            .rev()
+            .map(|i| Arc::new(Node::new(NodeId(i), NodeKind::SymbolInstance { symbol: format!("S{i:02}"), xf: Affine::IDENTITY })))
+            .collect();
+        let art = Node::group(NodeId(30), children);
+        let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.keep_placed_read(&file, Arc::new(vec![]), (Document::new(100.0, 100.0), art, frame));
+        let _scope = d.use_prepared_placed_reads();
+        let node = Node::new(NodeId(31), NodeKind::PlacedDocument(Box::new(file)));
+        let mut looked = Looked::new(100);
+        live_symbols(&d, &node, None, 0, &mut looked, &mut |_| {});
+        assert!(!looked.full);
+        looked.left = 3;
+        let mut names = vec![];
+        live_symbols(&d, &node, None, 0, &mut looked, &mut |name| names.push(name.to_string()));
+        assert_eq!(names, (0..3).map(|i| format!("{RESOURCE_PREFIX}many/S{i:02}")).collect::<Vec<_>>());
+        assert_eq!(looked.left, 0);
+        assert!(looked.full);
+    }
+
+    #[test]
+    fn plain_symbols_past_the_scan_limit_warn_only_about_unchecked_art() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
+        let symbols = vec![Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false }];
+        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, ..Limits::FILE });
+        assert!(!result.any);
+        assert!(!result.left);
+        assert!(result.unchecked);
+        let mut warnings = vec![];
+        result.warnings(&mut warnings);
+        result.warnings(&mut warnings);
+        assert_eq!(warnings, [super::super::SYMBOLS_UNCHECKED]);
+        let loss = Placed { left: true, ..result };
+        loss.warnings(&mut warnings);
+        loss.warnings(&mut warnings);
+        assert_eq!(warnings, [super::super::SYMBOLS_UNCHECKED, super::super::SYMBOLS_LEFT]);
+    }
+
+    #[test]
+    fn direct_symbol_visits_stop_at_the_name_limit() {
+        let d = Document::new(100.0, 100.0);
+        let children =
+            (0..20).map(|i| Arc::new(Node::new(NodeId(i), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY }))).collect();
+        let art = Node::group(NodeId(30), children);
+        let mut looked = Looked::new(3);
+        let mut names = vec![];
+        shown_symbols(&d, &art, &mut looked, &mut |name| names.push(name.to_owned()));
+        assert_eq!(names, ["S0", "S1", "S2"]);
+        assert_eq!(looked.left, 0);
+        assert!(looked.full);
+        shown_symbols(&d, &art, &mut looked, &mut |name| names.push(name.to_owned()));
+        assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn name_limit_keeps_plain_instances_and_room_for_confirmed_appearances() {
+        let mut d = Document::new(100.0, 100.0);
+        let plain = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            vectorcraft_doc::Appearance::default(),
+        );
+        let mut dressed = plain.clone();
+        dressed.id = d.alloc_id();
+        dressed.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 5}),
+            visible: true,
+        });
+        let unknown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
+        let symbols = vec![
+            Symbol { name: "Unknown".into(), art: Arc::new(unknown), dynamic: false },
+            Symbol { name: "Plain".into(), art: Arc::new(plain), dynamic: false },
+            Symbol { name: "Dressed".into(), art: Arc::new(dressed), dynamic: false },
+        ];
+        let mut looked = Looked::new(0);
+        assert_eq!(dressed_symbols(&d, &symbols, &mut looked), HashSet::from(["Dressed".to_owned()]));
+        let children = ["Plain", "Unknown", "Dressed"]
+            .map(|symbol| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })));
+        d.layers = vec![Arc::new(Node::group(d.alloc_id(), children.into()))];
+        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, placed: 1, ..Limits::FILE });
+        assert!(result.any);
+        assert!(!result.left);
+        assert!(result.unchecked);
+        let mut warnings = vec![];
+        result.warnings(&mut warnings);
+        result.warnings(&mut warnings);
+        assert_eq!(warnings, [super::super::SYMBOLS_UNCHECKED]);
+        let children = members(&d.layers[0]);
+        assert!(matches!(children[0].kind, NodeKind::SymbolInstance { .. }));
+        assert!(matches!(children[1].kind, NodeKind::SymbolInstance { .. }));
+        assert!(!matches!(children[2].kind, NodeKind::SymbolInstance { .. }));
+        assert!(children[2].appearance.effects.is_empty());
+    }
+
+    #[test]
+    fn name_limit_bounds_retained_names_and_visits_and_keeps_the_warning() {
+        let mut d = Document::new(100.0, 100.0);
+        let file = placed("many");
+        let children =
+            (0..20).map(|i| Arc::new(Node::new(NodeId(i), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY }))).collect();
+        let art = Node::group(NodeId(30), children);
+        let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.keep_placed_read(&file, Arc::new(vec![]), (Document::new(100.0, 100.0), art, frame));
+        let _scope = d.use_prepared_placed_reads();
+        let node = Node::new(NodeId(31), NodeKind::PlacedDocument(Box::new(file)));
+        let mut looked = Looked::new(3);
+        FILES_LOOKED.with(|count| count.set(0));
+        let mut visits = 0;
+        for _ in 0..20 {
+            live_symbols(&d, &node, None, 0, &mut looked, &mut |_| visits += 1);
+        }
+        assert!(looked.full);
+        assert_eq!(looked.left, 0);
+        assert!(looked.files.values().map(BTreeSet::len).sum::<usize>() <= 3);
+        assert!(visits <= 3);
+        assert_eq!(FILES_LOOKED.with(std::cell::Cell::get), 1);
+
+        let mut outer = Node::group(NodeId(33), vec![Arc::new(node.clone())]);
+        outer.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 5}),
+            visible: true,
+        });
+        let symbols = vec![Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false }];
+        let mut looked = Looked::new(3);
+        assert!(dressed_symbols(&d, &symbols, &mut looked).contains("Outer"));
+        d.layers = vec![Arc::new(Node::group(NodeId(32), vec![Arc::new(node)]))];
+        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 3, ..Limits::FILE });
+        assert!(!result.left);
+        assert!(result.unchecked);
+    }
 }

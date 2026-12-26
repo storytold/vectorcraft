@@ -178,6 +178,8 @@ const SYMBOLS_LEFT: &str = "some symbol instances are written without effects an
     expanded they would hold more than 100,000 objects in all, they are more than 8 deep in one another, \
     a random Transform effect stays in them, they are in a blend, repeat or other live object, \
     or expanding symbols took more than 1,000,000 objects, 4,096 images or 1,024 megapixels, with art that was made and not used";
+const SYMBOLS_UNCHECKED: &str =
+    "the symbol scan reaches its limit: symbols past the limit are not checked, so their fills, strokes and effects can be missing";
 
 pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
     save_options(cmd, f, doc, p).map(drop)
@@ -239,9 +241,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         if raster.effects_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
         }
-        if symbols.left {
-            note(&mut enc.warnings, SYMBOLS_LEFT);
-        }
+        symbols.warnings(&mut enc.warnings);
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
