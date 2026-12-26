@@ -1664,6 +1664,478 @@ fn a_clipping_layer_flattens_with_sublayers_that_flatten_whole() {
     }
 }
 
+/// Blue art clipped by a 40 to 120 pt square with a red stroke 20 pt wide, in a clipping layer, under a
+/// green square at 50% from x 100 to 160 pt in a layer above. `kind` changes one of these:
+/// * "clip group": a clip group holds the art instead of the layer;
+/// * "spot stroke": the stroke is in a spot ink;
+/// * "fill": the clipping path has a red fill and no stroke, and the art ends at x 60 pt;
+/// * "art between": the green square starts at x 150 pt, past the stroke, over a yellow bar that goes
+///   from there under the clipped art;
+/// * "empty interior": the green square sits inside the clip, away from the blue art and stroke.
+///
+/// → the session and what clips the art.
+fn painted_clip_under_a_square(kind: &str) -> (Session, NodeId) {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::{Appearance, LayerColor};
+
+    let mut s = session();
+    let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+    let filled = |hex: &str| Appearance::basic(solid(hex), Paint::None, 0.0);
+    let (path, holder) = s
+        .edit("Fixture", |d, _| {
+            let paint = if kind == "fill" { filled("#ff0000") } else { Appearance::basic(Paint::None, solid("#ff0000"), 20.0) };
+            let mut path = Node::path(d.alloc_id(), rectangle(Rect::new(40.0, 40.0, 120.0, 120.0)), paint);
+            path.set_clipping_path(true);
+            let right = if matches!(kind, "fill" | "empty interior") { 60.0 } else { 200.0 };
+            let art = Node::path(d.alloc_id(), rectangle(Rect::new(0.0, 0.0, right, 200.0)), filled("#0000ff"));
+            let square = match kind {
+                "art between" => Rect::new(150.0, 60.0, 160.0, 100.0),
+                "empty interior" => Rect::new(80.0, 70.0, 100.0, 90.0),
+                _ => Rect::new(100.0, 60.0, 160.0, 100.0),
+            };
+            let mut square = Node::path(d.alloc_id(), rectangle(square), filled("#00c000"));
+            square.opacity = 0.5;
+            let bar = Node::path(d.alloc_id(), rectangle(Rect::new(20.0, 70.0, 180.0, 90.0)), filled("#ffe000"));
+            let path_id = path.id;
+            let mut holder = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1));
+            *holder.children_mut().unwrap() = vec![Arc::new(path), Arc::new(art)];
+            holder.set_clips(true);
+            if kind == "clip group" {
+                let mut group = Node::group(d.alloc_id(), std::mem::take(holder.children_mut().unwrap()));
+                group.set_clips(true);
+                holder.set_clips(false);
+                holder.children_mut().unwrap().push(Arc::new(group));
+            }
+            let clips = if kind == "clip group" { holder.children().unwrap()[0].id } else { holder.id };
+            let mut above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(2));
+            *above.children_mut().unwrap() = vec![Arc::new(square)];
+            let below = if kind == "art between" { vec![Arc::new(bar)] } else { vec![] };
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = below;
+            d.layers.extend([Arc::new(holder), Arc::new(above)]);
+            Ok((path_id, clips))
+        })
+        .unwrap();
+    if kind == "spot stroke" {
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#cc1122", "spot": true}));
+        run(&mut s, "paint.setStroke", json!({"ids": [path.0], "swatch": "Ink"}));
+    }
+    (s, holder)
+}
+
+const PAINTED_CLIPS: [&str; 5] = ["stroke", "clip group", "spot stroke", "fill", "art between"];
+
+/// `after` looks like `before`, art of [`painted_clip_under_a_square`], in each area at least 5 pt from
+/// its edges.
+fn assert_clip_paint_shows(before: &Rendered, after: &Rendered, case: &str) {
+    // On the stroke past the path, on both of its halves under the square, in the clipped art under
+    // the square and next to it, on the square alone, and on the paper.
+    for (x, y) in [(35.0, 80.0), (115.0, 80.0), (125.0, 80.0), (105.0, 80.0), (80.0, 55.0), (155.0, 80.0), (155.0, 65.0), (10.0, 10.0)] {
+        let (was, is) = (pixel(before, Point::new(x, y)), pixel(after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// The document of `s` written as PDF 1.3 and as EPS and opened again.
+fn files_without_transparency(s: &mut Session) -> [(&'static str, vectorcraft_doc::Document); 2] {
+    let bytes = |v: Value| vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let pdf = bytes(run(s, "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})));
+    let (pdf, _) = crate::cmd::fileio::page_document(&pdf, 0, &Default::default()).unwrap();
+    let eps = json!({"artboards": [0], "previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    let eps = vectorcraft_eps::import_with(&bytes(run(s, "document.exportEps", eps)), false).unwrap().document;
+    [("PDF 1.3", pdf), ("EPS", eps)]
+}
+
+/// Files without transparency show the opaque paint of a clipping path under see-through art of a
+/// layer above, as the canvas does.
+#[test]
+fn files_show_the_paint_of_a_clipping_path_under_see_through_art_above() {
+    let _settings = settings_lock();
+    for kind in PAINTED_CLIPS {
+        let (mut s, _) = painted_clip_under_a_square(kind);
+        let before = picture(&s);
+        let painted = Point::new(if kind == "fill" { 105.0 } else { 125.0 }, 80.0);
+        assert_ne!(pixel(&before, painted), pixel(&before, Point::new(145.0, 65.0)), "{kind}: the paint shows on the canvas");
+        for (format, file) in files_without_transparency(&mut s) {
+            assert!(!file.layers.iter().any(|l| l.shows_transparency()), "{kind}, {format}");
+            let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert_clip_paint_shows(&before, &after, &format!("{kind}, {format}"));
+        }
+    }
+}
+
+/// Flatten Transparency of all the art keeps the opaque paint of a clipping path under the flat art of
+/// a layer above: a clipping layer then flattens with its clipping path.
+#[test]
+fn flattening_keeps_the_paint_of_a_clipping_path_under_see_through_art_above() {
+    let _settings = settings_lock();
+    for kind in PAINTED_CLIPS {
+        let (mut s, holder) = painted_clip_under_a_square(kind);
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, rasterized) = flatten(&mut s, json!({}));
+        assert!(vector > 0 && rasterized == 0, "{kind}: {vector} regions and {rasterized} images");
+        let d = &s.doc().unwrap().doc;
+        assert!(!d.node(holder).is_some_and(Node::clips), "{kind}: the clipping path was flattened");
+        assert!(!d.layers.iter().any(|l| l.shows_transparency()), "{kind}");
+        assert_clip_paint_shows(&before, &picture(&s), kind);
+    }
+}
+
+/// The stroke of a clipping layer that a Transform effect on the layer moves under see-through art of
+/// a layer above still shows under it after Flatten Transparency.
+#[test]
+fn flattening_keeps_a_clipping_layers_moved_stroke_under_see_through_art() {
+    let _settings = settings_lock();
+    let (mut s, holder) = painted_clip_under_a_square("empty interior");
+    let covered = Point::new(82.0, 80.0);
+    let square_alone = pixel(&picture(&s), covered);
+    run(&mut s, "effect.apply", json!({"ids": [holder.0], "item": null, "effect": "distort.transform", "params": {"moveH": 45}}));
+    let before = picture(&s);
+    let stroke_under_square = pixel(&before, covered);
+    assert_ne!(stroke_under_square, square_alone);
+    run(&mut s, "select.all", json!({}));
+    flatten(&mut s, json!({}));
+    assert!(!s.doc().unwrap().doc.node(holder).is_some_and(Node::clips));
+    let after = picture(&s);
+    let flat = pixel(&after, covered);
+    for (a, b) in stroke_under_square.into_iter().zip(flat) {
+        assert!(a.abs_diff(b) <= 8, "{stroke_under_square:?} became {flat:?}");
+    }
+    assert!(changed(&before, &after) < 0.01, "the picture changed");
+}
+
+/// A clipping layer keeps its clipping path under opaque art on its stroke when the see-through art
+/// that flattens lies elsewhere: next to the layer, or in it and away from the opaque art.
+#[test]
+fn a_clipping_layer_under_opaque_art_keeps_its_clipping_path() {
+    let _settings = settings_lock();
+    for inside in [false, true] {
+        let (mut s, holder) = painted_clip_under_a_square("stroke");
+        let (square, art) = {
+            let d = &s.doc().unwrap().doc;
+            (d.layers[2].children().unwrap()[0].id, d.node(holder).unwrap().children().unwrap()[1].id)
+        };
+        run(&mut s, "transparency.set", json!({"ids": [square.0], "opacity": 100}));
+        let faint = if inside {
+            // The art now ends at x 70 pt, well before the square.
+            run(&mut s, "object.setProps", json!({"ids": [art.0], "opacity": 50}));
+            s.edit("Narrow the art", |d, _| {
+                let NodeKind::Path { path, .. } = &mut d.node_mut(art).unwrap().kind else { panic!("the art is a path") };
+                *path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 200.0));
+                Ok(())
+            })
+            .unwrap();
+            art.0
+        } else {
+            let faint = rect(&mut s, 175.0, 175.0, 20.0, 20.0, "#000000");
+            run(&mut s, "transparency.set", json!({"ids": [faint], "opacity": 50}));
+            faint
+        };
+        let path = node(&s, holder.0).children().unwrap()[0].clone();
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, _) = flatten(&mut s, json!({}));
+        assert!(vector > 0 && !exists(&s, faint), "inside {inside}: the see-through art was flattened");
+        let layer = node(&s, holder.0);
+        assert!(layer.clips(), "inside {inside}");
+        assert_eq!(layer.children().unwrap()[0], path, "inside {inside}");
+        assert!(changed(&before, &picture(&s)) < 0.01, "inside {inside}: the picture changed");
+    }
+}
+
+/// A clipping layer with a stroke alone stays as it is when the flat art of a layer above lies inside
+/// its clipping path, away from the stroke and the clipped art.
+#[test]
+fn a_clipping_layer_keeps_its_clipping_path_when_flat_art_covers_only_its_empty_interior() {
+    let _settings = settings_lock();
+    let (mut s, holder) = painted_clip_under_a_square("empty interior");
+    let layer = node(&s, holder.0);
+    let square = s.doc().unwrap().doc.layers[2].children().unwrap()[0].id;
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (_, vector, _) = flatten(&mut s, json!({}));
+    assert!(vector > 0 && !exists(&s, square.0));
+    let after = node(&s, holder.0);
+    assert!(after.clips());
+    assert_eq!(after.children(), layer.children());
+    assert!(changed(&before, &picture(&s)) < 0.001, "the picture changed");
+}
+
+/// A clipping layer with a fill alone stays as it is when all flat art over the fill also overlaps art
+/// of the layer: the fill is drawn behind that art in the flat art.
+#[test]
+fn a_clipping_layer_keeps_its_filled_clipping_path_when_flat_art_overlaps_its_art() {
+    let _settings = settings_lock();
+    let (mut s, holder) = painted_clip_under_a_square("fill");
+    s.edit("Art under the square", |d, _| {
+        let blue = vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#0000ff").unwrap()), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(90.0, 70.0, 200.0, 90.0)), blue);
+        d.node_mut(holder).unwrap().children_mut().unwrap().push(Arc::new(art));
+        Ok(())
+    })
+    .unwrap();
+    let path = node(&s, holder.0).children().unwrap()[0].clone();
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (_, vector, _) = flatten(&mut s, json!({}));
+    assert!(vector > 0);
+    let layer = node(&s, holder.0);
+    assert!(layer.clips());
+    assert_eq!(layer.children().unwrap()[0], path);
+    let after = picture(&s);
+    // On the fill alone, on the fill under the square, and on the art under the square.
+    for (x, y) in [(80.0, 55.0), (110.0, 65.0), (110.0, 80.0)] {
+        let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// The clipping layer of [`painted_clip_under_a_square`] with a random Transform effect on the layer, or
+/// on a yellow fill of the layer (`on_fill`), its clipping path at 50% opacity when `see_through`.
+fn randomly_moved_clip(on_fill: bool, see_through: bool) -> (Session, NodeId) {
+    let (mut s, holder) = painted_clip_under_a_square("stroke");
+    s.edit("Random transform", |d, _| {
+        let layer = d.node_mut(holder).unwrap();
+        if see_through {
+            Arc::make_mut(&mut layer.children_mut().unwrap()[0]).opacity = 0.5;
+        }
+        let params = json!({"moveH": 60, "moveV": 60, "random": true});
+        let random = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        if on_fill {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::from_hex("#ffe000").unwrap()));
+            fill.effects.push(random);
+            layer.appearance.items.push(AppearanceItem::Fill(fill));
+        } else {
+            layer.appearance.effects.push(random);
+        }
+        Ok(())
+    })
+    .unwrap();
+    (s, holder)
+}
+
+const RANDOMLY_MOVED_CLIPS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// Points of [`randomly_moved_clip`] away from its edges: on the stroke of the clipping path under the
+/// green square, near the right and lower edges of the art and the fill that the effect moves, on the
+/// art of the layer, and on the paper.
+const RANDOMLY_MOVED_POINTS: [(f64, f64); 7] =
+    [(125.0, 80.0), (180.0, 130.0), (125.0, 168.0), (170.0, 130.0), (125.0, 158.0), (60.0, 60.0), (10.0, 10.0)];
+
+/// `after` looks like `before`, art of [`randomly_moved_clip`], at [`RANDOMLY_MOVED_POINTS`].
+fn assert_moved_clip_shows(before: &Rendered, after: &Rendered, case: &str) {
+    for (x, y) in RANDOMLY_MOVED_POINTS {
+        let (was, is) = (pixel(before, Point::new(x, y)), pixel(after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// Flatten Transparency keeps the art of a clipping layer where a random Transform effect on the layer
+/// or on a fill of the layer draws it, and the opaque or see-through stroke of its clipping path under
+/// see-through art of a layer above. One undo brings the layer back with its id and its effect.
+#[test]
+fn flattening_a_clipping_layer_keeps_the_place_of_its_random_transform() {
+    let _settings = settings_lock();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let case = format!("on a fill {on_fill}, see-through {see_through}");
+        let (mut s, holder) = randomly_moved_clip(on_fill, see_through);
+        let layer = node(&s, holder.0);
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, _) = flatten(&mut s, json!({}));
+        assert!(vector > 0, "{case}: the see-through art was flattened");
+        let flat = node(&s, holder.0);
+        assert!(!flat.clips(), "{case}: the clipping path was flattened");
+        assert_eq!(flat.name, layer.name, "{case}");
+        let after = picture(&s);
+        assert_moved_clip_shows(&before, &after, &case);
+        assert!(changed(&before, &after) < 0.03, "{case}: the art moved");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(node(&s, holder.0), layer, "{case}: undone");
+        assert_eq!(changed(&before, &picture(&s)), 0.0, "{case}: undone");
+    }
+}
+
+/// Files without transparency show the art of a clipping layer where a random Transform effect draws
+/// it, and the stroke of its clipping path under see-through art of a layer above.
+#[test]
+fn files_keep_the_place_of_a_clipping_layers_random_transform() {
+    let _settings = settings_lock();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let (mut s, _) = randomly_moved_clip(on_fill, see_through);
+        let before = picture(&s);
+        for (format, file) in files_without_transparency(&mut s) {
+            let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert_moved_clip_shows(&before, &after, &format!("{format}, on a fill {on_fill}, see-through {see_through}"));
+        }
+    }
+}
+
+/// The Flattener Preview highlights a clipping layer where its random Transform effect draws it.
+#[test]
+fn the_flattener_preview_keeps_the_place_of_a_clipping_layers_random_transform() {
+    use crate::cmd::flatten::Highlight;
+
+    let _settings = settings_lock();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let case = format!("on a fill {on_fill}, see-through {see_through}");
+        let (s, holder) = randomly_moved_clip(on_fill, see_through);
+        let before = picture(&s);
+        let (_, report) = s.flattener_report(&json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let shown = report.to_json(doc, Highlight::AllAffected)["regions"].clone();
+        let ids: Vec<u64> = shown.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
+        assert!(ids.contains(&holder.0), "{case}: {ids:?}");
+        let art = report.highlight_art(doc, Highlight::AllAffected).unwrap();
+        let highlight = Renderer::new().render_region(&art, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        for (x, y) in RANDOMLY_MOVED_POINTS {
+            let paints = |img: &Rendered| pixel(img, Point::new(x, y)) != [255; 3];
+            assert_eq!(paints(&highlight), paints(&before), "{case}, at {x}, {y}");
+        }
+    }
+}
+
+/// Hidden objects that stay when their layer is flattened are in copies of the layer and of the group
+/// around them. Random Transform effects of both move them as they did in the layer and the group,
+/// with the shares of the ids that these had.
+#[test]
+fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::random_transform::{flag, num, share};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _settings = settings_lock();
+    for clips in [false, true] {
+        let mut s = session();
+        let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+        let (layer, group, hidden) = s
+            .edit("Fixture", |d, _| {
+                let random = || {
+                    let params = json!({"moveH": 60, "moveV": 60, "random": true});
+                    Effect { id: "distort.transform".into(), params, visible: true }
+                };
+                let look = |hex: &str| Appearance::basic(solid(hex), Paint::None, 0.0);
+                let shown = Node::path(d.alloc_id(), rectangle(Rect::new(60.0, 40.0, 90.0, 70.0)), look("#0000ff"));
+                let mut hidden = Node::path(d.alloc_id(), rectangle(Rect::new(40.0, 40.0, 70.0, 70.0)), look("#ff0000"));
+                hidden.visible = false;
+                let hidden_id = hidden.id;
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(hidden)]);
+                group.appearance.effects.push(random());
+                let group_id = group.id;
+                let stroke = Appearance::basic(Paint::None, solid("#00c000"), 10.0);
+                let mut path = Node::path(d.alloc_id(), rectangle(Rect::new(20.0, 20.0, 140.0, 140.0)), stroke);
+                path.set_clipping_path(true);
+                path.opacity = 0.5;
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                layer.appearance.effects.push(random());
+                if clips {
+                    *layer.children_mut().unwrap() = vec![Arc::new(path), Arc::new(group)];
+                    layer.set_clips(true);
+                } else {
+                    *layer.children_mut().unwrap() = vec![Arc::new(group)];
+                    layer.opacity = 0.5;
+                }
+                Ok((layer.id, group_id, hidden_id))
+            })
+            .unwrap();
+        let (_, vector, _) = flatten(&mut s, json!({"ids": [layer.0]}));
+        assert!(vector > 0 && !exists(&s, group.0), "clips {clips}: the shown art was flattened");
+        let d = &s.doc().unwrap().doc;
+        let around = d.ancestry(hidden).unwrap();
+        let effects = around.iter().filter_map(|id| d.node(*id)).flat_map(|n| n.appearance.effects.iter());
+        let moves: Vec<_> = effects.map(|e| (num(&e.params, "moveH", 0.0), num(&e.params, "moveV", 0.0), flag(&e.params, "random", false))).collect();
+        let taken = |id: NodeId| (60.0 * share(id.0, 2), 60.0 * share(id.0, 3), false);
+        assert_eq!(moves, [taken(layer), taken(group)], "clips {clips}");
+    }
+}
+
+/// A clipping layer with a random Transform effect on a hidden fill, or on a fill without paint, flattens
+/// with its clipping path, and the stroke of that path still shows.
+#[test]
+fn a_random_transform_on_a_fill_that_draws_nothing_does_not_keep_a_clipping_path() {
+    let _settings = settings_lock();
+    for hidden in [false, true] {
+        let case = if hidden { "a hidden fill" } else { "a fill without paint" };
+        let (mut s, holder) = painted_clip_under_a_square("stroke");
+        s.edit("Random transform", |d, _| {
+            let paint = if hidden { Paint::solid(Color::from_hex("#ffe000").unwrap()) } else { Paint::None };
+            let mut fill = vectorcraft_doc::FillLayer::new(paint);
+            fill.visible = !hidden;
+            let params = json!({"moveH": 6, "moveV": 6, "random": true});
+            fill.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            d.node_mut(holder).unwrap().appearance.items.push(AppearanceItem::Fill(fill));
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, _) = flatten(&mut s, json!({}));
+        assert!(vector > 0, "{case}: the see-through art was flattened");
+        assert!(!s.doc().unwrap().doc.node(holder).is_some_and(Node::clips), "{case}: the clipping path was flattened");
+        assert_clip_paint_shows(&before, &picture(&s), case);
+    }
+}
+
+/// Flat art over the inner stroke of two concentric clipping layers leaves the outer layer editable.
+#[test]
+fn flattening_the_inner_clipping_layer_keeps_the_outer_clipping_layer() {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::{Appearance, LayerColor};
+
+    let _settings = settings_lock();
+    let (mut s, inner) = painted_clip_under_a_square("stroke");
+    let outer_path = Rect::new(5.0, 5.0, 155.0, 155.0);
+    let outer_stroke = 10.0;
+    let outer_art = Rect::new(0.0, 50.0, 25.0, 100.0);
+    let outer = s
+        .edit("Concentric clips", |d, _| {
+            let square = d.layers[2].children().unwrap()[0].id;
+            let NodeKind::Path { path, .. } = &mut d.node_mut(square).unwrap().kind else { panic!("the square is a path") };
+            *path = rectangle(Rect::new(121.0, 60.0, 140.0, 100.0));
+
+            let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), outer_stroke);
+            let mut clip = Node::path(d.alloc_id(), rectangle(outer_path), stroke);
+            clip.set_clipping_path(true);
+            let fill = Appearance::basic(Paint::solid(Color::from_hex("#ffe000").unwrap()), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), rectangle(outer_art), fill);
+            let mut layer = Node::layer(d.alloc_id(), "Outer clip", LayerColor::Preset(3));
+            layer.set_clips(true);
+            *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+            let id = layer.id;
+            d.layers.insert(1, Arc::new(layer));
+            Ok(id)
+        })
+        .unwrap();
+
+    let outer_before = node(&s, outer.0);
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (mut ids, vector, rasterized) = flatten(&mut s, json!({}));
+    assert!(vector > 0 && rasterized == 0);
+    let outer_after = node(&s, outer.0);
+    assert!(outer_after.clips());
+    assert_eq!(outer_after.children(), outer_before.children());
+    assert!(!node(&s, inner.0).clips());
+    assert!(changed(&before, &picture(&s)) < 0.001, "the picture changed");
+
+    ids.retain(|id| !outer_before.children().unwrap().iter().any(|child| child.id.0 == *id));
+    assert!(!ids.is_empty());
+    let stroke_inset = outer_path.inflate(-outer_stroke / 2.0, -outer_stroke / 2.0);
+    let d = &s.doc().unwrap().doc;
+    for id in ids {
+        let flat = vectorcraft_render::painted_bounds(d, d.node(NodeId(id)).unwrap()).unwrap().inflate(1.0, 1.0);
+        assert!(flat.x0 > stroke_inset.x0 && flat.x1 < stroke_inset.x1 && flat.y0 > stroke_inset.y0 && flat.y1 < stroke_inset.y1);
+        assert!(flat.x0 > outer_art.x1);
+    }
+}
+
 /// Without `ids`, a targeted layer adds no art that isn't selected: a template sublayer stays.
 #[test]
 fn a_targeted_layer_leaves_its_template_sublayer() {

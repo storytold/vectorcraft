@@ -6,8 +6,8 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::analysis::painted;
 use super::apply::{
-    LeftArt, Plan, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, opaque,
-    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers, stroked,
+    LeftArt, Plan, apply_with_repeat_placement, flattened_clip_layers, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
@@ -23,8 +23,9 @@ use crate::cmd::{named_ids, switch_or};
 pub(super) struct Targets {
     /// The objects, in paint order.
     pub(super) roots: Vec<NodeId>,
-    /// The clipping layers whose clipping path and visible art are all targets: transparency of what
-    /// that path paints is flattened with the art ([`see_through_clip_layers`]).
+    /// The clipping layers whose clipping path and visible art are all targets: what that path paints
+    /// with transparency, or under see-through art of a layer above, is flattened with the art
+    /// ([`flattened_clip_layers`]).
     pub(super) clip_layers: Vec<NodeId>,
 }
 
@@ -430,7 +431,7 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
 
 /// What flattening `targets` of `doc` with `o` would do. Fails as [`report`] does.
 fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Result<FlattenReport> {
-    let layers = see_through_clip_layers(doc, &targets.clip_layers, o)?;
+    let layers = flattened_clip_layers(doc, &targets.clip_layers, &targets.roots, o)?;
     if layers.is_empty() {
         return report(doc, &targets.roots, o);
     }

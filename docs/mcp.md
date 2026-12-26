@@ -12960,7 +12960,8 @@ the group holds only the art inside the clipping layer, drawn over the fill and 
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
-as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
+as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a
+layer above would cover, and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
 masks. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
@@ -12972,7 +12973,8 @@ apart from the art of other layers in the same cases. Opaque art over all of the
 a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
 on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
-effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
+effects, above the flat art, so a hidden object that is shown again covers that art. There, a `distort.transform` with
+`random` on becomes one with the values that it took and `random` off, so the objects keep their place. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
 visible sublayer that is a template or prints differently from the layer, leaves the clipping path as it is. A hidden
 sublayer is kept whole, with its settings.
