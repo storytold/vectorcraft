@@ -438,12 +438,26 @@ pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError)
     vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
-            let notes =
-                std::iter::once(format!("the PDF part couldn't be read ({e}): the file opened from its editing data")).chain(warnings).collect();
+            let notes = std::iter::once(unread_pdf_part(&e)).chain(warnings).collect();
             Ok(outlined_if_asked(doc, notes, opts))
         }
         Ok(None) => Err(e),
         Err(why) => Err(err(format!("{e}; its editing data couldn't be read either ({why})"))),
+    }
+}
+
+/// The note on a file opened from its editing data because its PDF part can't be read (`e`).
+fn unread_pdf_part(e: &EngineError) -> String {
+    format!("the PDF part couldn't be read ({e}): the file opened from its editing data")
+}
+
+/// `doc`, read from the layers of the editor's copy alone, with what the PDF part `opened` says of
+/// them: the `bleed` of its pages, and the CMYK profile its colours carry, which is the editing
+/// data's too.
+fn with_page_setup(doc: &mut Document, warnings: &mut Vec<String>, opened: &vectorcraft_pdf::Opened, bleed: [f64; 4]) {
+    doc.setup.bleed = bleed;
+    if doc.color_profiles.cmyk.is_none() {
+        opened.adopt_cmyk_profile(doc, warnings);
     }
 }
 
@@ -1201,11 +1215,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                             {
                                 (doc, warnings) = refitted;
                             }
-                            doc.setup.bleed = pages.bleed;
-                            // The CMYK profile the PDF part's colours carry is the editing data's too.
-                            if doc.color_profiles.cmyk.is_none() {
-                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
-                            }
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
                             vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
@@ -1213,9 +1223,57 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                         Err(read) => layers = Some(read),
                     }
                 }
-                match imported() {
+                let page = imported();
+                // Layers that only waited on a PDF part that can't be imported open as they would
+                // have without it. A placeholder is no loss to note.
+                if let Err(e) = &page
+                    && !matches!(e, EngineError::Cancelled)
+                    && let Ok(o) = &opened
+                    && let Some((mut doc, mut warnings)) = layers.take().and_then(|l| l.open_alone(None))
+                {
+                    with_page_setup(&mut doc, &mut warnings, o, o.trim_pages().bleed);
+                    if !is_placeholder(e) {
+                        warnings.insert(0, unread_pdf_part(e));
+                    }
+                    vectorcraft_doc::cancel::check()?;
+                    editing_data = true;
+                    return Ok((doc, warnings));
+                }
+                match page {
                     Ok(r) => {
                         vectorcraft_doc::cancel::check()?;
+                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
+                        // Layers that only waited on a page that has nothing for them (below) open as
+                        // they would have without it, in the fonts it carries.
+                        if (r.only_text || empty)
+                            && let Ok(o) = &opened
+                            && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(|l| l.open_alone(None))
+                        {
+                            let pages = o.trim_pages();
+                            if opts.embedded_fonts
+                                && vectorcraft_eps::PageFonts::wanted_by(&read.0, widths().embedded())
+                                && let Some(refitted) = refit_ai_layers(&read.0, &r.document, |fonts| {
+                                    let copy = editing_copy(o, opts)?;
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        copy,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .or_else(|layers| layers.open_alone(Some(fonts)).ok_or(()))
+                                    .ok()
+                                })
+                            {
+                                read = refitted;
+                            }
+                            let (mut doc, mut warnings) = read;
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
+                            vectorcraft_doc::cancel::check()?;
+                            editing_data = true;
+                            return Ok((doc, warnings));
+                        }
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -1225,7 +1283,6 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
                         // decoded draws nothing either): its notes are at most the page's own.
-                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -1871,14 +1928,15 @@ struct Rest {
 /// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
 /// files have been read.
 pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
-    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    use vectorcraft_eps::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PAGE_PICTURES | LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    let shows = crate::cmd::links::linked_import_previews(doc);
     warnings.retain(|w| match w.as_str() {
-        LINKED_PLACEHOLDERS => shows_placeholder,
-        LINKED_PREVIEWS => shows_preview,
+        LINKED_PLACEHOLDERS => shows.placeholder,
+        LINKED_PREVIEWS => shows.preview,
+        LINKED_PAGE_PICTURES => shows.page_picture,
         _ => true,
     });
 }

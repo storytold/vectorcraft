@@ -1371,6 +1371,11 @@ fn use_raster_sources(
         if let Some(own) = own_source {
             link.path.clone_from(&own.path);
             link.relative.clone_from(&own.relative);
+            // A link whose file was never read takes the details of the read that gave its pixels.
+            if source.unread && own.path == source.link.path {
+                link.hash.clone_from(&source.link.hash);
+                (link.size, link.modified) = (source.link.size, source.link.modified);
+            }
         } else if !keeps_href && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
@@ -1629,6 +1634,7 @@ fn recover_output_image(
         && proxy_bytes.is_some_and(|preview| {
             unread_preview_key(link, preview).is_some_and(|preview_key| {
                 matches_image_key(key, &preview_key)
+                    || matches_image_key(key, &vectorcraft_eps::page_picture_key(&preview_key))
                     || (svg_link_key(key)
                         && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
                         && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
@@ -3144,27 +3150,41 @@ impl Resolved {
     }
 }
 
-/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// What an import's linked artwork still displays in place of its files.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImportPreviews {
+    /// The importer's no-preview placeholder.
+    pub placeholder: bool,
+    /// A preview saved in the file.
+    pub preview: bool,
+    /// The picture the file's page has.
+    pub page_picture: bool,
+}
+
+/// What the linked artwork of `d`, just imported, still displays in place of its files.
 /// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
-pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
-    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+pub(crate) fn linked_import_previews(d: &Document) -> ImportPreviews {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else {
+        return ImportPreviews { placeholder: true, preview: true, page_picture: true };
+    };
     let view = with_brush_art(d);
-    let mut shows_placeholder = false;
-    let mut shows_preview = false;
+    let mut shows = ImportPreviews::default();
     view.visit_stored(|n, _| {
-        if !(shows_placeholder && shows_preview)
+        if !(shows.placeholder && shows.preview && shows.page_picture)
             && let Some((_, key, placed)) = linked(n)
             && let Some(blob) = view.images.get(key)
             && blob.is_proxy()
         {
-            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
-                shows_placeholder = true;
+            if placed.is_none() && vectorcraft_eps::is_page_picture(key) {
+                shows.page_picture = true;
+            } else if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows.placeholder = true;
             } else {
-                shows_preview = true;
+                shows.preview = true;
             }
         }
     });
-    (shows_placeholder, shows_preview)
+    shows
 }
 
 /// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,

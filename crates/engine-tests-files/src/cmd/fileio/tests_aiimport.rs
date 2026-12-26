@@ -112,6 +112,70 @@ fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part(
     assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
 }
 
+/// A `.ai` whose layers waited on its PDF part only for the picture of a missing linked file opens
+/// from them when the PDF part can't be imported, with the bleed and the CMYK profile it says.
+#[test]
+fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_cant_be_read() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process(
+        "cmd::fileio::tests_aiimport::an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_cant_be_read",
+    ) {
+        return;
+    }
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Unread CMY");
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -789.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let head = format!("%AI3_TemplateBox: 100 50 100 50\n{}", ai::layer("Photo", place));
+    let extra = first_extra(1) + 2;
+    let page = |p: PdfPage| PdfPage {
+        media: [0.0, 0.0, 220.0, 120.0],
+        bleed: Some([0.0, 0.0, 220.0, 120.0]),
+        trim: Some([10.0, 10.0, 210.0, 110.0]),
+        resources: format!("{} /ColorSpace << /CS0 [/ICCBased {extra} 0 R] >> /XObject << /Fm0 {} 0 R >>", p.resources, extra + 1),
+        ..p
+    };
+    // The import refuses a page that draws a form whose content is damaged; the file still opens.
+    let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&icc);
+    for (content, unread) in [("20>", false), ("ZZ>", true)] {
+        let form = format!("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /ASCIIHexDecode /Length 3 >>\nstream\n{content}\nendstream");
+        let file = half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f /Fm0 Do", &head, page, &[&profile, &form]);
+        assert!(vectorcraft_pdf::open_pdf(&file, None).is_ok());
+        let loaded = load_with("photo.ai", &file, &LoadOptions::default()).unwrap();
+        let warnings = &loaded.warnings;
+        assert_eq!(warnings.iter().any(|w| w.starts_with("the PDF part couldn't be read (")), unread, "{warnings:?}");
+        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{warnings:?}");
+        assert_eq!(names(&loaded.doc.layers), ["Photo", "Art"], "{warnings:?}");
+        assert_eq!(loaded.doc.setup.bleed, [10.0; 4], "{warnings:?}");
+        let name = loaded.doc.color_profiles.cmyk.clone().expect("tagged with the PDF part's CMYK profile");
+        assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+    }
+}
+
+/// The same when its PDF part has only type, or nothing: the missing linked file is off the artboard,
+/// and the layers, which have type of their own, open with the bleed and the size in points the page has.
+#[test]
+fn an_ai_file_with_a_missing_link_off_a_page_of_type_keeps_its_bleed_and_size() {
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -409.15 904.15] 8091.5 8241.5 8691.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let head = format!("%AI3_TemplateBox: 100 50 100 50\n{}", ai::layer("Photo", place));
+    for content in [TEXT_ART, ""] {
+        let page = |p: PdfPage| PdfPage {
+            media: [0.0, 0.0, 220.0, 120.0],
+            bleed: Some([0.0, 0.0, 220.0, 120.0]),
+            trim: Some([10.0, 10.0, 210.0, 110.0]),
+            content: content.into(),
+            entries: format!("{} /UserUnit 2", p.entries),
+            ..p
+        };
+        let loaded = load_with("photo.ai", &half_outlined_ai_on(Some("first draft"), 0, "", &head, page), &LoadOptions::default()).unwrap();
+        let warnings = &loaded.warnings;
+        assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{content}: {warnings:?}");
+        assert_eq!(names(&loaded.doc.layers), ["Photo", "Art"], "{content}: {warnings:?}");
+        assert_eq!(loaded.doc.setup.bleed, [20.0; 4], "{content}: {warnings:?}");
+        assert_eq!(loaded.doc.artboards[0].rect.size(), craft_geom::Size::new(400.0, 200.0), "{content}: {warnings:?}");
+    }
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {
@@ -1989,9 +2053,14 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
         .join(" ");
     let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
     let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
-    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
-    let height = |options: LoadOptions| {
-        let opened = load_with("short.ai", &file, &options).unwrap();
+    // The same with a missing linked file off the artboard, whose layers wait on the PDF part.
+    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 -514.15 904.15] 8141.5 8241.5 8741.5 8541.5 4 4 0\n(/no/such/folder/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let layers = "%AI5_NumLayers: 1\n";
+    let linked = private.replace(layers, &format!("{layers}{}", ai::layer("Photo", place)));
+    let file = |private: &str| built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), private, &['H', 'i']);
+    let height_in = |file: &[u8], options: LoadOptions| {
+        let opened = load_with("short.ai", file, &options).unwrap();
         assert!(opened.editing_data);
         let mut height = None;
         opened.doc.walk(|n| {
@@ -2006,6 +2075,9 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
         });
         height.unwrap()
     };
+    assert!((height_in(&file(&linked), LoadOptions::default()) - 8.0).abs() < 1e-6, "so it does beside a missing linked file");
+    let file = file(&private);
+    let height = |options| height_in(&file, options);
     assert!(height(LoadOptions { embedded_fonts: false, ..Default::default() }) > 8.0, "the substitute needs a taller frame");
     assert!((height(LoadOptions::default()) - 8.0).abs() < 1e-6, "the embedded font fits the original frame");
     let media = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, ..Default::default() };

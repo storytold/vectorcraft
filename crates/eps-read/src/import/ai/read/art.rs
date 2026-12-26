@@ -1699,7 +1699,12 @@ pub(super) fn relative_path(folder: &str, name: &str) -> Option<String> {
 /// placeholder): the blob's own key and the path's. Images of other files that show the same pixels
 /// have keys of their own, and reading one file's pixels in changes that file's images only.
 fn linked_key(blob: &ImageBlob, path: &str) -> String {
-    format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
+    linked_content_key(&blob.content_key(), path)
+}
+
+/// [`linked_key`] of a blob whose own key is `content`.
+pub(crate) fn linked_content_key(content: &str, path: &str) -> String {
+    format!("{content}-{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
 /// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
