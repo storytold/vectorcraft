@@ -6,10 +6,13 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::symbol_overrides::changed_parts;
-use vectorcraft_doc::{AppearanceItem, BlendOrientation, Node, NodeKind, RepeatKind, SymbolBoxes, TextKind, TextObject, TextRun, live};
+use vectorcraft_doc::{
+    AppearanceItem, BlendOrientation, Document, Effect, Node, NodeKind, RepeatKind, SymbolBoxes, TextKind, TextObject, TextRun, live,
+};
 use vectorcraft_text::FontDb;
 
 /// Measures the art type in perspective draws, for the functions here that take it.
@@ -73,52 +76,195 @@ pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBoun
 /// glyphs alone ([`crate::clip_outline`]), so of its underline and strikethrough bars only those
 /// that a stroke paints count, as strokes are not clipped ([`Node::clip_paint`]): every bar when the
 /// type has a stroke of its own, else those of the characters with one. The type in a group, layer,
-/// blend, repeat or intertwined object that clips paints nothing, so none of its bars count. Any
-/// other clipping path as it is.
+/// blend, repeat, envelope or intertwined object that clips paints nothing, so neither its bars nor
+/// its fills and strokes count, and symbol instances there add nothing to the region. An Outline
+/// Stroke effect takes the strokes into the region, so type under one keeps them.
 pub fn clipping_type(n: &Node) -> Cow<'_, Node> {
     let own_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0);
     match &n.kind {
         NodeKind::Text(_) if n.appearance.items.iter().any(own_stroke) => Cow::Borrowed(n),
-        NodeKind::Text(_) => bars_kept(n, |r| r.style.has_stroke()),
-        _ => without_bars(n),
+        NodeKind::Text(_) => Kept { bars: |r| r.style.has_stroke(), paint: true }.of(n),
+        _ => Kept { bars: |_| false, paint: false }.of(n),
+    }
+}
+
+/// [`clipping_type`] of a clipping path that is `bent` or `joined` by the objects around it. An
+/// envelope bends the glyphs and bars of clipping type together ([`crate::clipping_text_runs`]), so
+/// all of the bars count. A compound shape and a group or layer with a Pathfinder effect
+/// ([`crate::has_pathfinder`]) join the members of a clip group to their area, where the strokes of
+/// type placed unevenly are shapes, so all strokes and symbol instances in a group that clips count.
+pub fn clipping_type_in(n: &Node, bent: bool, joined: bool) -> Cow<'_, Node> {
+    match &n.kind {
+        NodeKind::Text(_) if bent => Cow::Borrowed(n),
+        NodeKind::Text(_) => clipping_type(n),
+        _ if joined && bent => Cow::Borrowed(n),
+        _ if joined => without_bars(n),
+        _ if bent => Kept { bars: |_| true, paint: false }.of(n),
+        _ => clipping_type(n),
     }
 }
 
 /// `n` without the underline and strikethrough bars of its type, that in groups, layers, blends,
 /// repeats and intertwined objects included. Envelopes and symbol instances keep theirs.
 pub fn without_bars(n: &Node) -> Cow<'_, Node> {
-    bars_kept(n, |_| false)
+    Kept { bars: |_| false, paint: true }.of(n)
 }
 
-/// `n` with the bars of its type only in the runs that `keep` holds for ([`without_bars`]).
-fn bars_kept(n: &Node, keep: fn(&TextRun) -> bool) -> Cow<'_, Node> {
-    fn dropped(r: &TextRun, keep: fn(&TextRun) -> bool) -> bool {
-        (r.style.underline || r.style.strikethrough) && !keep(r)
+/// What an object to measure keeps of the type in it.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// Whether a run keeps its underline and strikethrough bars.
+    bars: fn(&TextRun) -> bool,
+    /// Whether type keeps its fills and strokes, those of its characters and of its type path, and
+    /// symbol instances stay.
+    paint: bool,
+}
+
+impl Kept {
+    /// `n` with only what is kept, borrowed when that is all of it.
+    fn of(self, n: &Node) -> Cow<'_, Node> {
+        if !self.leaves_out(n) {
+            return Cow::Borrowed(n);
+        }
+        let mut n = n.clone();
+        self.strip(&mut n);
+        Cow::Owned(n)
     }
-    fn holds(n: &Node, keep: fn(&TextRun) -> bool) -> bool {
-        match &n.kind {
-            NodeKind::Text(t) => t.runs.iter().any(|r| dropped(r, keep)),
+
+    /// What is kept in `n` and its members.
+    fn within(self, n: &Node) -> Self {
+        let paint = self.paint || crate::reshape::outlines_stroke(&n.appearance.effects);
+        match n.kind {
             // Its shape is placed by the box of its contents with their bars.
-            NodeKind::Envelope { .. } => false,
-            _ => n.children().is_some_and(|children| children.iter().any(|c| holds(c, keep))),
+            NodeKind::Envelope { .. } => Self { bars: |_| true, paint },
+            _ => Self { paint, ..self },
         }
     }
-    fn drop_bars(n: &mut Node, keep: fn(&TextRun) -> bool) {
-        if let NodeKind::Text(t) = &mut n.kind {
-            for r in t.runs.iter_mut().filter(|r| dropped(r, keep)) {
-                (r.style.underline, r.style.strikethrough) = (false, false);
+
+    fn drops_bars(self, r: &TextRun) -> bool {
+        (r.style.underline || r.style.strikethrough) && !(self.bars)(r)
+    }
+
+    fn leaves_out(self, n: &Node) -> bool {
+        let kept = self.within(n);
+        match &n.kind {
+            NodeKind::Text(t) => {
+                let painted = || !n.appearance.items.is_empty() || t.type_path_paint.is_some() || t.runs.iter().any(|r| r.style.has_stroke());
+                t.runs.iter().any(|r| kept.drops_bars(r)) || (!kept.paint && painted())
             }
-            // The ink measured with every bar.
-            t.cached_ink = None;
-        } else if let Some(children) = n.children_mut() {
-            children.iter_mut().filter(|c| holds(c, keep)).for_each(|c| drop_bars(Arc::make_mut(c), keep));
+            NodeKind::SymbolInstance { .. } => !kept.paint && n.visible,
+            _ => n.children().is_some_and(|children| children.iter().any(|c| kept.leaves_out(c))),
         }
     }
-    if !holds(n, keep) {
+
+    fn strip(self, n: &mut Node) {
+        let kept = self.within(n);
+        match &mut n.kind {
+            NodeKind::Text(t) => {
+                if t.runs.iter().any(|r| kept.drops_bars(r)) {
+                    for r in t.runs.iter_mut().filter(|r| kept.drops_bars(r)) {
+                        (r.style.underline, r.style.strikethrough) = (false, false);
+                    }
+                    // The ink measured with every bar.
+                    t.cached_ink = None;
+                }
+                if !kept.paint {
+                    t.runs.iter_mut().for_each(|r| r.style.stroke = Paint::None);
+                    t.type_path_paint = None;
+                    n.appearance.items.clear();
+                }
+            }
+            // Hidden, it keeps its box, which an envelope and a repeat place the type beside it by.
+            NodeKind::SymbolInstance { .. } if !kept.paint => n.visible = false,
+            _ => {
+                let members = n.children_mut().into_iter().flatten().filter(|c| kept.leaves_out(c));
+                members.for_each(|c| kept.strip(Arc::make_mut(c)));
+            }
+        }
+    }
+}
+
+/// Can `n`, a symbol instance or a Repeater, place the type in it with a transform that is not a
+/// similarity? That makes the strokes of the characters shapes of their own
+/// ([`crate::paint_type_piece`]), which join the area of a compound shape in `n`.
+pub fn stretches_type(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Repeat(r) => matches!(r.kind, RepeatKind::Repeater(_)),
+        _ => false,
+    }
+}
+
+/// Compound shape `n` to measure for what it draws: its area is made of its members' shapes and
+/// painted by its own fills and strokes, so the character strokes of the type in it do not count. Any
+/// other object is given as it is, and so is a compound shape whose area could take in such strokes or
+/// not be made:
+///
+/// - one with clip groups, compound shapes, live objects, symbol instances, inline graphics, effects or
+///   perspective in it, or a geometry or Pathfinder effect of its own;
+/// - when `bent`, one with strokes of paths, gradients or patterns in it, as an envelope with Distort
+///   Appearance can make any number of shapes of them;
+/// - one with so many shapes that the area could pass the budget of a live Pathfinder
+///   ([`crate::pathfinder_within_budget`]) where a live object places or, when `bent`, bends it: past
+///   that, the members are drawn as they are.
+///
+/// Type placed unevenly keeps its strokes, as they are shapes of the area ([`stretches_type`]). No
+/// area is made here; the type is outlined only when it has strokes to leave out.
+pub fn united_type<'n>(doc: &Document, n: &'n Node, bent: bool) -> Cow<'n, Node> {
+    fn effected(n: &Node) -> bool {
+        let shown = |effects: &[Effect]| effects.iter().any(|e| e.visible);
+        shown(&n.appearance.effects) || n.appearance.items.iter().any(|i| shown(i.effects()))
+    }
+    fn is_plain(n: &Node) -> bool {
+        !n.visible
+            || !effected(n)
+                && n.projection().is_none()
+                && match &n.kind {
+                    NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+                    NodeKind::Text(t) => t.runs.iter().all(|r| r.inline.is_none()),
+                    NodeKind::Group { children, clip: false } => !n.is_compound_shape() && children.iter().all(|c| is_plain(c)),
+                    _ => false,
+                }
+    }
+    // Can an envelope with Distort Appearance make shapes of the strokes, gradients and patterns in `n`?
+    fn paint_bends(n: &Node) -> bool {
+        let flat = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
+        let own = n.appearance.items.iter().any(|i| i.visible() && if i.is_fill() { !flat(i.paint()) } else { !i.paint().is_none() });
+        own || match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.is_some() || t.runs.iter().any(|r| !flat(&r.style.fill) || !flat(&r.style.stroke)),
+            NodeKind::Group { children, .. } => children.iter().any(|c| paint_bends(c)),
+            _ => false,
+        }
+    }
+    fn holds_stroke(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Text(t) => crate::reshape::is_similarity(t.xf) && t.runs.iter().any(|r| r.style.has_stroke()),
+            NodeKind::Group { children, .. } => children.iter().any(|c| holds_stroke(c)),
+            _ => false,
+        }
+    }
+    fn drop_strokes(n: &mut Node) {
+        match &mut n.kind {
+            NodeKind::Text(t) => t.runs.iter_mut().for_each(|r| r.style.stroke = Paint::None),
+            _ => n.children_mut().into_iter().flatten().filter(|c| holds_stroke(c)).for_each(|c| drop_strokes(Arc::make_mut(c))),
+        }
+    }
+    let changed = |e: &Effect| e.visible && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id));
+    let members = n.children().map_or(&[][..], |c| c.as_slice());
+    if !n.is_compound_shape() || n.appearance.effects.iter().any(changed) || !holds_stroke(n) || !members.iter().all(|c| is_plain(c)) {
+        return Cow::Borrowed(n);
+    }
+    if bent && members.iter().any(|c| paint_bends(c)) {
+        return Cow::Borrowed(n);
+    }
+    let hook = |c: &Node| crate::outline_object(Some(doc), c);
+    // Each member is outlined only while those before it are within the budget.
+    let leaves = members.iter().flat_map(|c| crate::member_leaves(Some(doc), c, Some(&hook)));
+    if !crate::group::within_budget_anywhere(leaves, if bent { live::MAX_WARP_PIECES } else { 1 }) {
         return Cow::Borrowed(n);
     }
     let mut n = n.clone();
-    drop_bars(&mut n, keep);
+    drop_strokes(&mut n);
     Cow::Owned(n)
 }
 
@@ -132,10 +278,27 @@ fn counted_children(n: &Node, clips: bool) -> &[Arc<Node>] {
     }
 }
 
-/// Visits `n` and the objects in it that count ([`counted_children`]), at any depth.
-fn walk_counted(n: &Node, clips: bool, f: &mut impl FnMut(&Node)) {
-    f(n);
-    counted_children(n, clips).iter().for_each(|c| walk_counted(c, clips, f));
+/// Visits `n` and the objects in it that count ([`counted_children`]), at any depth, with `clips` the
+/// clipping paths as they clip ([`clipping_type_in`]), `joined` by the objects around `n`. `f` takes
+/// whether each one is joined. The symbol instances that a clip hides do not count, nor do hidden
+/// instances when `clipping`, in a clipping path around `n`.
+fn walk_counted(n: &Node, clips: bool, joined: bool, clipping: bool, f: &mut impl FnMut(&Node, bool)) {
+    if hidden_by_clip(n, clipping) {
+        return;
+    }
+    let joined = joined || crate::has_pathfinder(n);
+    f(n, joined);
+    let clip = clips && n.clips();
+    let clipping = if clip { !joined } else { clipping };
+    for c in counted_children(n, clips) {
+        let c = if clip { clipping_type_in(c, false, joined) } else { Cow::Borrowed(&**c) };
+        walk_counted(&c, clips, joined, clipping, f);
+    }
+}
+
+/// Is `n` a symbol instance that counts for nothing, hidden in a clipping path ([`clipping_type`])?
+fn hidden_by_clip(n: &Node, clipping: bool) -> bool {
+    clipping && !n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. })
 }
 
 /// Whether the object at `path` in symbol art `art` counts ([`counted_children`]).
@@ -145,13 +308,15 @@ fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
 
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape
 /// factor, contour margin and transform stretch among the keys. With `clips`, of a clip group only
-/// the clipping path counts: the steps between clip groups clip as well.
-fn blend_type_reach(n: &Node, clips: bool) -> f64 {
+/// the clipping path counts: the steps between clip groups clip as well. The type in a compound shape
+/// counts with its strokes, as the steps between compound shapes are plain groups, which paint the
+/// strokes of their type. `joined` as in [`clipping_type_in`].
+pub fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;
-    walk_counted(n, clips, &mut |c| {
+    walk_counted(n, clips, joined, false, &mut |c, _| {
         let NodeKind::Text(t) = &c.kind else { return };
-        stretch = stretch.max(vectorcraft_doc::image_quad::max_stretch(t.xf));
+        stretch = stretch.max(max_stretch(t.xf));
         for r in &t.runs {
             stroked |= r.style.has_stroke();
             let mut stroke = r.style.stroke_layer();
@@ -167,16 +332,97 @@ fn blend_type_reach(n: &Node, clips: bool) -> f64 {
     if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
 }
 
+/// Bounds how far the type in symbol art can paint past the steps between the symbol instances in
+/// blend `n`. A step shows the symbol of the nearer key at a size between the keys, so it can draw
+/// the art of one key nearly as large as the other key is. `art_reach` gives how far the type in the
+/// art of an instance paints at the size of the art, with whether the instance is joined
+/// ([`clipping_type_in`]). `clips` and `joined` as in [`blend_type_reach`]; with `clipping`, `n` is in
+/// a clipping path, where hidden instances count for nothing.
+pub fn blend_instance_reach(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    clips: bool,
+    joined: bool,
+    clipping: bool,
+    art_reach: impl Fn(&Node, bool) -> f64,
+) -> f64 {
+    let mut keys: Vec<(Node, f64)> = vec![];
+    // The box of the points that the keys place the origin of their symbols at.
+    let mut origins: Option<Rect> = None;
+    let (mut stretch, mut turns) = (0.0_f64, false);
+    let (mut shear, mut least_height, mut upright, mut mirrored) = (0.0_f64, f64::INFINITY, false, false);
+    walk_counted(n, clips, joined, clipping, &mut |c, joined| {
+        let NodeKind::SymbolInstance { xf, .. } = &c.kind else { return };
+        let [a, b, c0, d0, ..] = xf.as_coeffs();
+        let origin = xf.translation().to_point();
+        origins = Some(origins.map_or(Rect::from_points(origin, origin), |b| b.union_pt(origin)));
+        stretch = stretch.max(max_stretch(*xf));
+        turns |= a < 0.0 || b != 0.0 || c0 != 0.0;
+        let (width, area) = (a.hypot(b), xf.determinant());
+        if width > 1e-9 && area.abs() > 1e-9 * width {
+            shear = shear.max((a * c0 + b * d0).abs() / width);
+            least_height = least_height.min(area.abs() / width);
+            upright |= area > 0.0;
+            mirrored |= area < 0.0;
+        }
+        let reach = art_reach(c, joined);
+        if reach > 0.0 {
+            keys.push((c.clone(), reach));
+        }
+    });
+    if upright && mirrored {
+        // A step between them can have next to no height.
+        least_height = 0.0;
+    }
+    // The shear of an instance of a 9-slice symbol, in proportion to its height, applies to the sized
+    // cells. Below the height that the outer cells fill, they shrink with the instance.
+    let sheared = |symbol: &str| {
+        let doc = symbols.document();
+        let Some(guides) = doc.symbol_nine_slice(symbol).filter(|_| shear > 0.0) else { return 1.0 };
+        let [_, _, _, natural, _, _] = doc.symbol_natural_xf(symbol).as_coeffs();
+        let filled = (guides.top + guides.bottom).clamp(0.0, 1.0) * natural.abs();
+        let height = least_height.max(filled.min(stretch));
+        if height > 1e-9 { 1.0 + shear / height } else { 1.0 }
+    };
+    // The scale and shear of a step stretch at most as much as those of the most stretched key, and no
+    // cell of a 9-slice symbol shrinks when the instance grows. A step that is turned takes the
+    // corners of the type's box up to √2 as far.
+    let corners = if turns { std::f64::consts::SQRT_2 } else { 1.0 };
+    let reach_of = |(key, reach): &(Node, f64)| {
+        let NodeKind::SymbolInstance { symbol, .. } = &key.kind else { return 0.0 };
+        let placed = (symbols.placed_stretch(symbol, Affine::scale(stretch)) * sheared(symbol)).max(stretch);
+        let reach = reach * placed * corners;
+        // A step keeps the perspective of its key and moves toward the other keys, where the
+        // perspective can enlarge the art more. This box holds the art of every step, however it turns.
+        let steps = || {
+            let art = symbols.art_bounds(symbol)?;
+            let far = art.x0.abs().max(art.x1.abs()).hypot(art.y0.abs().max(art.y1.abs())) * placed;
+            past_in_perspective(key, origins?.inflate(far, far), reach)
+        };
+        reach_in_perspective(symbols, key, reach).max(steps().unwrap_or(0.0))
+    };
+    keys.iter().map(reach_of).fold(0.0, f64::max)
+}
+
+/// How far `b` grown by `reach` passes `b` itself on the farthest side when the perspective of `n`
+/// draws both, or `None` without a perspective and when it sends a corner of either to infinity.
+fn past_in_perspective(n: &Node, b: Rect, reach: f64) -> Option<f64> {
+    let h = n.projection()?;
+    Some(past_box(Some(h.map_rect_bbox(b.inflate(reach, reach))?), Some(h.map_rect_bbox(b)?)))
+}
+
 /// `reach`, how far type can paint past the flat box of symbol instance `n`, as the perspective of
 /// `n` draws it: how far the grown box, drawn in perspective, passes the box itself, and at least
 /// `reach`, as strokes keep their weight in perspective. `reach` for an instance that is not in
 /// perspective, and when the perspective sends a corner of either box to infinity.
 fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
-    let Some(h) = n.projection().filter(|_| reach > 0.0) else { return reach };
+    if reach <= 0.0 || n.projection().is_none() {
+        return reach;
+    }
     let mut flat = n.clone();
     flat.extras_mut().perspective = None;
-    let drawn = flat.geometric_bounds_with(symbols).and_then(|b| Some((h.map_rect_bbox(b.inflate(reach, reach))?, h.map_rect_bbox(b)?)));
-    drawn.map_or(reach, |(grown, own)| past_box(Some(grown), Some(own)).max(reach))
+    let past = flat.geometric_bounds_with(symbols).and_then(|b| past_in_perspective(n, b, reach));
+    past.map_or(reach, |past| past.max(reach))
 }
 
 /// How far type in `n` can paint past its own geometric bounds when it, or its characters without
@@ -190,7 +436,7 @@ fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
 /// corners of its box up to √2 as far. The copies are laid out but not made. Every member of a clip
 /// group counts, as Outline view draws them past the clip.
 pub fn placed_type_reach(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
-    placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: false, bent: false })
+    placed_type_reach_inner(symbols, n, Counting::new(projected, false))
 }
 
 /// What [`placed_type_reach_inner`] counts.
@@ -200,16 +446,81 @@ struct Counting {
     projected: ProjectedBounds,
     /// The full reach of character paint, as in a Repeater.
     paint: bool,
-    /// Of a clip group, only the clipping path.
+    /// Of a clip group, only the clipping path, and of a compound shape, what its area shows
+    /// ([`united_type`]).
     clips: bool,
     /// In an envelope, which bends clipping type as its glyphs and bars together
-    /// ([`crate::clipping_text_runs`]), so all of its bars count.
+    /// ([`clipping_type_in`]).
     bent: bool,
+    /// In an object that can place type unevenly ([`stretches_type`]), or in more than one envelope,
+    /// where the character strokes of type in a compound shape count.
+    stretched: bool,
+    /// In an object whose members join one area ([`clipping_type_in`]).
+    joined: bool,
+    /// In a clipping path, where [`clipping_type`] hides the symbol instances that count for nothing.
+    /// The hidden keys of a blend elsewhere count, as its steps are drawn.
+    clipping: bool,
+}
+
+impl Counting {
+    /// Counts type outside any other object, with `clips` as clip groups and compound shapes show it.
+    fn new(projected: ProjectedBounds, clips: bool) -> Self {
+        Self { projected, paint: false, clips, bent: false, stretched: false, joined: false, clipping: false }
+    }
+}
+
+/// [`placed_type_reach_inner`] of `n`, a member of another object.
+fn member_type_reach(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
+    if hidden_by_clip(n, counting.clipping) {
+        return 0.0;
+    }
+    placed_type_reach_inner(symbols, n, counting)
+}
+
+/// How far the type in the art of symbol instance `n` can paint past its own bounds
+/// ([`placed_type_reach`]), at the size of the art, with the type that the instance's overrides change.
+fn instance_art_reach(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
+    // An instance can stretch its art, whatever it is measured for, as the reach is kept for all of them.
+    let counting = Counting { stretched: true, clipping: false, ..counting };
+    let Counting { paint: count_paint, clips, bent, joined, .. } = counting;
+    let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, counting));
+    let key = match (count_paint, clips, bent, joined) {
+        (false, false, ..) => "type reach",
+        (true, false, ..) => "type paint reach",
+        (false, true, false, false) => "clipped type reach",
+        (true, true, false, false) => "clipped type paint reach",
+        (false, true, true, false) => "bent clipped type reach",
+        (true, true, true, false) => "bent clipped type paint reach",
+        (false, true, false, true) => "joined clipped type reach",
+        (true, true, false, true) => "joined clipped type paint reach",
+        (false, true, true, true) => "joined bent clipped type reach",
+        (true, true, true, true) => "joined bent clipped type paint reach",
+    };
+    let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
+    let overrides = &n.extras().symbol_overrides;
+    if overrides.is_empty() {
+        return reach;
+    }
+    // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
+    symbols
+        .measure_art(symbol, |art| {
+            // A copy of a clipped object no longer shows the clip it is in.
+            let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
+            counted
+                .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
+                .filter(|part| matches!(part.kind, NodeKind::Text(_)))
+                .map(|part| placed_type_reach_inner(symbols, &part, counting))
+                .fold(reach, f64::max)
+        })
+        .unwrap_or(0.0)
 }
 
 fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
-    let Counting { projected, paint: count_paint, clips, bent } = counting;
-    let members = |nodes: &[Arc<Node>]| nodes.iter().map(|c| placed_type_reach_inner(symbols, c, counting)).fold(0.0, f64::max);
+    let (stretched, joined) = (counting.stretched || stretches_type(n), counting.joined || crate::has_pathfinder(n));
+    let counting = Counting { stretched, joined, ..counting };
+    let Counting { projected, paint: count_paint, clips, bent, .. } = counting;
+    let members = |nodes: &[Arc<Node>]| nodes.iter().map(|c| member_type_reach(symbols, c, counting)).fold(0.0, f64::max);
     match &n.kind {
         NodeKind::Text(t) => {
             let past = if count_paint { 0.0 } else { type_reach_past(symbols, n, projected) };
@@ -237,55 +548,32 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             }
         }
         NodeKind::SymbolInstance { symbol, xf } => {
-            let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, counting));
-            let key = match (count_paint, clips, bent) {
-                (false, false, _) => "type reach",
-                (true, false, _) => "type paint reach",
-                (false, true, false) => "clipped type reach",
-                (true, true, false) => "clipped type paint reach",
-                (false, true, true) => "bent clipped type reach",
-                (true, true, true) => "bent clipped type paint reach",
-            };
-            let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
-            let overrides = &n.extras().symbol_overrides;
-            let reach = if overrides.is_empty() {
-                reach
-            } else {
-                // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
-                symbols
-                    .measure_art(symbol, |art| {
-                        // A copy of a clipped object no longer shows the clip it is in.
-                        let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
-                        counted
-                            .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
-                            .filter(|part| matches!(part.kind, NodeKind::Text(_)))
-                            .map(|part| placed_type_reach_inner(symbols, &part, counting))
-                            .fold(reach, f64::max)
-                    })
-                    .unwrap_or(0.0)
-            };
             let [a, b, c, d, _, _] = xf.as_coeffs();
             let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            let reach = reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            let corners = if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            let reach = instance_art_reach(symbols, n, counting) * symbols.placed_stretch(symbol, *xf) * corners;
             reach_in_perspective(symbols, n, reach)
         }
         NodeKind::Repeat(r) => {
             let counting = Counting { paint: count_paint || matches!(&r.kind, RepeatKind::Repeater(_)), ..counting };
-            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach_inner(symbols, c, counting)).collect();
+            let reach: Vec<f64> = r.repeated().iter().map(|c| member_type_reach(symbols, c, counting)).collect();
             r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
-            let reach = members(children).max(blend_type_reach(n, clips));
+            let art_reach = |c: &Node, joined: bool| instance_art_reach(symbols, c, Counting { joined, ..counting });
+            let instances = blend_instance_reach(symbols, n, clips, joined, counting.clipping, art_reach);
+            let reach = members(children).max(blend_type_reach(n, clips, joined)).max(instances);
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
         NodeKind::Envelope { content, .. } => {
-            let counting = Counting { bent: true, ..counting };
-            content.iter().map(|c| placed_type_reach_inner(symbols, c, counting)).fold(0.0, f64::max)
+            let counting = Counting { bent: true, stretched: stretched || bent, ..counting };
+            content.iter().map(|c| member_type_reach(symbols, c, counting)).fold(0.0, f64::max)
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => children.first().map_or(0.0, |c| {
-            let clip = if bent { Cow::Borrowed(&**c) } else { clipping_type(c) };
-            placed_type_reach_inner(symbols, &clip, counting)
+            let counting = Counting { clipping: !joined, ..counting };
+            member_type_reach(symbols, &clipping_type_in(c, bent, joined), counting)
         }),
+        _ if clips && !stretched && n.is_compound_shape() => members(counted_children(&united_type(symbols.document(), n, bent), clips)),
         _ => members(counted_children(n, clips)),
     }
 }
@@ -295,18 +583,28 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
 /// and live objects as `n` places it ([`placed_type_reach`]), and the largest of the members of
 /// other objects. Of a group or layer with a clipping path, in symbol art and live objects too, only
 /// the clipping path counts, as the clip keeps its members' type inside it. That holds for a format
-/// without clipping too: a clip group whose clipping path is off the page shows nothing on it.
+/// without clipping too: a clip group whose clipping path is off the page shows nothing on it. The
+/// character strokes of the type in a compound shape do not count where its area leaves them out
+/// ([`united_type`]).
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let projected: ProjectedBounds = |symbols, n| crate::reshape(Some(symbols.document()), n, None)?.visual_bounds_with(symbols);
-    let placed = || placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: true, bent: false });
-    let members = match &n.kind {
-        NodeKind::Text(_) => return type_reach_past(symbols, n, projected),
-        NodeKind::SymbolInstance { .. } => return placed(),
-        _ if live::is_live(n) => return placed(),
+    type_reach_counting(symbols, n, Counting::new(projected, true))
+}
+
+/// [`type_reach_within`] of `n`, in the objects that `counting` tells of.
+fn type_reach_counting(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
+    let united = united_type(symbols.document(), n, false);
+    let counting = Counting { joined: counting.joined || crate::has_pathfinder(n), ..counting };
+    let members = match &united.kind {
+        NodeKind::Text(_) => return type_reach_past(symbols, n, counting.projected),
+        NodeKind::SymbolInstance { .. } => return member_type_reach(symbols, n, counting),
+        _ if live::is_live(n) => return member_type_reach(symbols, n, counting),
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            return children.first().map_or(0.0, |c| type_reach_within(symbols, &clipping_type(c)));
+            let clip = children.first().map(|c| clipping_type_in(c, false, counting.joined));
+            let counting = Counting { clipping: !counting.joined, ..counting };
+            return clip.map_or(0.0, |c| type_reach_counting(symbols, &c, counting));
         }
-        _ => counted_children(n, true),
+        _ => counted_children(&united, true),
     };
-    members.iter().map(|c| type_reach_within(symbols, c)).fold(0.0, f64::max)
+    members.iter().map(|c| type_reach_counting(symbols, c, counting)).fold(0.0, f64::max)
 }

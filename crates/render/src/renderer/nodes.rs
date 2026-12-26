@@ -349,16 +349,17 @@ impl Renderer {
             // an object whose 3D effect builds nothing (Revolve on a group, a solid too complex) is
             // drawn otherwise, measured as below.
             _ if measures_three_d(a)
-                && let Some(b) = {
+                && let Some((b, art)) = {
                     let art = self.measured_fx_art(symbols, a);
-                    self.three_d_art_bounds(symbols, &art)
+                    self.three_d_art_bounds(symbols, &art).map(|b| (b, art))
                 } =>
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
                 self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
-                b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
+                let around = self.effects_around(&art).unwrap_or_else(|| effects::outer_effects(a));
+                b.map(|b| fx::with_reach_around(symbols, around, a.id, b).inflate(pad, pad))
             }
             // The fallback measures the whole subtree without going through the cached
             // child traversal above. Reject cold measurement before entering it.
@@ -452,7 +453,8 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards.
+    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type are
+    /// dropped when the fonts have changed ([`crate::fx::rasterize_stage`]).
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         if reads != self.placed_reads {
@@ -472,6 +474,8 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
+            // The places of the Rasterize image of type follow the outlines of its glyphs.
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0));
         }
     }
 
@@ -502,6 +506,7 @@ impl Renderer {
         if !same || !same_scales {
             let shows_symbols = |n: &Node| holds_instance(n) || holds_inline_graphic(n);
             self.geom.retain(|_, e| !shows_symbols(&e.node));
+            self.fx_stages.retain(|_, e| !shows_symbols(&e.0));
             self.forget_wide_layers(shows_symbols);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
@@ -773,7 +778,7 @@ impl Renderer {
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let normal = vectorcraft_color::BlendMode::Normal;
         let own = self.object_composite(f, a).1;
-        let inside = !a.isolate && self.blends_through(a);
+        let inside = !a.isolate && self.blends_through(f.symbols, a);
         // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
         // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
         // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
@@ -1068,7 +1073,7 @@ impl Renderer {
         let knockout = !outline && n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
-            let blends = self.blends_through(n);
+            let blends = self.blends_through(f.symbols, n);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
             let bounds = if blends || editor_marks { self.offscreen_node_bounds(f, n) } else { None };
             let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
@@ -1168,7 +1173,7 @@ impl Renderer {
                         self.stats.drawn += 1;
                         return;
                     }
-                    let blends = self.blends_through(n);
+                    let blends = self.blends_through(f.symbols, n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {
@@ -1224,7 +1229,7 @@ impl Renderer {
                 self.cross_linked_image(ctx, f, n);
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = f.symbols.symbol(symbol) {
+                if let Some(sym) = f.symbols.symbol(symbol).filter(|sym| !self.is_in_symbol_art(&sym.art)) {
                     // The instance draws when the frame has room for its art's objects; a symbol
                     // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
                     let mut used = self.symbol_nodes;
@@ -1247,7 +1252,7 @@ impl Renderer {
                             .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
                         let source = original.as_ref().map(crate::frame::SourceArt::new);
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
-                        self.draw_placed_art(ctx, &frame, &art, kept);
+                        self.in_symbol_art(&sym.art, |r| r.draw_placed_art(ctx, &frame, &art, kept));
                     } else {
                         self.note_symbol_left_out();
                     }
@@ -1463,6 +1468,21 @@ impl Renderer {
         self.made_again = outer;
     }
 
+    /// Whether `art`, the art of a symbol, is being drawn for an instance now. An instance of a symbol
+    /// inside that symbol's own art would draw without end, so it draws nothing, as
+    /// [`Document::limit_depth`] leaves it out.
+    pub(crate) fn is_in_symbol_art(&self, art: &Arc<Node>) -> bool {
+        self.open_symbols.contains(&(Arc::as_ptr(art) as usize))
+    }
+
+    /// Run `draw`, which draws `art`, the art of a symbol, for an instance
+    /// ([`Self::is_in_symbol_art`]).
+    pub(crate) fn in_symbol_art(&mut self, art: &Arc<Node>, draw: impl FnOnce(&mut Self)) {
+        self.open_symbols.push(Arc::as_ptr(art) as usize);
+        draw(self);
+        self.open_symbols.pop();
+    }
+
     /// [`Self::draw_node`] of `a` (drawn whatever its visibility and bounds), whose `Arc` stays the
     /// same from frame to frame while the art does. When `a` is a live object,
     /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
@@ -1640,14 +1660,40 @@ impl Renderer {
     }
 
     /// The box `a` is drawn offscreen in: its cull bounds ([`Self::frame_bounds_of`]) grown as
-    /// [`Self::with_widened_strokes`] grows them.
+    /// [`Self::with_widened_strokes`] grows them. `None`, for the whole canvas, when they don't
+    /// follow the art of a symbol that `a` shows ([`Self::shows_unmeasured_symbol`]).
     pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
+        if self.shows_unmeasured_symbol(f.symbols, a) {
+            return None;
+        }
         let bounds = self.frame_bounds_of(f, a)?;
         Some(self.with_widened_strokes(f.symbols, f.px, a, bounds))
     }
 
+    /// Whether `n` shows, as an instance or in type, a symbol that holds itself or nests too deep
+    /// ([`SymbolBoxes::depth`]). The bounds of `n` don't follow the art of that symbol, which can
+    /// paint outside them.
+    fn shows_unmeasured_symbol(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        if symbols.document().symbols.is_empty() || !self.doc_inputs(symbols.document()).has_unmeasured_symbols(symbols) {
+            return false;
+        }
+        let unmeasured = |name: &str| symbols.symbol(name).is_some() && symbols.depth(name).is_none();
+        let shows = n.try_walk(&mut |n| {
+            let shows = match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => unmeasured(symbol),
+                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| unmeasured(&g.symbol)),
+                _ => false,
+            };
+            if shows { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        shows.is_break()
+    }
+
     /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
     fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
+        if self.shows_unmeasured_symbol(f.symbols, n) {
+            return None;
+        }
         let bounds = self.node_bounds(f.symbols, n)?;
         Some(self.with_widened_strokes(f.symbols, f.px, n, bounds))
     }

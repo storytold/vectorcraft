@@ -1631,6 +1631,16 @@ font-technology	Variable	Variables
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Une police installée hors du magasin de polices porte ce nom. Supprimez-la avec les outils de polices de votre système pour installer celle-ci.
 	Sample Text	Texte d’exemple
 @id	fontsBrowse.script	Écriture
+	Browse	Parcourir
+	Category	Catégorie
+	Install	Installer
+	Installed	Installée
+@id	fontsBrowse.tabInstalled	Installées
+	Source	Source
+	Sample	Exemple
+@id	fontsPanel.display	Titrage
+@id	fontPicker.scriptFilter	Écriture
+@id	fontPicker.classScript	Scripte
 	Search fonts	Rechercher des polices
 	Search installed fonts	Rechercher des polices installées
 	Selected text	Texte sélectionné

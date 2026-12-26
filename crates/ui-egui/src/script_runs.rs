@@ -39,6 +39,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if waiting_for_print(app) {
         return;
     }
+    // A script reads and measures type in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
@@ -304,7 +306,7 @@ fn ask(app: &mut VectorcraftApp) -> bool {
         if dialog.kind == DialogKind::ColorPicker {
             // A picker that closed this frame answers the run in its own pump.
             if color_picker::script_picker(app).is_none()
-                && !script_run::busy(app)
+                && script_run::can_ask(app)
                 && let Some(color) = dialog.color
             {
                 color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles, dialog.picker_document.as_deref());

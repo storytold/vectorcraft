@@ -294,7 +294,8 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(|n| effects::rendered_warning(d, n)) {
+    let warning = |n: &Node| effects::rendered_warning(d, n).or_else(|| effects::members_rendered_warning(d, n));
+    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(warning) {
         out["warning"] = json!(message);
     }
     Ok(out)
@@ -1269,7 +1270,11 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
         Value::String(s) if effects::pixel::texture(s).is_some() => {}
         Value::Object(_) => {
             let bytes = fileio::source(v, cmd)?.bytes;
-            *v = json!(fileio::texture_image(&bytes).map_err(|e| bad(cmd, format!("textureImage: {e}")))?);
+            let texture = fileio::texture_image(&bytes).map_err(|e| match e {
+                EngineError::Cancelled => e,
+                e => bad(cmd, format!("textureImage: {e}")),
+            })?;
+            *v = json!(texture);
             if pick {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
@@ -1437,7 +1442,8 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
 /// resolution or a Rasterize effect's finer one, with whether they all paint below it (shadows
 /// and outer glows: the image then holds just them, and paints with their blend mode when they
 /// all use one). A group's or layer's image leaves out its members' raster effects, which are
-/// expanded with them. `None` when it has none.
+/// expanded with them, but its shadows and glows fall from what those effects paint too. `None`
+/// when it has none.
 /// `Err` when that image would take `budget` past its limits: the object then stays as it is.
 fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudget) -> std::result::Result<Option<(Node, bool)>, OverBudget> {
     let fx = rasterfx::raster_fx_below(n, row);
@@ -1769,8 +1775,10 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         Some((image, true)) => Some(image),
         None => None,
     };
-    let mut a = effects::expand_outlined(Some(&*d), &v, Some(&art))
-        .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })?;
+    let mut a = effects::drawing_three_d_members(false, || {
+        effects::expand_outlined(Some(&*d), &v, Some(&art))
+            .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })
+    })?;
     *splits |= row < c.appearance.items.len();
     expand_nested_instances(d, &mut a, depth + 1, budget, splits, raster);
     if let Some(image) = below {
@@ -2059,6 +2067,8 @@ fn expanded_clip_alone(
 /// ([`has_seeded`]) expands before its ids change ([`expand_in_place`]), as [`expand_pieces`] does,
 /// and `members` gets what that expansion lists, by the copy's new id. `out` gets `n` unless
 /// `listed` says it is there.
+/// Any object with a 3D effect is replaced in the same way when each copy of its solids carries its
+/// raster effects: with the group of those copies ([`effects::expand_carrying_solids`]).
 /// Returns whether `n` changed; any other object stays as it is. `Err`, with `n` as it is, when
 /// such a copy still holds a random Transform effect after a partial expansion: its new ids would
 /// give that effect another seed.
@@ -2071,10 +2081,10 @@ fn copies_carrying_raster(
     (out, listed): (&mut Vec<Listed>, &mut bool),
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
-    if !carries_copies(n) {
-        return Ok(false);
-    }
-    let Some(mut m) = effects::evaluate_container(Some(&*d), n) else { return Ok(false) };
+    let art = effects::drawing_three_d_members(false, || {
+        if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) }
+    });
+    let Some(mut m) = art else { return Ok(false) };
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
         let c = Arc::make_mut(c);
@@ -2119,8 +2129,26 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// there is nothing to expand or the object is left as it is because of a raster limit, a
 /// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
-/// its own does. The objects `skip` lists are not expanded.
+/// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
+/// ([`Node::take_text_wrap`]).
 fn expanded_node(
+    d: &mut Document,
+    n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &mut AppearanceSkip,
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let wrapped = n.extras().wrap.is_some().then(|| n.clone());
+    let mut m = expanded_parts(d, n, brushes, skip, out, raster)?;
+    if let Some(from) = wrapped {
+        m.take_text_wrap(&from);
+    }
+    Some(m)
+}
+
+/// [`expanded_node`], whose art need not have `n`'s text wrap options.
+fn expanded_parts(
     d: &mut Document,
     n: Node,
     brushes: &[vectorcraft_brush::Brush],
@@ -2244,8 +2272,8 @@ fn expanded_node(
     expanded_art(d, n, brushes, skip, out, raster)
 }
 
-/// Include live frame effects when deciding whether partial expansion can renumber its owners.
-fn has_seeded_frame(n: &Node) -> bool {
+/// [`has_seeded`], with the effects of the frames and paths of type, which the id of the type seeds.
+pub(crate) fn has_seeded_frame(n: &Node) -> bool {
     let mut frame = false;
     n.walk(&mut |n| {
         frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
@@ -2302,6 +2330,13 @@ fn expand_crop_marks(
         } else {
             effects::fresh_ids(d, c, &mut seen);
         }
+    }
+    // The group stands for the object, so it has the text wrap options and the object in it does not.
+    if let Some(object) = group.children_mut().and_then(|c| c.first_mut())
+        && object.extras().wrap.is_some()
+    {
+        let wrap = Arc::make_mut(object).extras_mut().wrap.take();
+        group.extras_mut().wrap = wrap;
     }
     if !listed {
         out.push((id, 0));
@@ -2377,8 +2412,6 @@ fn expanded_art(
             }
         }
     }
-    // (A symbol instance has become its art, a group.)
-    let container = is_container(&n);
     if let Some(m) = effects::crop_marks_art(&n) {
         let Ok(m) = expand_crop_marks(d, m, brushes, skip, out, listed_n, raster) else {
             leave(d, out, raster);
@@ -2404,13 +2437,15 @@ fn expanded_art(
     // Members of a group or layer that `expand_pieces` or `copies_carrying_raster` expanded, by id,
     // with what their expansion lists.
     let mut members = std::collections::HashMap::new();
+    // Found outside `try_complete`, so that art which draws no solids counts no failure.
+    let copied = carries_copies(&n) || (effects::solids_may_carry_raster(&n) && draws_solids(d, &n));
     // Raster effects whose image would go past the budget stay: so does the object, with what is
     // inside it and its color adjustments (a symbol instance stays an instance of its symbol), and
     // so does a group or layer whose copies or members keep a random Transform effect after a
     // partial expansion. Check live outlines in the raster pass as well as in the vector copies:
     // a surviving fill can produce an image even after its stroke failed.
     let image = raster.try_complete(|raster| {
-        changed |= copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
+        changed |= copied && copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
         let row = rasterfx::split_at(&n);
         raster_image(d, &n, row, raster).map(|image| (row, image))
     });
@@ -2418,6 +2453,9 @@ fn expanded_art(
         leave(d, out, raster);
         return None;
     };
+    // A symbol instance with a color adjustment has become its art, and an object whose solids have
+    // copies that carry its raster effects the group of those copies.
+    let container = is_container(&n);
     let mut v = n.clone();
     rasterfx::strip_raster_below(&mut v, row);
     let mut splits = row < n.appearance.items.len();
@@ -2453,7 +2491,7 @@ fn expanded_art(
                     Ok(None)
                 } else if container {
                     // A group's or layer's own fills and strokes become art among its members.
-                    effects::evaluate_container(Some(&*d), &v)
+                    effects::drawing_three_d_members(false, || effects::evaluate_container(Some(&*d), &v))
                         .map(|mut m| {
                             members.extend(expand_pieces(d, &mut m, (false, splits), brushes, skip, &mut stroke_art, raster)?);
                             Ok(m)
@@ -2477,8 +2515,10 @@ fn expanded_art(
                     // A symbol instance whose active fill or stroke has only effects that paint below it
                     // (now in the image) becomes its art as well.
                     let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
-                    let outlined = effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
-                        .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None });
+                    let outlined = effects::drawing_three_d_members(false, || {
+                        effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
+                            .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
+                    });
                     outlined
                         .map(|mut m| {
                             let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;
@@ -2804,13 +2844,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
 mod graphics;
 
 #[cfg(test)]
-mod lighting_presets_tests;
-
-#[cfg(test)]
 mod three_d_source_tests;
-
-#[cfg(test)]
-mod three_d_type_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;

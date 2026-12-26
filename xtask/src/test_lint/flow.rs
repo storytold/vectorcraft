@@ -1,6 +1,8 @@
 //! Where a value in a test comes from: the `let` or the parameter behind a name, and the functions
 //! and closures of a file with their calls.
 
+use std::collections::BTreeSet;
+
 use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
@@ -31,6 +33,11 @@ pub(super) struct Callable {
     pub(super) body: Span,
     /// The code that can call a closure by its name. `None` for a function: see [`called`].
     pub(super) scope: Option<Span>,
+}
+
+/// Whether the function takes a `self`.
+pub(super) fn is_method(c: &Callable) -> bool {
+    c.params.first().is_some_and(|first| first.ends_with("self"))
 }
 
 /// Where the value of a name comes from.
@@ -213,7 +220,7 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
 }
 
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
-fn type_name(m: &[u8], (from, open): Span) -> String {
+pub(super) fn type_name(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
     let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
@@ -221,9 +228,63 @@ fn type_name(m: &[u8], (from, open): Span) -> String {
     String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
 }
 
-/// Where the path that ends with the name at `at` starts: `a::b::name`.
+/// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
+/// that a function of the file has. `run` is the source, or the part of it that runs, and `happens` tells whether
+/// the name at an offset runs in the span of `code` that it is in.
+pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Span], happens: &dyn Fn(usize, Span) -> bool) -> Vec<usize> {
+    let m = &file.m;
+    let names: BTreeSet<&str> = all.iter().filter(|c| c.scope.is_none()).map(|c| c.name.as_str()).collect();
+    let bound = |name: &str, at: usize| binding(m, all, name, at).filter(|_| path_start(m, at) == at).map(|(_, source)| source);
+    let mut code = code.to_vec();
+    let mut next = 0;
+    while let Some(&(from, to)) = code.get(next) {
+        next += 1;
+        for (at, name, _) in calls_at(run, from, to).into_iter().filter(|(_, _, method)| !method) {
+            // `let run = opened;` before a call of `run`.
+            if let Some(Some(Source::Let(value))) = bound(&name, at)
+                && !code.contains(&value)
+                && happens(at, (from, to))
+            {
+                code.push(value);
+            }
+        }
+    }
+    let mut uses: BTreeSet<Span> = BTreeSet::new();
+    for name in names {
+        let refers = |at: usize| {
+            let (head, after) = (m[..at].trim_ascii_end(), skip_ws(m, at + name.len()));
+            let member = head.ends_with(b".") && !head.ends_with(b"..");
+            // The field of `Flag { shown: true }`, or the module of `shown::other`.
+            let label = m.get(after) == Some(&b':') && skip_turbofish(m, after) == after;
+            !member && !label && !head.ends_with(b"fn") && !binds(m, at) && bound(name, at).is_none()
+        };
+        let mut places = vec![];
+        for &(from, to) in &code {
+            places.extend(words(run, name.as_bytes(), from, to).into_iter().filter(|&at| refers(at) && happens(at, (from, to))));
+        }
+        if places.is_empty() {
+            continue;
+        }
+        let scope = Scope::of_functions(file, name);
+        for at in places {
+            let path = format!("{}{name}", String::from_utf8_lossy(&m[path_start(m, at)..at]));
+            uses.extend(scope.led_by(file, &path, at));
+        }
+    }
+    uses.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)).collect()
+}
+
+/// Where the path that ends with the name at `at` starts: `a::b::name`. The `:` of a label is no part of it, as in
+/// `json!({"n":name()})`.
 pub(super) fn path_start(m: &[u8], at: usize) -> usize {
-    at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count()
+    let mut from = at;
+    loop {
+        from -= match m[..from].last() {
+            Some(&c) if is_ident(c) => 1,
+            _ if m[..from].ends_with(b"::") => 2,
+            _ => return from,
+        };
+    }
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.

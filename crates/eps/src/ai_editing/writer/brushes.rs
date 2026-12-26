@@ -58,11 +58,28 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
+    /// The art of one of them held more objects than there was room for.
+    pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
+}
+
+impl Brushes {
+    /// The reader's work comparing the colors of the paths checked so far
+    /// ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> usize {
+        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    }
+
+    /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
+    pub fn compare_back(&mut self, compared: usize) {
+        if let Some(read) = &mut self.read {
+            read.compare_back(compared);
+        }
+    }
 }
 
 /// A number with at most six decimals, as brush parameters hold factors.
@@ -503,6 +520,7 @@ impl Writer<'_> {
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
             self.replaced_since(before);
+            self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }

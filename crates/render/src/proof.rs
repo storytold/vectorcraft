@@ -39,6 +39,7 @@ use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
@@ -125,12 +126,13 @@ fn symbol_holds_marks(f: &crate::frame::Frame, name: &str, seen: &mut MarkScan) 
     seen.definition(format!("symbol:{name}"), |seen| f.symbols.symbol(name).is_some_and(|s| node_holds_marks(f, &s.art, seen)))
 }
 
-/// A missing pattern, and one nested too deep to draw, paint a gray placeholder.
+/// A missing pattern, and one nested past [`MAX_TILE_DEPTH`] whose art gives no color, paint a gray
+/// placeholder.
 fn paint_holds_marks(f: &crate::frame::Frame, paint: &Paint, seen: &mut MarkScan) -> bool {
     let Paint::Pattern { pattern, .. } = paint else { return false };
     let Some(def) = f.doc.pattern(pattern) else { return true };
-    if seen.tiles >= crate::pattern::MAX_TILE_DEPTH {
-        return !def.art.is_empty();
+    if seen.tiles >= MAX_TILE_DEPTH {
+        return crate::pattern::stand_in(def, f).is_none();
     }
     seen.definition(format!("pattern:{pattern}"), |seen| {
         seen.tiles += 1;

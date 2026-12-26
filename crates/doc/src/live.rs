@@ -45,7 +45,13 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
+mod copies;
+pub use copies::{
+    CopiesMade, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, own_anchors, replaces_instance, with_copy_room,
+    with_copy_room_of, without_copies, without_copy_room,
+};
+pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
 mod mesh;
 mod outline;
@@ -67,29 +73,30 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
-    mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
-    with_inner_placement_work, with_placement_work, without_second_charge,
+    expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
+    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
+    restore_generation, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_placement_work,
+    with_placement_work, without_second_charge, work_left,
 };
-pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
+pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
-    placement_counts_anchors, placement_size, warp_image_pieces,
+    blend_as_group, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
-    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, top_object_orientation,
-    top_object_subpath,
+    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, nodes_bounds_alike,
+    nodes_bounds_with, top_object_orientation, top_object_subpath,
 };
 pub use outline::{
     MIN_OUTLINE_ANCHORS, envelope_outline, outline_anchor, outline_anchor_pairs, outline_handles, remove_outline_anchors, reshape_outline,
     set_outline_handle,
 };
 pub use warp::{
-    WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
-    warp_point, warp_version,
+    MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
+    map_smooth_within, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]

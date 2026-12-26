@@ -183,7 +183,7 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, output format, document identity and paths, external PPD state, and stroke trimming key of a cached preview.
+/// The settings, output format, document identity and paths, external PPD state, stroke trimming key and fonts of a cached preview.
 #[derive(PartialEq)]
 struct Stamp {
     settings: Value,
@@ -193,6 +193,8 @@ struct Stamp {
     path: Option<String>,
     links_from: Option<String>,
     trim: u64,
+    /// The fonts now, while a tool keeps the open document from being laid out in them.
+    fonts: Option<u64>,
 }
 type Preview = vectorcraft_engine::cmd::print::PreviewArtwork;
 type ShownPreview = Arc<Result<Preview, String>>;
@@ -1387,6 +1389,7 @@ fn load_preview(
 ) -> bool {
     let trim = trim_key();
     check_preview_links(app, open, now);
+    app.session.poll_fonts();
     let state = app.session.active();
     let stamp = Stamp {
         settings: settings.clone(),
@@ -1396,27 +1399,30 @@ fn load_preview(
         path: state.and_then(|state| state.path.clone()),
         links_from: state.and_then(|state| state.links_from.clone()),
         trim,
+        fonts: app.session.fonts_not_laid_out_in(),
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp)
         || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now))
         || open.preview_art.found_undecodable();
     if changed {
-        app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
         let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
-        let result =
-            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
+        let art = &mut open.preview_art;
+        let (result, refused_inks) = app.session.with_layout_now(|session| {
+            let result = with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(session, &params, art)).map_err(|e| e.to_string());
+            let refused_inks = match &result {
+                Ok(_) => Value::Null,
+                Err(_) => with_trim_inner_lobes(trim & 1 != 0, || document_inks(session, &params, art)).unwrap_or_default(),
+            };
+            (result, refused_inks)
+        });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
         }
-        open.refused_inks = if result.is_err() {
-            with_trim_inner_lobes(trim & 1 != 0, || document_inks(&app.session, &params, &mut open.preview_art)).unwrap_or_default()
-        } else {
-            Value::Null
-        };
+        open.refused_inks = refused_inks;
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -3331,6 +3337,49 @@ mod plate_cache_tests {
         assert!(image.contains_rect(egui_rect(&off_paper)), "the image retains the off-paper part of the copy while it moves");
         assert!(paint.size.iter().all(|side| *side <= ART_PX as usize), "the copy grid never exceeds the preview resolution");
         assert_eq!(paint.pixels.first(), Some(&egui::Color32::RED), "the off-paper corner retains its source pixels");
+    }
+
+    /// The art the dialog prepares is what prints. While the Dimension tool waits for its second
+    /// point, it is made from the type laid out in the fonts now, and the open document stays.
+    #[test]
+    fn the_prepared_art_has_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+        use vectorcraft_doc::{Document, NodeId, NodeKind, TextKind};
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+        let height = |doc: &Document, id: NodeId| {
+            let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) else { panic!("no type object {id:?}") };
+            let TextKind::Area { frame } = &text.kind else { panic!("{id:?} is not area type") };
+            frame.bounds().unwrap().height()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+        let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+        let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+        let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+        let laid_out = height(&app.session.doc().unwrap().doc, id);
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let view = ViewInfo::default();
+        app.session.select_tool("dimension", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+        }
+        assert!(app.session.tool_busy(), "the first point waits for the second");
+        // A frame as other fonts sized it.
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+            && let TextKind::Area { frame } = &mut text.kind
+        {
+            *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&DRect::new(0.0, 0.0, 170.0, 500.0), 0.1));
+        }
+        doc.type_measured.set(0);
+        let shown = app.session.doc().unwrap().doc.clone();
+        assert_ne!(height(&shown, id), laid_out);
+        dialog_preview(&mut app, &mut open, &json!({}));
+        let preview = open.preview.as_ref().unwrap().1.clone();
+        let (_, art) = preview.as_ref().as_ref().unwrap();
+        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 
     #[test]
