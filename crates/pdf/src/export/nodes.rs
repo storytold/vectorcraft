@@ -44,7 +44,7 @@ impl PaintOverprint {
             Self::Object(on) | Self::Character(on) => on,
         };
         let outer = ex.overprint_blends;
-        ex.overprint_blends = mode != BlendMode::Normal || (outer && !on);
+        ex.overprint_blends = ex.object_blends || mode != BlendMode::Normal || (outer && !on);
         match self {
             Self::Object(_) => ex.overprinting(s, on, paint, draw),
             Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
@@ -224,6 +224,7 @@ impl Exporter<'_> {
         let rich_black = std::mem::take(&mut self.rich_black);
         let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
+        let object_blends = std::mem::take(&mut self.object_blends);
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
@@ -247,6 +248,7 @@ impl Exporter<'_> {
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
+        self.object_blends = object_blends;
         if incomplete {
             ms.pop();
             ms.finish();
@@ -279,6 +281,8 @@ impl Exporter<'_> {
             self.knockout_children(s, children, page, isolated);
             return;
         }
+        let object_blends = self.object_blends;
+        self.object_blends &= !isolated;
         if isolated {
             s.push_isolated();
         }
@@ -289,6 +293,7 @@ impl Exporter<'_> {
         if isolated {
             s.pop();
         }
+        self.object_blends = object_blends;
     }
 
     /// The children of a knockout group ([`Self::measured_children`]).
@@ -302,6 +307,8 @@ impl Exporter<'_> {
         if elements.is_empty() {
             return;
         }
+        let object_blends = self.object_blends;
+        self.object_blends &= !isolated;
         if elements.iter().all(|(c, _)| c.knockout_outline().is_some()) {
             if isolated {
                 s.push_isolated();
@@ -316,6 +323,7 @@ impl Exporter<'_> {
             if isolated {
                 s.pop();
             }
+            self.object_blends = object_blends;
             return;
         }
         let several = elements.len() > 1;
@@ -336,7 +344,10 @@ impl Exporter<'_> {
                 if let Some(mask) = mask {
                     s.push_mask(mask);
                 }
+                let object_blends = self.object_blends;
+                self.object_blends &= !masked;
                 self.measured_node(s, c, page, false, Some(m));
+                self.object_blends = object_blends;
                 if masked {
                     s.pop();
                 }
@@ -344,9 +355,11 @@ impl Exporter<'_> {
             if isolated {
                 s.pop();
             }
+            self.object_blends = object_blends;
             return;
         }
         let group = several || isolated;
+        self.object_blends &= !group;
         if group {
             s.push_group(krilla::blend::GroupOptions { isolated, knockout: several });
         }
@@ -368,6 +381,7 @@ impl Exporter<'_> {
         if group {
             s.pop();
         }
+        self.object_blends = object_blends;
     }
 
     /// Whether the pieces of a mesh-warped image (`elements`) are drawn by [`Self::warp_pieces`].
@@ -497,7 +511,9 @@ impl Exporter<'_> {
             }
             let mask = self.shapes_mask(s, &shapes, page);
             s.push_mask(mask);
+            let object_blends = std::mem::take(&mut self.object_blends);
             self.measured_node(s, c, page, false, Some(measured));
+            self.object_blends = object_blends;
             s.pop();
         }
     }
@@ -505,6 +521,7 @@ impl Exporter<'_> {
     /// A luminosity mask that is 1 − the coverage of `shapes` (each with its box when measured):
     /// white, then black through an alpha mask of the shapes drawn one over another.
     fn shapes_mask(&mut self, s: &mut Surface, shapes: &[(&Node, Option<&Measured>)], page: Rect) -> krilla::mask::Mask {
+        let object_blends = std::mem::take(&mut self.object_blends);
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
         let mut ms = Surface::stream(sb.surface());
@@ -531,6 +548,7 @@ impl Exporter<'_> {
         ms.pop();
         ms.pop();
         ms.finish();
+        self.object_blends = object_blends;
         krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity)
     }
 
@@ -568,6 +586,7 @@ impl Exporter<'_> {
     /// every [`KnockoutShape::level`] is 0. The levels stay below 255 because readers differ on
     /// the Color Dodge of black with white: P is 0 where A is 1.
     fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> krilla::mask::Mask {
+        let object_blends = std::mem::take(&mut self.object_blends);
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
         let mut ms = Surface::stream(sb.surface());
@@ -620,6 +639,7 @@ impl Exporter<'_> {
         }
         ms.pop();
         ms.finish();
+        self.object_blends = object_blends;
         krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity)
     }
 
@@ -791,6 +811,14 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
+        // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
+        // a whole: the paints in that keep the inks below them there.
+        let blends = match (&isolation, pushes) {
+            (Isolation::None, 0) => self.object_blends,
+            (Isolation::None, 1) => n.blend != BlendMode::Normal,
+            _ => false,
+        };
+        let outer_blends = std::mem::replace(&mut self.object_blends, blends);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), matches!(isolation, Isolation::Children));
@@ -816,6 +844,7 @@ impl Exporter<'_> {
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
+        self.object_blends = outer_blends;
         self.knockout = enclosing;
         self.inkless_covers = outer_cover;
         for _ in 0..pushes {
@@ -829,7 +858,9 @@ impl Exporter<'_> {
     fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect) {
         let enclosing = std::mem::replace(&mut self.in_layer, address(n));
         let paper = self.paper;
+        let object_blends = std::mem::take(&mut self.object_blends);
         crate::forms::layer_form(s, i, paper, |s| self.node(s, n, page, true));
+        self.object_blends = object_blends;
         self.in_layer = enclosing;
     }
 
@@ -1260,6 +1291,7 @@ impl Exporter<'_> {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, true);
             let outer_cover = std::mem::replace(&mut self.gradients_cover, false);
+            // The marked form is not a transparency group: the object's blend mode applies in it.
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
             self.gradients_cover = outer_cover;
@@ -1435,7 +1467,10 @@ impl Exporter<'_> {
         let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover);
         self.gradients_in_group |= opacity < 1.0;
         self.gradients_cover |= self.keeps_inks_below() && self.gradient_covers_tiles(def);
+        let object_blends = self.object_blends;
+        self.object_blends &= opacity >= 1.0;
         self.tile_instances(s, def, at, area);
+        self.object_blends = object_blends;
         (self.gradients_in_group, self.gradients_cover) = (outer_group, outer_cover);
         self.tagging = tagging;
         self.tagging.spell_out();
@@ -2018,10 +2053,13 @@ impl Exporter<'_> {
                 }
                 pushes += 1;
             }
+            let object_blends = ex.object_blends;
+            ex.object_blends &= st.opacity >= 1.0;
             let tagging = std::mem::take(&mut ex.tagging);
             for piece in &art {
                 ex.node(s, piece, page, false);
             }
+            ex.object_blends = object_blends;
             (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
             ex.tagging = tagging;
             ex.tagging.spell_out();

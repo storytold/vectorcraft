@@ -358,7 +358,7 @@ impl Exporter<'_> {
         match link.and_then(|n| self.separation(n)) {
             Some(space) => SepColor::new_f32(tint, space).into(),
             None => {
-                if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) == Some(true) {
+                if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) != Some(false) {
                     self.warn(PDFA_KNOCKS_OUT);
                 }
                 self.col(c)
@@ -429,9 +429,24 @@ impl Exporter<'_> {
             Cow::Borrowed(_) => Cow::Borrowed(g),
             Cow::Owned(gradient) => Cow::Owned(vectorcraft_color::GradientPaint { gradient, ..g.clone() }),
         };
-        let g = self.in_process_inks(g, &drawn);
+        // The spot stops left here have no tint. The slices between stops have no swatch link, so a stop
+        // without ink is paper white.
+        let spot = |s: &vectorcraft_color::GradientStop| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot);
+        let inkless: Vec<bool> = g.gradient.stops.iter().zip(&drawn).map(|(s, &draws)| !draws || spot(s)).collect();
+        let gray = g.gradient.stops.iter().zip(&inkless).all(|(s, &inkless)| inkless || matches!(s.color, Color::Gray { .. }));
+        // An RGB document writes a ramp in process inks when a drawn stop is stored in them.
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
+            || g.gradient.stops.iter().zip(&drawn).any(|(s, &draws)| draws && matches!(s.color, Color::Cmyk { .. }));
+        let mut g = if gray { g } else { self.in_process_inks(g, &drawn) };
+        if gray {
+            for (i, _) in inkless.iter().enumerate().filter(|(_, inkless)| **inkless) {
+                if g.gradient.stops[i].color != Color::gray(0.0) {
+                    g.to_mut().gradient.stops[i].color = Color::gray(0.0);
+                }
+            }
+        }
         let colors = g.gradient.stops.iter().zip(drawn).filter_map(|(s, draws)| draws.then_some(s.color));
-        if self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk && colors.clone().all(|c| matches!(c, Color::Gray { .. })) {
+        if !cmyk && colors.clone().all(|c| matches!(c, Color::Gray { .. })) {
             return None;
         }
         let inks = self.process_inks(colors)?;
@@ -953,6 +968,7 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
+        let object_blends = std::mem::take(&mut self.object_blends);
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
@@ -972,6 +988,7 @@ impl Exporter<'_> {
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
+        self.object_blends = object_blends;
         if clip.is_some() {
             cs.pop();
         }
@@ -1434,7 +1451,7 @@ impl Exporter<'_> {
         let convert = if self.convert { out.cmyk_pixels() } else { None };
         let (width, height) = (u32::from(cols), u32::from(rows));
         if !self.image_keeps_inks_below() {
-            if printed_inks(&inks, &alpha).contains(&false) {
+            if convert.is_some_and(|pixels| !pixels.keeps_inks()) || printed_inks(&inks, &alpha).contains(&false) {
                 self.warn_gradient_knocks_out();
             }
             return crate::images::from_inks(inks, alpha, width, height, interpolate, convert);

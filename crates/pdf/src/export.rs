@@ -186,6 +186,8 @@ pub(crate) struct Exporter<'a> {
     tiles_overprint: bool,
     /// Whether the current paint blends in place of preserving the inks below it.
     overprint_blends: bool,
+    /// Whether the current object applies its own blend mode.
+    object_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,

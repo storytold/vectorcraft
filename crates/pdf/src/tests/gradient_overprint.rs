@@ -11,7 +11,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
-    Appearance, Arrowhead, CharStyle, ColorMode, Document, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, TextObject,
+    Appearance, AppearanceItem, Arrowhead, CharStyle, ColorMode, Document, FillLayer, LineCap, Node, NodeId, NodeKind, PatternDef,
+    StrokeGradientMode, TextObject,
 };
 
 use super::add;
@@ -906,4 +907,152 @@ fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
         }
     });
     assert_eq!(ends, [[CYAN, YELLOW]]);
+}
+
+#[test]
+fn a_screen_object_keeps_its_overprinting_gradient_in_cmyk() {
+    for stroke in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut n = square(20.0, 60.0, paint(ramp(NONE, NONE)));
+        n.blend = BlendMode::Screen;
+        if stroke {
+            n.appearance = Appearance::basic(Paint::None, paint(ramp(NONE, NONE)), 8.0).into();
+            n.appearance.stroke_mut().unwrap().overprint = true;
+        } else {
+            n.appearance.fill_mut().unwrap().overprint = true;
+        }
+        add(&mut d, n);
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType") && pdf.contains("/ColorSpace/DeviceCMYK"), "stroke: {stroke}: {pdf}");
+        assert!(!pdf.contains("[/Separation/None") && !pdf.contains("/DeviceN"), "{pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+    }
+}
+
+/// The Screen mode of an object that isolates blending applies to its finished group: a gradient in it
+/// overprints the fill below it.
+#[test]
+fn a_gradient_overprints_inside_an_isolated_screen_object() {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut n = square(20.0, 60.0, Paint::solid(MAGENTA));
+    (n.isolate, n.blend) = (true, BlendMode::Screen);
+    let mut over = FillLayer::new(paint(ramp(CYAN, TINT)));
+    over.overprint = true;
+    n.appearance.items.push(AppearanceItem::Fill(over));
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(text(&r).contains(CYAN_ALONE), "{}", text(&r));
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+/// The object's Screen mode applies to the pattern fill, while the cell's paints overprint each other.
+#[test]
+fn a_gradient_overprints_inside_a_screen_objects_pattern_cell() {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut over = square(0.0, 5.0, paint(ramp(CYAN, TINT)));
+    over.appearance.fill_mut().unwrap().overprint = true;
+    let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(MAGENTA))), Arc::new(over)];
+    d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new("Tile", art) });
+    let mut n = square(20.0, 60.0, pattern_paint("Tile"));
+    n.blend = BlendMode::Screen;
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/PatternType 1"), "{pdf}");
+    assert!(pdf.contains(CYAN_ALONE), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+/// An enabled opacity mask groups the object's paints before Screen blends the result.
+#[test]
+fn a_gradient_overprints_inside_a_screen_object_with_an_opacity_mask() {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut n = square(20.0, 60.0, Paint::solid(MAGENTA));
+    n.blend = BlendMode::Screen;
+    let mut over = FillLayer::new(paint(ramp(CYAN, TINT)));
+    over.overprint = true;
+    n.appearance.items.push(AppearanceItem::Fill(over));
+    let mask = vectorcraft_doc::OpacityMask::new(square(20.0, 60.0, Paint::solid(Color::gray(0.5))), true);
+    add(&mut d, n.with_mask(Some(Box::new(mask))));
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/SMask"), "{pdf}");
+    assert!(pdf.contains(CYAN_ALONE), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+#[test]
+fn gray_stroke_ramps_keep_only_black_when_converted_to_another_cmyk_profile() {
+    let mut o = options();
+    o.settings = serde_json::from_value(serde_json::json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::FOGRA51_CMYK}
+    }))
+    .unwrap();
+    o.settings.compression.compress_text = false;
+    for mode in [StrokeGradientMode::Across, StrokeGradientMode::Along] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.color_profiles.cmyk = Some(vectorcraft_color::cms::FOGRA52_CMYK.into());
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(ramp(Color::gray(0.9), Color::gray(0.25))), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (mode, true);
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &o).unwrap());
+        assert!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), "{mode:?}: {pdf}");
+        assert!(!pdf.contains("/DeviceN[/Cyan") && !pdf.contains("/DeviceN[/Magenta") && !pdf.contains("/DeviceN[/Yellow"), "{pdf}");
+    }
+}
+
+/// A stop at no tint of a spot swatch adds no black to a gray stroke ramp, whatever color it stores.
+#[test]
+fn a_gray_stroke_ramp_takes_no_black_from_a_spot_stop_without_tint() {
+    for (mode, slate) in [(StrokeGradientMode::Across, Color::gray(0.8)), (StrokeGradientMode::Along, Color::cmyk(0.6, 0.2, 0.0, 0.8))] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Slate".into(), paint: Paint::solid(slate), global: true, spot: true });
+        let mut g = ramp(slate, Color::gray(0.0));
+        g.stops[0].swatch = Some("Slate".into());
+        g.stops[0].tint = 0.0;
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(g), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (mode, true);
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(!pdf.contains("[/DeviceN[/Black]"), "{mode:?}: {pdf}");
+    }
+}
+
+#[test]
+fn an_image_of_every_process_ink_warns_when_converted_to_rgb() {
+    let dark = Color::cmyk(0.5, 0.5, 0.5, 0.5);
+    let d = over_magenta(paint(Gradient { dither: true, ..ramp(dark, dark) }));
+    let mut o = options();
+    o.settings = serde_json::from_value(serde_json::json!({"output": {"conversion": "destination", "destination": SRGB}})).unwrap();
+    o.settings.compression.compress_text = false;
+    let r = export_with_report(&d, &o).unwrap();
+    assert!(text(&r).contains("/Subtype/Image"));
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+    assert_eq!(count(&export_with_report(&d, &options()).unwrap(), GRADIENTS_KNOCK_OUT), 0);
+}
+
+#[test]
+fn flat_colors_and_stroke_slices_of_every_ink_warn_in_pdf_a_when_converted_to_rgb() {
+    let dark = Color::cmyk(0.5, 0.5, 0.5, 0.5);
+    let mut o = pdf_a();
+    o.settings.output = serde_json::from_value(serde_json::json!({"conversion": "destination", "destination": SRGB})).unwrap();
+    for slices in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        if slices {
+            let mut n = square(20.0, 60.0, Paint::None);
+            n.appearance = Appearance::basic(Paint::None, paint(ramp(dark, dark)), 8.0).into();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+            add(&mut d, n);
+        } else {
+            add_overprinting(&mut d, Paint::solid(dark));
+        }
+        let r = export_with_report(&d, &o).unwrap();
+        assert_eq!(count(&r, PDFA_KNOCKS_OUT), 1, "slices: {slices}: {:?}", r.warnings);
+    }
 }
