@@ -4412,6 +4412,7 @@ fn extras_weight(e: &NodeExtras) -> usize {
         e.colorize.as_deref().map_or(0, paint_weight),
         e.repeater_color.as_deref().map_or(0, paint_weight),
         e.plate_override_strokes.as_deref().map_or(0, |s| s.iter().flatten().map(paint_weight).fold(s.len(), usize::saturating_add)),
+        e.plate_override_fills.as_deref().map_or(0, |s| s.iter().flatten().map(paint_weight).fold(s.len(), usize::saturating_add)),
         e.plate_stain.as_deref().map_or(0, paint_weight),
         e.plate_repeater_color.as_deref().map_or(0, paint_weight),
         e.color_mask.as_deref().map_or(0, |m| m.key.len().saturating_add(m.from.len()).saturating_add(m.colors.len())),

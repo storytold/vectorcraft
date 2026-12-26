@@ -575,8 +575,9 @@ pub fn repaints(inst: &Node) -> bool {
 }
 
 /// Keep the paints that symbol instance `n` gives its symbol's art before a separation plate
-/// replaces them, for the brushed strokes in that art. In a blend (`blend_key`), other objects keep
-/// their fill, which a step between one and an instance mixes into the instance's stain.
+/// replaces them, for the brushed strokes and color glyphs in that art. In a blend (`blend_key`),
+/// other objects keep their fill, which a step between one and an instance mixes into the
+/// instance's stain.
 pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     // A fill that is too faint to stain mixes too.
@@ -587,27 +588,34 @@ pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
     if !instance {
         return;
     }
-    let overrides = &n.extras().symbol_overrides;
-    if overrides.iter().any(|o| o.stroke.is_some()) {
-        let strokes = overrides.iter().map(|o| o.stroke.clone()).collect();
-        n.extras_mut().plate_override_strokes = Some(strokes);
+    let mut extras = n.extras_mut();
+    if extras.symbol_overrides.iter().any(|o| o.fill.is_some()) {
+        let fills = extras.symbol_overrides.iter().map(|o| o.fill.clone()).collect();
+        extras.plate_override_fills = Some(fills);
+    }
+    if extras.symbol_overrides.iter().any(|o| o.stroke.is_some()) {
+        let strokes = extras.symbol_overrides.iter().map(|o| o.stroke.clone()).collect();
+        extras.plate_override_strokes = Some(strokes);
     }
     // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
-    if let Some(color) = n.extras().repeater_color.clone() {
-        n.extras_mut().plate_repeater_color = Some(color);
+    if let Some(color) = extras.repeater_color.clone() {
+        extras.plate_repeater_color = Some(color);
     }
 }
 
-/// Instance `n` with the paints it had before a separation plate replaced them, as far as
-/// [`keep_plate_paints`] kept them.
+/// Instance `n` with the source stain, fill and stroke overrides, and Repeater color restored
+/// from [`keep_plate_paints`].
 pub fn with_kept_paints(n: &Node) -> Node {
     let mut own = n.clone();
     let extras = n.extras();
     if let (Some(stain), Some(fill)) = (extras.plate_stain.as_deref(), own.appearance.fill_mut()) {
         fill.paint = stain.clone();
     }
-    if extras.plate_override_strokes.is_some() || extras.plate_repeater_color.is_some() {
+    if extras.plate_override_fills.is_some() || extras.plate_override_strokes.is_some() || extras.plate_repeater_color.is_some() {
         let mut into = own.extras_mut();
+        for (change, fill) in into.symbol_overrides.iter_mut().zip(extras.plate_override_fills.iter().flat_map(|s| s.iter())) {
+            change.fill.clone_from(fill);
+        }
         for (change, stroke) in into.symbol_overrides.iter_mut().zip(extras.plate_override_strokes.iter().flat_map(|s| s.iter())) {
             change.stroke.clone_from(stroke);
         }
