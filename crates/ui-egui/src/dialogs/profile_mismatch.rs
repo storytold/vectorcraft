@@ -326,9 +326,13 @@ fn open_now(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: ScopeHan
     scope.run(|| {
         let template = file.is_template();
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
-        crate::io::opened(app, &r);
-        if let Some(p) = path.as_deref().filter(|_| !template) {
-            crate::io::note_recent(app, p);
+        if template {
+            crate::io::report_opened(app, &r);
+        } else {
+            crate::io::opened(app, &r);
+            if let Some(p) = path.as_deref() {
+                crate::io::note_recent(app, p);
+            }
         }
         if let Some(then) = then {
             then(app);

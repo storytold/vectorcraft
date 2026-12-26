@@ -1589,6 +1589,13 @@ enum PaintPopoverHost {
     TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
 }
 
+/// Puts away the palette opened from a Fill or Stroke chip of the Control bar that is not `drawn`.
+pub(crate) fn close_hidden_bar_palette(app: &mut VectorcraftApp, drawn: impl Fn(egui::Id) -> bool) {
+    if app.ui.paint_popover.is_some_and(|p| p.host == PaintPopoverHost::Panel && !drawn(p.chip)) {
+        app.ui.paint_popover = None;
+    }
+}
+
 pub(super) fn close_properties_paint_popover(app: &mut VectorcraftApp) {
     if app.ui.paint_popover.is_some_and(|p| p.host == PaintPopoverHost::Properties) {
         app.ui.paint_popover = None;
@@ -1681,6 +1688,9 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
         return;
     }
     let chip = out.edit.response.id;
+    if !task_bar && !properties {
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::PaintChip(chip));
+    }
     if task_bar
         && app
             .ui

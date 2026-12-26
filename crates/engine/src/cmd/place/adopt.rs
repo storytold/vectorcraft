@@ -299,31 +299,52 @@ fn count_name() {
 /// `n` as `dst` would copy it in ([`Document::reid`]), with the ids a document of its own gives it:
 /// art copied in once, which differs from the file's only in its ids, compares equal to the file's.
 fn canon(dst: &Document, n: &Node) -> Node {
+    let mut canonical = canon_document(dst, [n]).reid(n);
+    clear_layout_caches(&mut canonical);
+    canonical
+}
+
+/// The art `parts` of one definition as [`canon`] gives it, with its connectors attached to the
+/// objects among them ([`Document::reid_connector_parts`]), as `dst` copies symbol and pattern art in.
+fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> Vec<Node> {
+    let mut canonical = canon_document(dst, parts.iter().map(|n| &**n)).reid_connector_parts(parts);
+    canonical.iter_mut().for_each(clear_layout_caches);
+    canonical
+}
+
+/// The document that [`canon`] copies `parts` into: it has the images of `dst` that decide the keys
+/// of the pixels they carry.
+fn canon_document<'a>(dst: &Document, parts: impl IntoIterator<Item = &'a Node>) -> Document {
     let mut own = Document::new(0.0, 0.0);
     // Pixels the art carries take a key `dst` doesn't use for other pixels, as they do in `dst`.
     let mut keys = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        if let NodeKind::Image(im) = &c.kind
-            && im.pixels.is_some()
-        {
-            keys.push(im.key.clone());
-        }
-    });
+    for n in parts {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::Image(im) = &c.kind
+                && im.pixels.is_some()
+            {
+                keys.push(im.key.clone());
+            }
+        });
+    }
     for (k, blob) in &dst.images {
         if keys.iter().any(|key| k == key || k.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('-'))) {
             own.images.insert(k.clone(), blob.clone());
         }
     }
-    let mut canonical = own.reid(n);
-    // Derived layout caches do not define the stored art's resource identity.
-    each_mut(&mut canonical, &mut |node| {
+    own
+}
+
+/// Derived layout caches do not define the stored art's resource identity.
+fn clear_layout_caches(art: &mut Node) {
+    each_mut(art, &mut |node| {
         if let NodeKind::Text(text) = &mut node.kind {
             text.cached_bounds = None;
             text.cached_baselines.clear();
             text.cached_ink = None;
+            text.cached_fit = None;
         }
     });
-    canonical
 }
 
 /// [`canon`] of `dst`'s own art `n`, with the names that art to place has already got for the sources
@@ -334,20 +355,29 @@ fn canon_own(dst: &Document, n: &Node) -> Node {
     own
 }
 
-/// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, whatever ids their art has
-/// ([`canon`])?
-fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
-    let with = |s: &Symbol, art: Node| Symbol { art: Arc::new(art), ..s.clone() };
-    with(ours, canon_own(dst, &ours.art)) == with(theirs, canon(dst, &theirs.art))
+/// Is the definition art `ours` of `dst` the art `theirs` to place, whatever ids they have
+/// ([`canon_linked`]), with the names that [`canon_own`] gives `ours`?
+fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    if ours.len() != theirs.len() {
+        return false;
+    }
+    let mut own = canon_linked(dst, ours);
+    own.iter_mut().for_each(|n| name_template_sources(n, &|name| dst.variant_base(name)));
+    own == canon_linked(dst, theirs)
 }
 
-/// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, whatever ids their art
-/// has ([`canon`])?
+/// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
+fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
+    let Symbol { name, art, dynamic } = ours;
+    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, std::slice::from_ref(art), std::slice::from_ref(&theirs.art))
+}
+
+/// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
 fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(ours) == bare(theirs)
-        && ours.art.len() == theirs.art.len()
-        && ours.art.iter().zip(&theirs.art).all(|(x, y)| canon_own(dst, x) == canon(dst, y))
+    bare(ours) == bare(theirs) && same_art(dst, &ours.art, &theirs.art)
 }
 
 /// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
@@ -1325,7 +1355,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
-            def.art = Arc::new(dst.reid(&def.art));
+            def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -1335,8 +1365,8 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             for a in &mut def.art {
                 refs(Arc::make_mut(a), &mut rename);
-                *a = Arc::new(dst.reid(a));
             }
+            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }

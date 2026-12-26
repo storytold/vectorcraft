@@ -89,6 +89,142 @@ fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 
 const RED: &str = "0 1 1 0 1 0 0 Xa\n";
 
+/// A group of `art` whose dictionary has `entries`.
+fn group_with(entries: &str, art: &str) -> String {
+    format!("0 A\nu\n{art}U\n%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n")
+}
+
+/// The entry that marks a group as all of a layer's art, whose opacity mask is the layer's.
+const LAYER_ART: &str = "%_1 /Bool (VectorCraftLayerMask) ,\n";
+
+/// An opacity mask of a gray square that clips, as an entry of a dictionary.
+const GRAY_MASK: &str = "%_/Mask :\n%_X=\n%_0.5 g\n%_10 10 m\n%_10 40 L\n%_40 40 L\n%_40 10 L\n%_10 10 L\n%_f\n%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n";
+
+/// A group marked as all of a layer's art gives the layer its opacity mask and its objects. It stays a
+/// group with its mask when another app put an object beside it, or locked it, and the mark says
+/// nothing on an object that isn't a group.
+#[test]
+fn a_group_marked_as_a_layers_art_gives_the_layer_its_mask() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let marked = group_with(&format!("{LAYER_ART}{GRAY_MASK}"), &red);
+    let masks = |body: &str| {
+        let doc = read_ok(&layer(body)).doc;
+        let objects = doc.layers[0].children().unwrap();
+        let kinds: Vec<(bool, bool)> = objects.iter().map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.extras().mask.is_some())).collect();
+        (doc.layers[0].extras().mask.is_some(), kinds)
+    };
+    assert_eq!(masks(&marked), (true, vec![(false, false)]), "alone in the layer");
+    assert_eq!(masks(&format!("{marked}{red}")), (false, vec![(true, true), (false, false)]), "beside another object");
+    assert_eq!(masks(&marked.replace("0 A\n", "1 A\n")), (false, vec![(true, true)]), "locked");
+    let path = format!("{red}%_/ArtDictionary :\n{LAYER_ART}{GRAY_MASK}%_;\n%_\n");
+    assert_eq!(masks(&path), (false, vec![(false, true)]), "on a path");
+}
+
+/// A group marked as all of a layer's art that the file refers to stays a group with its mask: one that
+/// an asset lists stays the asset's, also when the collection comes after the art, and one with an XML id
+/// stays the object that variables name by it. An id that no asset lists changes nothing.
+#[test]
+fn a_group_marked_as_a_layers_art_stays_when_the_file_refers_to_it() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let marked = |entry: &str| layer(&group_with(&format!("{LAYER_ART}{GRAY_MASK}{entry}"), &red));
+    let id = marked("%_5 /Real (artId) ,\n");
+    let logo = |listed: u32| asset_record(&[("1", "Logo", &[listed])]);
+    let group = |r: &Structure| {
+        let [group] = r.doc.layers[0].children().unwrap().as_slice() else { panic!("one object in the layer") };
+        assert!(matches!(group.kind, NodeKind::Group { .. }) && group.extras().mask.is_some(), "{group:?}");
+        assert!(r.doc.layers[0].extras().mask.is_none(), "the mask is the group's");
+        group.id
+    };
+    for body in [format!("{}{id}", logo(5)), format!("{id}{}", logo(5))] {
+        let r = read_ok(&body);
+        assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![group(&r)]]);
+    }
+    // The empty name is that of an object with an XML id and no name.
+    let r = read_ok(&marked("%_/XMLUID : (XMLID_1_) ; (AI10_ArtUID) ,\n%_() /String (AIArtName) ,\n"));
+    assert_eq!(r.xml_ids.get("XMLID_1_"), Some(&Some(group(&r))));
+    let r = read_ok(&format!("{}{id}", logo(6)));
+    assert!(r.doc.layers[0].extras().mask.is_some(), "no asset lists the group");
+    assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
+}
+
+/// A group marked as all of a layer's art also stays when another of its dictionaries is the one that
+/// refers to it, before or after the mark and with or without the mark again. Several dictionaries that
+/// don't refer to it change nothing.
+#[test]
+fn a_group_marked_as_a_layers_art_stays_when_another_of_its_dictionaries_refers_to_it() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let two = |first: &str, second: &str| {
+        let dictionary = |entries: &str| format!("%_/ArtDictionary :\n{entries}%_;\n%_\n");
+        read_ok(&layer(&format!("0 A\nu\n{red}U\n{}{}9 () XW\n", dictionary(first), dictionary(second))))
+    };
+    let art = format!("{LAYER_ART}{GRAY_MASK}");
+    let xml = "%_/XMLUID : (XMLID_1_) ; (AI10_ArtUID) ,\n%_() /String (AIArtName) ,\n";
+    let id = "%_5 /Real (artId) ,\n";
+    for entry in [xml, id] {
+        let again = format!("{LAYER_ART}{entry}");
+        for (first, second) in [(art.as_str(), entry), (art.as_str(), again.as_str()), (entry, art.as_str())] {
+            let r = two(first, second);
+            let [group] = r.doc.layers[0].children().unwrap().as_slice() else { panic!("one object in the layer") };
+            assert!(matches!(group.kind, NodeKind::Group { .. }) && group.extras().mask.is_some(), "{first} then {second}: {group:?}");
+            assert!(r.doc.layers[0].extras().mask.is_none(), "the mask is the group's: {first} then {second}");
+            if entry == xml {
+                assert_eq!(r.xml_ids.get("XMLID_1_"), Some(&Some(group.id)), "{first} then {second}");
+            }
+        }
+    }
+    let r = two(&art, LAYER_ART);
+    assert!(r.doc.layers[0].extras().mask.is_some(), "nothing refers to the group");
+    assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
+}
+
+/// The settings of a sublayer in a masked layer's art are taken as far as they can be read: a color
+/// that isn't a preset is the first one, and images are dimmed to 100 % at most. A group whose
+/// settings can't be read stays a group. The sublayer keeps its settings also when the layer's art is
+/// no longer all in its group.
+#[test]
+fn sublayer_settings_that_cannot_be_read_leave_a_group() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let with = |settings: &str| group_with(&format!("%_({settings}) /String (VectorCraftSublayer) ,\n"), &red);
+    let kind = |body: &str| read_ok(&layer(body)).doc.layers[0].children().unwrap()[0].kind.clone();
+    let in_layer_art = |settings: &str| kind(&group_with(LAYER_ART, &with(settings)));
+    let good = r#"[{"Preset":200},true,false,false,250]"#;
+    let read = in_layer_art(good);
+    assert!(
+        matches!(
+            read,
+            NodeKind::Layer {
+                color: LayerColor::Preset(0),
+                template: true,
+                printable: false,
+                preview: false,
+                clip: false,
+                dim_images: Some(100),
+                ..
+            }
+        ),
+        "{read:?}"
+    );
+    let nested = "[".repeat(5000);
+    for bad in ["", "layer", r#"[{"Preset":1}]"#, r#"[{"Preset":999},true,false,false,null]"#, nested.as_str()] {
+        let read = in_layer_art(bad);
+        assert!(matches!(read, NodeKind::Group { .. }), "{read:?}");
+    }
+    let read = kind(&format!("{}{red}", group_with(LAYER_ART, &with(good))));
+    let NodeKind::Group { children, .. } = &read else { panic!("{read:?}") };
+    assert!(matches!(children[0].kind, NodeKind::Layer { template: true, printable: false, .. }), "{read:?}");
+}
+
+/// The groups in a masked layer's art are under the depth limit that all containers are under.
+#[test]
+fn a_masked_layers_art_nested_past_the_depth_limit_is_refused() {
+    let nested = |n: usize| layer(&group_with(LAYER_ART, &format!("{}{}", "u\n".repeat(n), "U\n".repeat(n))));
+    let mut groups = 0;
+    read_ok(&nested(20)).doc.walk(|n| groups += usize::from(matches!(n.kind, NodeKind::Group { .. })));
+    assert_eq!(groups, 20, "the groups without the one that stands for the layer's art");
+    let refused = vectorcraft_testkit::with_stack(8 << 20, || read(stream(&nested(300)).as_bytes()).err());
+    assert!(refused.as_ref().is_some_and(|e| e.contains("nested too deeply")), "{refused:?}");
+}
+
 #[test]
 fn layers_and_sublayers() {
     let body = format!(
@@ -2679,6 +2815,39 @@ fn several_clipping_paths_clip_to_their_intersection() {
     assert_eq!(in_mask.len(), 2, "{in_mask:?}");
     assert_eq!((in_mask[0][0].0, in_mask[0][0].2, in_mask[1][0]), (true, ra, (true, None, rb)));
     assert_eq!(in_mask[1].len(), 2, "{in_mask:?}");
+}
+
+/// Layers in an opacity mask's art, on `%_` lines, open and close as those of the page do: a layer keeps its
+/// name, its options, its objects and the layer in it, and the layer around the masked object goes on after
+/// the mask. A `%AI5_BeginLayer` without its `%_` opens the same layer once.
+#[test]
+fn layers_in_an_opacity_masks_art_are_read() {
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let part =
+        |name: &str, art: &str| format!("%AI5_BeginLayer\n1 1 0 0 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n0 A\n0 Xw\n{art}LB\n%AI5_EndLayer--\n");
+    let mask_art = part("Shade", &format!("0.5 g\n{square}f\n{}", part("Low", &format!("1 g\n{square}f\n"))));
+    let hidden: String = mask_art.lines().map(|l| format!("%_{l}\n")).collect();
+    let printed_start = hidden.replace("%_%AI5_BeginLayer", "%AI5_BeginLayer");
+    for mask_art in [hidden, printed_start] {
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let doc = read_ok(&layer(&format!("{RED}{square}f\n{mask}{square}f\n"))).doc;
+        assert_eq!((doc.layers.len(), art(&doc).len()), (1, 2), "{mask}");
+        let shade = art(&doc)[0].extras().mask.clone().unwrap().art;
+        let low = &shade.children().unwrap()[1];
+        for (n, name, objects) in [(&shade, "Shade", 2), (low, "Low", 1)] {
+            assert!(matches!(n.kind, NodeKind::Layer { printable: false, .. }), "{name}: {:?}", n.kind);
+            assert_eq!((n.name.as_deref(), n.locked, n.children().unwrap().len()), (Some(name), true, objects), "{mask}");
+        }
+        // A multi-layer mask around the masked object covers both objects of the page, and none of the layers in the art.
+        let doc = read_ok(&layer(&format!("0 Ae\nMb\n{square}h\nW\nn\nMd\n{RED}{square}f\n{mask}{square}f\nMB\n"))).doc;
+        let mut found = (0, 0);
+        doc.layers[0].walk(&mut |n| {
+            let Some(m) = &n.extras().mask else { return };
+            found.0 += 1;
+            m.art.walk(&mut |n| found.1 += usize::from(matches!(n.kind, NodeKind::Layer { .. })));
+        });
+        assert_eq!(found, (1, 2), "{mask}");
+    }
 }
 
 /// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity

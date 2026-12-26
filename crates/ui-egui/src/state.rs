@@ -1332,6 +1332,9 @@ pub struct UiState {
     /// Trace object again at once. Off, the changes wait in the panel until Trace applies them.
     #[serde(default = "yes")]
     pub image_trace_preview: bool,
+    /// AI Enlarge for an image that is not traced yet, as it was last set. An Image Trace object keeps its own setting.
+    #[serde(default = "yes")]
+    pub image_trace_enlarge: bool,
     /// The Glyphs panel's category, zoom and recent glyphs.
     #[serde(default)]
     pub glyphs_panel: craft::font_manager::glyphs::GlyphsPanelSettings,
@@ -1386,6 +1389,9 @@ pub struct UiState {
     /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
     #[serde(skip)]
     pub(crate) popup_views: crate::panels::popup_view::PopupViews,
+    /// The popovers open in the Control bar. Not saved.
+    #[serde(skip)]
+    pub(crate) bar_popovers: crate::chrome::BarPopovers,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
@@ -2018,6 +2024,7 @@ impl Default for UiState {
             symbols_view: Default::default(),
             image_trace_advanced: true,
             image_trace_preview: true,
+            image_trace_enlarge: true,
             glyphs_panel: Default::default(),
             fonts_panel: Default::default(),
             glyphs_font: None,
@@ -2036,6 +2043,7 @@ impl Default for UiState {
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
+            bar_popovers: Default::default(),
             paint_popover: None,
             paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),

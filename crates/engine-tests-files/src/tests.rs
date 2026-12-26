@@ -67,6 +67,7 @@ mod pdfmarks;
 mod pdfpresets;
 mod pdfraster;
 mod place;
+mod placed_connectors;
 mod placed_document;
 mod print;
 mod printadvanced;

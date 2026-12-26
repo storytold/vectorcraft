@@ -3,7 +3,8 @@
 //! - Art space has y up; the first artboard's top left corner is the document's origin.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed … colorIndex r g b
 //!   template dimPercent … Lb` (ten operands in the legacy format, without the one before the
-//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`.
+//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`. One in an opacity mask's
+//!   art, on `%_` lines, opens at its `Lb`.
 //! - Multi-layer masks `Mb` <path> `W n` `Md` … `MB`, whose objects can go on past `LB` into the
 //!   next layers: a clipping group in each layer, read by [`masks`].
 //! - Ruler guides: a straight `(N) *` guide path, directly on a layer, that runs across the whole
@@ -22,6 +23,8 @@
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id. A layer's
 //!   dictionary comes right after its `Ln`: its `AI10_ArtUID` names the layer to the variable
 //!   library's bindings.
+//! - Opacity masks: the `AI9_Mask` of an object's dictionary. The mask of a group that VectorCraft
+//!   marks as all of a layer's art is the layer's (`Reader::layer_mask`).
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
 //!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
 //!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
@@ -209,8 +212,8 @@ pub(crate) use types::MAX_NODES;
 pub(crate) use types::MAX_PATTERNS;
 pub(crate) use types::default_black;
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
-    SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
+    PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -1173,6 +1176,11 @@ struct Reader<'a> {
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
+    layer_marks: HashMap<NodeId, LayerMark>,
+    /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
+    /// ([`Self::layer_mask`]).
+    referred_groups: HashSet<NodeId>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
@@ -1554,6 +1562,8 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            layer_marks: HashMap::new(),
+            referred_groups: HashSet::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,

@@ -1671,6 +1671,46 @@ fn another_page_opens_scrolled_to_the_top() {
     assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
 }
 
+/// Preferences open with Keyboard Increment set to `increment`, searching for the name of the preference for new
+/// Repeaters.
+fn searching_for_the_repeater_option(increment: Value) -> crate::tests::panel_harness::Panel {
+    let sp = spec("repeaterResizeChangesCount").expect("a preference");
+    let mut a = app();
+    a.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    open(&mut a, Some(sp.category));
+    set_field(&mut a, "keyboardIncrement", increment).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    assert!(!panel.shows("Open Repeater"), "no row without a search");
+    set_field(&mut panel.app(), "__search", json!(sp.label)).unwrap();
+    panel.frame();
+    panel
+}
+
+/// A search lists the preference whose control is in the Repeater panel. Its button applies the changes made in the
+/// window, closes it and opens the panel.
+#[test]
+fn a_search_leads_to_the_repeater_panels_option() {
+    let mut panel = searching_for_the_repeater_option(json!(7.0));
+    panel.click("Open Repeater");
+    let a = panel.app();
+    assert!(!is_open(&a), "Preferences closes");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"], json!(7.0), "the change is applied");
+    assert!(crate::panel_docking::showing(&a.ui, "repeater"), "{}", a.ui.status);
+}
+
+/// A change that Preferences cannot apply keeps the window open, and the panel does not open.
+#[test]
+fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
+    let mut panel = searching_for_the_repeater_option(json!(-5.0));
+    panel.click("Open Repeater");
+    let a = panel.app();
+    assert!(is_open(&a));
+    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
+    assert!(!crate::panel_docking::showing(&a.ui, "repeater"));
+}
+
 /// A new, empty folder of its own for test `name`.
 fn temp_folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vc-ui-prefs-{name}-{}", std::process::id()));

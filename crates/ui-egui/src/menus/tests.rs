@@ -1191,6 +1191,7 @@ fn the_bar_starts_at_file() {
 fn names_in_menus_are_not_interface_labels() {
     for (id, label) in [
         ("file.openRecent1", "Layers.svg"),
+        ("file.reopenClosed1", "Layers"),
         ("view.goto2", "Layers"),
         ("type.recentFont1", "Regular"),
         ("text.setStyle", "Black"),
@@ -1200,7 +1201,9 @@ fn names_in_menus_are_not_interface_labels() {
     ] {
         assert!(shows_a_name(id, label), "{id} {label}");
     }
-    for (id, label) in [("object.group", "Group"), ("window.workspace", "Essentials"), ("effect.apply", "Drop Shadow")] {
+    for (id, label) in
+        [("object.group", "Group"), ("window.workspace", "Essentials"), ("effect.apply", "Drop Shadow"), ("file.reopenClosed", "Last Closed")]
+    {
         assert!(!shows_a_name(id, label), "{id} {label}");
     }
 }

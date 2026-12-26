@@ -27,7 +27,10 @@ pub(crate) use export::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use open::open_unasked;
-pub(crate) use open::{EXPORT_PRESETS, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
+pub(crate) use open::{
+    EXPORT_PRESETS, being_opened, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
+    report_opened, show_opened,
+};
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
