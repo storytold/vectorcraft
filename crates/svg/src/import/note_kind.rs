@@ -8,6 +8,7 @@ use super::{colors, variables};
 const LOSSES: &[&str] = &[
     "left out",
     "a placeholder keeps its place until it is relinked",
+    "images can't be shown: their pixels can't be read",
     "text inside an SVG image isn't imported",
     "JavaScript files are linked: only the first",
     " in a clip path ignored",
