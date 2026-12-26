@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::cms::SRGB;
 use vectorcraft_color::freeform::{Freeform, FreeformPoint};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
@@ -109,6 +109,23 @@ fn a_gradient_that_does_not_overprint_is_written_in_cmyk() {
         assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("/C0[1 0 0 0]/C1[0.25 0 0 0]"), "{case}: {pdf}");
         assert!(!pdf.contains("/DeviceN"), "{case}: {pdf}");
         assert_eq!(r.warnings, Vec::<String>::new(), "{case}");
+    }
+}
+
+#[test]
+fn a_screen_gradient_fill_draws_in_cmyk_with_overprint_enabled() {
+    for (case, from, to) in [("paper white", NONE, NONE), ("cyan tints", CYAN, TINT)] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut n = square(20.0, 60.0, paint(ramp(from, to)));
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.overprint, fill.blend) = (true, BlendMode::Screen);
+        add(&mut d, n);
+
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType") && pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
+        assert!(!pdf.contains("/DeviceN"), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
     }
 }
 
@@ -339,6 +356,22 @@ fn a_moved_midpoint_along_a_stroke_adds_no_separation_warning() {
     let r = export_with_report(&d, &options()).unwrap();
     assert!(text(&r).contains(CYAN_ALONE));
     assert_eq!(r.warnings, ["gradients along or across strokes are exported as slices of linear gradients"]);
+}
+
+#[test]
+fn a_screen_gradient_along_a_stroke_draws_in_cmyk_with_overprint_enabled() {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(ramp(CYAN, TINT)), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint, stroke.blend) = (StrokeGradientMode::Along, true, BlendMode::Screen);
+    add(&mut d, n);
+
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/ShadingType") && pdf.contains("/ColorSpace/DeviceCMYK"), "{pdf}");
+    assert!(!pdf.contains("/DeviceN"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
 }
 
 #[test]

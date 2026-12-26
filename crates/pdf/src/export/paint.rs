@@ -393,10 +393,10 @@ impl Exporter<'_> {
     }
 
     /// Whether what is drawn leaves the inks below it where its color space has none: it is in a
-    /// form or a pattern cell marked to overprint. Never in opacity mask art, which has no inks to
-    /// overprint, or a plain RGB file ([`Exporter::plain_rgb`]), which has no plates.
+    /// form or a pattern cell marked to overprint, with Normal blending. Never in opacity mask
+    /// art, which has no inks to overprint, or a plain RGB file ([`Exporter::plain_rgb`]), which has no plates.
     pub(super) fn keeps_inks_below(&self) -> bool {
-        self.overprint && self.tiles_overprint && !self.plain_rgb
+        self.overprint && self.tiles_overprint && !self.overprint_blends && !self.plain_rgb
     }
 
     /// Whether `colors`, as the page writes them ([`Self::page_color`]), put nothing down in one of
@@ -587,8 +587,9 @@ impl Exporter<'_> {
     /// a DeviceN space of the process inks the stops use (in CMYK order) and the spot inks (in
     /// the order the stops name them), with midpoints as explicit stops (the tints and opacity
     /// there are halfway), or for a Perceptual gradient the stops on its curve
-    /// ([`vectorcraft_color::Gradient::ink_mixes`]). Paper white adds no ink; a spot stop with
-    /// process plates ([`vectorcraft_color::GradientStop::plates`]) prints them too. Only the stops
+    /// ([`vectorcraft_color::Gradient::ink_mixes`]). Paper white adds no ink unless conversion
+    /// puts ink into a CMYK white in a process-only gradient. A spot stop with process plates
+    /// ([`vectorcraft_color::GradientStop::plates`]) prints them too. Only the stops
     /// that color something that draws ([`vectorcraft_color::Gradient::drawn_stops`]) name inks:
     /// the others are written with no ink. No stops when none names an ink. `None`, with a warning,
     /// when a stop is written in RGB or Lab or the spot inks can't share a DeviceN space; the
@@ -614,6 +615,7 @@ impl Exporter<'_> {
         let mut inks: Vec<[f32; 4]> = Vec::with_capacity(g.stops.len());
         for (s, &d) in g.stops.iter().zip(&drawn) {
             let mut v = [0.0; 4];
+            let cmyk = matches!(s.color, Color::Cmyk { .. });
             match spot_of(doc, s) {
                 _ if !d => {}
                 Some(_) => {
@@ -621,9 +623,9 @@ impl Exporter<'_> {
                         v[..4].copy_from_slice(&p.map(|t| t.clamp(0.0, 1.0)));
                     }
                 }
-                // Without a spot ink only a full white adds no ink: a near white in RGB or Lab is not
-                // written in inks.
-                None if self.paper_stop(s) && (!spots.is_empty() || vectorcraft_doc::overprint::is_white(&Paint::solid(s.color))) => {}
+                // Beside a spot ink, paper white adds no ink. In a process-only gradient,
+                // full whites in RGB, Lab and gray add no ink, and CMYK white goes through conversion.
+                None if self.paper_stop(s) && (!spots.is_empty() || (!cmyk && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))) => {}
                 None => match self.page_color(&s.color) {
                     Color::Cmyk { c, m, y, k } => v[..4].copy_from_slice(&[c, m, y, k]),
                     Color::Gray { k } => v[3] = k,
@@ -1229,7 +1231,7 @@ impl Exporter<'_> {
         (opacity, mode, overprint): (f32, BlendMode, PaintOverprint),
         draw: impl FnOnce(&mut Self, &mut Surface),
     ) {
-        overprint.draw(self, s, paint, |ex, s| {
+        overprint.draw(self, s, paint, mode, |ex, s| {
             let blended = mode != BlendMode::Normal;
             let translucent = opacity < 1.0;
             if blended {

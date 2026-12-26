@@ -137,7 +137,7 @@ impl Exporter<'_> {
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
-            overprint.draw_non_contour(self, s, fill, |ex, s| {
+            overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
@@ -365,7 +365,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::Object(fl.overprint);
-                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         let style = (fl.opacity, fl.blend, overprint);
                         let rule = krilla::paint::FillRule::NonZero;
                         if !ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page)

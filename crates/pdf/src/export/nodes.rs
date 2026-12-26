@@ -32,11 +32,24 @@ pub(super) enum PaintOverprint {
 }
 
 impl PaintOverprint {
-    pub(super) fn draw<'a>(self, ex: &mut Exporter<'a>, s: &mut Surface, paint: &Paint, draw: impl FnOnce(&mut Exporter<'a>, &mut Surface)) {
+    pub(super) fn draw<'a>(
+        self,
+        ex: &mut Exporter<'a>,
+        s: &mut Surface,
+        paint: &Paint,
+        mode: BlendMode,
+        draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
+    ) {
+        let on = match self {
+            Self::Object(on) | Self::Character(on) => on,
+        };
+        let outer = ex.overprint_blends;
+        ex.overprint_blends = mode != BlendMode::Normal || (outer && !on);
         match self {
-            Self::Object(on) => ex.overprinting(s, on, paint, draw),
-            Self::Character(on) => ex.char_overprinting(s, on, paint, draw),
+            Self::Object(_) => ex.overprinting(s, on, paint, draw),
+            Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
+        ex.overprint_blends = outer;
     }
 
     /// The contour writer selects overprint after it knows which paint it will emit.
@@ -45,12 +58,13 @@ impl PaintOverprint {
         ex: &mut Exporter<'a>,
         s: &mut Surface,
         paint: &Paint,
+        mode: BlendMode,
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
         if matches!(paint, Paint::Gradient(g) if g.contour().is_some()) {
             draw(ex, s);
         } else {
-            self.draw(ex, s, paint, draw);
+            self.draw(ex, s, paint, mode, draw);
         }
     }
 }
@@ -1206,7 +1220,7 @@ impl Exporter<'_> {
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
                     let overprint = PaintOverprint::Object(fl.overprint);
-                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
                             ex.warn_mesh_ink_loss(n);
                             return;
@@ -1602,7 +1616,7 @@ impl Exporter<'_> {
             .map(|t| crate::surface::affine(*t))
             .filter(|t| t.determinant().abs() > 0.0)
             .map_or(page, |t| t.inverse().transform_rect_bbox(page));
-        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+        overprint.draw_non_contour(self, s, &st.paint, st.blend, |ex, s| {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
@@ -1654,7 +1668,7 @@ impl Exporter<'_> {
         let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
         // In a tile drawn larger than its art, the area is outlined as fine as the tile shows it.
         let region = (vectorcraft_doc::image_quad::max_stretch(self.tile_placement) <= 1.0 + 1e-6).then_some(region);
-        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+        overprint.draw_non_contour(self, s, &st.paint, st.blend, |ex, s| {
             s.push_transform(&transform);
             enlarged.outlined(|| ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, region));
             s.pop();
@@ -1965,7 +1979,7 @@ impl Exporter<'_> {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
-        overprint.draw(self, s, &st.paint, |ex, s| {
+        overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             if let Some(transform) = transform {
                 s.push_transform(transform);

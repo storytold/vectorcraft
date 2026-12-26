@@ -101,6 +101,7 @@ impl<'a> Exporter<'a> {
             mask_art_left_out: false,
             overprint: false,
             tiles_overprint: false,
+            overprint_blends: false,
             inkless_covers: false,
             brush_gradient_knockout: false,
             slice_inks: [false; 4],

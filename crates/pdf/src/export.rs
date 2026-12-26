@@ -184,6 +184,8 @@ pub(crate) struct Exporter<'a> {
     /// Whether what is drawn is in a form or a pattern cell marked to overprint: a tiling pattern filled
     /// there overprints too ([`Self::overprinted_tiles`]).
     tiles_overprint: bool,
+    /// Whether the current paint blends in place of preserving the inks below it.
+    overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
