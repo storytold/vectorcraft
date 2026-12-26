@@ -15,6 +15,11 @@ use super::tests_composite::{FONT, glyph, sfnts};
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
 pub(super) fn font(glyphs: &[u32]) -> String {
+    font_of(&sfnts(), glyphs)
+}
+
+/// [`font`] around the TrueType font of `sfnts` strings.
+pub(super) fn font_of(sfnts: &str, glyphs: &[u32]) -> String {
     let mut enc = String::new();
     let mut strings = String::new();
     for (i, g) in glyphs.iter().enumerate() {
@@ -25,9 +30,8 @@ pub(super) fn font(glyphs: &[u32]) -> String {
         "10 dict begin /FontName /Plain42 def /FontType 42 def /FontMatrix [1 0 0 1 0 0] def /FontBBox [0 0 1 1] def /PaintType 0 def\n\
          /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for {enc}\n\
          /CharStrings {} dict def CharStrings begin /.notdef 0 def {strings} end\n\
-         /sfnts [\n{}] def FontName currentdict end definefont pop\n",
-        glyphs.len() + 1,
-        sfnts()
+         /sfnts [\n{sfnts}] def FontName currentdict end definefont pop\n",
+        glyphs.len() + 1
     )
 }
 
@@ -180,6 +184,43 @@ fn named_fonts_take_the_show_operators_spacing() {
     let r = read("/Helvetica findfont 20 scalefont setfont 10 20 moveto (AB) show");
     let t = texts(&r);
     assert!(t[0].runs.len() == 1 && t[0].runs[0].style.tracking == 0.0, "{:?}", t[0].runs);
+}
+
+/// A character farther from the one before it than tracking reaches (ten ems on, one em back) is
+/// type of its own where the file puts it; what `kshow`'s procedure draws is over both.
+#[test]
+fn moves_past_the_range_of_tracking_start_type_of_their_own() {
+    let gap = |show: &str| {
+        let r = read(&format!("/Helvetica findfont 2 scalefont setfont 50 20 moveto {show}"));
+        let t = texts(&r);
+        assert_eq!(t.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["A", "B"], "{show}");
+        assert!(t.iter().all(|t| t.runs.iter().all(|r| r.style.tracking == 0.0)), "{show}: {t:?}");
+        let at = |t: &TextObject| (t.xf * craft_geom::Point::ZERO).x;
+        at(&t[1]) - at(&t[0])
+    };
+    let advance = gap("(A) show (B) show");
+    for (show, want) in [
+        ("30 0 (AB) ashow", advance + 30.0),
+        ("30 0 65 (AB) widthshow", advance + 30.0),
+        ("(AB) [30 30] xshow", 30.0),
+        ("(AB) [-20 -20] xshow", -20.0),
+        ("{ pop pop 30 0 rmoveto } (AB) kshow", advance + 30.0),
+    ] {
+        let far = gap(show);
+        assert!((far - want).abs() < 0.05, "{show}: {far} {want}");
+    }
+    let r = read("/Helvetica findfont 2 scalefont setfont 50 20 moveto { pop pop 30 0 rmoveto currentpoint 2 2 rectfill } (AB) kshow");
+    let kinds: Vec<bool> = all(&r.document)
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
+        .map(|n| matches!(n.kind, NodeKind::Text(_)))
+        .collect();
+    assert_eq!(kinds, [true, true, false]);
+    // The type keeps the color it was shown in, whatever the procedure sets.
+    let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
+    let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
+    let shown = fills("(A) show");
+    assert_eq!(fills("{ pop pop 30 0 rmoveto 1 0 0 setrgbcolor } (AB) kshow"), [shown.clone(), shown].concat());
 }
 
 /// `kshow` runs its procedure between each two characters with their codes (PLRM 3rd ed.,

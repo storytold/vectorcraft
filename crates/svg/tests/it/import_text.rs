@@ -258,7 +258,12 @@ fn language_tags_are_read_as_type_stores_them() {
         ("en", None),
         ("en-AU", Some("en-AU")),
         (" TR ", Some("tr")),
+        ("EL", Some("el")),
+        ("Uk", Some("uk")),
         ("fr-CA", Some("fr-CA")),
+        ("en-ca", Some("en-CA")),
+        ("PT-br", Some("pt-BR")),
+        ("NN", Some("nn")),
         ("x-unknown", Some("x-unknown")),
         (longest, Some(longest)),
         (too_long.as_str(), None),
@@ -776,6 +781,113 @@ fn rtl_letter_spaced_lines_stay_on_their_anchor() {
     assert!(close(e[1].0, 200.0 - a / 2.0, 1e-6), "the middle line is centered on 200 with its tracking: {e:?}");
 }
 
+/// The spaces at a line's end are part of the advance `text-anchor` aligns, tracked or not, on
+/// left-to-right and right-to-left lines and after a right-to-left character, and an exported
+/// line reads back where it was.
+#[test]
+fn anchored_lines_that_end_in_spaces_stay_where_a_reader_draws_them() {
+    // (attributes, text, share of the advance left of x = 200)
+    for (attributes, text, share) in [
+        (r#"text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"text-anchor="end" letter-spacing="8""#, "WAVE  ", 1.0),
+        (r#"text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  ", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  ", 1.0),
+        (r#"direction="rtl""#, "WAVE  ", 1.0),
+        (r#"direction="rtl" text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="end""#, "WAVE  ", 0.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="40" {attributes}>{text}</text>"#));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), text, "{attributes}: the spaces are kept");
+        let (left, right) = line_edges(t)[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes} {text:?}: the advance spans {left}..{right}, so it does not start at {want}");
+        // A right-to-left line with letter spacing is exported as outlines.
+        if attributes.contains("rtl") && attributes.contains("letter-spacing") {
+            continue;
+        }
+        let back = import(&vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default())).unwrap();
+        let (again, _) = line_edges(only_text(&back))[0];
+        assert!(close(again, left, 1e-3), "{attributes}: read back, the line starts at {again}, not {left}");
+    }
+}
+
+/// A space before a line's end counts on that line alone: lines that need different moves each
+/// sit on their own anchor, left-to-right and right-to-left.
+#[test]
+fn lines_that_end_in_a_space_keep_their_anchor_beside_lines_that_do_not() {
+    // (attributes of the `<text>`, share of the advance of an `end` line left of x = 200)
+    for (attributes, end) in [(r#"letter-spacing="4""#, 1.0), (r#"direction="rtl""#, 0.0)] {
+        let d = open(&format!(
+            r#"<text y="60" font-size="20" {attributes}><tspan x="200" text-anchor="middle">Wave </tspan><tspan x="200" dy="30" text-anchor="end">Long </tspan><tspan x="200" dy="30" text-anchor="end">Line</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Wave \nLong \nLine");
+        for ((left, right), share) in line_edges(t).into_iter().zip([0.5, end, end]) {
+            let want = 200.0 - share * (right - left);
+            assert!(close(left, want, 1e-6), "{attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+        }
+    }
+    // A line of absolutely placed characters: every line is placed by its glyphs' edges already.
+    let d = open(
+        r#"<text y="40" font-size="20" direction="rtl" text-anchor="end"><tspan x="200">Wave </tspan><tspan x="50 100" dy="30">ab</tspan></text>"#,
+    );
+    let e = line_edges(only_text(&d));
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert!(close(e[0].0, 200.0, 0.05) && close(e[1].0, 50.0, 0.05), "{e:?}");
+    // A line separator's lines share one paragraph: the spaces of the second don't move the first.
+    let d = open(r#"<text x="200" y="100" xml:space="preserve" font-size="20" direction="rtl" text-anchor="end">AB&#x2028;CD   </text>"#);
+    let e = line_edges(only_text(&d));
+    assert!(close(e[0].0, 200.0, 1e-6), "{e:?}");
+    // The spaces before the separator are at the end of the first line, and count on it.
+    for (attributes, text, share) in [
+        (r#"direction="rtl" text-anchor="end""#, "AB   &#x2028;CD", 0.0),
+        (r#"direction="rtl" text-anchor="middle""#, "AB   &#x2028;CD", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  &#x2028;CD", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  &#x2028;CD", 1.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="20" {attributes}>{text}</text>"#));
+        let e = line_edges(only_text(&d));
+        assert_eq!(e.len(), 2, "{attributes}: {e:?}");
+        let (left, right) = e[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes}: the first line spans {left}..{right}, so it does not start at {want}");
+    }
+    // A line of only spaces draws nothing: it gets no indent beside lines that move alike or not at all.
+    for spacing in ["", r#"letter-spacing="4""#] {
+        let d = open(&format!(
+            r#"<text font-size="20" text-anchor="middle" {spacing}><tspan x="200" y="40">Hello</tspan><tspan x="200" y="65"> </tspan><tspan x="200" y="90">World</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Hello\n \nWorld");
+        assert!(t.paras.is_empty(), "{spacing}: every line keeps the same paragraph style");
+        let (left, right) = line_edges(t)[0];
+        assert!(close((left + right) / 2.0, 200.0, 1e-6), "{spacing}: the first line spans {left}..{right}");
+    }
+}
+
+/// Lines at different x keep their places on type whose transform scales it, up or down: the
+/// scale goes into the type's size, and into the indents that place its lines.
+#[test]
+fn lines_of_scaled_type_keep_their_own_x() {
+    // (scale, font size, first x, second x, dy): 20 pt lines at 200 and 260 in the document
+    for (scale, size, a, b, dy) in [(2.0, 10.0, 100.0, 130.0, 15.0), (0.1, 200.0, 2000.0, 2600.0, 300.0)] {
+        for (attributes, share) in [("", 0.0), (r#"text-anchor="middle""#, 0.5), (r#"direction="rtl" text-anchor="end""#, 0.0)] {
+            let d = open(&format!(
+                r#"<text transform="scale({scale})" y="{dy}" font-size="{size}" {attributes}><tspan x="{a}">Wave </tspan><tspan x="{b}" dy="{dy}">Line</tspan></text>"#
+            ));
+            let t = only_text(&d);
+            assert!(!t.runs.is_empty() && t.runs.iter().all(|r| close(r.style.size, 20.0, 1e-4)), "the scale goes into the size");
+            for ((left, right), x) in line_edges(t).into_iter().zip([200.0, 260.0]) {
+                let want = x - share * (right - left);
+                assert!(close(left, want, 1e-3), "scale({scale}) {attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+            }
+        }
+    }
+}
+
 /// Each line is a chunk anchored by the `text-anchor` and `direction` of its first character.
 #[test]
 fn rtl_lines_use_each_chunk_first_character_direction_and_anchor() {
@@ -864,7 +976,7 @@ fn unicode_bidi_is_not_inherited_and_reads_from_the_cascade() {
     assert!(w.len() == 1 && w[0].contains("inside another"), "{w:?}");
     // A `unicode-bidi` on the `<text>` or a group is not passed on to the `<tspan>`.
     let (t, _) = read(r#"<g unicode-bidi="embed"><text y="40" unicode-bidi="embed">ab <tspan direction="rtl">12</tspan></text></g>"#);
-    assert!(t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
     // From a CSS rule and from `style`; `direction` inherits from the `<text>`.
     for body in [
         r#"<style>.e{unicode-bidi:embed}</style><text y="40" direction="rtl">ab <tspan class="e">12</tspan></text>"#,
@@ -1502,6 +1614,56 @@ fn font_variation_settings_become_variable_font_settings() {
     }
 }
 
+/// `font-kerning: none` turns the font's pair kerning off, `auto` and `normal` inside it turn it on
+/// again, and it is inherited as CSS inherits it. As an attribute it does nothing, in browsers too:
+/// it is no presentation attribute.
+#[test]
+fn font_kerning_none_leaves_the_letters_at_their_own_widths() {
+    let open_text = |body: &str| only_text(&open(body)).clone();
+    let (own, kerned) = (r#"<text y="90" font-size="80" kerning="0">AVAX</text>"#, r#"<text y="90" font-size="80">AVAX</text>"#);
+    let (own, kerned) = (glyph_origins(&open_text(own)), glyph_origins(&open_text(kerned)));
+    assert!(own[1].x > kerned[1].x + 1.0, "the font kerns A and V: {own:?} {kerned:?}");
+    let inside = |css: &str| format!(r#"<text y="90" font-size="80" style="font-kerning:none"><tspan style="{css}">AVAX</tspan></text>"#);
+    for (body, expected) in [
+        (r#"<text y="90" font-size="80" style="font-kerning:none">AVAX</text>"#.to_string(), &own),
+        (r#"<style>g{font-kerning:NONE}</style><g><text y="90" font-size="80">AVAX</text></g>"#.to_string(), &own),
+        (inside("font-kerning:unset"), &own),
+        (inside("font-kerning:nonsense"), &own),
+        (inside("font:80px sans-serif;font-kerning:none"), &own),
+        (inside("font-kerning:auto"), &kerned),
+        (inside("font-kerning:normal"), &kerned),
+        (inside("font-kerning:initial"), &kerned),
+        (r#"<text y="90" font-size="80" font-kerning="none">AVAX</text>"#.to_string(), &kerned),
+    ] {
+        let got = glyph_origins(&open_text(&body));
+        assert!(got.len() == 4 && got.iter().zip(expected).all(|(a, b)| close(a.x, b.x, 1e-6)), "{body}: {got:?}, not {expected:?}");
+    }
+    // The `font` shorthand sets `font-kerning` back to `auto`.
+    let t = open_text(&inside("font:80px sans-serif"));
+    assert_eq!(t.runs[0].style.kerning, None);
+}
+
+/// A manually kerned letter saved as SVG opens with the next one where it was, and saving again
+/// writes the same file.
+#[test]
+fn manual_kerning_saved_as_svg_opens_in_place() {
+    for kerning in [-250.0, 0.0, 120.0] {
+        let st = CharStyle { size: 80.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 90.0), "A", CharStyle { kerning: Some(kerning), ..st.clone() });
+        t.runs.push(vectorcraft_doc::TextRun { text: "VAX".into(), style: st, inline: None });
+        let mut d = Document::new(400.0, 120.0);
+        let (layer, node) = (d.layers[0].id, Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+        d.insert(Some(layer), 0, node).unwrap();
+        let save = |d: &Document| vectorcraft_svg::export(d, &vectorcraft_svg::ExportOptions::default());
+        let saved = save(&d);
+        let back = import(&saved).unwrap();
+        let (was, is) = (glyph_origins(only_text(&d)), glyph_origins(only_text(&back)));
+        assert!(was.len() == is.len() && was.iter().zip(&is).all(|(a, b)| a.distance(*b) < 0.05), "{kerning}: {was:?} opened at {is:?}\n{saved}");
+        let again = save(&back);
+        assert_eq!(save(&import(&again).unwrap()), again, "{kerning}");
+    }
+}
+
 #[test]
 fn comment_markers_inside_css_strings_are_not_comments() {
     let d = open(r#"<style>text { font-family: "A/*B"; fill: red }</style><text y="10">x</text>"#);
@@ -1616,6 +1778,27 @@ fn white_space_handling() {
     assert_eq!(t[1].plain_text(), " a  b ");
 }
 
+/// The nearest `white-space` or `xml:space` decides, and `white-space` where one element has both.
+#[test]
+fn css_white_space_decides_which_spaces_are_kept() {
+    let d = open(concat!(
+        "<style>.chart text { white-space: pre; }</style>",
+        "<g class=\"chart\"><text y=\"10\">Coef    Est  SE </text></g>",
+        "<text y=\"30\" style=\"white-space: pre;\">    return\n1</text>",
+        "<text y=\"50\"><tspan style=\"white-space:pre-wrap\">  a  b </tspan>  c  </text>",
+        "<text y=\"70\" xml:space=\"preserve\" style=\"white-space:normal\">  d  e  </text>",
+        "<g xml:space=\"preserve\"><text y=\"90\">  f  g</text></g>",
+        "<text y=\"110\" style=\"--spaces:pre;white-space:var(--spaces)\">  h  i</text>",
+        "<g style=\"white-space:pre\"><text y=\"130\" style=\"white-space:initial\">j  k</text></g>",
+        "<text y=\"150\" style=\"white-space:pre\">l  m<tspan style=\"white-space:initial\">n  o</tspan></text>",
+        "<text y=\"170\">p<tspan xml:space=\"preserve\" style=\"white-space:inherit\">q  r</tspan></text>",
+        "<text y=\"190\">s<tspan xml:space=\"preserve\" style=\"white-space:unset\">t  u</tspan></text>",
+        "<text y=\"210\">v<tspan xml:space=\"preserve\" style=\"white-space:var(--none)\">w  x</tspan></text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
+}
+
 #[test]
 fn placeholder_ids_never_clash_with_the_files() {
     let d = open(r#"<rect id="vectorcraft-text-0" width="5" height="5"/><text y="20">Safe</text>"#);
@@ -1658,6 +1841,7 @@ fn plain_texts_among_siblings_stay_texts() {
 fn far_off_positions_stay_finite() {
     let d = open(r#"<text x="1e308 -1e308 1e308" y="1e308" dx="1e308 1e308" dy="1e308 1e308" rotate="inf 5" text-anchor="middle">abc</text>"#);
     let t = only_text(&d);
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(t.xf.as_coeffs().iter().all(|v| v.is_finite()), "{:?}", t.xf);
     for r in &t.runs {
         assert!(r.style.baseline_shift.is_finite() && r.style.kerning.is_none_or(f64::is_finite) && r.style.rotation.is_finite(), "{r:?}");

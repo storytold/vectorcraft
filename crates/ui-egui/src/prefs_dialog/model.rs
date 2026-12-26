@@ -20,7 +20,7 @@ use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -134,14 +134,28 @@ fn remove_option_changes(value: &mut Value, changes: &Value) {
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
 
-/// Preferences › AI Integrations: the framework's Agents page over the agent settings in the draft. With the suite's
-/// `AI-MCP` flag the ArtCraft Launcher's switch decides and the page shows the link, the folders and the closed-app
-/// choice. Without it, Let AI agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent)
-/// comes first, under a line that says what it does, then the page's Allow Agent Control (a veto either way) and
-/// Control Port. A pass driven by the agent link or the control channel (a simulated click or key) changes none of
-/// them: an agent can't grant itself access. Returns whether the draft changed.
+/// Preferences › AI Integrations: the agent settings ([`agent_settings`]), then the setup command for an AI app
+/// ([`super::agent_setup`]), a section apart as the groups of the other pages are. Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
+    use craft::ui::contract::{Gap, ShowContainer as _};
+    use craft::ui::layout_components::Stack;
+    let mut changed = false;
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+        Stack::new().id_salt("prefs-agent-settings").fill_width().show(ui, |ui, _| changed = agent_settings(live, ui));
+        super::agent_setup::show(live.app, live.w, ui);
+    });
+    changed
+}
+
+/// The framework's Agents page over the agent settings in the draft. With the suite's `AI-MCP` flag the ArtCraft
+/// Launcher's switch decides and the page shows the link, the folders and the closed-app choice. Without it, Let AI
+/// agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent) comes first, under a line that
+/// says what it does, then the page's Allow Agent Control (a veto either way) and Control Port. A pass driven by the
+/// agent link or the control channel (a simulated click or key) changes none of them: an agent can't grant itself
+/// access. Returns whether the draft changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     use craft::ui::display::{Shade, Text};
@@ -190,7 +204,7 @@ pub(super) struct Live<'a> {
 /// `text` as a string that lives for the process, once per distinct text: rows borrow their help and search text,
 /// and a row's help joins translated notes, so it has no owner to borrow from. The set is bounded by the notes and
 /// descriptions in the catalogs.
-fn intern(text: String) -> &'static str {
+pub(super) fn intern(text: String) -> &'static str {
     static POOL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&known) = pool.get(text.as_str()) {
@@ -225,7 +239,7 @@ fn applies_at_start() -> String {
 
 /// The search text of the row `key` labeled `english`: the label, the key, its section's title in the interface's
 /// language and in English, and other words people search for it by.
-fn keywords(key: &str, english: &str) -> &'static str {
+pub(super) fn keywords(key: &str, english: &str) -> &'static str {
     keywords_in(crate::i18n::current(), key, english)
 }
 
@@ -550,9 +564,10 @@ impl Live<'_> {
         Some(self.row(key, label, english, kind))
     }
 
-    /// The page `placed`: its sections, each a group of its rows.
+    /// The page `placed`: its sections, each a group of its rows, then during a search the preferences of its category
+    /// whose control is elsewhere ([`moved`]).
     fn page(&self, placed: &'static placement::Page) -> PageSpec<'_> {
-        let groups = placed
+        let mut groups: Vec<_> = placed
             .sections
             .iter()
             .map(|section| {
@@ -570,6 +585,9 @@ impl Live<'_> {
                 GroupSpec::new(title, rows)
             })
             .collect();
+        if self.w.searching {
+            groups.extend(moved::group(self, placed.id));
+        }
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
         let mut page = PageSpec::new(placed.id, tl!(placed.id), Vec::new());
         page.groups = groups;
@@ -713,11 +731,17 @@ impl PreferencesModel for Live<'_> {
             .keywords(tl!("spelling dictionary hyphenation language download install remove"));
         let at = pages.iter().position(|p| p.id == "Hyphenation").map_or(pages.len(), |i| i + 1);
         pages.insert(at, packs);
+        // The ArtCraft account, a page of its own too: signing in and out and its one setting happen at once.
+        if crate::artcraft_account::available(self.app) {
+            use crate::artcraft_account::PAGE;
+            let keywords = tl!("sign in out account credits balance buy website online");
+            pages.push(PageSpec::custom(PAGE, tl!(PAGE)).keywords(keywords).resettable(false));
+        }
         // The agent settings, drawn whole by the framework's Agents page, on the desktop.
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
             use crate::agents::PAGE_TITLE;
-            let keywords = "agents AI MCP ArtCraft Launcher control port folders";
+            let keywords = "agents AI MCP ArtCraft Launcher control port folders setup command JSON Claude Code vectorcraft-cli";
             pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
         }
         pages
@@ -774,6 +798,12 @@ impl PreferencesModel for Live<'_> {
                 self.open_options(key);
             }
             // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
+        if let Some(moved) = moved::of(key) {
+            if moved::button(ui, moved) {
+                self.w.leave_for = Some(moved);
+            }
             return false;
         }
         match key {
@@ -852,7 +882,11 @@ impl PreferencesModel for Live<'_> {
         if page == crate::language_packs::PAGE {
             crate::language_packs::page(self.app, ui);
         }
-        // Nothing of the draft changes: a pack installs or is removed at once.
+        if page == crate::artcraft_account::PAGE {
+            let go_to = crate::artcraft_account::page(self.app, &mut self.w.nested, ui);
+            self.w.go_to = go_to.or(self.w.go_to);
+        }
+        // Nothing of the draft changes: these pages do what they are asked at once.
         false
     }
 
@@ -872,6 +906,7 @@ impl PreferencesModel for Live<'_> {
         // Called each pass from the window's body, so `ui` is in the window's viewport.
         self.w.viewport = Some(ui.ctx().viewport_id());
         self.w.nested.run(ui);
+        crate::artcraft_account::answers(self.app, &mut self.w.nested, ui.ctx());
         self.take_answers();
     }
 

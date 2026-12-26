@@ -240,6 +240,8 @@ fn check_script_asks_off_the_ui_thread_and_needs_no_document() {
 }
 
 #[test]
+// test-lint: allow census an id the dialog has no label for is the fault this looks for
+// test-lint: allow only-weak a missing label is the fault this looks for
 fn every_id_a_report_holds_has_a_label() {
     use dialogs::script_check::{need_label, outside_label, problem_label, status_label};
     use vectorcraft_engine::cmd::scripts::{IncludeStatus, Need, OUTSIDE, PROBLEMS};

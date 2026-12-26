@@ -4,8 +4,8 @@
 //! the paint they can't hold.
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
-use vectorcraft_color::{Color, Gradient};
-use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
+use vectorcraft_color::{Color, Gradient, Paint};
+use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
 
 use crate::ps;
 
@@ -121,6 +121,53 @@ pub(crate) fn rgb_values(color: Color) -> [f32; 3] {
     }
 }
 
+/// `color` in the color model of a document in color mode `mode`, as the editing data writes a color
+/// that names no swatch: in a CMYK document an RGB or Lab color is its CMYK equivalent through the
+/// color settings, as a reader reads it back (an RGB color's from its values as written, a Lab
+/// color's from its Lab values). Gray and CMYK colors, and every color of an RGB document, are
+/// unchanged.
+pub(crate) fn in_mode(color: Color, mode: ColorMode) -> Color {
+    let source = match color {
+        Color::Rgb { .. } if mode == ColorMode::Cmyk => as_written(color),
+        Color::Lab { .. } if mode == ColorMode::Cmyk => color,
+        c => return c,
+    };
+    let cms = vectorcraft_color::cms::active();
+    let [c, m, y, k] = cms.to_cmyk(&source, cms.settings().intent).map(|v| ps::written(f64::from(unit(v))) as f32);
+    Color::cmyk(c, m, y, k)
+}
+
+/// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
+/// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
+pub(crate) fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
+    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
+    let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
+    Some((color, sw.spot))
+}
+
+/// `color` of an object of `doc`, linked to the swatch and tint `link`, in the document's color model
+/// ([`in_mode`]), as the reader reads it back from the editing data. In a CMYK document it reads a
+/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent;
+/// a link to another such swatch keeps its color.
+pub(crate) fn linked_in_mode(doc: &Document, color: Color, link: Option<(&str, f32)>) -> Color {
+    if doc.color_mode != ColorMode::Cmyk {
+        return color;
+    }
+    match link.and_then(|(name, tint)| Some((full_color(doc, name)?.0, tint))) {
+        Some((full @ Color::Rgb { .. }, tint)) => in_mode(full, doc.color_mode).tinted(tint),
+        Some(_) => color,
+        None => in_mode(color, doc.color_mode),
+    }
+}
+
+/// [`linked_in_mode`] for the color of a solid `paint`; other paints are unchanged.
+pub(crate) fn paint_in_mode(doc: &Document, mut paint: Paint) -> Paint {
+    if let Paint::Solid { color, swatch, tint } = &mut paint {
+        *color = linked_in_mode(doc, *color, swatch.as_deref().map(|name| (name, *tint)));
+    }
+    paint
+}
+
 /// The average color of a gradient's stops: the average of their display RGB, as an RGB color in
 /// the working RGB space.
 pub(crate) fn average(g: &Gradient) -> Color {
@@ -179,14 +226,13 @@ pub(crate) fn window_samples(samples: &[u8], w: u32, channels: usize, [x0, y0, x
     out
 }
 
-/// The shortest equivalent dash list the AI reader can hold. Odd lists repeat twice before
-/// dash/gap parity repeats. Keep at most six effective lengths: longer lists can make the
-/// reader reject the entire file (#10476). Compare exactly, so no dash or gap changes length.
+/// The most lengths in a dash list the AI reader can hold: longer lists can make it reject the entire
+/// file (#10476).
+pub(crate) const DASH_LIST: usize = 6;
+
+/// The shortest equivalent dash list the AI reader can hold ([`DASH_LIST`]).
 pub(crate) fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
-    (1..=pattern.len().min(6))
-        .filter(|n| n % 2 == 0 || *n <= 3)
-        .find(|n| pattern.len().is_multiple_of(*n) && pattern.iter().enumerate().all(|(i, v)| *v == pattern[i % n]))
-        .map(|n| &pattern[..n])
+    vectorcraft_effects::DashPen::shortest_list(pattern, DASH_LIST)
 }
 
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.

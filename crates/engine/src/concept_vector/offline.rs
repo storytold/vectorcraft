@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::kurbo::common::solve_cubic;
 use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
+use vectorcraft_doc::source_icc::{SampleProfile, Scratch};
 use vectorcraft_trace as tr;
 
 use super::{Capabilities, MAX_ANCHORS, MAX_PATHS, Output, Parts, ProviderError, Request, Steps, Style, Variation, VectorPath};
@@ -203,13 +204,21 @@ struct Decoded {
     /// The decoded raster's pixels → the image's own pixel space.
     back: Affine,
     unit: f64,
+    /// The raster's pixels are in the working RGB color space ([`Variation::working_rgb`]).
+    working_rgb: bool,
     warnings: Vec<String>,
 }
 
 impl Decoded {
-    /// `request`'s image decoded, scaled down to at most [`MAX_PIXELS`].
+    /// `request`'s image decoded, scaled down to at most [`MAX_PIXELS`]. Pixels in a gray or RGB
+    /// profile the image embeds are converted to sRGB, except where they are in the working RGB
+    /// color space already ([`SampleProfile`]).
     fn new(request: &Request) -> Result<Self, ProviderError> {
-        let raster = fit(tr::Raster::decode_to_fit(&request.image).map_err(|e| ProviderError::InvalidInput(e.to_string()))?);
+        let (raster, icc, layout) = tr::Raster::decode_to_fit_with_profile(&request.image).map_err(|e| ProviderError::InvalidInput(e.to_string()))?;
+        let mut raster = fit(raster);
+        let gray = matches!(layout, craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA);
+        let profile = SampleProfile::resolve(icc.as_deref(), !gray);
+        profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Scratch::default());
         let mut warnings = vec![];
         let (iw, ih) = (request.width.max(1), request.height.max(1));
         if u64::from(raster.width) * u64::from(raster.height) < u64::from(iw) * u64::from(ih) {
@@ -217,7 +226,7 @@ impl Decoded {
         }
         let back = Affine::scale_non_uniform(f64::from(iw) / f64::from(raster.width.max(1)), f64::from(ih) / f64::from(raster.height.max(1)));
         let unit = back.determinant().abs().sqrt();
-        Ok(Self { raster: Arc::new(raster), back, unit, warnings })
+        Ok(Self { raster: Arc::new(raster), back, unit, working_rgb: profile.uses_working_rgb(), warnings })
     }
 
     /// The variation of `style` that the trace `res` of this image, made with `params`, makes, and
@@ -241,7 +250,7 @@ impl Decoded {
                 .collect()
         });
         let paths = res.paths.into_iter().map(|tp| self.vector_path(tp)).collect();
-        Made { variation: Variation { style: style.to_string(), paths, warnings: self.warnings.clone() }, seams }
+        Made { variation: Variation { style: style.to_string(), paths, working_rgb: self.working_rgb, warnings: self.warnings.clone() }, seams }
     }
 
     /// Traced path `tp` in the image's own pixels.

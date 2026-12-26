@@ -1,14 +1,20 @@
+use std::collections::HashSet;
+
 use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, radar_axis, tick_values, value_axis};
 use super::columns::{Allowance, ColumnArt, column_art, column_designs};
 use super::data::fmt_value;
 use super::labels::{
-    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, filled_lines_on, label_extra_height, label_shift, label_size, label_width, polyline,
-    recolour_text, runs, shadow_of,
+    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, filled_lines_on, label_extra_height, label_shift, label_size, label_width, polyline, runs,
+    shadow_of, whiten_text,
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
-use super::series::{picks_legend_fill, series_marks, with_series_gradients, with_series_group_opacity, with_series_opacity};
+use super::series::{
+    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_gradients, with_series_group_opacity, with_series_opacity,
+    with_series_overprint,
+};
 use super::{
-    Arc, BezPath, Color, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, shapes,
+    Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
+    shapes,
 };
 
 /// Build the graph's children: with each series' column design (Object › Graph › Column) when the document has it,
@@ -334,6 +340,18 @@ fn pie_radius(g: &GraphSpec, full: f64, biggest: f64, total: f64) -> f64 {
     }
 }
 
+/// Whether graph `g` draws a legend beside the plot or across its top.
+fn draws_legend(g: &GraphSpec) -> bool {
+    g.legend && !g.series.is_empty() && !(g.kind == GraphKind::Pie && g.pie_legend_in_wedges)
+}
+
+/// Whether the legend of graph `g`, whose table has `nser` columns of values, has a swatch for series `s`: a scatter
+/// graph has a series for two columns, named by the first, and a series with a blank label has none.
+pub(super) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
+    let (series, column) = if g.kind == GraphKind::Scatter { (nser.div_ceil(2), s * 2) } else { (nser, s) };
+    draws_legend(g) && s < series && g.series.get(column).is_some_and(|label| !blank_label(label))
+}
+
 impl<'a> Plot<'a> {
     fn new(d: &'a mut Document, g: &'a GraphSpec, column_looks: &'a [Option<ColumnArt>]) -> Self {
         let mut designs = marker_designs(d, g);
@@ -345,15 +363,15 @@ impl<'a> Plot<'a> {
         let kinds: Vec<GraphKind> = (0..nser).map(|s| g.series_kind(s)).collect();
         Plot {
             g,
-            b: Gen { d, out: vec![], styles: &g.label_styles, columns: Allowance::new() },
+            b: Gen { d, out: vec![], g, columns: Allowance::new(), bands: HashSet::new() },
             column_looks,
             designs,
             r: g.rect,
             nser,
             ncat: g.rows.len().clamp(1, vectorcraft_doc::MAX_GRAPH_CATEGORIES),
-            vs: label_size(&g.label_styles, Role::Value),
-            cs: label_size(&g.label_styles, Role::Category),
-            ls: label_size(&g.label_styles, Role::Legend),
+            vs: label_size(g, Role::Value),
+            cs: label_size(g, Role::Category),
+            ls: label_size(g, Role::Legend),
             cells: g.cells(),
             kinds,
             horizontal: matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar),
@@ -390,17 +408,15 @@ impl<'a> Plot<'a> {
     }
 
     fn mark(&self, i: usize, series_fill: bool, stroke: Paint, width: f64) -> (Paint, Paint, f64) {
-        series_marks(self.g, i, series_fill, stroke, width)
+        series_marks(self.g, i, series_fill, stroke, width, self.b.d.color_mode)
     }
 
     /// The stroke paint and width series `s`'s filled marks and its legend swatch get when the series keeps no stroke
     /// of its own: a white line between stacked segments, area bands and pie wedges, none on other marks.
     fn mark_stroke(&self, s: usize) -> (Paint, f64) {
-        match self.kind(s) {
-            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (Paint::solid(Color::WHITE), 0.25),
-            GraphKind::Pie => (Paint::solid(Color::WHITE), 0.5),
-            _ => (Paint::None, 0.0),
-        }
+        let width = self.kind(s).default_mark_stroke_width();
+        let paint = if width > 0.0 { Paint::solid(default_white(self.b.d.color_mode)) } else { Paint::None };
+        (paint, width)
     }
 
     fn series_label(&self, i: usize) -> String {
@@ -503,7 +519,8 @@ impl<'a> Plot<'a> {
         let at = ring.centre + dir(mid) * (ring.hole + (ring.rad - ring.hole) * 0.62);
         let t = self.b.label(Role::Legend, Point::new(at.x, at.y + self.ls * 0.35), &label, Justify::Center, true);
         // White on a dark wedge, unless the legend labels were given a colour of their own.
-        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { recolour_text(&t, Color::WHITE) } else { t });
+        let mode = self.b.d.color_mode;
+        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { whiten_text(&t, mode) } else { t });
     }
 
     /// The pie's category name.
@@ -947,12 +964,10 @@ impl<'a> Plot<'a> {
 
     /// Legend: a swatch + label per series, right of the plot; the swatch joins its series group. Returns the labels.
     fn legend(&mut self) -> Vec<Arc<Node>> {
-        let g = self.g;
-        let legend_on = g.legend && !g.series.is_empty() && !(g.kind == GraphKind::Pie && g.pie_legend_in_wedges);
-        if !legend_on {
+        if !draws_legend(self.g) {
             return vec![];
         }
-        if g.legend_across_top { self.legend_across_top() } else { self.legend_beside() }
+        if self.g.legend_across_top { self.legend_across_top() } else { self.legend_beside() }
     }
 
     fn legend_series(&self) -> usize {
@@ -976,7 +991,7 @@ impl<'a> Plot<'a> {
 
     fn legend_label(&mut self, (x, y): (f64, f64), label: &str) -> Arc<Node> {
         let ls = self.ls;
-        let (dx, dy) = label_shift(&self.g.label_styles, label, self.b.d.setup.system_layout);
+        let (dx, dy) = label_shift(self.g, label, self.b.d.setup.system_layout);
         let (x, y) = (x + dx, y + dy);
         self.b.label(Role::Legend, Point::new(x + 12.0, y + 7.5 + (ls - LABEL_SIZE) * 0.35), label, Justify::Left, false)
     }
@@ -989,8 +1004,8 @@ impl<'a> Plot<'a> {
         let mut rows: Vec<Vec<(usize, String, f64, f64)>> = vec![vec![]];
         let mut used = 0.0;
         for (s, label) in entries {
-            let w = 12.0 + label_width(&g.label_styles, &label, system_layout) + 12.0;
-            let h = ls * 1.8 * label.split('|').count() as f64 + label_extra_height(&g.label_styles, &label, system_layout);
+            let w = 12.0 + label_width(g, &label, system_layout) + 12.0;
+            let h = ls * 1.8 * label.split('|').count() as f64 + label_extra_height(g, &label, system_layout);
             // The gap after an entry may run past the plot's edge.
             if used + w - 12.0 > r.width() && rows.last().is_some_and(|row| !row.is_empty()) {
                 rows.push(vec![]);
@@ -1032,7 +1047,7 @@ impl<'a> Plot<'a> {
                 y += ls * 1.8;
                 continue;
             }
-            y += ls * 1.8 * label.split('|').count() as f64 + label_extra_height(&self.g.label_styles, &label, self.b.d.setup.system_layout);
+            y += ls * 1.8 * label.split('|').count() as f64 + label_extra_height(self.g, &label, self.b.d.setup.system_layout);
             self.legend_swatch(s, (x, row_y));
             labels.push(self.legend_label((x, row_y), &label));
         }
@@ -1055,6 +1070,14 @@ impl<'a> Plot<'a> {
         let g = self.g;
         if !g.drop_shadow || self.shadowed.len() > SHADOW_BUDGET {
             self.shadowed.clear();
+        }
+        // The caps, joins, miter limit and dashes each series keeps go on its marks and their shadows. A Filled Lines band
+        // keeps its thin black outline, which is not the series' stroke.
+        let marks = self.series.iter_mut().enumerate().flat_map(|(s, items)| items.iter_mut().map(move |n| (s, n)));
+        for (s, n) in marks.chain(self.shadowed.iter_mut().map(|(s, n)| (*s, n))) {
+            if let Some(style) = series_stroke_style(g, s).filter(|_| !self.b.bands.contains(&n.id)) {
+                style_series_path(style, n);
+            }
         }
         let mut series: Vec<(usize, Vec<Arc<Node>>)> = std::mem::take(&mut self.series).into_iter().enumerate().collect();
         // First Column in Front: the first series drawn last in its layer, over the others.
@@ -1080,7 +1103,8 @@ impl<'a> Plot<'a> {
                 }
             }
             let name = g.series.get(s).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Series {}", s + 1));
-            let grp = with_series_group_opacity(g, s, self.b.series(&name, s, with_series_opacity(g, s, with_series_gradients(g, s, items))));
+            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)));
+            let grp = with_series_group_opacity(g, s, self.b.series(&name, s, marks));
             self.b.out.push(grp);
         }
         self.b.out.append(&mut self.on_top);
