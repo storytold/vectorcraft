@@ -154,6 +154,19 @@ pub(crate) fn frames_changed(before: &Document, doc: &Document, thread: &[NodeId
     })
 }
 
+/// The frame `id` of `before` when `doc` no longer has it: [`reflow`] gives its text to the frames
+/// that stay. A frame converted to point type keeps the text it holds and leaves the thread.
+pub(crate) fn deleted_frame<'a>(before: &'a Document, doc: &Document, id: NodeId) -> Option<&'a TextObject> {
+    let still_type = matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
+    text_of(before, id).filter(|_| !still_type)
+}
+
+/// The type that thread frame `id` gives its story in [`reflow`]: what it holds in `doc`, or what it
+/// held in `before` when it was deleted since.
+pub(crate) fn story_part<'a>(before: &'a Document, doc: &'a Document, id: NodeId) -> Option<&'a TextObject> {
+    text_of(doc, id).or_else(|| deleted_frame(before, doc, id))
+}
+
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
 /// frame that is now point type leaves its thread with the text it holds.
@@ -198,27 +211,22 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         let mut earlier_wins = vec![];
         let mut live = vec![];
         for id in &thread {
-            match (text_of(doc, *id), text_of(before, *id)) {
-                (Some(t), old) => {
-                    story.extend(t.runs.iter().cloned());
-                    // A frame whose first paragraph was just restyled gives the paragraph it
-                    // shares with the frame before it that style.
-                    later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
-                    // A frame whose last paragraph was just restyled keeps that style in the
-                    // paragraph it shares with the frame after it, even when it is empty.
-                    earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
-                    sources.push(t.clone());
-                    live.push(*id);
-                }
-                // A frame converted to point type keeps the text it holds and leaves the thread.
-                (None, Some(_)) if matches!(doc.node(*id).map(|n| &n.kind), Some(NodeKind::Text(_))) => {}
-                (None, Some(old)) => {
-                    story.extend(old.runs.iter().cloned());
-                    later_wins.push(false);
-                    earlier_wins.push(false);
-                    sources.push(old.clone());
-                }
-                (None, None) => {}
+            if let Some(t) = text_of(doc, *id) {
+                let old = text_of(before, *id);
+                story.extend(t.runs.iter().cloned());
+                // A frame whose first paragraph was just restyled gives the paragraph it
+                // shares with the frame before it that style.
+                later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
+                // A frame whose last paragraph was just restyled keeps that style in the
+                // paragraph it shares with the frame after it, even when it is empty.
+                earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
+                sources.push(t.clone());
+                live.push(*id);
+            } else if let Some(old) = deleted_frame(before, doc, *id) {
+                story.extend(old.runs.iter().cloned());
+                later_wins.push(false);
+                earlier_wins.push(false);
+                sources.push(old.clone());
             }
         }
         if live.is_empty() {
@@ -611,7 +619,8 @@ pub(crate) fn share_optical_margin(doc: &mut Document) {
 }
 
 /// Give every frame of each thread the first frame's writing direction, and re-flow each thread in
-/// which that changes a frame: for a document restored from a file as it was saved.
+/// which that changes a frame, in the fonts its file carries for it: for a document restored from a
+/// file as it was saved.
 pub(crate) fn share_orientation(doc: &mut Document) {
     let before = doc.clone();
     for thread in doc.text_threads.clone() {
@@ -626,7 +635,7 @@ pub(crate) fn share_orientation(doc: &mut Document) {
             }
         }
     }
-    reflow(&before, doc);
+    super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
 }
 
 /// Mark the frames of each thread whose first paragraph continues from the frame before

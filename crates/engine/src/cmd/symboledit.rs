@@ -753,15 +753,23 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
+        let fonts = super::fileio::edited_story_fonts(doc, &source);
+        let mut runs = vectorcraft_text::thread::story(&source);
+        super::fileio::name_story_fonts(&mut runs, &fonts);
         let fragment = TypeFragment {
-            runs: vectorcraft_text::thread::story(&source),
+            runs,
             paras: vectorcraft_text::thread::story_paras(&source, &[]),
             ruby: vectorcraft_text::thread::story_ruby(&source),
         };
         for ((id, frame), (part, lead)) in
             ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
         {
-            if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
+            let mut next = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical);
+            if !fonts.is_empty() {
+                next = next.and_then(|next| super::fileio::fitted_in_story_fonts(doc, frame, next, &fonts));
+            }
+            if let Some(next) = next {
                 updates.insert(*id, next);
             }
         }
