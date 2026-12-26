@@ -2766,6 +2766,8 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     piece.extras_mut().mask = None;
     // So do the text wrap options, for type to wrap around all the copies as one object.
     piece.extras_mut().wrap = None;
+    // And the attributes (SVG id, data, events, URL) and slice options, which are of the whole art.
+    (piece.extras_mut().attrs, piece.extras_mut().slice) = (None, None);
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too.
