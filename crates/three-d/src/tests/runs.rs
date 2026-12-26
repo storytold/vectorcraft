@@ -102,7 +102,9 @@ fn a_profile_that_runs_back_over_itself_has_no_cut_faces() {
         let path = profile(data);
         let surfaces = listed(&path, bounds, o);
         assert!(!surfaces.is_empty() && surfaces.iter().all(|s| s.kind == SurfaceKind::Wall), "{data}: {surfaces:?}");
-        assert!(revolve(&path, bounds, o).unwrap().iter().all(|f| f.end.is_none()), "{data}");
+        let faces = revolve(&path, bounds, o).unwrap();
+        assert!(!faces.is_empty(), "{data}");
+        assert!(faces.iter().all(|f| f.end.is_none()), "{data}");
     }
 }
 
@@ -294,6 +296,7 @@ fn art_on_every_surface_is_inside_it_and_never_mirrored() {
                 for cell in faces.iter().filter_map(|f| f.surface.as_ref()) {
                     let surface = surfaces[cell.surface];
                     let within = |p: &Point| (-1e-6..=surface.width + 1e-6).contains(&p.x) && (-1e-6..=surface.height + 1e-6).contains(&p.y);
+                    assert!(cell.uv.len() >= 3, "{cell:?} on {surface:?}");
                     assert!(cell.uv.iter().all(within), "{cell:?} on {surface:?}");
                     let (page, flat) = (signed_area(&cell.page), signed_area(&cell.uv));
                     if cell.outward && page.abs() > 1e-3 {
