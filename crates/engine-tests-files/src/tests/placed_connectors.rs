@@ -218,8 +218,8 @@ fn expanding_a_turned_instance_of_a_placed_symbol_keeps_the_drawn_route() {
     assert!(((first.y / first.x).abs() - 30f64.to_radians().tan()).abs() < 1e-6, "{legs:?}");
 }
 
-/// Symbol and pattern art that comes along with placed art keeps its connectors attached, and
-/// placing the file again shares it.
+/// Symbol and pattern art that comes along with placed art keeps its connectors attached. Placing
+/// the file again shares it, and art drawn the same whose line is attached to nothing is not shared.
 #[test]
 fn connectors_in_placed_symbols_and_patterns_stay_attached() {
     let dir = Folder::new("placed-connector-definitions");
@@ -247,6 +247,17 @@ fn connectors_in_placed_symbols_and_patterns_stay_attached() {
     let once = names(&s);
     s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
     assert_eq!(names(&s), once);
+
+    let loose = dir.file("loose.vectorcraft");
+    for n in Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap().iter_mut().chain(&mut d.patterns[0].art) {
+        if let Some(extras) = Arc::make_mut(n).extras_if_any() {
+            extras.connector = None;
+        }
+    }
+    write(&loose, &vectorcraft_format::save_file(&d));
+    s.execute("file.place", &json!({"path": loose, "link": false})).unwrap();
+    let count = |names: [Value; 2]| names.map(|n| n.as_array().unwrap().len());
+    assert_eq!(count(names(&s)), count(once).map(|n| n + 1), "a line attached to nothing is other art");
 
     let doc = &s.doc().unwrap().doc;
     let symbol = doc.symbol("Joined").unwrap().art.children().unwrap().clone();
