@@ -772,12 +772,14 @@ impl Placing {
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
 /// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
-/// character flags for text rendering. Separations always honour them.
+/// character flags for text rendering, and opacity masks draw without overprints, so theirs keep
+/// their blending modes. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
     if set.output.mode.separates() || how == PrintOverprints::Preserve {
         return;
     }
+    let source = (how == PrintOverprints::Simulate).then(|| doc.clone());
     let discard_white = DiscardWhite::of(doc);
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     let nodes = doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
@@ -793,6 +795,9 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
         apply(n, &doc.images);
     }
     doc.change_placed_art(|doc, n| apply(n, &doc.images));
+    if let Some(source) = source {
+        plates::keep_mask_definitions(&source, doc);
+    }
 }
 
 /// Whether composite PDF output of `doc` with `set` writes every color as plain sRGB

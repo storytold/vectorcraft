@@ -1897,18 +1897,32 @@ impl Document {
     }
 
     fn placed_art_where(&self, mut include: impl FnMut(&str) -> bool) -> Vec<(String, Arc<Node>)> {
+        let keys = self.placed_reads.files.keys().filter(|key| include(key));
+        keys.filter_map(|key| Some((key.clone(), self.placed_art_of(key)?))).collect()
+    }
+
+    /// [`Self::placed_art`] of the file placed under `key`; `None` when it was not read.
+    pub fn placed_art_of(&self, key: &str) -> Option<Arc<Node>> {
+        let read = self.placed_reads.files.get(key)?.as_ref()?;
         let scoped = self.placed_reads.brush_dependencies.is_some();
-        let reads = self.placed_reads.files.iter().filter(|(key, _)| include(key)).filter_map(|(key, read)| Some((key, read.as_ref()?)));
-        reads.map(|(key, read)| (key.clone(), Arc::new(read.named_art(&prefix(key), scoped.then_some(key.as_str()))))).collect()
+        Some(Arc::new(read.named_art(&prefix(key), scoped.then_some(key))))
     }
 
     /// [`Self::placed_art`] of the files that the layers show, in the art of symbols, patterns and
-    /// other files too.
+    /// other files too. The files in the art of brushes and opacity masks are left out.
     pub fn used_placed_art(&self) -> Vec<(String, Arc<Node>)> {
+        self.used_placed_art_with_brushes(|_, _| vec![])
+    }
+
+    /// [`Self::used_placed_art`], with the files in the art of the brushes that strokes draw with.
+    /// `brush_art` gives the art of the brush a stroke names, its resources named as this document
+    /// has them: the first name is the key of the placed file whose brush it is, `None` for a brush
+    /// of this document.
+    pub fn used_placed_art_with_brushes<'a>(&'a self, brush_art: impl Fn(Option<&str>, &str) -> Vec<&'a Node>) -> Vec<(String, Arc<Node>)> {
         if self.placed_reads.files.is_empty() {
             return vec![];
         }
-        let used = self.used_placements(|_| false);
+        let used = self.used_placements(brush_art, |_| false);
         self.placed_art_where(|key| used.contains(key))
     }
 

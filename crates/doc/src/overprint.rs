@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
+use crate::placed_document::RESOURCE_PREFIX;
 use crate::{Document, ImageBlob, Node, NodeId, NodeKind};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
@@ -399,43 +400,64 @@ impl Document {
     /// opacity masks isn't looked at.
     pub fn has_overprint(&self) -> bool {
         let mut found = false;
-        self.used_placements(|art| {
+        let stop = |art: &Node| {
             found = overprints_anywhere(art, true, true) || art.has_overprint();
             found
-        });
+        };
+        self.used_placements(|_, _| vec![], stop);
         found
     }
 
     /// Calls `stop` with the art of the layers, of the symbols and patterns it uses and of the files
     /// placed in it, each once, until it returns true. Gives the keys of the placed files found.
-    pub(crate) fn used_placements(&self, mut stop: impl FnMut(&Arc<Node>) -> bool) -> BTreeSet<String> {
+    ///
+    /// `brush_art` gives the art of the brush a stroke names, with names as this document has them,
+    /// to look at too: the first name is the key of the placed file whose brush it is, if any.
+    pub(crate) fn used_placements<'a>(
+        &'a self,
+        brush_art: impl Fn(Option<&str>, &str) -> Vec<&'a Node>,
+        mut stop: impl FnMut(&Node) -> bool,
+    ) -> BTreeSet<String> {
         // Art, with what comes before the names it uses in this document: the art of a placed
         // document has the names its own file gives them, unless this document replaced it.
-        let mut waiting: Vec<(&Arc<Node>, String)> = self.layers.iter().map(|l| (l, String::new())).collect();
-        let (mut used, mut read) = (BTreeSet::new(), BTreeSet::new());
+        let mut waiting: Vec<(&Node, String)> = self.layers.iter().map(|l| (l.as_ref(), String::new())).collect();
+        let (mut used, mut read, mut brushes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         while let Some((art, prefix)) = waiting.pop() {
             if stop(art) {
                 break;
             }
+            // The file whose names the art has.
+            let file = prefix.strip_prefix(RESOURCE_PREFIX).and_then(|key| key.strip_suffix('/'));
             art.walk(&mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     let key = format!("{prefix}{}", p.key);
-                    waiting.extend(self.mounted_art(&key).filter(|_| read.insert(key.clone())));
+                    waiting.extend(self.mounted_art(&key).filter(|_| read.insert(key.clone())).map(|(art, prefix)| (art.as_ref(), prefix)));
                 }
-                let runs = match &n.kind {
-                    NodeKind::Text(t) => t.runs.as_slice(),
-                    _ => &[],
+                let (runs, type_path) = match &n.kind {
+                    NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref()),
+                    _ => (&[][..], None),
                 };
+                for row in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+                    let stroke = match row {
+                        crate::AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 => stroke,
+                        _ => continue,
+                    };
+                    let Some(name) = stroke.brush.as_deref() else { continue };
+                    let owner = stroke.brush_placement.as_deref().or(file);
+                    if brushes.insert((owner.map(str::to_owned), name.to_owned())) {
+                        waiting.extend(brush_art(owner, name).into_iter().map(|art| (art, String::new())));
+                    }
+                }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
                 for (pattern, name) in crate::depth::uses(n).chain(inline).chain(overrides) {
                     let name = format!("{prefix}{name}");
                     if pattern {
                         let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a, String::new())));
+                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a.as_ref(), String::new())));
                     } else {
                         let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.map(|s| (&s.art, String::new())));
+                        waiting.extend(def.map(|s| (s.art.as_ref(), String::new())));
                     }
                 }
             });
@@ -464,7 +486,9 @@ impl Document {
 fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
         || (images && n.extras().colorize_overprint)
-        || (characters && matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)))
+        || matches!(&n.kind, NodeKind::Text(t)
+            if t.type_path_paint.as_deref().is_some_and(|a| a.items.iter().any(|i| i.overprint()))
+                || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)))
         || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images, characters)))
 }
 
@@ -493,9 +517,14 @@ fn clear(a: &mut Arc<Node>, images: bool, characters: bool) {
     for it in &mut n.appearance.items {
         *it.overprint_mut() = false;
     }
-    if characters && let NodeKind::Text(t) = &mut n.kind {
-        for r in &mut t.runs {
-            (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
+    if let NodeKind::Text(t) = &mut n.kind {
+        for it in t.type_path_paint.iter_mut().flat_map(|a| &mut a.items) {
+            *it.overprint_mut() = false;
+        }
+        if characters {
+            for r in &mut t.runs {
+                (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
+            }
         }
     }
     // Also the flag an image keeps after its color is removed.
@@ -845,6 +874,25 @@ mod tests {
         clear_overprints(&mut a);
         Arc::make_mut(&mut a).extras_mut().colorize = Some(Box::new(cmyk(0.0, 0.0, 0.0, 1.0)));
         assert!(!a.colorize_overprints(), "a color given later knocks out");
+    }
+
+    #[test]
+    fn clearing_overprints_clears_type_path_rows() {
+        let black = Paint::solid(Color::BLACK);
+        let mut path = Appearance::basic(black.clone(), black, 1.0);
+        for row in &mut path.items {
+            *row.overprint_mut() = true;
+        }
+        let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        text.type_path_paint = Some(Box::new(path));
+        let node = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        for (images, characters) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut copy = Arc::clone(&node);
+            assert!(overprints_anywhere(&copy, images, characters));
+            clear(&mut copy, images, characters);
+            assert!(!copy.has_overprint());
+        }
     }
 
     #[test]
