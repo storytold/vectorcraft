@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fax::{BitWriter, Bits};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::import;
-use super::tests::{all, eps, fastest_png, read};
+use super::tests::{all, eps, fastest_png, fill, objects, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
@@ -75,6 +76,16 @@ fn procedures_reading_one_file_are_read_in_turn() {
 fn separate_sources_keep_their_planes() {
     let r = read("30 20 scale 3 2 8 [3 0 0 -2 0 2] <ff0000102030> <00ff00405060> <0000ff708090> true 3 colorimage");
     assert_eq!(pixels(&r, 3, 2), [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [16, 64, 112, 255], [32, 80, 128, 255], [48, 96, 144, 255]]);
+}
+
+/// An image of indexes into a table of ink tints takes the colors of the tint transform.
+#[test]
+fn an_indexed_image_over_inks_goes_through_the_tint_transform() {
+    let r = read(
+        "[/Indexed [/DeviceN [/One /Two] /DeviceRGB { 0 }] 1 <ff0000ff>] setcolorspace 30 20 scale \
+         << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 255] /ImageMatrix [2 0 0 -1 0 1] /DataSource <0001> >> image",
+    );
+    assert_eq!(pixels(&r, 2, 1), [[255, 0, 0, 255], [0, 255, 0, 255]]);
 }
 
 /// A program run from a file (`filter cvx exec`, as Ghostscript's `eps2write` runs each page's
@@ -640,16 +651,18 @@ fn the_data_of_an_image_too_large_to_read_is_skipped() {
 fn an_image_over_the_pixel_cap_is_read_at_a_lower_resolution() {
     // 9000 × 8000 one-bit samples, every row the same: its left half ones, painted.
     let row = format!("{}{}", "ff".repeat(563), "00".repeat(562));
-    let r = read(&format!("0 0 1 setrgbcolor 90 80 scale 9000 8000 true [9000 0 0 -8000 0 8000] <{row}> imagemask"));
+    let r = read(&format!("0 0 1 setrgbcolor 13500 12000 scale 9000 8000 true [9000 0 0 -8000 0 8000] <{row}> imagemask"));
     assert!(r.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", r.warnings);
     let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
     assert!(image.extras().colorize.is_some());
     let NodeKind::Image(im) = &image.kind else { panic!("an image") };
     assert_eq!((im.width, im.height), (4500, 4000));
-    // Its 4500 × 4000 pixels cover the 90 × 80 points the image does.
+    // Its 4500 × 4000 pixels cover the 13,500 × 12,000 points the image does.
     let corner = im.xf * kurbo::Point::new(4500.0, 4000.0);
     let origin = im.xf * kurbo::Point::ZERO;
-    assert!(((corner - origin).x.abs() - 90.0).abs() < 1e-6 && ((corner - origin).y.abs() - 80.0).abs() < 1e-6, "{:?}", im.xf);
+    assert!(((corner - origin).x.abs() - 13500.0).abs() < 1e-6 && ((corner - origin).y.abs() - 12000.0).abs() < 1e-6, "{:?}", im.xf);
+    // Its own samples are 1.5 points across, too fine for hard pixels, though those read are 3.
+    assert!(!image.extras().pixelated);
     // Left half painted (black in the grayscale image the fill color colorizes), right half not.
     assert_eq!(pixel(&r.document, 100, 2000)[0], 0);
     assert_eq!(pixel(&r.document, 4400, 2000)[0], 255);
@@ -743,6 +756,24 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
     }
 }
 
+/// Once an image is left out because the program's memory is used up, the memory budget refuses
+/// every byte asked for: the operators and names read after it ask for none, so the art they draw
+/// still opens. The strings leave less of the 1 GiB than the rows of the image need.
+#[test]
+fn art_after_an_image_left_out_for_memory_still_opens() {
+    let packed = crate::ps::ascii85(&crate::ps::deflate(&[0u8; 64]));
+    let r = read(&format!(
+        "250 {{ 4194304 string pop }} repeat\n\
+         10000 10000 8 [1 0 0 1 0 0] currentfile /ASCII85Decode filter /FlateDecode filter image\n{packed}\n\
+         1 dict 1 dict copy {{ pop pop }} forall 0 0 1 setrgbcolor /X 10 def X X 80 80 rectfill"
+    ));
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);
+    let o = super::tests::objects(&r.document);
+    assert_eq!(o.len(), 1, "{:?}", r.warnings);
+    assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))));
+}
+
 /// Measuring the data of an image too large to hold decompresses it, and that is charged to the
 /// operation budget: a program kept in a reusable stream, whose image over compressed zeros is
 /// left out and measured again each time a loop runs the stream from its start, runs out of the
@@ -789,6 +820,207 @@ fn the_mask_data_of_an_image_left_out_is_skipped() {
         let o = super::tests::objects(&r.document);
         assert_eq!(o.len(), 1, "{program}: {:?}", r.warnings);
         assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))), "{program}");
+    }
+}
+
+/// An ImageType 3 of `w` × `h` RGB pixels with `bpc`-bit samples, its mask of the same size
+/// interleaved with them as `InterleaveType` `interleave` says, read from `source`.
+fn interleaved(interleave: u8, size: (u32, u32), bpc: u8, source: &str) -> String {
+    interleaved_with(interleave, (size, bpc), (size, bpc), source)
+}
+
+/// [`interleaved`], with the size and the bit depth of the image and of the mask each its own.
+fn interleaved_with(interleave: u8, image: ((u32, u32), u8), mask: ((u32, u32), u8), source: &str) -> String {
+    let of = |((w, h), bpc): ((u32, u32), u8)| format!("/ImageType 1 /Width {w} /Height {h} /BitsPerComponent {bpc} /ImageMatrix [{w} 0 0 {h} 0 0]");
+    format!(
+        "/DeviceRGB setcolorspace << /ImageType 3 /InterleaveType {interleave} \
+         /DataDict << {} /Decode [0 1 0 1 0 1] /DataSource {source} >> /MaskDict << {} /Decode [0 1] >> >> image",
+        of(image),
+        of(mask)
+    )
+}
+
+/// The one object of `r` is the blue square the program paints when it goes on after an image.
+fn assert_blue_square_alone(r: &crate::Imported, what: &str) {
+    let o = super::tests::objects(&r.document);
+    assert_eq!(o.len(), 1, "{what}: {:?}", r.warnings);
+    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    assert_eq!(super::tests::fill(&o[0]), Some(&blue), "{what}");
+}
+
+/// An image whose mask is interleaved with it, by sample (`InterleaveType` 1) or by row (2), and
+/// whose samples and the mask's are more than the reader holds together is refused before its
+/// data is read and split: left out with its data skipped, so that the art after it is read. The
+/// read stops with the limit when the samples alone are more and it is within the pixel cap.
+#[test]
+fn interleaved_data_too_large_to_hold_is_refused_before_it_is_split() {
+    use crate::import::data::{last_split, with_data_limit};
+    const LIMIT: usize = 1 << 20;
+    last_split();
+    let (large, small) = ((10000, 10000), (64, 64));
+    for (what, limit, image) in [
+        // Over the pixel cap: 37.5 MB of 1-bit samples and 12.5 MB of mask. The reader holds
+        // less than the samples, then the samples but not the mask besides them.
+        ("by sample, samples too large", LIMIT, interleaved(1, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by row, samples too large", LIMIT, interleaved(2, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by sample, too large with the mask", 40_000_000, interleaved(1, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by row, too large with the mask", 40_000_000, interleaved(2, large, 1, "currentfile /ASCIIHexDecode filter")),
+        // Within the pixel cap: 960 KiB of 8-bit samples and 320 KiB of mask.
+        ("by sample, small, too large with the mask", LIMIT, interleaved(1, (640, 512), 8, "currentfile /ASCIIHexDecode filter")),
+        ("by row, small, too large with the mask", LIMIT, interleaved(2, (640, 512), 8, "currentfile /ASCIIHexDecode filter")),
+        // The mask alone is over the pixel cap.
+        ("by row, mask too large", LIMIT, interleaved_with(2, (small, 1), (large, 1), "currentfile /ASCIIHexDecode filter")),
+    ] {
+        let program = format!("{image}\n0a1b 2c3d 4e5f>\n0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = with_data_limit(limit, || read(&program));
+        assert_eq!(last_split(), None, "{what}: no samples are made for an image left out");
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}: {:?}", r.warnings);
+        assert_blue_square_alone(&r, what);
+    }
+    for interleave in [1, 2] {
+        // Within the cap: 3 MiB of 8-bit samples and 1 MiB of mask.
+        let stops = eps(&interleaved(interleave, (1024, 1024), 8, "(x)"));
+        let e = with_data_limit(LIMIT, || import(&stops)).unwrap_err();
+        assert_eq!(last_split(), None, "InterleaveType {interleave}: no samples are made for an image refused");
+        assert!(e.contains("too large"), "InterleaveType {interleave}: {e}");
+    }
+    // A bit depth no image has is an error the program can catch, whatever size it would give.
+    let square = (1024, 1024);
+    for (what, image) in [
+        ("by sample, wrong bit depth", interleaved(1, square, 32, "(x)")),
+        ("by row, wrong bit depth", interleaved(2, square, 32, "(x)")),
+        ("by row, wrong bit depth of the mask", interleaved_with(2, (square, 1), (square, 32), "(x)")),
+    ] {
+        let caught = format!("{{ {image} }} stopped pop 0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = with_data_limit(LIMIT, || read(&caught));
+        assert_eq!(last_split(), None, "{what}: no samples are made");
+        assert_blue_square_alone(&r, what);
+    }
+}
+
+/// The buffer for interleaved data stops counting against the memory budget when reading the data
+/// fails with an error the program catches: eight images of 256 MiB of data each, whose procedure
+/// stops, leave the 1 GiB budget as it was, and the art after them is read.
+#[test]
+fn interleaved_data_that_fails_to_read_stops_counting() {
+    for interleave in [1, 2] {
+        let image = interleaved(interleave, (8192, 8192), 8, "{ stop }");
+        let r = read(&format!("8 {{ {{ {image} }} stopped pop }} repeat 0 0 1 setrgbcolor 10 10 80 80 rectfill"));
+        assert_blue_square_alone(&r, &format!("InterleaveType {interleave}"));
+    }
+}
+
+/// What a data procedure gives before it stops the read is charged to the operation budget: twenty
+/// images whose procedure gives 3 of their 4 MiB and then stops run out of a budget of 100,000
+/// operations (and 64 for each byte of the program), which their few operators alone don't use up.
+#[test]
+fn interleaved_data_that_fails_to_read_in_a_loop_runs_out_of_the_budget() {
+    for interleave in [1, 2] {
+        let image = interleaved(interleave, (1024, 1024), 8, "{ k 48 lt { /k k 1 add def s } { stop } ifelse }");
+        let body = format!("/s 65535 string def 20 {{ /k 0 def {{ {image} }} stopped pop }} repeat");
+        super::interp::with_ops_limit(100_000, || super::tests::runs_out_of_budget(&body));
+    }
+}
+
+/// What the data procedure of an image left out does is the program's, as when the image is read:
+/// an error or `stop` in it is caught by the `stopped` around the image, and its `quit` ends the
+/// program, as does one that calls itself without end. One that reads more than the reader holds
+/// only ends the skipping.
+#[test]
+fn a_data_procedure_that_stops_or_quits_while_an_image_is_left_out_does_so_for_the_program() {
+    const LIMIT: usize = 1 << 20;
+    let large = (10000, 10000);
+    let images = |source: &str| {
+        [
+            ("by sample", interleaved(1, large, 8, source)),
+            ("by row", interleaved(2, large, 8, source)),
+            (
+                "the mask's own source",
+                format!(
+                    "/DeviceRGB setcolorspace << /ImageType 3 /InterleaveType 3 /DataDict << /ImageType 1 /Width 10000 /Height 10000 \
+                     /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /ImageMatrix [1 0 0 1 0 0] /DataSource (x) >> \
+                     /MaskDict << /ImageType 1 /Width 10 /Height 10 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [1 0 0 1 0 0] \
+                     /DataSource {source} >> >> image"
+                ),
+            ),
+            ("no mask", format!("10000 10000 8 [1 0 0 1 0 0] {source} false 3 colorimage")),
+        ]
+    };
+    for source in ["{ stop }", "{ 1 0 idiv }"] {
+        for (what, image) in images(source) {
+            let r = read(&format!("{{ {image} }} stopped {{ 0 0 1 setrgbcolor 10 10 80 80 rectfill }} if"));
+            assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}, {source}: {:?}", r.warnings);
+            assert_blue_square_alone(&r, &format!("{what}, {source}"));
+        }
+    }
+    for (what, image) in images("{ quit }") {
+        let r = read(&format!("0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
+        assert_blue_square_alone(&r, &format!("{what}, quit"));
+    }
+    for (what, image) in images("{ p }") {
+        let r = read(&format!("/p {{ p }} def 0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
+        assert!(r.warnings.iter().any(|w| w.contains("procedures nest too deeply")), "{what}, endless calls: {:?}", r.warnings);
+        assert_blue_square_alone(&r, &format!("{what}, endless calls"));
+    }
+    // The file the procedure reads decodes to twice what the reader holds.
+    let packed = crate::ps::ascii85(&crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    for (what, image) in images("{ F 4096 string readstring pop }") {
+        let program =
+            format!("/F currentfile /ASCII85Decode filter /FlateDecode filter def {image}\n{packed}\n0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = crate::import::data::with_data_limit(LIMIT, || read(&program));
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}, too much data: {:?}", r.warnings);
+        assert_blue_square_alone(&r, &format!("{what}, too much data"));
+    }
+}
+
+/// The data procedures of an image left out, one for each component, are called in turn, as when
+/// the image is read: here each stops the program when it is called out of its turn.
+#[test]
+fn the_data_procedures_of_an_image_left_out_are_called_in_turn() {
+    let turn = |i: u32| format!("{{ k {i} ne {{ stop }} if /k k 1 add 3 mod def s }}");
+    let program = format!(
+        "/k 0 def /s 65535 string def {{ 10000 10000 1 [1 0 0 1 0 0] {} {} {} true 3 colorimage }} stopped not \
+         {{ 0 0 1 setrgbcolor 10 10 80 80 rectfill }} if",
+        turn(0),
+        turn(1),
+        turn(2)
+    );
+    let r = crate::import::data::with_data_limit(1 << 20, || read(&program));
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert_blue_square_alone(&r, "in turn");
+}
+
+/// An image left out with a file and data procedures as its sources has the file's data skipped
+/// before a procedure is called, as the image decodes the file first: a procedure that stops
+/// leaves the program past that data. The data decompresses to twice what the reader holds.
+#[test]
+fn the_file_of_an_image_left_out_is_skipped_before_its_procedures_are_called() {
+    const LIMIT: usize = 1 << 20;
+    let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+        /source currentfile /FlateDecode filter def \
+        { 10000 10000 8 [1 0 0 1 0 0] source { stop } { stop } true 3 colorimage } stopped\n"
+        .to_vec();
+    file.extend(crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    file.extend(b"\n{ 0 0 1 setrgbcolor 10 10 80 80 rectfill } if\nshowpage\n%%EOF\n");
+    let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert_blue_square_alone(&r, "a file and procedures");
+}
+
+/// The samples made from interleaved data count against the memory budget besides the data they
+/// are split from, while both are held.
+#[test]
+fn samples_split_from_interleaved_data_count_against_the_memory_budget() {
+    // 256 × 256 pixels of three 8-bit samples and a mask's.
+    const SAMPLES: usize = 256 * 256 * 4;
+    for interleave in [1, 2] {
+        let r = read(&interleaved(interleave, (256, 256), 8, "(x)"));
+        let (held, counted) = crate::import::data::last_split().expect("interleaved data is split");
+        assert_eq!(held, SAMPLES, "InterleaveType {interleave}");
+        assert!((2 * SAMPLES..3 * SAMPLES).contains(&counted), "InterleaveType {interleave}: {counted} bytes counted");
+        // Every sample is an `x` (120), the mask's too, which paints below one half.
+        assert!(r.warnings.is_empty(), "InterleaveType {interleave}: {:?}", r.warnings);
+        assert_eq!(pixel(&r.document, 255, 255), [120, 120, 120, 255], "InterleaveType {interleave}");
     }
 }
 
@@ -964,4 +1196,755 @@ fn a_one_bit_image_stays_an_opaque_image() {
     assert_eq!(image.extras().colorize, None);
     let px = pixels(&r, 8, 1);
     assert_eq!((px[0], px[7]), ([255, 255, 255, 255], [0, 0, 0, 255]));
+}
+
+/// Whether image `n` and its opacity mask, when it has one, are drawn with hard pixels.
+fn hard_pixels(n: &Node) -> (bool, Option<bool>) {
+    (n.extras().pixelated, n.extras().mask.as_ref().map(|m| m.art.extras().pixelated))
+}
+
+/// Without `Interpolate` (PLRM 3rd ed. §4.10: false by default) an image enlarged to coarse
+/// pixels is drawn with hard pixels, as PostScript paints it; with `Interpolate true`, or finer
+/// pixels (a photo), it is smoothed as placed images are. A coarse CMYK image's opacity mask
+/// keeps the same hard edges.
+#[test]
+fn coarse_images_without_interpolate_draw_hard_pixels() {
+    let pixelated = |program: &str| hard_pixels(&first_image(&read(program)));
+    let dict = |extra: &str, (w, h): (f64, f64)| {
+        format!(
+            "{w} {h} scale /DeviceGray setcolorspace << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 {extra} \
+             /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource <00ff ff00> >> image"
+        )
+    };
+    // 2 × 2 pixels over 100 points: 50 points a pixel.
+    let large = (100.0, 100.0);
+    assert_eq!(pixelated(&dict("", large)), (true, None));
+    assert_eq!(pixelated(&dict("/Interpolate false", large)), (true, None));
+    assert_eq!(pixelated(&dict("/Interpolate true", large)), (false, None));
+    // The operand forms, which have no such entry, and an image mask, colorized or the opacity mask
+    // of the area it paints with a pattern.
+    assert_eq!(pixelated("100 100 scale 2 2 1 [2 0 0 -2 0 2] {<40c0>} image"), (true, None));
+    let stencil = "100 100 scale 2 2 true [2 0 0 -2 0 2] {<40c0>} imagemask";
+    assert_eq!(pixelated(stencil), (true, None));
+    let pattern = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                   /PaintProc { pop 1 0 0 setrgbcolor 0 0 2 2 rectfill } >> matrix makepattern setpattern";
+    let r = read(&format!("{pattern} {stencil}"));
+    let marks: Vec<_> = all(&r.document).iter().filter_map(|n| n.extras().mask.as_ref()).map(|m| hard_pixels(&m.art)).collect();
+    assert_eq!(marks, [(true, None)]);
+    // At exactly 2 points a pixel it is coarse; just under, or coarse one way only, it isn't.
+    assert_eq!(pixelated(&dict("", (4.0, 4.0))), (true, None));
+    // 61 samples over 122 points: 2 points each, a hair less once the matrix is inverted.
+    assert_eq!(pixelated(&format!("122 122 scale 61 61 1 [61 0 0 -61 0 61] <{}> image", "a5".repeat(8 * 61))), (true, None));
+    assert_eq!(pixelated(&dict("", (3.98, 3.98))), (false, None));
+    assert_eq!(pixelated(&dict("", (100.0, 3.98))), (false, None));
+    // The size counts as drawn, turned a quarter turn here.
+    assert_eq!(pixelated(&format!("50 50 translate 90 rotate {}", dict("", (4.0, 4.0)))), (true, None));
+    // A CMYK image with transparent pixels: its mask too.
+    let cmyk = "100 100 scale /DeviceCMYK setcolorspace << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 \
+                /MaskColor [0 0 0 0] /Decode [0 1 0 1 0 1 0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource <00000000 ff000000> >> image";
+    assert_eq!(pixelated(cmyk), (true, Some(true)));
+}
+
+/// An image in a tiling pattern's cell is as coarse as the pattern draws it, not as its size in
+/// the cell's own space; a pattern in the cell of another is measured through both.
+#[test]
+fn an_image_in_a_pattern_cell_is_coarse_as_the_pattern_draws_it() {
+    let marks = |program: &str| -> Vec<bool> {
+        let r = read(program);
+        let images = r.document.patterns.iter().flat_map(|p| &p.art).filter(|n| matches!(n.kind, NodeKind::Image(_)));
+        images.map(|n| n.extras().pixelated).collect()
+    };
+    // A 2 × 2 image over the whole cell, `size` units across.
+    let cell = |size: f64| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {size} {size}] /XStep {size} /YStep {size} \
+             /PaintProc {{ pop {size} {size} scale 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image }} >> def "
+        )
+    };
+    let paint = |k: f64| format!("P [{k} 0 0 {k} 0 0] makepattern setpattern 0 0 100 100 rectfill");
+    assert_eq!(marks(&format!("{}{}", cell(1.0), paint(20.0))), [true], "10 points a pixel, half a unit in the cell");
+    assert_eq!(marks(&format!("{}{}", cell(1000.0), paint(0.002))), [false], "1 point a pixel, 500 units in the cell");
+    // The cell of an outer pattern, itself drawn 10 times larger, painted with the inner one.
+    let outer = "/Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                 /PaintProc { pop P [2 0 0 2 0 0] makepattern setpattern 0 0 4 4 rectfill } >> def \
+                 Q [10 0 0 10 0 0] makepattern setpattern 0 0 100 100 rectfill";
+    assert_eq!(marks(&format!("{}{outer}", cell(1.0))), [true], "10 points a pixel through both");
+}
+
+/// A pattern set again at another size has a swatch of its own where its image is coarse at one of
+/// the sizes and not at the other, whichever comes first, also when the image is in the cell of
+/// another pattern. Sizes that draw it alike share one swatch.
+#[test]
+fn a_pattern_set_again_at_another_size_measures_its_image_again() {
+    /// Whether the image in pattern `name`, or in the pattern its art is filled with, has hard pixels.
+    fn sharp(d: &Document, name: &str) -> bool {
+        let art = &d.patterns.iter().find(|p| p.name == name).unwrap().art;
+        let own = art.iter().find(|n| matches!(n.kind, NodeKind::Image(_))).map(|n| n.extras().pixelated);
+        own.unwrap_or_else(|| {
+            let inner = art.iter().find_map(|n| match fill(n) {
+                Some(Paint::Pattern { pattern, .. }) => Some(pattern),
+                _ => None,
+            });
+            sharp(d, inner.expect("a pattern in the cell"))
+        })
+    }
+    // P: a 2 × 2 image over a cell 1 unit across. Q: a cell 4 units across painted with P at twice
+    // its size.
+    let patterns = "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                    /PaintProc { pop 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+                    /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                    /PaintProc { pop P [2 0 0 2 0 0] makepattern setpattern 0 0 4 4 rectfill } >> def ";
+    // Each square's pattern, numbered in the order of first use, and whether its image has hard
+    // pixels, for the pattern and matrix it is painted with.
+    let painted = |uses: &[(&str, &str)]| -> Vec<(usize, bool)> {
+        let squares = uses.iter().enumerate().map(|(i, (p, m))| format!("{p} [{m}] makepattern setpattern {} 0 8 8 rectfill ", 10 * i));
+        let r = read(&format!("{patterns}{}", squares.collect::<String>()));
+        let names: Vec<String> = objects(&r.document)
+            .iter()
+            .map(|n| match fill(n) {
+                Some(Paint::Pattern { pattern, .. }) => pattern.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect();
+        let mut seen: Vec<&String> = vec![];
+        let number = |name| {
+            let at = seen.iter().position(|n| *n == name).unwrap_or(seen.len());
+            if at == seen.len() {
+                seen.push(name);
+            }
+            at
+        };
+        let numbers: Vec<usize> = names.iter().map(number).collect();
+        numbers.into_iter().zip(&names).map(|(n, name)| (n, sharp(&r.document, name))).collect()
+    };
+    // 10, 0.5, 4 (turned a quarter) and 1 points a pixel.
+    let (large, small, turned, smaller) = ("20 0 0 20 0 0", "1 0 0 1 0 0", "0 8 -8 0 0 0", "2 0 0 2 0 0");
+    assert_eq!(painted(&[("P", large), ("P", small), ("P", turned), ("P", smaller)]), [(0, true), (1, false), (0, true), (1, false)]);
+    assert_eq!(painted(&[("P", small), ("P", large), ("P", smaller), ("P", turned)]), [(0, false), (1, true), (0, false), (1, true)]);
+    // 10 × 0.5 points a pixel is not coarse, nor is 15 × 0.5: the two share a swatch.
+    let (wide, wider) = ("20 0 0 1 0 0", "30 0 0 1 0 0");
+    assert_eq!(painted(&[("P", large), ("P", wide), ("P", wider)]), [(0, true), (1, false), (1, false)]);
+    // Through Q: 20, 1 and 8 points a pixel. In the second, Q's first cell takes the swatch P has.
+    assert_eq!(painted(&[("Q", large), ("Q", small), ("Q", turned)]), [(0, true), (1, false), (0, true)]);
+    assert_eq!(painted(&[("P", large), ("Q", large), ("Q", small)]), [(0, true), (1, true), (2, false)]);
+}
+
+/// The colors in a pattern's cell count once toward the document's color mode, however many
+/// swatches its images make of it.
+#[test]
+fn a_pattern_with_two_swatches_counts_its_colors_once() {
+    let r = read(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop 1 0 0 setrgbcolor 0 0 0.2 0.2 rectfill 0 0 1 setrgbcolor 0.5 0 0.2 0.2 rectfill \
+         2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+         1 0 0 0 setcmykcolor 0 20 8 8 rectfill 0 1 0 0 setcmykcolor 10 20 8 8 rectfill 0 0 1 0 setcmykcolor 20 20 8 8 rectfill \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    assert_eq!(r.document.patterns.len(), 2);
+    assert_eq!(r.document.color_mode, ColorMode::Cmyk, "3 CMYK fills, 2 RGB fills in the cell");
+}
+
+/// After `D begin 42`, whether 42 is still the one operand and `D` the current dictionary.
+const STACKS_KEPT: &str = "count 1 eq exch 42 eq and currentdict D eq and";
+
+/// A pattern whose `PaintProc` raises an error, draws nothing or finds its image's file at or near
+/// the end when it runs again for another size keeps the swatch it has, and the program goes on
+/// with its stacks as they were. It isn't run a third time for one more use at that size.
+#[test]
+fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
+    let image = "2 2 8 [2 0 0 -2 0 2]";
+    let once = |again: &str| ("00ffff00", format!("runs 1 eq {{ {image} {{<00ffff00>}} image }} {{ {again} }} ifelse"));
+    // The file has 4 bytes for the image, then none, or 2 of the 4.
+    let file = |data| (data, format!("{image} data image"));
+    // An `ImageType 3` whose image and mask share the file, a row at a time.
+    let masked = "/DeviceGray setcolorspace << /ImageType 3 /InterleaveType 2 \
+                  /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource data >> \
+                  /MaskDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] >> >> image";
+    let cases = [
+        once("1 dict begin 5 6 (abc) 9 get"),
+        once("stop"),
+        once("exit"),
+        once(""),
+        // Nothing is drawn, with an operand or a dictionary left behind or replaced.
+        once("5"),
+        once("pop 5"),
+        once("pop 5 stop"),
+        once("end 1 dict begin"),
+        once("end 1 dict begin stop"),
+        file("00ffff00"),
+        file("00ffff0000ff"),
+        ("0000ff00ff0000ff", masked.to_string()),
+        // Two images, the first of the file and the second of a procedure that has its data the
+        // second time only: each run is short of 4 bytes, but not of the same image's.
+        ("00ffff00", format!("{image} data image {image} {{ runs 1 eq {{ () }} {{ <00ffff00> }} ifelse }} image")),
+    ];
+    for (data, proc) in cases {
+        let r = read(&format!(
+            "/runs 0 def /data ({data}>) /ASCIIHexDecode filter def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put {proc} }} >> def /D 1 dict def D begin 42 \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
+             1 0 0 setrgbcolor {STACKS_KEPT} runs 2 eq and {{ 30 0 8 8 rectfill }} if"
+        ));
+        assert!(r.warnings.is_empty(), "{proc}: {:?}", r.warnings);
+        assert_eq!(r.document.patterns.len(), 1, "{proc}");
+        let squares = objects(&r.document);
+        // The last square is there only when the stacks are as they were and the `PaintProc` ran
+        // twice.
+        assert_eq!(squares.len(), 4, "{proc}");
+        for square in &squares[..3] {
+            let kept = matches!(fill(square), Some(Paint::Pattern { pattern, .. }) if *pattern == r.document.patterns[0].name);
+            assert!(kept, "{proc}: {:?}", fill(square));
+        }
+    }
+}
+
+/// A pattern whose image is short of data every time its `PaintProc` runs is drawn again for
+/// another size, as one that has all its data is. What the second run leaves on the stacks or takes
+/// from them doesn't reach the program.
+#[test]
+fn a_pattern_drawn_again_may_be_short_of_data_and_leaves_the_stacks_alone() {
+    let image = "2 2 8 [2 0 0 -2 0 2] (00ff>) /ASCIIHexDecode filter image";
+    for again in ["", "5", "pop 5", "end 1 dict begin"] {
+        let r = read(&format!(
+            "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put {image} runs 2 eq {{ {again} }} if }} >> def /D 1 dict def D begin 42 \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             1 0 0 setrgbcolor {STACKS_KEPT} {{ 20 0 8 8 rectfill }} if"
+        ));
+        let marks: Vec<bool> = r.document.patterns.iter().map(|p| p.art[0].extras().pixelated).collect();
+        assert_eq!(marks, [true, false], "{again}");
+        assert_eq!(objects(&r.document).len(), 3, "{again}: the stacks");
+    }
+}
+
+/// A pattern whose cell has images of more sizes than are measured is drawn again at every other
+/// size, so its last image has hard pixels just where it is coarse. It shares a swatch with one
+/// that is only moved, turned or reflected. The same goes for a pattern that paints with it.
+#[test]
+fn a_pattern_with_images_of_many_sizes_measures_them_all() {
+    // 64 images of a pixel 0.001 to 0.064 units across, then one of 0.5 units.
+    let patterns = "/dot { gsave dup scale 1 1 8 [1 0 0 -1 0 1] {<80>} image grestore } def \
+                    /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                    /PaintProc { pop 1 1 64 { 1000 div dot } for 0.5 dot } >> def \
+                    /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                    /PaintProc { pop P matrix makepattern setpattern 0 0 4 4 rectfill } >> def ";
+    for (name, swatches) in [("P", 2), ("Q", 4)] {
+        let r = read(&format!(
+            "{patterns} {name} [1 0 0 1 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             {name} [5 0 0 5 0 0] makepattern setpattern 10 0 8 8 rectfill {name} [5 0 0 5 3 0] makepattern setpattern 20 0 8 8 rectfill \
+             {name} [3 4 -4 3 0 0] makepattern setpattern 30 0 8 8 rectfill {name} [5 0 0 -5 0 0] makepattern setpattern 40 0 8 8 rectfill"
+        ));
+        let d = &r.document;
+        // 0.5 and 2.5 points a pixel.
+        let last: Vec<bool> = d.patterns.iter().filter(|p| p.art.len() == 65).map(|p| p.art[64].extras().pixelated).collect();
+        assert_eq!(last, [false, true], "{name}");
+        assert_eq!(d.patterns.len(), swatches, "{name}");
+        assert_eq!(objects(d).len(), 5, "{name}");
+    }
+    // Stretched far one way, the last image is 0.5 or 2.5 points a pixel the other way. The third
+    // is the second one turned.
+    let r = read(&format!(
+        "{patterns} P [200000 0 0 1 0 0] makepattern setpattern 0 0 8 8 rectfill \
+         P [200000 0 0 5 0 0] makepattern setpattern 10 0 8 8 rectfill P [120000 160000 -4 3 0 0] makepattern setpattern 20 0 8 8 rectfill"
+    ));
+    let last: Vec<bool> = r.document.patterns.iter().map(|p| p.art[64].extras().pixelated).collect();
+    assert_eq!(last, [false, true], "stretched");
+    // Set at 20 sizes, it is drawn for the first 16 and keeps the swatch of the 16th, the nearest,
+    // for the larger ones.
+    let r = read(&format!("{patterns} 1 1 20 {{ /k exch def P [k 0 0 k 0 0] makepattern setpattern 0 0 8 8 rectfill }} for"));
+    let d = &r.document;
+    let names: Vec<&String> = objects(d)
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Pattern { pattern, .. }) => d.patterns.iter().map(|p| &p.name).find(|name| *name == pattern).unwrap(),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    let made: Vec<&String> = d.patterns.iter().map(|p| &p.name).collect();
+    assert_eq!(made.len(), 16);
+    assert_eq!(names[..16], made[..]);
+    assert!(names[16..].len() == 4 && names[16..].iter().all(|name| *name == made[15]), "{names:?}");
+}
+
+/// A pattern whose `PaintProc` takes much of the operations a program may run is not run again for
+/// another size: it keeps the swatch it has, and the art after it is read.
+#[test]
+fn a_pattern_too_costly_to_draw_again_keeps_the_swatch_it_has() {
+    let program = "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                   /PaintProc { pop 1 1 100000 { pop } for 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+                   P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+                   1 0 0 setrgbcolor 20 0 8 8 rectfill";
+    // The loop takes at least one operation a turn, and more than a quarter of the limit.
+    let r = super::interp::with_ops_limit(320_000, || read(program));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
+}
+
+/// Nor is one whose image needs more memory while it is read than is left of the half: what the
+/// image no longer has once it is read counts as the cell's cost too.
+#[test]
+fn a_pattern_whose_image_needs_too_much_memory_is_not_drawn_again() {
+    // 127 strings of 4 MiB leave 4 MiB of the half. The cell's image keeps 1 MB, and reading it
+    // takes 4 MB for the pixels of its mask alone.
+    let program = "127 { 4194304 string pop } repeat /DeviceGray setcolorspace \
+                   /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                   /PaintProc { pop << /ImageType 3 /InterleaveType 3 \
+                   /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource <c0> >> \
+                   /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [1000 0 0 -1000 0 1000] \
+                   /DataSource <00> >> >> image } >> def \
+                   P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill";
+    // A cell that reaches the limit leaves none of the half of the operations.
+    let found = super::tests::run_looking(program, |it| (it.out.doc.patterns.len(), it.affords((0, 1))));
+    assert_eq!(found, (1, true));
+}
+
+/// A pattern whose `PaintProc` reaches a limit of the reader, or ends the page, only when it runs
+/// again for another size keeps the swatch it has. The program goes on with half of the operations
+/// and memory it may use, and its stacks as they were. What the second run changed since a `save`
+/// it left open is undone, a pattern or a spot ink it used first has no swatch, and what it warned
+/// of isn't told: that art isn't used.
+#[test]
+fn a_pattern_that_runs_away_when_drawn_again_keeps_the_swatch_it_has() {
+    let cases = [
+        "{ } loop",
+        "{ 4000000 string pop } loop",
+        "{ 1 dict begin } loop",
+        "showpage",
+        "save userdict /rectfill { pop pop pop pop } put showpage",
+        "2000000 0 1 1 rectfill showpage",
+        "Q matrix makepattern setpattern 0 0 1 1 rectfill showpage",
+        "[/Separation /Foil /DeviceGray { 1 exch sub }] setcolorspace 1 setcolor 0 0 1 1 rectfill showpage",
+    ];
+    for again in cases {
+        let program = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 0 0 0.5 0.5 rectfill }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             /D 1 dict def D begin 42 P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
+             1 1 50000 {{ pop }} for 100 {{ 4000000 string pop }} repeat \
+             1 0 0 setrgbcolor {STACKS_KEPT} runs 2 eq and {{ 30 0 8 8 rectfill }} if"
+        );
+        // The last loops take over a quarter of the operations and of the memory, so they end only
+        // when the pattern has left half.
+        let r = super::interp::with_ops_limit(320_000, || read(&program));
+        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 4), "{again}");
+        assert!(r.document.swatches.iter().all(|s| s.name != "Foil"), "{again}");
+    }
+}
+
+/// An image left out of a pattern's cell because the data of its file is too large to hold, and
+/// whose file is at its end when the cell is drawn for another size, isn't drawn there as zeros:
+/// the pattern keeps the swatch it has. The reader holds 12 MiB here.
+#[test]
+fn an_image_left_out_of_a_pattern_stays_out_at_another_size() {
+    const LIMIT: usize = 12 << 20;
+    // 9000 × 9000 one-bit samples, 10 MB, are read at a lower resolution and not a row at a time
+    // through a predictor. The file decodes to 24 MiB, more than the image has.
+    let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+        /data currentfile << /Predictor 15 /Columns 10000 >> /FlateDecode filter def \
+        /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+        /PaintProc { pop 9000 9000 1 [9000 0 0 -9000 0 9000] data image 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+        P [20 0 0 20 0 0] makepattern setpattern\n"
+        .to_vec();
+    file.extend(crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    file.extend(b"\n0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill\nshowpage\n%%EOF\n");
+    let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+    assert_eq!(objects(&r.document).len(), 2, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    let art: Vec<usize> = r.document.patterns.iter().map(|p| p.art.len()).collect();
+    assert_eq!(art, [1], "the small image alone, in one swatch");
+}
+
+/// A pattern whose image is short of data is drawn again for another size when it lacks less of it
+/// then: the new swatch shows more of the image.
+#[test]
+fn a_pattern_whose_image_lacks_less_when_drawn_again_gets_another_swatch() {
+    // The image has 1 of its 4 bytes, then 3.
+    let r = read(
+        "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop userdict /runs runs 1 add put \
+         2 2 8 [2 0 0 -2 0 2] runs 1 eq { (00>) } { (00ffff>) } ifelse /ASCIIHexDecode filter image } >> def \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    let marks: Vec<bool> = r.document.patterns.iter().map(|p| p.art[0].extras().pixelated).collect();
+    assert_eq!(marks, [true, false]);
+}
+
+/// A `save` that a pattern's cell leaves open when it is drawn again is forgotten with the rest of
+/// what the cell left on the stack. What the program changed since an older `save` is still put
+/// back. One that the cell put in a dictionary or an array stays: the program can restore it.
+#[test]
+fn a_save_left_open_in_a_pattern_drawn_again_is_forgotten() {
+    let uses = |again: &str| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill"
+        )
+    };
+    let (left, named, listed) = (uses("save"), uses("userdict /inner save put"), uses("list 0 save put"));
+    let put_back = "restore x 1 eq not { x_was_not_put_back } if";
+    for (body, open) in [
+        (format!("/runs 0 def {left}"), 0),
+        (format!("/runs 0 def /outer save def {left}"), 1),
+        (format!("/runs 0 def /x 1 def /outer save def /x 2 def {left} outer {put_back}"), 0),
+        (format!("/runs 0 def /x 1 def {named} /x 2 def inner {put_back}"), 0),
+        (format!("/runs 0 def /x 1 def /list 1 array def {listed} /x 2 def list 0 get {put_back}"), 0),
+    ] {
+        let found = super::tests::run_looking(&body, |it| (it.open_saves(), it.out.doc.patterns.len()));
+        assert_eq!(found, (open, 2), "{body}");
+    }
+}
+
+/// A pattern's cell that is drawn again can't restore a `save` the program made before it: the
+/// program restores it afterwards, and its art after that is read. A `save` of its own it can.
+#[test]
+fn a_pattern_drawn_again_leaves_the_saves_of_the_program_alone() {
+    for (again, swatches) in [("dup restore stop", 1), ("dup restore", 1), ("{ dup restore } stopped pop", 2), ("save restore", 2)] {
+        // The `save` is under the pattern's dictionary on the stack.
+        let r = read(&format!(
+            "/runs 0 def /x 1 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             save /x 2 def P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             restore x 1 eq {{ 20 0 8 8 rectfill }} if"
+        ));
+        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (swatches, 3), "{again}");
+    }
+}
+
+/// The colors between the stops of a gradient in two inks have a budget of their own, also in a
+/// pattern's cell that is drawn again: they don't make the cell too costly to draw again, and the
+/// gradient has as many stops in the second swatch as in the first.
+#[test]
+fn a_pattern_drawn_again_keeps_the_colors_between_the_stops_of_its_gradients() {
+    let r = read(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image \
+         << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB { mul 0 0 }] /Coords [0 0 1 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill } >> def \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let stops = |art: &[Arc<Node>]| {
+        art.iter().find_map(|n| match fill(n) {
+            Some(Paint::Gradient(g)) => Some(g.gradient.stops.len()),
+            _ => None,
+        })
+    };
+    let stops: Vec<Option<usize>> = r.document.patterns.iter().map(|p| stops(&p.art)).collect();
+    assert!(matches!(stops[..], [Some(first), Some(again)] if first > 2 && first == again), "{stops:?}");
+}
+
+/// A graphics state made in a pattern's cell that is drawn again and not used still paints with
+/// the pattern or the spot ink it was made with, when the program sets it later. The art of that
+/// pattern still counts as drawn.
+#[test]
+fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
+    let drawn = |again: &str| {
+        let body = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 0 0 0.5 0.5 rectfill }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill"
+        );
+        super::tests::run_looking(&body, |it| (it.out.doc.patterns.len(), it.out.elements))
+    };
+    let (without, with) = (drawn("Q matrix makepattern setpattern stop"), drawn("Q matrix makepattern setpattern gstate stop"));
+    assert_eq!((without.0, with.0), (1, 2));
+    assert!(with.1 > without.1, "{with:?}, {without:?}");
+    // The cell's own art doesn't count.
+    assert_eq!(drawn("0 0 1 1 rectfill Q matrix makepattern setpattern gstate stop"), with);
+    let read_with = |paint: &str| {
+        read(&format!(
+            "/pattern {{ 7 dict begin /PaintProc exch def /PatternType 1 def /PaintType 1 def /TilingType 1 def /BBox [0 0 1 1] def \
+             /XStep 1 def /YStep 1 def currentdict end }} bind def /runs 0 def \
+             /Q {{ pop 1 0 0 setrgbcolor 0 0 0.5 0.5 rectfill }} pattern def /R {{ pop 0 0 0.25 0.25 rectfill }} pattern def \
+             /P {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image \
+             runs 2 eq {{ {paint} userdict /GS gstate put stop }} if }} pattern def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             R matrix makepattern setpattern 20 0 8 8 rectfill GS setgstate 30 0 8 8 rectfill"
+        ))
+    };
+    let r = read_with("Q matrix makepattern setpattern");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let squares = objects(&r.document);
+    let art: Vec<Option<&Paint>> = squares
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Pattern { pattern, .. }) => fill(&r.document.patterns.iter().find(|p| p.name == *pattern).expect("its swatch").art[0]),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let is_red: Vec<bool> = art.iter().map(|p| *p == Some(&red)).collect();
+    assert_eq!(is_red, [false, false, false, true]);
+    let r = read_with("[/Separation /Foil /DeviceGray { 1 exch sub }] setcolorspace 1 setcolor");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let squares = objects(&r.document);
+    assert!(matches!(squares.last().and_then(|n| fill(n)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Foil"));
+    assert!(r.document.swatches.iter().any(|s| s.name == "Foil"));
+}
+
+/// A swatch first made in a pattern's cell that is drawn again and not used keeps the colors and
+/// warnings of its art when a graphics state object keeps the swatch. Those of the cell's own art go
+/// with it. The colors of a swatch made in a second swatch's cell count too.
+#[test]
+fn a_swatch_kept_from_a_cell_not_used_keeps_its_colors_and_warnings() {
+    // Gray, which counts as neither color.
+    const FAR: &str = "0 setgray 2000000 0 1 1 rectfill";
+    let drawn = |inner: &str, again: &str, then: &str| {
+        let body = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 1 0 0 setrgbcolor 0 0 0.2 0.2 rectfill 0.5 0 0.2 0.2 rectfill {inner} }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             1 0 0 0 setcmykcolor 20 0 8 8 rectfill \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill {then}"
+        );
+        super::tests::run_looking(&body, |it| ((it.out.cmyk, it.out.rgb), it.out.warnings.len()))
+    };
+    let set = "Q matrix makepattern setpattern";
+    let own = format!("0 0 1 setrgbcolor 0 0 1 1 rectfill {FAR}");
+    for (inner, again, found) in [
+        // Not kept: only the page's own cyan square counts.
+        (FAR, format!("{own} {set} stop"), ((1, 0), 0)),
+        // Kept: its two red squares count, and its warning stays, also when the cell gave it before.
+        (FAR, format!("{set} gstate stop"), ((1, 2), 1)),
+        (FAR, format!("{own} {set} gstate stop"), ((1, 2), 1)),
+        ("", format!("{own} {set} gstate stop"), ((1, 2), 0)),
+        // The cell is used: its own blue square doesn't count again, and its warning stays.
+        ("", format!("{own} {set}"), ((1, 2), 1)),
+    ] {
+        assert_eq!(drawn(inner, &again, ""), found, "{inner} | {again}");
+    }
+    // Set on the page after that, the pattern has the swatch that was kept: its colors count once.
+    assert_eq!(drawn("", &format!("{set} gstate stop"), &format!("{set} 30 0 8 8 rectfill")), ((1, 2), 0));
+}
+
+/// `grestore` and `grestoreall` go back to the graphics state an open `save` saved and leave it
+/// saved, so `restore` still finds it (PLRM 3rd ed., chapter 8).
+#[test]
+fn a_restore_finds_its_graphics_state_after_grestoreall() {
+    for (body, found) in [
+        ("2 setlinewidth save 4 setlinewidth grestoreall gsave 6 setlinewidth restore", (2.0, 0)),
+        ("2 setlinewidth save 4 setlinewidth grestore gsave 6 setlinewidth restore", (2.0, 0)),
+        ("2 setlinewidth save gsave gsave 4 setlinewidth grestoreall", (2.0, 1)),
+        // Without a `save` open, each goes back past it.
+        ("2 setlinewidth gsave 3 setlinewidth save restore 4 setlinewidth grestore", (2.0, 0)),
+        ("2 setlinewidth gsave 3 setlinewidth gsave 4 setlinewidth grestoreall", (2.0, 0)),
+        // A form that restores more than it saved doesn't take the program's `gsave`.
+        (
+            "/F << /FormType 1 /BBox [0 0 1 1] /Matrix [1 0 0 1 0 0] /PaintProc { pop grestore } >> def \
+             2 setlinewidth gsave 3 setlinewidth F execform",
+            (3.0, 1),
+        ),
+    ] {
+        assert_eq!(super::tests::run_looking(body, |it| (it.g.width, it.saved.len())), found, "{body}");
+    }
+}
+
+/// A `save` made in art drawn on its own (a pattern's cell, a form), which the program restores
+/// after that art, leaves the graphics states the program saved around it alone. One the program
+/// saved after it goes, as `restore` undoes that too.
+#[test]
+fn a_save_made_in_a_cell_leaves_the_graphics_states_around_it_alone() {
+    let keep = "userdict /inner save put";
+    let cell = |run: u32| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs {run} eq {{ {keep} }} if }} >> def \
+             /art {{ P [20 0 0 20 0 0] makepattern setpattern P [1 0 0 1 0 0] makepattern setpattern }} def"
+        )
+    };
+    let form = format!("/F << /FormType 1 /BBox [0 0 1 1] /Matrix [1 0 0 1 0 0] /PaintProc {{ pop {keep} }} >> def /art {{ F execform }} def");
+    // Kept from the first drawing of the cell, from the second, and from a form.
+    for art in [cell(1), cell(2), form] {
+        for (after, found) in [
+            // Two graphics states saved, one before the art and one after it.
+            ("gsave 4 setlinewidth inner restore", (4.0, 2)),
+            // The `save` after the art goes with the graphics state it saved, of width 3.
+            ("3 setlinewidth save pop gsave 4 setlinewidth inner restore", (3.0, 1)),
+        ] {
+            let body = format!("/runs 0 def {art} 2 setlinewidth gsave art {after}");
+            assert_eq!(super::tests::run_looking(&body, |it| (it.g.width, it.saved.len())), found, "{body}");
+        }
+    }
+}
+
+/// The mask of an `ImageType 3` stops counting once the image has it: the image counts its own
+/// pixels (4 bytes each), and a mask finer than it 1 byte for each of the mask's.
+#[test]
+fn a_mask_stops_counting_once_its_image_has_it() {
+    let used = |size: u32| {
+        let body = format!(
+            "/DeviceGray setcolorspace << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width {size} /Height {size} /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [{size} 0 0 -{size} 0 {size}] \
+             /DataSource <c0> >> \
+             /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [1000 0 0 -1000 0 1000] \
+             /DataSource <c0> >> >> image"
+        );
+        super::tests::run_looking(&body, |it| it.used().0)
+    };
+    // Counted on, the mask's own pixels would be 4 MB more.
+    for (size, pixels) in [(1000, 4_000_000), (10, 1_000_000)] {
+        let used = used(size);
+        assert!((pixels..pixels + 100_000).contains(&used), "{size}: {used} bytes");
+    }
+}
+
+/// An image that fails while it is read stops counting the buffers it was read into, so the
+/// program goes on with the memory it had.
+#[test]
+fn an_image_that_fails_stops_counting_its_buffers() {
+    const M: &str = "[1000 0 0 -1000 0 1000]";
+    let masked = |interleave: u32, image: &str, mask: &str| {
+        format!(
+            "<< /ImageType 3 /InterleaveType {interleave} \
+             /DataDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix {M} /DataSource {image} >> \
+             /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix {M} /DataSource {mask} >> >> image"
+        )
+    };
+    let cases = [
+        // The source fails, in an image and in one interleaved with its mask by sample and by row.
+        format!("1000 1000 8 {M} {{ stop }} image"),
+        masked(1, "{ stop }", "<00>"),
+        masked(2, "{ stop }", "<00>"),
+        // The mask's own source fails once the image is read.
+        masked(3, "<c0>", "{ stop }"),
+        // The tint transform fails once the pixels are counted.
+        format!(
+            "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
+             << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
+        ),
+        // The rows of an image read at a lower resolution, from data that isn't compressed.
+        "9000 9000 1 [9000 0 0 -9000 0 9000] currentfile /FlateDecode filter image".to_string(),
+    ];
+    for image in cases {
+        // Each buffer is 1 MB or more.
+        let used = super::tests::run_looking(&format!("/bad false def {{ {image} }} stopped not {{ the_image_was_read }} if"), |it| it.used().0);
+        assert!(used < 100_000, "{image}: {used} bytes");
+    }
+}
+
+/// A pattern set where art is nested too deep to draw its cell keeps the swatch it has, also when
+/// its image would be smoothed there and has hard pixels in that swatch.
+#[test]
+fn a_pattern_nested_too_deep_keeps_the_swatch_it_has() {
+    // P, then P at a twentieth of the size in the innermost of 8 patterns, each in the cell of the
+    // next.
+    let around: String = (1..=8)
+        .map(|i| {
+            let inner = if i == 1 { "P".to_string() } else { format!("Q{}", i - 1) };
+            format!(
+                "/Q{i} << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                 /PaintProc {{ pop {inner} matrix makepattern setpattern 0 0 4 4 rectfill }} >> def "
+            )
+        })
+        .collect();
+    let r = read(&format!(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc {{ pop 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image }} >> def {around} \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill Q8 matrix makepattern setpattern 10 0 8 8 rectfill"
+    ));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let d = &r.document;
+    assert_eq!(d.patterns.len(), 9, "P and the 8 around it");
+    let innermost = d.patterns[1].art.iter().find_map(|n| fill(n));
+    assert!(matches!(innermost, Some(Paint::Pattern { pattern, .. }) if *pattern == d.patterns[0].name), "{innermost:?}");
+}
+
+/// The image and the mask of an ImageType 3 each have their own `Interpolate`. A CMYK image's mask
+/// is always its opacity mask; an RGB image keeps its transparent pixels in itself, and has an
+/// opacity mask only when one of the two is smoothed and the other isn't.
+#[test]
+fn a_masked_image_and_its_mask_are_each_smoothed_by_their_own_interpolate() {
+    let masked = |space: &str, n: usize, image: bool, mask: bool, scale: f64| {
+        let (decode, data) = ("0 1 ".repeat(n), "c0".repeat(2 * n));
+        read(&format!(
+            "/{space} setcolorspace {scale} {scale} scale << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [{decode}] /ImageMatrix [2 0 0 -1 0 1] \
+             /DataSource <{data}> /Interpolate {image} >> \
+             /MaskDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] \
+             /DataSource <40> /Interpolate {mask} >> >> image"
+        ))
+    };
+    for (image, mask) in [(false, false), (false, true), (true, false), (true, true)] {
+        let cmyk = first_image(&masked("DeviceCMYK", 4, image, mask, 50.0));
+        assert_eq!(hard_pixels(&cmyk), (!image, Some(!mask)), "CMYK, image {image}, mask {mask}");
+        let r = masked("DeviceRGB", 3, image, mask, 50.0);
+        let rgb = first_image(&r);
+        let own = (image != mask).then_some(!mask);
+        assert_eq!(hard_pixels(&rgb), (!image, own), "RGB, image {image}, mask {mask}");
+        // The first pixel paints, the second is masked out: by the image itself or by its mask.
+        let alpha: Vec<u8> = pixels(&r, 2, 1).iter().map(|p| p[3]).collect();
+        match &rgb.extras().mask {
+            Some(m) => assert_eq!((alpha, gray_samples(&r, &m.art)), (vec![255, 255], vec![255, 0])),
+            None => assert_eq!(alpha, [255, 0]),
+        }
+    }
+    // Fine pixels: neither is drawn hard, so the transparent pixels stay in the image.
+    assert_eq!(hard_pixels(&first_image(&masked("DeviceRGB", 3, false, true, 1.0))), (false, None));
+}
+
+/// The mask of an ImageType 3 that is finer than its image keeps its own resolution as the image's
+/// opacity mask, over the same area. It was read at the image's, which cut the outline of a photo's
+/// silhouette into the image's pixels.
+#[test]
+fn a_mask_finer_than_its_image_keeps_its_own_resolution() {
+    // Two 50-point pixels cut out by a mask of 100 samples of 1 point: the first 30 paint.
+    let bits: Vec<u8> = (0..100).map(|i| if i < 30 { 0 } else { 255 }).collect();
+    let mask: String = bits.iter().map(|v| format!("{v:02x}")).collect();
+    for (space, data) in [("DeviceRGB", "c0".repeat(6)), ("DeviceCMYK", "c0".repeat(8))] {
+        let decode = "0 1 ".repeat(data.len() / 4);
+        let r = read(&format!(
+            "/{space} setcolorspace 100 100 scale << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [{decode}] /ImageMatrix [2 0 0 -1 0 1] /DataSource <{data}> >> \
+             /MaskDict << /ImageType 1 /Width 100 /Height 1 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [100 0 0 -1 0 1] \
+             /DataSource <{mask}> >> >> image"
+        ));
+        let n = first_image(&r);
+        assert_eq!(hard_pixels(&n), (true, Some(false)), "{space}: the image's squares, the mask's fine outline");
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert_eq!(gray_samples(&r, art), bits.iter().map(|v| 255 - v).collect::<Vec<_>>(), "{space}");
+        let (a, b) = (n.geometric_bounds().unwrap(), art.geometric_bounds().unwrap());
+        assert!((a.x0 - b.x0).abs() < 1e-6 && (a.x1 - b.x1).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{space}");
+    }
+}
+
+/// A file VectorCraft wrote (a legacy `.ai` by its prolog, an EPS by its creator) says
+/// `Interpolate false` for the images its document draws with hard pixels, so its other images
+/// stay smooth however coarse, as they were; the same program from elsewhere draws hard pixels.
+#[test]
+fn coarse_images_of_a_file_vectorcraft_wrote_stay_smooth() {
+    let pixelated = |header: &str, image: &str| {
+        let file = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n{header}%%EndComments\n100 100 scale {image}\nshowpage\n%%EOF\n");
+        first_image(&import(file.as_bytes()).unwrap()).extras().pixelated
+    };
+    let operands = "2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image";
+    let dict = |extra: &str| {
+        format!(
+            "/DeviceGray setcolorspace << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] \
+             {extra} /DataSource <00ffff00> >> image"
+        )
+    };
+    let legacy = format!("%%DocumentSuppliedResources: procset {}\n", crate::legacy_ai::PROCSET);
+    for own in [&*legacy, "%%Creator: VectorCraft 0.25.2\n"] {
+        assert!(!pixelated(own, operands), "{own}");
+        assert!(!pixelated(own, &dict("")), "{own}");
+        assert!(pixelated(own, &dict("/Interpolate false")), "{own}");
+        // The entry marks a fine image too: half a point a pixel.
+        assert!(pixelated(own, &format!("0.01 0.01 scale {}", dict("/Interpolate false"))), "{own}");
+    }
+    for other in ["", "%%DocumentSuppliedResources: procset Another_Prolog 1.0 0\n", "%%Creator: Another App 1.0\n"] {
+        assert!(pixelated(other, operands), "{other}");
+        assert!(pixelated(other, &dict("")), "{other}");
+    }
 }

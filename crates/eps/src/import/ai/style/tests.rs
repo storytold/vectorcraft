@@ -217,6 +217,148 @@ fn a_feather_reads_its_radius() {
 }
 
 #[test]
+fn a_gaussian_blur_reads_its_radius() {
+    // GUARDS: a missing radius read as 5 pt, one out of range as the nearest limit, and the saved
+    // standard deviation as the radius, which is twice as much.
+    for (keys, radius) in [
+        ("14 /Real (blur) ,\n", 28.0),
+        ("0 /Real (blur) ,\n", 0.0),
+        ("500 /Real (blur) ,\n", 1000.0),
+        ("14 /Real (blur) ,\n1 /Real (PrevDocScale) ,\n300 /Int (PrevDres) ,\n", 28.0),
+    ] {
+        let style = effect_style("Adobe PSL Gaussian Blur", keys);
+        let blur = only_effect(&style);
+        assert_eq!((blur.id.as_str(), blur.params["radius"].as_f64()), ("blur.gaussian", Some(radius)), "{keys}");
+        assert!(style.simple, "{keys}");
+    }
+    for other in
+        ["", "14 /Real (Blur) ,\n", "14 /Int (blur) ,\n", "-1 /Real (blur) ,\n", "500.5 /Real (blur) ,\n", "14 /Real (blur) ,\n1 /Bool (other) ,\n"]
+    {
+        assert!(!effect_style("Adobe PSL Gaussian Blur", other).plain, "{other}");
+    }
+    // Type alone takes a blur of a document at another scale.
+    let scaled = effect_style("Adobe PSL Gaussian Blur", "14 /Real (blur) ,\n10 /Real (PrevDocScale) ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+}
+
+#[test]
+fn a_gaussian_blur_with_a_setting_that_isnt_read_is_not_plain() {
+    // GUARDS: a document scale that wasn't a number read as none, so the blur was taken as unscaled.
+    for unread in [
+        "(10) /String (PrevDocScale) ,\n",
+        "1 /Real (PrevDocScale) ,\n(10) /String (PrevDocScale) ,\n",
+        "/Real (PrevDocScale) ,\n",
+        "1 /Bool (PrevDocScale) ,\n",
+        "(300) /String (PrevDres) ,\n",
+        "/Binary : /ASCII85Decode ,\n%zz~>\n; (data) ,\n",
+        "/GObjRef : (Name) (Plug-in) /PluginObject ; (PrevDocScale) ,\n",
+    ] {
+        let style = effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{unread}"));
+        assert_eq!((style.plain, style.simple, style.stacked), (false, false, false), "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_in_hex() {
+    // GUARDS: an entry whose key was in hex was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real <626c7572> ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    // `PrevDocScale` at 10, then `other`, which isn't read, as a number and as an array.
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real <50726576446f635363616c65> ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in ["1 /Bool <6f74686572> ,\n", "/Array :\n1 /Real ,\n; <6f74686572> ,\n"] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_as_names() {
+    // GUARDS: an entry whose key was a name was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real /blur ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real /PrevDocScale ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in [
+        "1 /Bool /other ,\n",
+        "/Array :\n1 /Real ,\n; /other ,\n",
+        "(10) /String /PrevDocScale ,\n",
+        "/String /blur (PrevDocScale) ,\n",
+        "/GObjRef : (Name) /SymbolArt ; /PrevDocScale ,\n",
+        // Names that mean something else outside an entry.
+        "(x) /String /Visible ,\n",
+        "(x) /String /Part ,\n",
+        "(x) /String /Real ,\n",
+        "(x) /String /FillStyle ,\n",
+        "/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n /PrevDocScale ,\n",
+    ] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn a_filter_ends_after_a_paint_style_whose_key_has_no_comma() {
+    // GUARDS: the `/Part` after the dictionary was taken as the paint style's key, so the filter took
+    // the entries after it.
+    for key in ["/other", ""] {
+        let paint = basic("Adobe Round Corners", &format!("5 /Real (radius) ,\n/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n {key} "));
+        let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
+        let chain = compound("Chain Style Filter", &[compound("Stack Style Filter", &[paint]), blur]);
+        let style = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{chain}").as_bytes()).remove("Fx").unwrap_or_default();
+        let blur = style.effects.iter().find(|e| e.id == "blur.gaussian");
+        assert_eq!(blur.map(|e| e.params["radius"].as_f64()), Some(Some(6.0)), "{key}: {:?}", style.effects);
+    }
+}
+
+#[test]
+fn a_blur_that_is_off_is_read_at_any_document_scale() {
+    // GUARDS: a blur that draws nothing kept the object's drawn look for its document's scale.
+    let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n10 /Real (PrevDocScale) ,\n");
+    for (blur, on) in [(blur.replacen("1 /Visible", "0 /Visible", 1), false), (blur, true)] {
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[blur]));
+        let style = art_styles(data.as_bytes()).remove("Fx").unwrap_or_default();
+        assert_eq!((only_effect(&style).visible, style.plain), (on, true));
+        assert_eq!((style.simple, style.stacked), (!on, !on), "on: {on}");
+        // Nor does it need the file's resolution, NaN when it isn't read.
+        let style = art_styles_in(data.as_bytes(), &mut Names::default(), f64::NAN).remove("Fx").unwrap_or_default();
+        assert_eq!((style.plain, style.simple), (!on, !on), "on: {on}");
+    }
+}
+
+#[test]
+fn a_blur_that_would_draw_in_another_order_is_not_simple() {
+    // GUARDS: the object was reshaped and then blurred, whichever the file listed first, and its
+    // shadow was cast from the unblurred object.
+    let blur = || basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
+    let round = || basic("Adobe Round Corners", "5 /Real (radius) ,\n");
+    let feather = || basic("Adobe Fuzzy Mask", "2 /Real (Radius) ,\n");
+    let chain = |effects: &[String]| {
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", effects));
+        art_styles(data.as_bytes()).remove("Fx").unwrap_or_default()
+    };
+    let shadow = || basic("Adobe Drop Shadow", &shadow_keys("0 /Int (csrc) ,\n"));
+    let hidden = |effect: String| effect.replacen("1 /Visible", "0 /Visible", 1);
+    for (effects, simple) in [
+        ([round(), blur()], true),
+        ([blur(), round()], false),
+        ([hidden(blur()), round()], true),
+        ([feather(), blur()], true),
+        ([blur(), feather()], false),
+        ([blur(), shadow()], false),
+        ([shadow(), blur()], false),
+        ([hidden(shadow()), blur()], true),
+        ([shadow(), round()], true),
+    ] {
+        let style = chain(&effects);
+        assert_eq!((style.effects.len(), style.plain), (2, true), "{effects:?}");
+        assert_eq!((style.simple, style.stacked), (simple, simple), "{effects:?}");
+    }
+}
+
+#[test]
 fn round_corners_read_their_radius() {
     let style = effect_style("Adobe Round Corners", "21 /Real (radius) ,\n");
     let round = only_effect(&style);
@@ -1049,10 +1191,11 @@ fn any_object_takes_the_distort_effects_that_draw_as_its_drawn_look() {
     let src = [[0.0, 0.0], [1.0, 0.0], [0.0, -1.0], [1.0, -1.0]];
     assert!(simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.0], [0.0, -1.0], [1.0, -1.0]])));
     assert!(!simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.1], [0.0, -1.0], [1.0, -1.0]])));
-    assert!(!simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
-    // Zig Zag: objects other than type check it against their drawn look (`read::ops`).
+    // Pucker & Bloat and Zig Zag: objects other than type check them against their drawn look (`read::ops`).
+    assert!(simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
     assert!(simple("Adobe Zigzag", ""));
-    assert!(!simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
+    // Copies: the same check (`read::ops`).
+    assert!(simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
     // With another effect, only type takes it.
     let chain = [basic("Adobe Twirl", "45 /Real (angle) ,\n"), basic("Adobe Offset Path", "4 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n")];
     let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &chain));
@@ -1473,7 +1616,7 @@ fn warp_numbers_are_the_dialogs_order() {
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
-    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name);
+    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
     let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
@@ -1564,7 +1707,7 @@ fn only_a_style_of_one_pattern_paint_holds_a_pattern_for_type() {
     let active = "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
-    let styles = |body: &str| art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+    let styles = |body: &str| art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
     assert!(styles(simple).get("S").is_some_and(|s| s.simple_pattern.is_some()));
     for body in [format!("{simple}{active}"), format!("{active}{simple}")] {
         assert!(styles(&body).get("S").is_none_or(|s| s.simple_pattern.is_none()), "{body}");
@@ -1583,7 +1726,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
     let color = |body: &str| {
-        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
         styles.get("S").and_then(|s| s.simple_color.clone())
     };
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
@@ -1621,7 +1764,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
 
 fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
     let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
-    art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
+    art_styles_in(data.as_bytes(), &mut Names::default(), DEFAULT_PPI).remove("S").and_then(|s| s.one_paint)
 }
 
 /// A style that is one paint reads as the fill and stroke its `Xd` turns on, in the paint's colors
@@ -1726,4 +1869,194 @@ fn a_comment_inside_a_symbol_entry_is_skipped() {
     let styles = art_styles(text.as_bytes());
     let [StyleItem::Stroke { arrows: Some(arrows), .. }] = styles["Arrowed"].items.as_slice() else { panic!("{:?}", styles["Arrowed"].items) };
     assert_eq!(arrows.end, Some(("W".to_string(), 100.0)));
+}
+
+const RED: &str = "0 O\n0 1 1 0 1 0 0 Xa\n";
+const BLUE: &str = "0 O\n1 1 0 0 0 0 1 Xa\n";
+
+/// A freeform gradient fill whose entry holds `body` between its opening and its closing `;`.
+fn freeform_fill(body: &str) -> String {
+    basic(
+        "Smooth Shading Style Filter",
+        &format!("0 /Bool (UseEvenOdd) ,\n/SmoothShadingStyle : (S) {body}0 /InterpolationType ,\n;\n (SmoothShadingStyle) ,\n"),
+    )
+}
+
+/// A color point: its color's lines, then its numbers.
+fn color_point(color: &str, numbers: &str) -> String {
+    format!("{color}{numbers}\n/ColorPoint ,\n")
+}
+
+/// The style `Fx` of `filters`, in order, on the whole object.
+fn chain_style(filters: &[String]) -> ArtStyle {
+    let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", filters));
+    art_styles(data.as_bytes()).remove("Fx").unwrap_or_default()
+}
+
+/// The one freeform gradient `st` paints with.
+fn only_freeform(st: &ArtStyle) -> &vectorcraft_color::Freeform {
+    let [StyleItem::Freeform(fill)] = st.items.as_slice() else { panic!("{st:?}") };
+    &fill.gradient
+}
+
+/// The points of a freeform gradient come in with their color, opacity, spread and place; one that
+/// isn't on paints nothing and is left out. A point without a color line has the one before it.
+#[test]
+fn a_freeform_gradients_points_are_read() {
+    let points = [
+        color_point(RED, "1 1 0.25 0.25 0.5"),
+        color_point("", "1 0.5 0 -0.5 1.5"),
+        color_point(BLUE, "0 1 0 0.1 0.1"),
+        color_point("0 0.5 1 0 (Shemen) 0.5 0 Xx\n", "1 1 1 1 0"),
+    ];
+    let st = chain_style(&[freeform_fill(&format!("4 /ColorPoints ,\n{}0 /ColorCurves ,\n", points.concat()))]);
+    assert!(st.plain && st.simple, "{st:?}");
+    let read = only_freeform(&st);
+    let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+    let point = |x: f64, y: f64, color: Color, opacity: f32, spread: f32| vectorcraft_color::FreeformPoint {
+        at: kurbo::Point::new(x, y),
+        color,
+        opacity,
+        spread,
+    };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    assert_eq!(read.points, [point(0.25, 0.5, red, 1.0, 0.25), point(-0.5, 1.5, red, 0.5, 0.0), point(1.0, 0.0, ink.tinted(0.5), 1.0, 1.0)]);
+    assert!(read.lines.is_empty() && read.mode == vectorcraft_color::FreeformMode::Points, "{read:?}");
+    // The spot ink of a point becomes a swatch, as a fill's does.
+    let [named] = st.named.as_slice() else { panic!("{:?}", st.named) };
+    assert_eq!((named.name.as_str(), named.color, named.spot), ("Shemen", ink, true));
+}
+
+/// A first point without a color line has the fill color the section wrote last, of whichever
+/// filter; after a pattern or a gradient there is none to take, so the gradient isn't read.
+#[test]
+fn a_freeform_gradient_takes_up_the_fill_color_before_it() {
+    let bare = freeform_fill(&format!("1 /ColorPoints ,\n{}0 /ColorCurves ,\n", color_point("", "1 1 0 0.5 0.5")));
+    let over = |below: String| chain_style(&[compound("Stack Style Filter", &[below, bare.clone(), basic("Conduit Filter", "")])]);
+    // A stroke's color is no fill color.
+    let st = over([fill("0 1 1 0 1 0 0 Xa"), stroke("0 0 0 1 0 0 0 XA")].concat());
+    assert!(st.stacked, "{st:?}");
+    let read = st.items.iter().find_map(|i| if let StyleItem::Freeform(f) = i { Some(&f.gradient) } else { None });
+    assert_eq!(read.map(|f| f.points[0].color), Some(Color::rgb(1.0, 0.0, 0.0)));
+    for other in ["(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p", "0 0 0 1 0 0 0 XA", "1 Bb\n1 (Fade) 0 0 0 1 1 0 0 1 0 0 Bg\n0 BB"] {
+        let st = over(fill(&format!("0 1 1 0 1 0 0 Xa\n{other}")));
+        let colored = st.items.iter().any(|i| matches!(i, StyleItem::Freeform(_)));
+        assert_eq!(colored, other.ends_with("XA"), "{other}: {st:?}");
+        assert_eq!(st.plain, colored, "{other}: {st:?}");
+    }
+}
+
+/// A curve through several points is a line through them, a closed one back to its first; a curve
+/// through one point is a point.
+#[test]
+fn a_freeform_gradients_curves_are_lines_through_their_points() {
+    let segment = |color: &str, x: f64| format!("{color}0.5 0 0 0 0 0 {x} 0.5\n/ColorSegment ,\n");
+    let curves = [
+        format!("0 2 /ColorSegments ,\n{}{}/ColorCurve ,\n", segment(BLUE, 0.1), segment(RED, 0.2)),
+        format!("1 3 /ColorSegments ,\n{}{}{}/ColorCurve ,\n", segment("", 0.3), segment("", 0.4), segment(BLUE, 0.5)),
+        format!("0 1 /ColorSegments ,\n{}/ColorCurve ,\n", segment("", 0.6)),
+    ];
+    let st = chain_style(&[freeform_fill(&format!("1 /ColorPoints ,\n{}3 /ColorCurves ,\n{}", color_point(RED, "1 1 0.5 0 0"), curves.concat()))]);
+    let read = only_freeform(&st);
+    assert_eq!(read.lines, [vec![1, 2], vec![3, 4, 5, 3]]);
+    assert_eq!(read.mode, vectorcraft_color::FreeformMode::Lines);
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    assert_eq!(read.points.iter().map(|p| p.color).collect::<Vec<_>>(), [red, blue, red, red, red, blue, blue]);
+    assert_eq!(read.points.iter().map(|p| p.at.x).collect::<Vec<_>>(), [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    // Points on curves have an opacity and no spread.
+    assert_eq!(read.points[1..].iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>(), [(0.5, 0.0); 6]);
+}
+
+/// A freeform gradient that isn't read whole leaves its style unread, and the next style is read.
+#[test]
+fn a_freeform_gradient_that_isnt_read_whole_leaves_the_style_unread() {
+    let one = |numbers: &str| format!("1 /ColorPoints ,\n{}0 /ColorCurves ,\n", color_point(RED, numbers));
+    let good = one("1 1 0 0.5 0.5");
+    let curve = |head: &str, segments: usize| {
+        let segment = "0 O\n0 1 1 0 1 0 0 Xa\n1 0 0 0 0 0 0.5 0.5\n/ColorSegment ,\n";
+        format!("0 /ColorPoints ,\n1 /ColorCurves ,\n{head} /ColorSegments ,\n{}/ColorCurve ,\n", segment.repeat(segments))
+    };
+    assert!(chain_style(&[freeform_fill(&good)]).plain);
+    assert!(chain_style(&[freeform_fill(&curve("0 2", 2))]).plain);
+    let many = |n: usize| format!("{n} /ColorPoints ,\n{}0 /ColorCurves ,\n", color_point(RED, "1 1 0 0.5 0.5").repeat(n));
+    assert!(chain_style(&[freeform_fill(&many(freeform::MAX_POINTS))]).plain);
+    let bad = [
+        ("too many points", many(freeform::MAX_POINTS + 1)),
+        ("no points", "0 /ColorPoints ,\n0 /ColorCurves ,\n".into()),
+        ("no point on", one("0 1 0 0.5 0.5")),
+        ("a flag of 2", one("2 1 0 0.5 0.5")),
+        ("an opacity past 1", one("1 1.5 0 0.5 0.5")),
+        ("a spread below 0", one("1 1 -0.5 0.5 0.5")),
+        ("a point far away", one("1 1 0 1e9 0.5")),
+        ("a number short", one("1 1 0 0.5")),
+        ("a point missing", good.replace("1 /ColorPoints", "2 /ColorPoints")),
+        ("a point too many", good.replace("1 /ColorPoints", "0 /ColorPoints")),
+        ("half a count", good.replace("1 /ColorPoints", "1.5 /ColorPoints")),
+        ("no color yet", good.replace(RED, "")),
+        ("no curve count", good.replace("0 /ColorCurves ,\n", "")),
+        ("curves missing", good.replace("0 /ColorCurves", "1 /ColorCurves")),
+        ("a segment missing", curve("0 2", 1)),
+        ("a segment too many", curve("0 1", 2)),
+        ("another way to mix", format!("{good}1 /InterpolationType ,\n")),
+        ("an unknown line", format!("{good}1 /Other ,\n")),
+        ("an unknown operator", format!("{good}1 Zz\n")),
+    ];
+    let next = format!("/KnownStyle :\n(Next) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[fill("0 1 1 0 1 0 0 Xa")]));
+    for (what, body) in bad {
+        let first = compound("Chain Style Filter", &[freeform_fill(&body)]);
+        let styles = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{first}{next}").as_bytes());
+        assert!(!styles["Fx"].plain, "{what}: {:?}", styles["Fx"]);
+        assert!(styles["Next"].simple, "{what}: {:?}", styles["Next"]);
+    }
+    // Two entries in one filter: which one paints isn't known.
+    let entry = |body: &str| format!("/SmoothShadingStyle : (S) {body}0 /InterpolationType ,\n;\n (SmoothShadingStyle) ,\n");
+    assert!(chain_style(&[basic("Smooth Shading Style Filter", &entry(&good))]).plain);
+    assert!(!chain_style(&[basic("Smooth Shading Style Filter", &entry(&good).repeat(2))]).plain);
+    assert!(!chain_style(&[basic("Smooth Shading Style Filter", "")]).plain);
+    // One that says it paints the stroke is no fill.
+    let side = |n: u8| freeform_fill(&good).replacen("1 /Visible ,\n", &format!("1 /Visible ,\n{n} /FillOrStroke ,\n"), 1);
+    assert!(chain_style(&[side(1)]).plain && !chain_style(&[side(2)]).plain);
+    // Cut short inside the entry, the section still gives the style its name.
+    let cut = compound("Chain Style Filter", &[freeform_fill(&good)]);
+    let cut = &cut[..cut.find("/ColorPoint ,").unwrap()];
+    let styles = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{cut}{next}").as_bytes());
+    assert!(!styles["Fx"].plain && styles["Next"].simple, "{styles:?}");
+}
+
+/// The entry's last line, the way its colors mix, may be missing: the gradient is then a classic one.
+#[test]
+fn a_freeform_gradient_without_a_way_to_mix_is_read() {
+    let body = freeform_fill(&format!("1 /ColorPoints ,\n{}0 /ColorCurves ,\n", color_point(RED, "1 1 0 0.5 0.5")));
+    let st = chain_style(&[body.replace("0 /InterpolationType ,\n", "")]);
+    assert_eq!(only_freeform(&st).points.len(), 1);
+}
+
+/// A freeform gradient's points are placed on the outline's box, their discs as large as the file
+/// has them. It has no place with a disc larger than the paint can have there, without an outline or
+/// by an angle that isn't a number.
+#[test]
+fn a_freeform_gradient_is_placed_on_the_outlines_box() {
+    use kurbo::{Point, Rect};
+    let outline = craft_geom::shapes::rectangle(Rect::new(100.0, 200.0, 500.0, 300.0));
+    let point = |spread: &str, outline: &craft_geom::PathData, turn: f64| {
+        let body = format!("1 /ColorPoints ,\n{}0 /ColorCurves ,\n", color_point(RED, &format!("1 1 {spread} 0.25 0.5")));
+        let st = chain_style(&[freeform_fill(&body)]);
+        let [StyleItem::Freeform(fill)] = st.items.as_slice() else { panic!("{st:?}") };
+        match fill.placed(outline, turn) {
+            Some(Paint::Gradient(paint)) => paint.freeform.as_ref().map(|f| f.points[0]),
+            _ => None,
+        }
+    };
+    let upright = point("1", &outline, 0.0).unwrap();
+    assert!(upright.at.distance(Point::new(200.0, 250.0)) < 1e-6 && upright.spread == 1.0, "{upright:?}");
+    // Turned an eighth, its own box is 400 long and the page's 500/√2: the same disc is 0.8 · √2 as
+    // much of the page's.
+    let eighth = std::f64::consts::FRAC_PI_4;
+    let slanted = craft_geom::PathData::from_bezpath(&(kurbo::Affine::rotate(-eighth) * outline.to_bezpath()));
+    let half = point("0.5", &slanted, eighth).unwrap();
+    assert!((half.spread - 0.4 * std::f32::consts::SQRT_2).abs() < 1e-5, "{half:?}");
+    // A disc of the file's whole length would need more than all of the page's.
+    assert_eq!(point("1", &slanted, eighth), None);
+    assert_eq!(point("1", &outline, f64::NAN), None);
+    assert_eq!(point("1", &craft_geom::PathData::new(vec![]), 0.0), None);
 }

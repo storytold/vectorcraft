@@ -158,6 +158,31 @@ fn stroke_scaling_across_copies_stays_finite() {
     }
 }
 
+/// `transform_growth` gives the widest stroke that a list of Transform effects draws: a scale that
+/// flattens leaves the strokes with Transform Objects off, and a later effect shrinks all that those
+/// before it grew.
+#[test]
+fn transform_growth_follows_the_strokes_through_stacked_effects() {
+    let scale = |percent: f64, objects: bool| json!({"scaleH": percent, "scaleV": percent, "objects": objects, "strokes": true});
+    let flat = json!({"scaleH": 0, "objects": false, "strokes": true});
+    let copied = json!({"scaleH": 200, "scaleV": 200, "copies": 2, "strokes": true});
+    let huge = || scale(100_000.0, false);
+    for (what, list, times) in [
+        ("a scale of 0 with Transform Objects off", vec![scale(300.0, true), flat], 3.0),
+        ("a shrink after three large scales", vec![huge(), huge(), huge(), scale(0.0001, false)], 1000.0),
+        ("a shrink after copies", vec![copied, scale(50.0, true)], 2.0),
+    ] {
+        let mut n = stroked(json!({}));
+        n.appearance.effects = list.into_iter().map(transform).collect();
+        let art = reshape(None, &n, None).unwrap();
+        let widest = leaves(&art).iter().map(|p| stroke_of(p).0).fold(0.0, f64::max) / 2.0;
+        let growth = crate::transform_growth(&n.appearance.effects, Some(n.id.0)).strokes;
+        for (from, got) in [("drawn", widest), ("estimated", growth)] {
+            assert!((got / times - 1.0).abs() < 1e-6, "{what}, {from}: {got} times, not {times}");
+        }
+    }
+}
+
 /// A 100 pt square at the origin with a solid gray fill and a 2 pt black stroke (dashed 4/2) that
 /// carries the Transform effect `params` itself.
 fn stroke_with_effect(params: Value) -> Node {

@@ -41,7 +41,7 @@ pub(crate) fn encode(img: &Raster, bw: bool, alpha: bool) -> Result<Vec<u8>, Str
         (px.iter().flat_map(on_white).collect(), Photometric::Rgb, 3, 8)
     };
     let image = Image { width: img.width, height: img.height, data: &data, photometric, samples, bits, alpha: alpha && !bw };
-    tiff::write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::PackBits, ppi: 72.0, icc: None })
+    tiff::write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::PackBits, ppi: 72.0, icc: None, xmp: None })
         .map_err(|e| format!("the preview: {e}"))
 }
 
