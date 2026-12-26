@@ -683,6 +683,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("threeD.", "Window › 3D and Materials"),
     ("ui.action.", "Window › Actions"),
     ("ui.actionSet.", "Window › Actions"),
+    ("ui.align.", "Window › Align"),
     ("ui.blendOptions", "Window › Properties"),
     ("ui.brushObjectOptions", "Window › Brushes"),
     ("ui.brushOptions", "Window › Brushes"),
@@ -700,6 +701,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.fileInfoDialog", "File"),
     ("ui.findAndReplace", "Window › Properties"),
     ("ui.findFontsInFolder", "Type"),
+    ("ui.gradient.", "Window › Gradient"),
     ("ui.hpglOptionsDialog", "File"),
     ("ui.hyphenation", "Window › Paragraph"),
     ("ui.javascriptFilesDialog", "Window › SVG Interactivity"),
@@ -1248,11 +1250,12 @@ fn listed_on_its_own(c: &vectorcraft_engine::CommandSpec) -> bool {
 
 /// Is UI command `id` (default key `sc`, params doc `params`) listed in Edit › Keyboard Shortcuts
 /// whether or not an item of the menu bar runs it? It is when it has a default key or a params doc
-/// of `{}` or `{path?…}`, where a call with no path picks a file, or is one of [`KEY_ONLY_UI`]. A
-/// params doc of `{path}` or `{path: …}` (Save Summary…, a Scripts folder script) needs a path, so a
-/// key press alone can't run it.
+/// of `{}` or `{path?…}`, where a call with no path picks a file, or is one of [`KEY_ONLY_UI`] or a
+/// Show and Hide row of a panel menu ([`crate::panels::option_rows`]). A params doc of `{path}` or
+/// `{path: …}` (Save Summary…, a Scripts folder script) needs a path, so a key press alone can't
+/// run it.
 fn ui_listed_on_its_own(id: &str, sc: &str, params: &str) -> bool {
-    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path?") || KEY_ONLY_UI.contains(&id)
+    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path?") || KEY_ONLY_UI.contains(&id) || crate::panels::option_rows::has(id)
 }
 
 /// Does a menu bar item run the command with no params, so that it does what its label says and opens
@@ -2351,11 +2354,8 @@ fn ask_text_file(
         if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
             return Ok(ask_text_file(app, Some(picked), again, km, set, page));
         }
-        if path != answer && std::path::Path::new(&path).exists() {
-            let to = path.clone();
-            return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
-        }
-        write_text_file(app, &km, &set, picked, page, Some(path))
+        let there = std::path::Path::new(&path).exists();
+        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| write_text_file(app, &km, &set, picked, page, Some(path)))
     })
 }
 

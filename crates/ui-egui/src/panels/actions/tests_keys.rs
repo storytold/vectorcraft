@@ -6,43 +6,7 @@ use craft::ui::runtime::commands;
 
 use crate::tests_synthetic::key_frame;
 
-/// What egui reports for Ctrl, Command on macOS, as egui-winit sets it on this platform.
-fn command_key() -> egui::Modifiers {
-    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform())
-}
-
-/// A press of `key` with `modifiers` held; `repeat` for the presses a key held down repeats.
-fn key_press(key: egui::Key, modifiers: egui::Modifiers, repeat: bool) -> egui::Event {
-    egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }
-}
-
-/// A press and release of `key` with `modifiers` held.
-fn tap(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
-    vec![
-        egui::Event::ModifiersChanged(modifiers),
-        key_press(key, modifiers, false),
-        egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers },
-        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
-    ]
-}
-
-/// A context whose first whole app frame has run, so the board holds the app's keymap.
-fn ready(app: &mut VectorcraftApp) -> egui::Context {
-    let ctx = crate::testing::ui_context();
-    key_frame(app, &ctx, vec![]);
-    ctx
-}
-
-/// Gives action `action` of set `set` the function key `key`, as Action Options… does.
-fn give_key(app: &mut VectorcraftApp, set: usize, action: usize, key: FunctionKey) {
-    app.run(ACTION_OPTIONS, json!({"set": set, "action": action, "key": key.key, "cmd": key.cmd, "shift": key.shift})).unwrap();
-}
-
-/// Gives Duplicate the shortcut `shortcut` in the active shortcut set.
-// PLAN: shortcuts-w7's `shortcuts.set` must take a chord that only an action's function key holds without `force` (the base's `shortcut_editor.rs:1597-1647` did): an action key is the action's own option, not a binding to steal.
-fn set_duplicate(app: &mut VectorcraftApp, shortcut: &str) {
-    app.run("shortcuts.set", json!({"id": "edit.duplicate", "shortcut": shortcut})).unwrap();
-}
+include!("../../tests/support/panels/actions/tests_keys.rs");
 
 /// Action `action` of set `set` in `list`.
 fn action_at(list: &ActionList, set: usize, action: usize) -> &Action {
@@ -68,47 +32,6 @@ fn duplicate_on(app: &mut VectorcraftApp, trigger: &str) -> bool {
 }
 
 #[test]
-fn shortcut_precedence_assignment_preserves_command_bindings() {
-    let mut app = app_with_sets();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    set_duplicate(&mut app, "Shift+F14");
-    let shortcuts = |app: &VectorcraftApp| {
-        let builtins = &crate::shortcut_editor::BUILTINS;
-        (app.ui.shortcut_sets.active_name(builtins).to_string(), app.ui.shortcut_sets.active_overrides(builtins).clone())
-    };
-    let before = shortcuts(&app);
-    app.run(ACTION_OPTIONS, json!({"set": 1, "action": 0, "key": 14, "shift": true})).unwrap();
-    assert_eq!(shortcuts(&app), before);
-    let ctx = ready(&mut app);
-    let shift = egui::Modifiers::SHIFT;
-    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift), key_press(egui::Key::F14, shift, false)]);
-    assert_eq!(app.session.active().unwrap().history.undo.last().unwrap().label, "Nudge");
-    assert_eq!(shortcuts(&app), before);
-    let undo = undo_steps(&app);
-    key_frame(&mut app, &ctx, vec![key_press(egui::Key::F14, shift, true)]);
-    assert_eq!(undo_steps(&app), undo, "a repeat plays nothing");
-    app.run(NEW_ACTION, json!({"set": 2, "name": "Another", "key": 14, "shift": true})).unwrap();
-    assert_eq!(shortcuts(&app), before);
-}
-
-#[test]
-fn shortcut_precedence_duplicate_keys_play_the_first_action_once() {
-    let mut app = app_with_sets();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let key = FunctionKey { key: 15, cmd: false, shift: false };
-    give_key(&mut app, 1, 0, key);
-    give_key(&mut app, 1, 1, key);
-    let before = undo_steps(&app);
-    let ctx = ready(&mut app);
-    key_frame(&mut app, &ctx, tap(egui::Key::F15, egui::Modifiers::NONE));
-    let history = &app.session.active().unwrap().history.undo;
-    assert_eq!(history.len(), before + 1);
-    assert_eq!(history.last().unwrap().label, "Nudge");
-}
-
-#[test]
 fn shortcut_precedence_preferences_and_files_retain_action_keys() {
     let mut app = app_with_sets();
     let key = FunctionKey { key: 14, cmd: false, shift: true };
@@ -121,24 +44,6 @@ fn shortcut_precedence_preferences_and_files_retain_action_keys() {
     app.run(SAVE_SET, json!({"set": 1, "path": "/sets/Mine.vcactions"})).unwrap();
     app.run(LOAD_SET, json!({"path": "/sets/Mine.vcactions"})).unwrap();
     assert_eq!(keys_of(&app.ui.actions, set_names(&app).len() - 1)[0], Some(key));
-}
-
-#[test]
-fn shortcut_precedence_applies_while_the_type_tool_edits() {
-    let mut app = app_with_sets();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run("text.create", json!({"x": 20, "y": 50, "text": "Hi"})).unwrap();
-    app.select_tool("type");
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    assert!(app.session.tool_wants_text());
-    give_key(&mut app, 1, 0, FunctionKey { key: 15, cmd: true, shift: false });
-    set_duplicate(&mut app, "Cmd+F15");
-    let before = undo_steps(&app);
-    let ctx = ready(&mut app);
-    key_frame(&mut app, &ctx, tap(egui::Key::F15, command_key()));
-    let history = &app.session.active().unwrap().history.undo;
-    assert_eq!(history.len(), before + 1);
-    assert_eq!(history.last().unwrap().label, "Nudge");
 }
 
 #[test]
@@ -221,39 +126,6 @@ fn a_double_press_shortcut_keeps_the_function_key() {
     app.run(ACTION_OPTIONS, json!({"set": 1, "action": 0, "key": 15})).unwrap();
     assert!(duplicate_on(&mut app, "F15 F15"), "the command keeps its shortcut");
     assert_eq!(keys_of(&app.ui.actions, 1)[0], Some(f15));
-}
-
-/// The web build keeps an action's Ctrl or Cmd function key from the browser: the board names the
-/// action's play command as the holder of the chord once the action has the key.
-#[test]
-fn an_action_key_runs_a_shortcut_for_the_web_build() {
-    let mut app = app_with_sets();
-    let chord = FunctionKey { key: 13, cmd: true, shift: false }.chord().unwrap();
-    let ctx = ready(&mut app);
-    assert_eq!(commands::holder(&ctx, &chord), None, "Ctrl+F13 runs nothing");
-    app.run(ACTION_OPTIONS, json!({"set": 1, "action": 0, "key": 13, "cmd": true})).unwrap();
-    key_frame(&mut app, &ctx, vec![]);
-    // PLAN: assumed menus-w5's Actions play row is `PLAY_ACTION` with params `{action: <name>}` (conflicts B6, shortcuts change 9).
-    let holder = commands::holder(&ctx, &chord).map(|c| (c.id, c.params["action"].clone()));
-    assert_eq!(holder, Some((PLAY_ACTION.to_string(), json!("Nudge"))), "Ctrl+F13 plays Nudge");
-}
-
-/// Every action key pressed in one frame plays its action, and a command shortcut pressed in
-/// the same frame still runs.
-#[test]
-fn action_keys_and_a_command_shortcut_in_one_frame_all_run() {
-    let mut app = app_with_sets();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    give_key(&mut app, 1, 0, FunctionKey { key: 15, cmd: false, shift: false });
-    give_key(&mut app, 1, 1, FunctionKey { key: 14, cmd: false, shift: false });
-    set_duplicate(&mut app, "F13");
-    let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.iter().map(|s| s.label.clone()).collect::<Vec<_>>();
-    let before = undo(&app).len();
-    let events = [egui::Key::F15, egui::Key::F14, egui::Key::F13].into_iter().flat_map(|key| tap(key, egui::Modifiers::NONE)).collect();
-    let ctx = ready(&mut app);
-    key_frame(&mut app, &ctx, events);
-    assert_eq!(undo(&app)[before..], ["Nudge", "Nudge Again", "Duplicate"], "both actions played, then Duplicate ran");
 }
 
 /// Function keys and colors are saved with the UI preferences and in action set files; older

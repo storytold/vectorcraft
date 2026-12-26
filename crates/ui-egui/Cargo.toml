@@ -18,6 +18,9 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 # panels and dialogs draw in egui's built-in fonts, which lack some symbols they show (→ ▾ ● ✓);
 # `theme::install_fonts` binds their families either way.
 interface-fonts = []
+# The harness of the interface's tests (`src/testing.rs`), for `vectorcraft-ui-egui-tests`. Only
+# dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
 
 [dependencies]
 craft = { workspace = true, features = [
@@ -69,7 +72,9 @@ vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
 # The Cut dialog's Send (src/dialogs/cut.rs): the send and its progress; the desktop adds the ports below.
 vectorcraft-cut = { workspace = true }
-egui = { workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
+# The dialogs that reach the app through a trait (`src/dialogs/shared.rs` implements it).
+vectorcraft-ui-dialogs = { workspace = true }
+egui ={ workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
 # With egui's `bytemuck`: hands rendered rasters to egui images in their own buffers (`canvas::color_image_owned`).
 # `default_fonts`: egui 0.37 makes its bundled faces opt-in, and a dependency's dev-features do not
 # reach our tests; `theme::install_fonts` starts from `FontDefinitions::default()`, which is empty
@@ -176,10 +181,9 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "crates/ui-dialogs/src",
     "docs/brand/artcraft-mark-black.png",
     "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
-    "packaging/macos/nightly-lib.sh",
-    "packaging/macos/nightly_plist.py",
 ]

@@ -380,7 +380,7 @@ fn automatic_align_legacy_files_keep_their_old_bytes_and_versions() {
         assert_eq!(saved["version"], version);
         assert_eq!(files.borrow().get("legacy-resaved.vcactions").unwrap(), wire.as_bytes(), "false-only legacy serialization is byte-equivalent");
     }
-    let future = LEGACY_V6.replace("\"version\": 6", "\"version\": 12");
+    let future = LEGACY_V6.replace("\"version\": 6", "\"version\": 13");
     assert!(app.run(actions::LOAD_SET, json!({"data": future})).unwrap_err().contains("later version"));
 }
 

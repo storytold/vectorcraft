@@ -762,6 +762,7 @@ fn closing_a_document_behind_the_front_one_keeps_the_front_one() {
     let front = w.open("in/b.svg");
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(modified)), (codes::SAVING_PARAM, Desc::Code(codes::NO))]), Ok(None));
     assert_eq!((w.uids(), w.front()), (vec![clean, front], Some(front)));
+    assert!(w.app.session.closed_documents().is_empty(), "a document that a script closes is not listed for reopening");
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(clean))]), Ok(None));
     assert_eq!((w.uids(), w.front()), (vec![front], Some(front)));
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, every())]), Ok(None));

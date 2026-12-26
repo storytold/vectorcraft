@@ -424,6 +424,8 @@ struct Chars<'a, 'i> {
     chars: Vec<(char, XNode<'a, 'i>)>,
     /// Every element in tree order with the range of characters inside it.
     spans: Vec<(XNode<'a, 'i>, Range<usize>)>,
+    /// Is a collapsible space left out here: at the start and after another one?
+    collapses: bool,
     /// The first `<textPath>`.
     path: Option<XNode<'a, 'i>>,
 }
@@ -1309,6 +1311,16 @@ impl Ctx {
         {
             st.kerning = Some(v / size * 1000.0);
         }
+        // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
+            "none" => Some(false),
+            "auto" | "normal" | "initial" => Some(true),
+            _ => None,
+        };
+        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+            st.kerning = Some(0.0);
+        }
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");
@@ -1503,9 +1515,20 @@ impl Ctx {
             && self.css.own(c, "display").as_deref() != Some("none")
     }
 
-    /// Characters of `el` and its `<tspan>`, `<textPath>` and `<a>` children, with white space
-    /// handled like `xml:space` (newlines and tabs become spaces; runs of spaces collapse unless
-    /// preserved).
+    /// Whether element `n` itself says that runs of spaces are kept: its `white-space`, else its
+    /// `xml:space` (SVG 2 §11.10.3). `None` means that it inherits.
+    fn keeps_spaces(&self, n: XNode) -> Option<bool> {
+        match self.css.own(n, "white-space").map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("pre" | "pre-wrap" | "break-spaces") => Some(true),
+            Some("normal" | "nowrap" | "pre-line" | "initial") => Some(false),
+            // The parent's setting, also where this element has an `xml:space`.
+            Some("inherit" | "unset") => None,
+            _ => n.attribute((roxmltree::NS_XML_URI, "space")).map(|v| v == "preserve"),
+        }
+    }
+
+    /// Characters of `el` and its `<tspan>`, `<textPath>` and `<a>` children (newlines and tabs
+    /// become spaces; runs of spaces collapse unless `preserve`d or the child keeps them).
     fn collect<'b, 'i>(&self, el: XNode<'b, 'i>, preserve: bool, out: &mut Chars<'b, 'i>) {
         let start = out.chars.len();
         let slot = out.spans.len();
@@ -1514,16 +1537,18 @@ impl Ctx {
             if c.is_text() {
                 for ch in c.text().unwrap_or("").chars() {
                     let ch = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
-                    if !preserve && ch == ' ' && out.chars.last().is_none_or(|(p, _)| *p == ' ') {
+                    let collapsible = !preserve && ch == ' ';
+                    if collapsible && out.collapses {
                         continue;
                     }
+                    out.collapses = collapsible;
                     out.chars.push((ch, el));
                 }
             } else if self.is_inline_child(c) {
                 if c.tag_name().name() == "textPath" {
                     out.path.get_or_insert(c);
                 }
-                self.collect(c, preserve, out);
+                self.collect(c, self.keeps_spaces(c).unwrap_or(preserve), out);
             }
         }
         out.spans[slot].1 = start..out.chars.len();
@@ -1799,13 +1824,11 @@ impl Ctx {
 
     /// Read one `<text>`: the pending text and its `url(#…)` paints.
     fn build(&self, xml: &roxmltree::Document, t: XNode, label: &str, warnings: &mut Vec<String>) -> Option<(PendingText, Vec<String>)> {
-        let preserve = t.ancestors().filter(|a| a.is_element()).find_map(|a| a.attribute((roxmltree::NS_XML_URI, "space"))) == Some("preserve");
-        let mut cs = Chars { chars: vec![], spans: vec![], path: None };
+        let preserve = self.lineage(t).find_map(|a| self.keeps_spaces(a)).unwrap_or(false);
+        let mut cs = Chars { chars: vec![], spans: vec![], collapses: true, path: None };
         self.collect(t, preserve, &mut cs);
-        if !preserve {
-            while cs.chars.last().is_some_and(|c| c.0 == ' ') {
-                cs.chars.pop();
-            }
+        if cs.collapses {
+            cs.chars.pop();
         }
         let n = cs.chars.len();
         if n == 0 {

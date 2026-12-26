@@ -5,26 +5,25 @@
 //!   (`w:endnotes`), else `footnotes.xml` and `endnotes.xml` next to it. A part is opened only when
 //!   the main part refers to its notes in text that is read ([`Reader::refers`]), and a part that
 //!   can't be read is left out with a warning.
-//! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks count
-//!   1, 2, 3 and i, ii, iii through the document, and `w:footnoteRef` and `w:endnoteRef` in the note
-//!   show the same mark. A reference with `w:customMarkFollows` isn't counted: its mark is the text
-//!   or the symbol character (`w:sym`) after it.
+//! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks have
+//!   the document's own number formats, starting numbers and restarts ([`super::numbers`]), and
+//!   `w:footnoteRef` and `w:endnoteRef` in the note show the same mark. A reference with
+//!   `w:customMarkFollows` isn't counted: its mark is the text or the symbol character (`w:sym`) after
+//!   it.
 //! - The separators (`w:type`) are not notes.
 //!
 //! The rest is VectorCraft's own. The footnotes, then the endnotes, go after the main text and its
 //! text boxes, in the order of the first references to them, each from a new paragraph and followed
 //! by the text boxes anchored in it. A note is placed once: another reference to it repeats its mark.
 //! Of two notes with one id, the first is read. A reference to no note, and one in a note, a header
-//! or a footer, which §17.11 doesn't allow, is left out. The number formats and restarts of
-//! `w:footnotePr` and `w:endnotePr` are not read.
+//! or a footer, which §17.11 doesn't allow, is left out.
 
 use std::collections::HashMap;
 
-use vectorcraft_doc::text::NumberStyle;
-
+use super::numbers::{Numbering, Numbers};
 use super::{Archive, El, Reader, Room, attr, local, pictures, reason, relationship};
 
-/// The names and the numbering of footnotes or endnotes.
+/// The names of footnotes or endnotes.
 struct Kind {
     /// The root element of their part, its relationship and its default name, and what warnings call
     /// them.
@@ -34,12 +33,11 @@ struct Kind {
     reference: &'static str,
     /// Shows a note's mark in the note.
     mark: &'static str,
-    number: NumberStyle,
 }
 
 const KINDS: [Kind; 2] = [
-    Kind { notes: "footnotes", note: "footnote", reference: "footnoteReference", mark: "footnoteRef", number: NumberStyle::Arabic },
-    Kind { notes: "endnotes", note: "endnote", reference: "endnoteReference", mark: "endnoteRef", number: NumberStyle::LowerRoman },
+    Kind { notes: "footnotes", note: "footnote", reference: "footnoteReference", mark: "footnoteRef" },
+    Kind { notes: "endnotes", note: "endnote", reference: "endnoteReference", mark: "endnoteRef" },
 ];
 
 /// A notes part.
@@ -88,8 +86,8 @@ struct List<'a> {
     notes: HashMap<i64, Note<'a>>,
     /// The ids of the notes the text refers to, in the order of the first references.
     order: Vec<i64>,
-    /// How many notes have an automatic mark.
-    count: u32,
+    /// The automatic marks given.
+    numbers: Numbers,
     /// A reference to no note, or in a note, a header or a footer, has been left out.
     unfound: bool,
     /// A note with text or a picture has been placed.
@@ -101,6 +99,8 @@ struct List<'a> {
 pub(super) struct Notes<'a> {
     /// In the order of [`KINDS`].
     lists: [List<'a>; KINDS.len()],
+    /// How the document numbers them.
+    pub(super) numbering: Numbering<'a>,
     /// The note being read: the number of its kind in [`KINDS`], and its automatic mark.
     reading: Option<(usize, Option<String>)>,
     /// The notes have been read: what is read now is a header or a footer.
@@ -136,7 +136,7 @@ impl<'a> Notes<'a> {
         {
             return number.clone();
         }
-        let (list, kind) = self.lists.iter_mut().zip(&KINDS).find(|(_, k)| k.reference == name)?;
+        let (kind, (list, _)) = self.lists.iter_mut().zip(&KINDS).enumerate().find(|(_, (_, k))| k.reference == name)?;
         let found = id(n).filter(|_| self.reading.is_none() && !self.over).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
         let Some((id, note)) = found else {
             list.unfound = true;
@@ -148,11 +148,7 @@ impl<'a> Notes<'a> {
         if attr(n, "customMarkFollows").is_some_and(|v| !matches!(v, "false" | "0" | "off")) {
             return None;
         }
-        let number = note.number.get_or_insert_with(|| {
-            list.count += 1;
-            kind.number.format(list.count)
-        });
-        Some(number.clone())
+        Some(note.number.get_or_insert_with(|| list.numbers.add(self.numbering.rule(kind))).clone())
     }
 
     /// What has been moved or left out.
@@ -161,9 +157,10 @@ impl<'a> Notes<'a> {
         for (list, kind) in self.lists.iter().zip(&KINDS) {
             let notes = kind.notes;
             if list.placed {
-                let numbered = if list.count > 0 { format!(", numbered from {}", kind.number.format(1)) } else { String::new() };
+                let numbered = list.numbers.run_from().map(|first| format!(", numbered from {first}")).unwrap_or_default();
                 warnings.push(format!("the Word document's {notes} were placed after its text{numbered}"));
             }
+            warnings.extend(list.numbers.warnings(notes, self.numbering.unread()));
             match list.unread {
                 Some(why) if list.unfound => warnings.push(format!("the Word document's {notes} were left out: {why}")),
                 None if list.unfound => {
@@ -209,7 +206,7 @@ impl<'a> Reader<'a> {
             default_char_style: self.default_char_style.clone(),
             ..Reader::default()
         };
-        text.block(body, 0);
+        text.read_story(body);
         text.text_boxes();
         // What is read up to a limit doesn't tell what is after it.
         if text.full {
@@ -239,7 +236,7 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
-                self.block(text, 0);
+                self.read_story(text);
                 self.end_story();
                 self.text_boxes();
             }
@@ -255,7 +252,9 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within, parse};
+    use vectorcraft_doc::text::NumberStyle;
+
+    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within, numbers, parse, text};
     use super::*;
     use crate::cmd::fileio::zip;
     use crate::tests_links::png;
@@ -407,6 +406,8 @@ mod tests {
             hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
             format!("<w:p>{}{}{}{}</w:p>", field("begin"), field("separate"), run(""), field("end")),
+            // The text of a field without an end is placed.
+            format!("<w:p>{}{}</w:p>", field("begin"), run("")),
             boxed("", &format!("<w:p>{}</w:p>", run(""))),
             forms(&format!("<w:pict><w:txbxContent><w:p>{}</w:p></w:txbxContent></w:pict>", run(""))),
         ] {
@@ -516,10 +517,43 @@ mod tests {
             assert_eq!(notes.number(&first).as_deref(), Some("2"));
         }
         let [list, _] = &notes.lists;
-        assert_eq!((list.order.as_slice(), list.count, list.notes.len()), (&[2, 1][..], 2, 2));
+        let last = Some((2, NumberStyle::Arabic));
+        assert_eq!((list.order.as_slice(), list.numbers.last, list.notes.len()), (&[2, 1][..], last, 2));
         notes.reading = Some((0, Some("1".into())));
         assert_eq!(notes.number(&first), None);
         let [list, _] = &notes.lists;
-        assert_eq!((list.order.len(), list.count, list.unfound), (2, 2, true));
+        assert_eq!((list.order.len(), list.numbers.last, list.unfound), (2, last, true));
+    }
+
+    /// Long numbers count towards the most text a document has, at each reference that shows them. The
+    /// notes referred to past it are not numbered.
+    #[test]
+    fn long_note_numbers_count_towards_the_most_text() {
+        // 3,978 is the letter z 153 times.
+        let shown = text::MAX_TEXT / 153;
+        let main = |then: &str| {
+            let references = [r#"<w:footnoteReference w:id="1"/>"#.repeat(shown), then.to_string()].concat();
+            let format = r#"<w:footnotePr><w:numFmt w:val="lowerLetter"/><w:numStart w:val="3978"/></w:footnotePr>"#;
+            let xml = format!(
+                r#"<w:document xmlns:w="{}"><w:body><w:p><w:r>{references}</w:r></w:p><w:sectPr>{format}</w:sectPr></w:body></w:document>"#,
+                W[0]
+            );
+            parse(&xml, "word/document.xml", "test").unwrap()
+        };
+        let foot = r#"<w:footnote w:id="1"/><w:footnote w:id="2"/><w:footnote w:id="3"/>"#;
+        let foot = parse(&format!(r#"<w:footnotes xmlns:w="{}">{foot}</w:footnotes>"#, W[0]), "part", "test").unwrap();
+        let parts = [Some(Ok(Part { name: "word/footnotes.xml".into(), doc: foot })), None];
+        let zip = zip::store(&[("word/document.xml", "")]).unwrap();
+        let zip = Archive::open(&zip, MAX_FILES).unwrap();
+        let read = |doc: &El| {
+            let numbering = numbers::read(&zip, "word/document.xml", doc, &mut Room::after(&zip, "", MAX_PART), "test");
+            let mut r = Reader { notes: Notes { numbering, ..Notes::new(&parts) }, ..Reader::default() };
+            r.block(child(doc, "body").unwrap(), 0);
+            let [list, _] = &r.notes.lists;
+            (r.len, r.full, [1, 2, 3].map(|id| list.notes[&id].number.as_ref().map(String::len)))
+        };
+        assert_eq!(read(&main("")), (153 * shown, false, [Some(153), None, None]));
+        let (_, full, lengths) = read(&main(r#"<w:footnoteReference w:id="2"/><w:footnoteReference w:id="3"/>"#));
+        assert_eq!((full, lengths), (true, [Some(153), Some(154), None]), "the second number doesn't fit");
     }
 }

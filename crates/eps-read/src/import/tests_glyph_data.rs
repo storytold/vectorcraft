@@ -1,0 +1,329 @@
+//! Glyphs of a TrueType font that a Type 42 font or a Type 2 CIDFont carries count against the
+//! operation budget by the font data that is read for them, not only by the outline they draw. The
+//! fonts are written from scratch from the OpenType specification's `glyf`, `loca`, `hmtx` and
+//! `cmap` chapters (<https://learn.microsoft.com/en-us/typography/opentype/spec/>).
+
+use super::obj::Op;
+use super::tests_cid::cid2_font_of;
+use super::tests_composite::{FONT, glyph};
+use super::tests_strings::{after, cost};
+use super::tests_type42::font_of;
+use super::text::{OTHER_OUTLINES, TOO_MANY_TABLES};
+use super::type42::{Font, MAX_TABLES, advance, glyph_ops};
+
+/// Values as big-endian 16-bit words.
+fn words(values: &[i16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// A font file of `tables`.
+fn font_file(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut file = vec![0, 1, 0, 0];
+    file.extend(u16::try_from(tables.len()).unwrap().to_be_bytes());
+    file.extend([0; 6]);
+    let mut at = 12 + 16 * tables.len();
+    for (tag, data) in tables {
+        file.extend(*tag);
+        file.extend([0; 4]);
+        file.extend(u32::try_from(at).unwrap().to_be_bytes());
+        file.extend(u32::try_from(data.len()).unwrap().to_be_bytes());
+        at += data.len();
+    }
+    file.extend(tables.iter().flat_map(|(_, data)| data));
+    file
+}
+
+/// A TrueType font, 1000 units an em, of `glyphs` (`glyf` entries), each 600 units wide.
+fn truetype(glyphs: &[Vec<u8>]) -> Vec<u8> {
+    truetype_with_tables(glyphs, [])
+}
+
+/// A TrueType font with extra tables listed after its glyph and metric tables.
+fn truetype_with_tables(glyphs: &[Vec<u8>], extra: impl IntoIterator<Item = (&'static [u8; 4], Vec<u8>)>) -> Vec<u8> {
+    let count = u16::try_from(glyphs.len()).unwrap();
+    let mut head = vec![0; 54];
+    head[..4].copy_from_slice(&[0, 1, 0, 0]);
+    head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    // `loca` holds 32-bit offsets.
+    head[51] = 1;
+    let mut hhea = vec![0; 36];
+    hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+    // One advance width, which the glyphs after the first take too.
+    hhea[35] = 1;
+    let mut hmtx = words(&[600, 0]);
+    hmtx.resize(4 + 2 * (glyphs.len() - 1), 0);
+    let mut maxp = vec![0, 0, 0x50, 0];
+    maxp.extend(count.to_be_bytes());
+    let mut loca = vec![0; 4];
+    let mut end = 0u32;
+    for glyph in glyphs {
+        end += u32::try_from(glyph.len()).unwrap();
+        loca.extend(end.to_be_bytes());
+    }
+    let mut tables = vec![(b"glyf", glyphs.concat()), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"loca", loca), (b"maxp", maxp)];
+    tables.extend(extra);
+    font_file(&tables)
+}
+
+/// A square of 4 points in one contour.
+fn square() -> Vec<u8> {
+    let mut glyph = words(&[1, 0, 0, 500, 500, 3, 0]);
+    // Each point is on the curve, its coordinates 16-bit steps from the point before it.
+    glyph.extend([1; 4]);
+    glyph.extend(words(&[0, 0, 500, 0, 0, 500, 0, -500]));
+    glyph
+}
+
+/// A composite glyph of `parts`, each a glyph placed where it is.
+fn composite(parts: &[u16]) -> Vec<u8> {
+    let mut glyph = words(&[-1, 0, 0, 500, 500]);
+    for (i, part) in parts.iter().enumerate() {
+        // The arguments are byte offsets, and another component follows all but the last.
+        let flags: u16 = if i + 1 < parts.len() { 0x22 } else { 0x02 };
+        glyph.extend(flags.to_be_bytes());
+        glyph.extend(part.to_be_bytes());
+        glyph.extend([0; 2]);
+    }
+    glyph
+}
+
+/// `count` components without an outline, then those of `last`: glyph 2 of [`with_glyph_3`] draws
+/// nothing.
+fn empties(count: usize, last: &[u16]) -> Vec<u8> {
+    let mut parts = vec![2; count];
+    parts.extend(last);
+    composite(&parts)
+}
+
+/// A font of an empty glyph 0, the [`square`] as glyph 1, an empty glyph 2 and `third` as glyph 3.
+fn with_glyph_3(third: Vec<u8>) -> Vec<u8> {
+    truetype(&[vec![], square(), vec![], third])
+}
+
+/// The `sfnts` strings of font `data`.
+fn strings(data: &[u8]) -> String {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    data.chunks(40000).map(|chunk| format!("<{}{}>\n", hex(chunk), if chunk.len() % 2 == 1 { "00" } else { "" })).collect()
+}
+
+/// What a glyph counts for: one operation for each component listed, also those without an outline,
+/// and one for each 4 points and contours, once for the glyph and once for each composite around
+/// it.
+#[test]
+fn a_glyph_counts_its_components_and_points() {
+    let ops = |third: Vec<u8>| glyph_ops(&with_glyph_3(third), 3, u64::MAX);
+    // 4 points and a contour.
+    assert_eq!(ops(square()), 2);
+    // A component, and the square's 5 twice.
+    assert_eq!(ops(composite(&[1])), 1 + 3);
+    assert_eq!(ops(empties(3, &[1])), 4 + 3);
+    assert_eq!(ops(empties(1000, &[])), 1000);
+    // A component that isn't in the font ends the glyph; its list was read.
+    assert_eq!(ops(empties(1000, &[99, 1, 1])), 1003);
+    // A glyph inside itself ends at the font reader's depth limit, 33 lists.
+    assert_eq!(ops(composite(&[3])), 33);
+    // Glyph 0 isn't drawn.
+    assert_eq!(glyph_ops(&with_glyph_3(square()), 0, u64::MAX), 0);
+    assert_eq!(glyph_ops(b"not a font", 1, u64::MAX), 0);
+}
+
+/// The count ends as soon as it passes the operations left, not at the end of a list or the glyph.
+#[test]
+fn counting_a_glyph_ends_at_the_operations_left() {
+    let font = truetype(&[vec![], composite(&[3; 100]), vec![], empties(1000, &[])]);
+    assert_eq!(glyph_ops(&font, 1, u64::MAX), 100 + 100 * 1000);
+    assert_eq!(glyph_ops(&font, 1, 5), 6);
+    assert_eq!(glyph_ops(&font, 1, 150), 151);
+}
+
+/// The glyphs of an ordinary font count for less than their outlines do already
+/// ([`super::interp::Interp::spend_outline`]), composites (é) included.
+#[test]
+fn ordinary_glyphs_count_for_less_than_their_outlines() {
+    for c in ['H', 'a', 'g', '@', 'é'] {
+        let gid = glyph(c).0;
+        let elements = super::type42::glyph(FONT, gid).unwrap().0.elements().len() as u64;
+        let ops = glyph_ops(FONT, gid, u64::MAX);
+        assert!(ops > 0 && ops < elements + 16, "{c}: {ops} operations, {elements} elements");
+    }
+}
+
+/// A glyph with 20,000 components of which one draws anything takes operations for all of them each
+/// time it is read: shown and added to a path in a Type 42 font, shown and measured in a composite
+/// font over it and in a Type 2 CIDFont. So does one whose last component isn't in the font, which
+/// draws nothing.
+#[test]
+fn components_that_draw_nothing_count_against_the_budget_each_time() {
+    const PARTS: usize = 20_000;
+    for last in [1, 99] {
+        let sfnts = |parts: usize| strings(&with_glyph_3(empties(parts - 1, &[last])));
+        let plain = |parts| font_of(&sfnts(parts), &[3]) + "/Plain42 findfont 50 scalefont setfont 10 20 moveto ";
+        let over = |parts| {
+            font_of(&sfnts(parts), &[3])
+                + "16 dict begin /FontName /Comp def /FontType 0 def /FontMatrix [1 0 0 1 0 0] def /FMapType 2 def\n\
+                   /Encoding [0] def /FDepVector [/Plain42 findfont] def FontName currentdict end definefont pop\n\
+                   /Comp findfont 50 scalefont setfont 10 20 moveto "
+        };
+        let cid = |parts| cid2_font_of(&sfnts(parts), "<00000003>") + "/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont 10 20 moveto ";
+        type Set<'a> = &'a dyn Fn(usize) -> String;
+        let cases: [(&str, Set<'_>, &str, &str, Op); 6] = [
+            ("Type 42", &plain, "01", "", Op::Show),
+            ("Type 42", &plain, "01", "true", Op::CharPath),
+            ("composite", &over, "0001", "", Op::Show),
+            ("composite", &over, "0001", "", Op::StringWidth),
+            ("CIDFont", &cid, "0001", "", Op::Show),
+            ("CIDFont", &cid, "0001", "", Op::StringWidth),
+        ];
+        for (font, set, code, operand, op) in cases {
+            // The font is read once before, so that only showing the glyph is counted.
+            let shown =
+                |parts: usize, times: usize| cost(&format!("{}<{code}> stringwidth pop pop <{}> {operand}", set(parts), code.repeat(times)), op);
+            let once = shown(PARTS, 1) - shown(1, 1);
+            assert!(once >= PARTS as u64 - 1, "{font} {op:?}, last component {last}: {once} more operations");
+            let ten = shown(PARTS, 10) - shown(1, 10);
+            assert!(ten >= 10 * (PARTS as u64 - 1), "{font} {op:?}, last component {last}: {ten} more operations");
+        }
+    }
+}
+
+/// Characters set as type in a font kept from the file read their glyphs for that font: the glyph
+/// of a character shown again in the string is read once.
+#[test]
+fn glyphs_kept_for_the_files_font_count_once_a_string() {
+    const PARTS: usize = 20_000;
+    // `/A` gives code 1 a character.
+    let sfnts = strings(&with_glyph_3(empties(PARTS - 1, &[1])));
+    let set = font_of(&sfnts, &[3]).replace("/g1", "/A") + "/Plain42 findfont 50 scalefont setfont 10 20 moveto";
+    let shown = |times: usize| cost(&format!("{set} <{}>", "01".repeat(times)), Op::Show);
+    let (one, ten) = (shown(1), shown(10));
+    assert!(one >= PARTS as u64, "{one} operations");
+    assert!(ten - one < PARTS as u64, "{one} operations for one character, {ten} for ten");
+}
+
+/// Looking a character up goes through the character map's list of subtables: one operation for
+/// each 16.
+#[test]
+fn looking_a_character_up_counts_the_character_maps_subtables() {
+    const SUBTABLES: u16 = 32_000;
+    let mut cmap = vec![0, 0];
+    cmap.extend(SUBTABLES.to_be_bytes());
+    cmap.resize(4 + 8 * usize::from(SUBTABLES), 0);
+    let font = Font::new(font_file(&[(b"cmap", cmap)]));
+    for _ in 0..2 {
+        assert_eq!(font.gid_of('A'), None);
+        assert_eq!(font.take_char_map_work(), u64::from(SUBTABLES) / 16);
+    }
+}
+
+/// The outlines kept for the file's font count against the memory limit once for a character: type
+/// that shows it again holds no more.
+#[test]
+fn outlines_kept_for_the_files_font_count_against_the_memory_limit() {
+    // The bytes of the outlines kept and all bytes counted, for a glyph of `parts`.
+    let kept = |parts: &[u16], shows: usize| {
+        let set = font_of(&strings(&with_glyph_3(composite(parts))), &[3]).replace("/g1", "/A");
+        let program = format!("{set}/Plain42 findfont 50 scalefont setfont 10 20 moveto {}", "<01> show ".repeat(shows));
+        let mut it = after(program.as_bytes());
+        let bytes = (it.out.file_glyphs.outline_bytes(), it.allocated());
+        it.release();
+        bytes
+    };
+    for shows in [1, 3] {
+        // Fonts of the same size, whose glyph draws the square twice and once.
+        let (two, one) = (kept(&[1, 1], shows), kept(&[1, 2], shows));
+        assert!(two.0 > one.0, "{two:?} {one:?}");
+        assert_eq!(two.1 - one.1, two.0 - one.0, "shown {shows} times");
+    }
+}
+
+/// Count unsupported outline warnings for a Type 42 font showing the same glyph twice.
+fn outline_warnings(font: &[u8], gid: u32, name: &str) -> usize {
+    let font = font_of(&strings(font), &[gid]).replace("/g1", name);
+    let body = format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <0101> show");
+    super::tests::read(&body).warnings.iter().filter(|w| *w == OTHER_OUTLINES).count()
+}
+
+/// A font without `glyf` warns once for shown glyphs and keeps their widths from `hmtx`.
+#[test]
+fn a_font_without_truetype_outlines_warns() {
+    let font = with_glyph_3(square());
+    // The first table listed is `glyf`.
+    let mut other = font.clone();
+    assert_eq!(&other[12..16], b"glyf");
+    other[12..16].copy_from_slice(b"glyg");
+    for name in ["/A", "/g1"] {
+        assert_eq!(outline_warnings(&font, 3, name), 0);
+        assert_eq!(outline_warnings(&other, 3, name), 1);
+    }
+    assert_eq!(outline_warnings(&other, 3, "/uni0001"), 0);
+    assert_eq!(outline_warnings(&other, 0, "/A"), 0);
+    let over = font_of(&strings(&other), &[3])
+        + "16 dict begin /FontName /Comp def /FontType 0 def /FontMatrix [1 0 0 1 0 0] def /FMapType 2 def\n\
+           /Encoding [0] def /FDepVector [/Plain42 findfont] def FontName currentdict end definefont pop\n\
+           /Comp findfont 50 scalefont setfont 10 20 moveto <0001> ";
+    let measured = super::tests::read(&format!("{over}stringwidth pop pop"));
+    assert!(!measured.warnings.iter().any(|w| w == OTHER_OUTLINES), "{:?}", measured.warnings);
+    let shown = super::tests::read(&format!("{over}show"));
+    assert_eq!(shown.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), 1);
+    assert_eq!(super::type42::glyph(&other, 3).map(|(outline, width)| (outline.elements().len(), width)), Some((0, 0.6)));
+    assert_eq!(advance(&other, 3), 0.6);
+    assert_eq!(advance(&other, 4), 0.0);
+}
+
+/// A `VARC` table prevents drawing only the glyph its coverage lists.
+#[test]
+fn varc_warns_only_for_covered_glyphs() {
+    for (covered, warnings) in [(1, 0), (3, 1)] {
+        // The version and offsets are followed by format 1 coverage for one glyph.
+        let mut varc = words(&[1, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 30, 1, 1, covered]);
+        // One empty variable composite in an INDEX with byte offsets.
+        varc.extend([0, 0, 0, 1, 1, 1, 1]);
+        let font = truetype_with_tables(&[vec![], square(), vec![], square()], [(b"VARC", varc)]);
+        for name in ["/A", "/g1"] {
+            assert_eq!(outline_warnings(&font, 3, name), warnings);
+        }
+        let (outline, width) = super::type42::glyph(&font, 3).unwrap();
+        assert_eq!(outline.elements().is_empty(), covered == 3);
+        assert_eq!(width, 0.6);
+    }
+}
+
+/// Saving over a file whose fonts gave one of these warnings asks first.
+#[test]
+fn glyphs_left_undrawn_are_a_loss() {
+    for warning in [OTHER_OUTLINES, TOO_MANY_TABLES] {
+        assert!(crate::is_loss(warning), "{warning}");
+        assert!(crate::is_loss(&format!("a placed EPS file: {warning}")), "{warning}, in an EPS file it places");
+    }
+}
+
+/// A font that lists more than [`MAX_TABLES`] tables isn't read, with a warning: each glyph would
+/// look its tables up in that list.
+#[test]
+fn a_font_that_lists_too_many_tables_is_not_read() {
+    use kurbo::Shape;
+    // Tables of no data after those the font needs.
+    let font = |tables: u16| {
+        let mut data = with_glyph_3(square());
+        let listed = u16::from_be_bytes([data[4], data[5]]);
+        // The offsets, at byte 8 of each entry of 16, move past the entries added.
+        let added = 16 * u32::from(tables - listed);
+        for entry in 0..usize::from(listed) {
+            let at = 12 + 16 * entry + 8;
+            let offset = u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+            data[at..at + 4].copy_from_slice(&(offset + added).to_be_bytes());
+        }
+        data[4..6].copy_from_slice(&tables.to_be_bytes());
+        let (list, rest) = data.split_at(12 + 16 * usize::from(listed));
+        [list, &b"zzzz\0\0\0\0\0\0\0\0\0\0\0\0".repeat(usize::from(tables - listed)), rest].concat()
+    };
+    let warned = |tables: u16| {
+        let body = format!("{} /Plain42 findfont 50 scalefont setfont 10 20 moveto <01> show", font_of(&strings(&font(tables)), &[3]));
+        super::tests::read(&body).warnings.iter().filter(|w| *w == TOO_MANY_TABLES).count()
+    };
+    let (outline, _) = super::type42::glyph(&font(MAX_TABLES), 3).unwrap();
+    assert_eq!(outline.bounding_box(), craft_geom::Rect::new(0.0, 0.0, 0.5, 0.5));
+    assert_eq!(warned(MAX_TABLES), 0);
+    assert_eq!(warned(MAX_TABLES + 1), 1);
+}

@@ -10,13 +10,15 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::{Document, ExportAsset, NodeId, cancel};
+use vectorcraft_render::effects::SolidMesh;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads,
-    check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names,
-    mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget, TextureReads,
+    check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, may_match_larger,
+    mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures,
+    with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -320,6 +322,53 @@ fn set_3d_format(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(json!({ "changed": changed }))
     })
+}
+
+/// How many files `assets.export3D` writes for 3D asset `a` of `d` alone at the default `textureSize`. The mesh is built,
+/// its textures drawn and its library materials' maps prepared only when the format keeps them in files of their own; the
+/// answer is then the export's error when that fails. The export's limit on the bytes of its textures is not foreseen.
+pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
+    let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
+    let mut images = vec![];
+    if matches!(format, "obj" | "usda") {
+        let parts = vectorcraft_render::effects::three_d_meshes_to_export(d, a.nodes.iter().filter_map(|id| d.node(*id)))?.0;
+        let count = |budget: &mut TextureBudget| {
+            let pictures = counted_textures(d, format, &parts, budget)?;
+            let library = LibrarySurfaces::new(d, format, &parts, &pictures)?;
+            Ok::<_, String>(library.map_or_else(|| image_maps(&pictures), |library| library.image_maps()))
+        };
+        images = TextureBudget::export(count)?.0;
+    }
+    Ok(mesh_file_names(&a.name, format, &images)?.len())
+}
+
+/// The textures of `parts` in `format`, for [`mesh_file_count`]. They are drawn at the smallest `textureSize`, counted in
+/// `budget` at the default one, and those whose files the size can change are drawn again at the default one: textures of
+/// about the same shape, which can be the same picture (one file) at one size alone, and an OBJ's textures that can be
+/// translucent, which can need an opacity map at one size alone.
+fn counted_textures(
+    d: &Document,
+    format: &str,
+    parts: &[SolidMesh],
+    budget: &mut TextureBudget,
+) -> std::result::Result<Vec<Option<Texture>>, String> {
+    budget.counted_size = Some(TEXTURE_SIZE);
+    let mut pictures = textures(d, parts, TEXTURE_SIZES.0, budget, &mut TextureReads::default())?;
+    let may_match = may_match_larger(&pictures);
+    // A texture over an opaque color is opaque at every size.
+    let may_be_clear = |part: &SolidMesh| part.color[3] < 1.0 || part.paint.is_some();
+    let (again, slots): (Vec<&SolidMesh>, Vec<&mut Option<Texture>>) = parts
+        .iter()
+        .zip(&mut pictures)
+        .zip(may_match)
+        .filter(|((part, picture), may_match)| picture.is_some() && (*may_match || format == "obj" && may_be_clear(part)))
+        .map(|(drawn, _)| drawn)
+        .unzip();
+    let drawn = textures(d, again, TEXTURE_SIZE, &mut TextureBudget::default(), &mut TextureReads::default())?;
+    for (slot, picture) in slots.into_iter().zip(drawn) {
+        *slot = picture;
+    }
+    Ok(pictures)
 }
 
 fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {

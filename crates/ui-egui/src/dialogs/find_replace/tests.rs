@@ -717,7 +717,7 @@ fn an_accepted_dialog_over_it_holds_back_its_answers() {
         let parent = with_dialog(&p, |d| d.id());
         let over = HostedParamDialog::new(p.ctx(), "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
         let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
-        let over = crate::dialogs::host::open_held_with(&mut p.app(), over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        let over = crate::dialogs::host::open_held_with(&mut *p.app(), over, |_, _| Ok(()), options).expect("the dialog over it opens");
         let dialogs = p.app().dialogs().expect("a window");
         assert!(!dialogs.with(|h| h.confirm_by_id(p.ctx(), over)), "OK waits for the app's answer");
         for _ in 0..2 {

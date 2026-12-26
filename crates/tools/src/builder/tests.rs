@@ -569,8 +569,10 @@ fn shape_builder_replayed_gesture_over_nothing_gives_its_status_once() {
     assert_eq!(t.cache.builds, 0, "the gesture did not wait for the map");
     assert!(t.pointer(&cx, &ev(PointerKind::Up, 450.0, 450.0)).is_empty(), "the gesture waits for the map");
     assert!(t.editing());
+    t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
     assert_eq!(t.finish_edit(&cx), status(NO_REGION));
     assert!(t.finish_edit(&cx).is_empty() && !t.editing());
+    assert!(!t.overlays(&cx).is_empty(), "the region the pointer moved to since highlights");
 }
 
 #[test]
@@ -1379,6 +1381,298 @@ fn shape_builder_map_arriving_after_hover_ended_highlights_nothing() {
     t.poll(&cx, true);
     assert!(!t.waiting());
     assert!(t.hover.is_none() && t.overlays(&cx).is_empty(), "{:?}", t.hover);
+}
+
+/// Marks the map the tool has as one whose gap search passed its work limit.
+fn limit_gaps(t: &mut ShapeBuilderTool) {
+    Arc::get_mut(&mut t.cache.map).expect("only the tool holds its map").gaps_limited = std::sync::OnceLock::from(true);
+}
+
+/// Holds back the map `t` has on another thread, however soon it is built: it arrives when the
+/// returned function runs, as one whose gap search passed its work limit.
+#[cfg(not(target_arch = "wasm32"))]
+fn hold_map(t: &mut ShapeBuilderTool) -> impl FnOnce() + use<> {
+    let (send, done) = std::sync::mpsc::channel();
+    let pending = t.cache.pending.as_mut().expect("the map is built on another thread");
+    let built = std::mem::replace(&mut pending.done, done);
+    move || {
+        let mut map = built.recv().unwrap();
+        map.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(send.send(map).is_ok());
+    }
+}
+
+/// Over a map whose gap search passed its work limit, a region, an edge in erase mode and a stroke
+/// that a click would split do not highlight: a tooltip at the pointer gives the reason and the
+/// pointer shows that a click is refused. Away from them there is neither.
+#[test]
+fn shape_builder_hover_says_why_a_limited_gap_search_refuses_it() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+    limit_gaps(&mut t);
+    let alt = Mods { alt: true, ..Default::default() };
+    for (what, at, mods) in [
+        ("a region", Point::new(75.0, 50.0), Mods::default()),
+        ("a stroke to split", Point::new(-1.0, 50.0), Mods::default()),
+        ("an edge to erase", Point::new(-1.0, 50.0), alt),
+    ] {
+        t.pointer(&cx, &ev(PointerKind::Move, at.x, at.y).with_mods(mods));
+        assert_eq!(t.overlays(&cx), vec![gaps_limited_tip(&cx, at)], "{what}");
+        assert_eq!(t.cursor(&cx, at, mods), Cursor::NotAllowed, "{what}");
+    }
+    let away = Point::new(300.0, 300.0);
+    t.pointer(&cx, &ev(PointerKind::Move, away.x, away.y));
+    assert!(t.overlays(&cx).is_empty());
+    assert_eq!(t.cursor(&cx, away, Mods::default()), Cursor::ShapeBuilder);
+    t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "the tooltip goes with the hover");
+}
+
+/// A drag or a marquee over a map whose gap search passed its work limit highlights no region,
+/// runs no command and gives the reason when it is released. A gesture that touches nothing keeps
+/// its own status, and the next one that merges clears the reason.
+#[test]
+fn shape_builder_gesture_over_a_limited_gap_search_gives_the_reason() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&cx, &ev(PointerKind::Move, 25.0, 50.0));
+    limit_gaps(&mut t);
+    let to = Point::new(75.0, 50.0);
+    for shift in [false, true] {
+        let mods = Mods { shift, ..Default::default() };
+        t.pointer(&cx, &ev(PointerKind::Down, 25.0, 40.0).with_mods(mods));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+        assert_eq!(t.touched.regions.len(), 2, "shift: {shift}");
+        let ov = t.overlays(&cx);
+        assert!(matches!(ov.as_slice(), [Overlay::Path { .. } | Overlay::Marquee(_)]), "only the drag's own line or marquee: {ov:?}");
+        assert_eq!(t.cursor(&cx, to, mods), Cursor::NotAllowed);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y).with_mods(mods)), status(GAPS_LIMITED), "shift: {shift}");
+    }
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 300.0));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), status(NO_REGION));
+    t.pointer(&cx, &ev(PointerKind::Down, to.x, to.y));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
+    // The map is built again, within the limit.
+    t.cache.clear();
+    t.pointer(&cx, &ev(PointerKind::Down, to.x, to.y));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y));
+    let [Action::Status(clear), Action::Exec(id, _)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!((clear.as_str(), id.as_str()), ("", "shapeBuilder.merge"));
+}
+
+/// Over a map whose gap search passed its work limit, the tooltip and the pointer follow where the
+/// pointer is after a refused drag, and go when Escape cancels one or an option puts the map away.
+#[test]
+fn shape_builder_refusal_goes_with_what_the_pointer_is_over() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    let (region, stroke, away) = (Point::new(75.0, 50.0), Point::new(-1.0, 50.0), Point::new(300.0, 300.0));
+    // Also within the limit, a drag off a stroke that builds nothing leaves no highlight there.
+    let off = Point::new(-60.0, 50.0);
+    for (kind, at) in [(PointerKind::Move, stroke), (PointerKind::Down, stroke), (PointerKind::Drag, off), (PointerKind::Up, off)] {
+        t.pointer(&cx, &ev(kind, at.x, at.y));
+    }
+    assert!(t.overlays(&cx).is_empty(), "dragged off the stroke");
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    for (from, to, over) in [(region, away, false), (away, region, true)] {
+        // The last drag event is at the release, or still where the drag started.
+        for dragged in [to, from] {
+            t.pointer(&cx, &ev(PointerKind::Move, from.x, from.y));
+            t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
+            t.pointer(&cx, &ev(PointerKind::Drag, dragged.x, dragged.y));
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
+            assert_eq!(t.overlays(&cx).contains(&gaps_limited_tip(&cx, to)), over, "released at {to:?}, dragged to {dragged:?}");
+            assert_eq!(t.cursor(&cx, to, Mods::default()) == Cursor::NotAllowed, over, "released at {to:?}, dragged to {dragged:?}");
+        }
+    }
+    // A press goes with what is under it, and not with the last hover.
+    for (hovered, pressed, want) in [(stroke, away, Cursor::ShapeBuilder), (away, stroke, Cursor::NotAllowed)] {
+        t.pointer(&cx, &ev(PointerKind::Move, hovered.x, hovered.y));
+        t.pointer(&cx, &ev(PointerKind::Down, pressed.x, pressed.y));
+        assert_eq!(t.cursor(&cx, pressed, Mods::default()), want, "pressed at {pressed:?}");
+        t.key(&cx, ToolKey::Escape, Mods::default());
+    }
+    // A marquee splits no stroke, however small.
+    let shift = Mods { shift: true, ..Mods::default() };
+    t.pointer(&cx, &PointerEvent { mods: shift, ..ev(PointerKind::Down, stroke.x, stroke.y) });
+    t.pointer(&cx, &PointerEvent { mods: shift, ..ev(PointerKind::Drag, stroke.x - 1.0, stroke.y + 1.0) });
+    assert_eq!(t.cursor(&cx, stroke, shift), Cursor::ShapeBuilder, "a small marquee");
+    t.key(&cx, ToolKey::Escape, Mods::default());
+    t.pointer(&cx, &ev(PointerKind::Move, stroke.x, stroke.y));
+    t.pointer(&cx, &ev(PointerKind::Down, stroke.x, stroke.y));
+    t.pointer(&cx, &ev(PointerKind::Drag, off.x, off.y));
+    assert_eq!(t.cursor(&cx, off, Mods::default()), Cursor::ShapeBuilder, "no longer a click on the stroke");
+    t.pointer(&cx, &ev(PointerKind::Drag, away.x, away.y));
+    t.key(&cx, ToolKey::Escape, Mods::default());
+    assert!(t.overlays(&cx).is_empty(), "Escape");
+    assert_eq!(t.cursor(&cx, away, Mods::default()), Cursor::ShapeBuilder);
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    assert_eq!(t.cursor(&cx, region, Mods::default()), Cursor::NotAllowed);
+    t.set_option("gapDetection", &json!(false));
+    assert!(t.overlays(&cx).is_empty(), "an option changed");
+    assert_eq!(t.cursor(&cx, region, Mods::default()), Cursor::ShapeBuilder);
+    // An option changed during a press: the release is over the map with the new option.
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    t.pointer(&cx, &ev(PointerKind::Down, region.x, region.y));
+    t.set_option("gapDetection", &json!(false));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, region.x, region.y));
+    assert!(matches!(acts.last(), Some(Action::Exec(id, _)) if id == "shapeBuilder.merge"), "{acts:?}");
+}
+
+/// Under a pointer that does not move, the refusal, the region's highlight and the stroke's go when
+/// a command changes the selection or the document, and the next move hovers what is there. A held
+/// press keeps its refusal over an edit that leaves the selected paths as they were, as its release
+/// is refused then too.
+#[test]
+fn shape_builder_hover_goes_when_the_selection_or_the_document_changes() {
+    let (d, a, b) = two_rects();
+    let (mut s, none) = (Selection::default(), Selection::default());
+    s.set([a, b]);
+    let mut one = Selection::default();
+    one.set([a]);
+    let p = paint();
+    let shown = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let later = [
+        ("nothing selected", ToolContext { revision: (1, 1), ..cx(&d, &none, &p) }),
+        ("one path selected", ToolContext { revision: (1, 1), ..cx(&d, &one, &p) }),
+        ("an edit", ToolContext { revision: (1, 2), ..cx(&d, &s, &p) }),
+    ];
+    let (region, stroke) = (Point::new(75.0, 50.0), Point::new(-1.0, 50.0));
+    for limited in [false, true] {
+        for (at, over) in [(region, Cursor::ShapeBuilder), (stroke, Cursor::Scissors)] {
+            for (what, now) in &later {
+                let case = format!("{what}, pointer at {at:?}, limited: {limited}");
+                let mut t = ShapeBuilderTool::default();
+                t.set_option("clickStrokeSplitsPath", &json!(true));
+                t.pointer(&shown, &ev(PointerKind::Move, at.x, at.y));
+                if limited {
+                    limit_gaps(&mut t);
+                }
+                assert!(!t.overlays(&shown).is_empty(), "{case}");
+                assert_eq!(t.cursor(&shown, at, Mods::default()), if limited { Cursor::NotAllowed } else { over }, "{case}");
+                assert_eq!(t.overlays(now), vec![], "{case}");
+                assert_eq!(t.cursor(now, at, Mods::default()), Cursor::ShapeBuilder, "{case}");
+                t.pointer(now, &ev(PointerKind::Move, at.x, at.y));
+                assert_eq!(t.overlays(now).is_empty(), now.selection.is_empty(), "{case}, after a move");
+            }
+        }
+    }
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&shown, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    let copy = d.clone();
+    let saved = ToolContext { revision: (1, 1), ..cx(&copy, &s, &p) };
+    assert_eq!(t.cursor(&saved, region, Mods::default()), Cursor::NotAllowed, "a copy at the same revision, as a save makes");
+    t.pointer(&shown, &ev(PointerKind::Down, region.x, region.y));
+    let (_, edited) = &later[2];
+    assert_eq!(t.cursor(edited, region, Mods::default()), Cursor::NotAllowed, "a press held over an edit");
+    assert_eq!(t.pointer(edited, &ev(PointerKind::Up, region.x, region.y)), status(GAPS_LIMITED));
+}
+
+/// A gesture made while the map was being built, over one whose gap search passes its work limit,
+/// gives the reason once the map is there; the tooltip is for where the pointer has moved since, or
+/// for where the gesture was released.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shape_builder_refuses_a_gesture_made_while_a_limited_map_was_built() {
+    let (d, s) = square_row(200);
+    let p = paint();
+    let cx1 = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let away = Point::new(35.0, 300.0);
+    for release in [Point::new(35.0, 10.0), away] {
+        let mut t = ShapeBuilderTool::default();
+        t.pointer(&cx1, &ev(PointerKind::Move, 15.0, 10.0));
+        let send_limited = hold_map(&mut t);
+        for e in [ev(PointerKind::Down, 15.0, 10.0), ev(PointerKind::Drag, 30.0, 10.0), ev(PointerKind::Up, release.x, release.y)] {
+            assert!(t.pointer(&cx1, &e).is_empty());
+        }
+        assert!(t.deferred_released(), "the gesture waits for the map");
+        if release != away {
+            t.pointer(&cx1, &ev(PointerKind::Move, away.x, away.y));
+        }
+        send_limited();
+        assert_eq!(t.poll(&cx1, false), status(GAPS_LIMITED), "released at {release:?}");
+        assert!(t.overlays(&cx1).is_empty(), "released at {release:?}: the pointer is off the squares");
+        assert_eq!(t.cursor(&cx1, away, Mods::default()), Cursor::ShapeBuilder, "released at {release:?}");
+    }
+}
+
+/// Over a map whose gap search passed its work limit, the tooltip and the pointer after a refused
+/// gesture go with Alt as it is held then, and not with the mode the gesture started in: just
+/// outside a square, only erase mode is over its edge. The gesture is refused at its release, or
+/// once the map it waited for is there, with the key changed by the release or by a move after it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shape_builder_refusal_after_a_gesture_follows_the_alt_key() {
+    let (d, s) = square_row(200);
+    let p = paint();
+    let cx1 = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let (inside, edge) = (Point::new(15.0, 10.0), Point::new(15.0, -1.0));
+    let held = |alt: bool| Mods { alt, ..Default::default() };
+    for (waits, moved) in [(false, false), (true, false), (true, true)] {
+        for (pressed, now) in [(false, true), (true, false)] {
+            let case = format!("the map is waited for: {waits}, moved after the release: {moved}, Alt at the press: {pressed}");
+            let mut t = ShapeBuilderTool::default();
+            t.pointer(&cx1, &ev(PointerKind::Move, inside.x, inside.y).with_mods(held(pressed)));
+            let mut send_limited = Some(hold_map(&mut t));
+            if !waits && let Some(send) = send_limited.take() {
+                send();
+                t.poll(&cx1, false);
+            }
+            t.pointer(&cx1, &ev(PointerKind::Down, inside.x, inside.y).with_mods(held(pressed)));
+            let released = ev(PointerKind::Up, edge.x, edge.y).with_mods(held(if moved { pressed } else { now }));
+            let mut acts = t.pointer(&cx1, &released);
+            if moved {
+                t.pointer(&cx1, &ev(PointerKind::Move, edge.x, edge.y).with_mods(held(now)));
+            }
+            if let Some(send) = send_limited.take() {
+                assert!(t.deferred_released(), "{case}");
+                send();
+                acts.extend(t.poll(&cx1, false));
+            }
+            assert_eq!(acts, status(GAPS_LIMITED), "{case}");
+            let tips = if now { vec![gaps_limited_tip(&cx1, edge)] } else { vec![] };
+            assert_eq!(t.overlays(&cx1), tips, "{case}");
+            assert_eq!(t.cursor(&cx1, edge, held(now)), if now { Cursor::NotAllowed } else { Cursor::ShapeBuilder }, "{case}");
+        }
+    }
+}
+
+/// A finder that has found an area gives another point of it the same area, and a point of the next
+/// region that region's own, as a new finder does.
+#[test]
+fn area_finder_gives_each_region_its_own_area_after_another() {
+    let (d, a, b) = two_rects();
+    let new = || AreaFinder::new(&d, &[a, b], None, 0.0, true);
+    let mut kept = new();
+    let mut found = vec![];
+    for x in [25.0, 30.0, 75.0, 125.0, 25.0] {
+        let p = Point::new(x, 50.0);
+        let area = kept.find(p).expect("the squares enclose it");
+        assert_eq!(Some(&area), new().find(p).as_ref(), "{p:?}");
+        found.push(area);
+    }
+    assert_eq!(found[0], found[1]);
+    assert_ne!(found[1], found[2]);
+    assert_ne!(found[2], found[3]);
 }
 
 #[test]
@@ -4218,11 +4512,10 @@ fn live_paint_selection_options_set_the_highlight() {
     assert_eq!(t.options()["width"], json!(LP_SELECT_WIDTH_RANGE.0));
 }
 
-/// A press while a Fill Area hover search runs on another thread waits for that search only: no
-/// search starts for where the pointer moved meanwhile, and the press finds its own area.
+/// A document with a closed path of 200 segments around (300, 300), 100 pt from it: enough for Fill
+/// Area to search it on another thread.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn fill_area_press_does_not_search_a_hover_position_it_passed() {
+fn polygon_doc() -> Document {
     let mut d = Document::new(800.0, 600.0);
     let l = d.layers[0].id;
     let pts: Vec<Point> = (0..200)
@@ -4233,6 +4526,68 @@ fn fill_area_press_does_not_search_a_hover_position_it_passed() {
         .collect();
     let poly = d.alloc_id();
     d.insert(Some(l), 0, Node::path(poly, PathData::single(SubPath::polyline(&pts, true)), Appearance::default_art())).unwrap();
+    d
+}
+
+/// With Gap Detection on, an area answers only for the point it was searched at. The outline stays
+/// while the pointer moves where the maps made before answer. At a point of the area that needs
+/// another map, the outline and its pointer go while the search for that point runs on another
+/// thread. With Gap Detection off the outline stays there too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_area_shows_no_answer_of_another_point_while_it_searches() {
+    let mut d = polygon_doc();
+    let l = d.layers[0].id;
+    // Near the line that enters the polygon, the search maps the square at its other end too.
+    let line = PathData::single(SubPath::polyline(&[Point::new(350.0, 310.3), Point::new(600.0, 310.3)], false));
+    for (k, path) in [(1, line), (2, shapes::rectangle(Rect::new(590.0, 300.0, 610.0, 320.0)))] {
+        let id = d.alloc_id();
+        d.insert(Some(l), k, Node::path(id, path, Appearance::default_art())).unwrap();
+    }
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let (first, beside, by_line) = (Point::new(300.0, 330.0), Point::new(310.0, 330.0), Point::new(370.0, 310.8));
+    let (area, none) = ((1, Cursor::LivePaintBucketFace), (0, Cursor::LivePaintBucket));
+    for detect in [true, false] {
+        let tool = || {
+            let mut t = FillAreaTool::new();
+            t.set_option("gapDetection", &json!(detect));
+            t.set_option("gapLength", &json!(0.05));
+            t.set_option("openFilledAsClosed", &json!(false));
+            t
+        };
+        let mut t = tool();
+        let shown = |t: &FillAreaTool, at: Point| (t.overlays(&cx).len(), t.cursor(&cx, at, Mods::default()));
+        t.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        t.poll(&cx, true);
+        assert_eq!(shown(&t, first), area, "Gap Detection: {detect}");
+        // The pointer is by the line when the first search is done: a second one follows.
+        let mut moved = tool();
+        moved.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        moved.pointer(&cx, &ev(PointerKind::Move, by_line.x, by_line.y));
+        moved.settle(&cx, true, true);
+        assert_eq!((moved.waiting(), shown(&moved, by_line)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        moved.poll(&cx, true);
+        assert_eq!((moved.waiting(), shown(&moved, by_line)), (false, area), "Gap Detection: {detect}");
+        t.pointer(&cx, &ev(PointerKind::Move, beside.x, beside.y));
+        assert_eq!((t.waiting(), shown(&t, beside)), (false, area), "Gap Detection: {detect}: the same maps answer");
+        t.pointer(&cx, &ev(PointerKind::Move, by_line.x, by_line.y));
+        assert_eq!((t.waiting(), shown(&t, by_line)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        // The pointer moves back while that search runs, and its map answers there too.
+        t.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        assert_eq!((t.waiting(), shown(&t, first)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        t.poll(&cx, true);
+        assert_eq!((t.waiting(), shown(&t, first)), (false, area), "Gap Detection: {detect}");
+    }
+}
+
+/// A press while a Fill Area hover search runs on another thread waits for that search only: no
+/// search starts for where the pointer moved meanwhile, and the press finds its own area.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_area_press_does_not_search_a_hover_position_it_passed() {
+    let d = polygon_doc();
     let s = Selection::default();
     let p = paint();
     let cx = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };

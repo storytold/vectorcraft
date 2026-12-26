@@ -9,8 +9,8 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
-    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TabAlign, TabStop, TextKind, TextObject,
-    TextRun,
+    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, QuoteContext, Quotes, TabAlign, TabStop, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_text::LineInfo;
 
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -493,12 +493,11 @@ struct PunctCounts {
 /// The text before the run being rewritten, across the runs of one text object.
 #[derive(Default)]
 struct PunctState {
-    /// The character before the run.
-    prev: Option<char>,
+    /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
+    /// two are kept.
+    before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
-    /// An inline graphic comes right before the run.
-    after_graphic: bool,
 }
 
 /// The fractions Expert Fractions writes as one character: every fraction Unicode encodes as a
@@ -666,21 +665,19 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        let before = if st.after_graphic { None } else { st.prev };
-        s = expert_fractions(&s, before, next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.chars[1], next, &mut covers, &mut n.fractions);
     }
-    st.after_graphic = false;
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
     }
     match &o.quotes {
         Some(q) => {
-            let out = q.apply(&s, &mut st.prev);
+            let out = q.apply(&s, &mut st.before, next[0]);
             n.quotes += s.chars().zip(out.chars()).filter(|(a, b)| a != b).count();
             out
         }
         None => {
-            st.prev = s.chars().last().or(st.prev);
+            st.before.chars = s.chars().fold(st.before.chars, |[_, prev], c| [prev, Some(c)]);
             s
         }
     }
@@ -734,10 +731,11 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                 let len = t.runs[i].text.len();
                 moved.push((old_at, new_at));
                 if t.runs[i].inline.is_some() {
-                    // A graphic separates the characters on either side of it for Smart Spaces and
-                    // Expert Fractions; quotes still read the character before it.
+                    // A graphic separates the characters on either side of it for Smart Spaces, Expert
+                    // Fractions and apostrophes; a quote after it still opens or closes by the
+                    // character before it.
                     st.after_period = None;
-                    st.after_graphic = true;
+                    st.before.chars = [None; 2];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }

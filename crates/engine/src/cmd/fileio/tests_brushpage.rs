@@ -511,10 +511,10 @@ fn a_cad_page_leaves_out_brush_art() {
     }
 }
 
-/// The page of the CAD formats leaves room for the brush art of the objects in a live object: here a
-/// blend of brushed lines at x 50 and 60, whose 20 pt nib paints from x 40 to 70.
+/// The page of the CAD formats holds the brush art of the objects in a live object: here a blend of
+/// brushed lines at x 50 and 60, whose 20 pt nib paints from x 40 to 70.
 #[test]
-fn a_cad_page_leaves_room_for_the_brush_art_in_a_blend() {
+fn a_cad_page_holds_the_brush_art_in_a_blend() {
     let (s, top, at) = nib_session();
     let mut doc = Document::clone(&s.doc().unwrap().doc);
     let (layer, first) = (doc.layers[0].id, doc.remove(top).unwrap());

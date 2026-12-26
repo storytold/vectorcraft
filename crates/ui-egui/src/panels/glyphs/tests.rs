@@ -7,19 +7,7 @@ use vectorcraft_text::FontDb;
 
 use super::*;
 
-/// The Type tool editing `text` in a new document.
-fn editing(text: &str) -> (VectorcraftApp, Value) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": text})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    (app, id)
-}
-
-fn select(app: &mut VectorcraftApp, start: usize, end: usize) {
-    app.session.set_tool_option("select", &json!({"start": start, "end": end}));
-}
+include!("../../tests/support/panels/glyphs/tests.rs");
 
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
@@ -923,23 +911,6 @@ fn the_show_menu_lists_the_fonts_opentype_categories() {
     assert_eq!(app.ui.glyphs_panel.category, "Entire Font", "a category the face lacks leaves Entire Font shown");
 }
 
-/// The panel's remembered state is saved with the preferences: a `serde(skip)` slip would lose it, and an older preferences file
-/// reads the default.
-#[test]
-fn the_preview_step_is_kept_in_the_ui_preferences() {
-    let mut ui = crate::state::UiState::default();
-    let default = ui.glyphs_panel.clone();
-    ui.glyphs_panel.category = "Currency".into();
-    ui.glyphs_panel.zoom = 1.5;
-    let saved = serde_json::to_value(&ui).unwrap();
-    assert_eq!(saved["glyphs_panel"]["category"], json!("Currency"), "the category is saved");
-    assert!(saved["glyphs_panel"].get("zoom").is_some(), "the zoom is saved");
-    let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert_eq!(back.glyphs_panel, ui.glyphs_panel);
-    let old: crate::state::UiState = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(old.glyphs_panel, default, "an older preferences file reads the default");
-}
-
 /// Applying each alternate of the final letter of a word in Kufi Murabba PIIIX Heavy, with the letter selected as the Type tool
 /// selects it (the UTF-8 byte range of the character, the last one of a right-to-left word), by activating its cell in
 /// Alternates for Selection and in Entire Font: the same glyph, one undo step, the rest of the word as it was. Persian yeh,
@@ -1382,29 +1353,6 @@ fn glyph_cell_name(face: &vectorcraft_text::FontFace, gid: u32) -> String {
     format!("{name}, glyph {gid}")
 }
 
-/// The grid scrolls to the selected character where the panel's container measures the panel first.
-#[test]
-fn a_measured_panel_scrolls_to_the_selected_character() {
-    let (mut app, _) = editing("A\u{FF}");
-    select(&mut app, 1, 1);
-    let mut panel = crate::tests::panel_harness::Panel::measured(app, super::show);
-    panel.exact_window(egui::vec2(300.0, 340.0));
-    panel.frame();
-    let far = "\u{FF}, U+00FF";
-    assert!(!panel.shows(far) || !panel.in_view(far), "the character's cell starts outside the grid's view");
-    select(&mut panel.app(), 3, 3);
-    for _ in 0..4 {
-        panel.frame();
-    }
-    assert!(panel.shows(far) && panel.in_view(far), "the grid scrolls to the character's cell");
-    let cell = panel.rect(far).center();
-    panel.scroll_at(cell, 2000.0);
-    for _ in 0..4 {
-        panel.frame();
-    }
-    assert!(!panel.shows(far) || !panel.in_view(far), "scrolling away is kept while the character stays selected");
-}
-
 /// A right-click on an encoded cell offers Insert Glyph, and choosing it inserts that character in one undo step.
 #[test]
 fn right_clicking_a_glyph_cell_offers_insert_glyph() {
@@ -1432,18 +1380,6 @@ fn right_clicking_a_glyph_cell_offers_insert_glyph() {
     drop(app);
     panel.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(plain_of(&panel.app(), id), "a");
-}
-
-#[test]
-fn insert_glyph_is_disabled_without_a_text_target() {
-    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
-    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Regular".to_string()));
-    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
-    panel.secondary_click("B, U+0042");
-    assert!(!panel.menu_item_enabled("Insert Glyph"));
 }
 
 /// In Alternates for Selection a right-click offers Apply Alternate in one undo step.

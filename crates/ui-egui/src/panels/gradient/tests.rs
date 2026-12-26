@@ -10,6 +10,8 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
+include!("../../tests/support/panels/gradient/tests.rs");
+
 #[test]
 fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let mut rig = Rig::new(app(json!({"gradient": {}})));
@@ -202,17 +204,6 @@ fn a_gradient_saved_as_a_swatch_keeps_its_stops_models_in_a_cmyk_document() {
     save_to_swatches(&mut app, &g).unwrap();
     let Some(Paint::Gradient(saved)) = app.session.doc().unwrap().doc.swatches.last().map(|w| w.paint.clone()) else { panic!("a gradient swatch") };
     assert_eq!(colors(&saved), colors(&g));
-}
-
-// ---------- framework fixture ----------
-
-/// A selected rectangle filled with `fill` (`paint.setFill` params).
-fn app(fill: Value) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-    app.run("paint.setFill", fill).unwrap();
-    app
 }
 
 // These regressions drive the full panel across gesture frames to check commits, cancellation,
@@ -1826,12 +1817,41 @@ fn a_location_gesture_keeps_a_neighbor_changed_while_it_runs() {
 /// The Color chip opens the stop a Location scrub is moving, even when it is activated before the scrub ends.
 #[test]
 fn the_color_chip_opens_the_stop_a_location_scrub_moves() {
-    let mut rig = rig_with_stop(&four_stops(), 1);
+    // The popover opens, and selects its stop, only in an app with a window.
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut rig = Rig::new(app);
     let at = rig.at("Location");
     rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
     let chip = rig.target("Edit the stop");
     rig.fixture.access(AccessActionKind::Click, &chip).settle();
     assert_eq!(rig.app().session.selected_stop(), Some(2), "the chip selects the moved stop for its popover");
+}
+
+/// The stop popover opened on the neighbor of a stop that a Location gesture moved keeps that neighbor selected, also
+/// when another edit wrote to the gesture's preview, and the gesture's later events change nothing.
+#[test]
+fn the_popover_keeps_its_stop_after_another_edit_continues_a_location_gesture() {
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(app.session.shown_stop(), Some(2), "the other edit keeps the gray stop where the gesture moved it");
+    gradient_stop::open_at(&mut app, 1, Anchor::Opener(egui::Rect::from_min_size(pos2(200.0, 200.0), vec2(16.0, 16.0))));
+    assert!(!app.session.in_interaction(), "opening the popover ends the preview");
+    assert!(!end_lost_location_scrub(&mut app), "the next panel pass loses no stop");
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ff0000".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "the popover's stop stays selected");
+    assert!(app.settled_previews.is_empty(), "the gesture's end clears its record");
 }
 
 /// The eyedropper selects the stop a Location scrub is moving before sampling its color.
@@ -2633,6 +2653,108 @@ fn a_removed_ramp_gesture_resolves_its_stop_after_a_direct_command() {
         replay.session.replay(command, params).unwrap();
     }
     assert_eq!(fill(&replay).gradient.stops, reordered, "journal replay keeps the committed stop order");
+}
+
+/// A ramp drag whose preview another edit kept ends on the stop that preview shows, wherever the pointer went after it.
+#[test]
+fn a_ramp_drag_ended_after_its_preview_was_kept_selects_the_stop_the_preview_shows() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    // The pointer passes the neighbor at a distance of 1.
+    for (kept_at, later, selected) in [(0.5, 1.5, 1), (1.5, 0.5, 2)] {
+        for ending in ["release", "escape", "removal"] {
+            let case = format!("{ending} at {later} after {kept_at}");
+            let mut rig = rig_with_stop(&four_stops(), 1);
+            let undo = rig.app().session.doc().unwrap().history.undo.len();
+            let from = rig.at("Color stop 2 of 4");
+            let span = rig.at("Color stop 3 of 4").x - from.x;
+            rig.fixture.drag_hold_at(from, vec2(span * kept_at, 0.0));
+            let (id, kept) = {
+                let mut app = rig.app();
+                assert!(app.session.in_interaction(), "the drag opens a preview: {case}");
+                crate::edits::settle_other_preview(&mut app, None);
+                assert!(!app.session.in_interaction(), "the other edit keeps the preview: {case}");
+                let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is still held").id;
+                (id, fill(&app).gradient.stops)
+            };
+            assert_eq!(kept[selected].color.to_hex(), "#808080", "the preview shows the dragged stop at its index: {case}");
+            let last = from + vec2(span * later, 0.0);
+            rig.fixture.frame(vec![egui::Event::PointerMoved(last)]);
+            match ending {
+                "release" => {
+                    rig.fixture.frame(vec![button(last, false)]);
+                }
+                "escape" => {
+                    rig.fixture.key(Key::Escape, Modifiers::NONE);
+                }
+                _ => crate::edits::end_removed(&mut rig.app(), &[id]),
+            }
+            let app = rig.app();
+            assert!(app.ui.gradient_panel.ramp.is_none(), "the drag has ended: {case}");
+            assert_eq!(fill(&app).gradient.stops, kept, "the later pointer positions move no stop: {case}");
+            assert_eq!(app.session.selected_stop(), Some(selected), "the dragged stop is the selected one: {case}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the kept preview is the only undo step: {case}");
+        }
+    }
+}
+
+/// A color that keeps a held ramp drag's preview and recolors the dragged stop leaves the drag to select that stop,
+/// whether a field's edit settles the drag first or a direct pick commits the preview with the color.
+#[test]
+fn a_ramp_drag_whose_kept_stop_is_recolored_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, apply as apply_color};
+    for settled_first in [true, false] {
+        let mut rig = rig_with_stop(&four_stops(), 1);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+        let mut app = rig.app();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is held").id;
+        let tgt = ColorTarget::stop(&app, active_paint(&app), 2);
+        if settled_first {
+            crate::edits::settle_other_preview(&mut app, None);
+        }
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        apply_color(&mut app, &tgt, Color::from_hex("#ff0000").unwrap(), Live::Released, false);
+        assert!(!app.session.in_interaction(), "the color keeps the preview: settled first {settled_first}");
+        crate::edits::end_removed(&mut app, &[id]);
+        assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the dragged stop takes the color: settled first {settled_first}");
+        assert_eq!(app.session.selected_stop(), Some(2), "the drag's end selects the recolored stop: settled first {settled_first}");
+    }
+}
+
+/// A command that moves another stop during a ramp drag ends the drag on the panel's next pass, which keeps the preview
+/// and selects the dragged stop at its new index.
+#[test]
+fn a_ramp_drag_canceled_by_a_stop_reorder_selects_the_dragged_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let from = rig.at("Color stop 2 of 4");
+    let span = rig.at("Color stop 3 of 4").x - from.x;
+    rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+
+    let reordered = {
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color.to_hex(), "#808080", "the drag moves the 40% stop past its neighbor");
+        let mut changed = stops_json(&shown);
+        changed[3]["offset"] = json!(0.65);
+        app.run("paint.editGradient", json!({"stroke": false, "stops": changed})).unwrap();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp is still held").id;
+        assert!(crate::edits::removed_preview_may_commit(&app, id), "the ramp still owns the open preview");
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        let reordered = fill(&app).gradient.stops;
+        assert_eq!(reordered[3], shown[2], "the dragged stop is unchanged at index 3");
+        reordered
+    };
+
+    // The panel-only rig does not call the app's removal handler.
+    rig.fixture.frame(vec![]);
+
+    let app = rig.app();
+    assert!(app.ui.gradient_panel.ramp.is_none(), "the panel pass ends the held drag");
+    assert!(!app.session.in_interaction(), "the panel pass closes the preview");
+    assert_eq!(fill(&app).gradient.stops, reordered, "cancel keeps the reordered stops");
+    assert_eq!(app.session.selected_stop(), Some(3), "the dragged stop stays selected at its new index");
 }
 
 /// Removing a Location gesture whose preview it opened commits that preview with the moved stop.
@@ -4417,7 +4539,7 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
 fn a_linked_color_from_another_document_links_no_stop() {
     let mut app = app(json!({"gradient": {}}));
     app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let red = Color::from_hex("#ff0000").unwrap();
     let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
     assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
@@ -4583,37 +4705,6 @@ fn escape_ends_the_stop_eyedropper_and_returns_to_the_gradient_tool() {
     assert_eq!(app.session.active().unwrap().selection.objects, selected, "the selection stays");
 }
 
-// ---------- the panel in the app window ----------
-
-/// A selected gradient stop: the panel shows its Color row.
-fn select_a_stop(app: &mut VectorcraftApp) {
-    app.run("paint.setFill", json!({"gradient": {}})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-}
-
-/// The Gradient panel shown at `place` in the whole app window over a selected rectangle that `setup` paints, drawn
-/// in `lang`, with the catalog strings `names` as `lang` shows them. The Gradient Fill box is always asked for, so a
-/// docked panel is found by it.
-fn shown(lang: &str, place: Place, setup: fn(&mut VectorcraftApp), names: &[&str]) -> Shown {
-    let mut app = super::super::tests_appearance::app_with_rect();
-    setup(&mut app);
-    let asked: Vec<&str> = names.iter().copied().chain(["Gradient Fill"]).collect();
-    floated(app, "gradient", lang, place, &asked)
-}
-
-/// Docked, every control of the panel stays inside its column, with a solid fill (the panel shows its notice) and
-/// with a stop selected (its Color row), in languages with longer words.
-#[test]
-fn the_gradient_panel_stays_inside_its_dock_column() {
-    for lang in ["en", "fr", "de"] {
-        for setup in [|_: &mut VectorcraftApp| {}, select_a_stop] {
-            let panel = shown(lang, Place::Docked, setup, &[]);
-            let past = panel.past(panel.nodes.clone());
-            assert!(past.is_empty(), "past the docked panel in {lang}: {past:?}");
-        }
-    }
-}
-
 /// In a panel at the narrowest panel width the Type, Method, Spread and stop rows wrap: their controls stay inside
 /// the panel, except the last type button. The five type buttons are one `Segmented` control, which keeps its
 /// segments on one line, so at this width Freeform Gradient reaches 2 pt past the panel's right edge. The test
@@ -4647,22 +4738,6 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
     }
 }
 
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
-#[test]
-fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
-    let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
-    let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
-    for row in rows {
-        let middles = panel.middles(row);
-        assert!(middles.len() >= 2, "{row:?}: {middles:?}");
-        assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
-    }
-    let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);
-    assert!((thumb.top() - linear.top()).abs() < 1.0, "the thumbnail {thumb:?} is not level with the type buttons {linear:?}");
-}
-
 /// The paints of the selected object's appearance rows, in stack order.
 fn row_paints(app: &VectorcraftApp) -> Vec<Paint> {
     let st = app.session.active().unwrap();
@@ -4682,17 +4757,6 @@ fn gradient_fill_and_stroke() -> VectorcraftApp {
     let mut app = app(json!({"gradient": {}}));
     app.run("paint.setStroke", json!({"gradient": {}, "focus": false})).unwrap();
     app
-}
-
-/// The Presets picker's list only picks: a secondary click on a preset opens no menu.
-#[test]
-fn a_preset_of_the_presets_list_has_no_rename_or_delete() {
-    let mut panel = crate::tests::panel_harness::Panel::new(app(json!({"gradient": {}})), show);
-    panel.click("Presets");
-    panel.frame();
-    panel.secondary_click("Soft Spectrum");
-    assert!(panel.shows("Soft Spectrum"), "the picker is still open");
-    assert!(!panel.shows("Rename…") && !panel.shows("Delete"), "no menu opens");
 }
 
 /// With appearance row `active` active and the Fill (`front_fill`) or Stroke proxy in front,

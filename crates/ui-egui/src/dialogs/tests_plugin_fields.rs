@@ -16,60 +16,7 @@ use crate::i18n::LangExt as _;
 #[path = "tests_plugin_popup_sliders.rs"]
 mod popup;
 
-/// A filter whose parameters use every presentation key.
-fn manifest(id: &str) -> String {
-    format!(
-        r#"{{"id":"{id}","name":"Hatch Test","version":"1","kind":"filter","params":{{
-        "outline":{{"type":"bool","default":true,"label":"Outline"}},
-        "title":{{"type":"string","default":"Poster","maxLength":8,"label":"Title"}},
-        "pattern":{{"type":"choice","options":["lines","crosshatch","dots"],"default":"lines","label":"Pattern",
-                   "group":"Fill","help":"How the shape is filled."}},
-        "spacing":{{"type":"number","min":0.1,"max":10,"default":0.25,"label":"Spacing","unit":"mm","group":"Fill",
-                   "helpUrl":"https://example.org/params/spacing","visibleWhen":{{"pattern":["lines","crosshatch"]}}}},
-        "angles":{{"type":"numberList","min":0,"max":360,"default":[45,135],"minItems":1,"maxItems":4,"label":"Angles",
-                  "unit":"°","group":"Fill","visibleWhen":{{"pattern":["lines","crosshatch"]}}}},
-        "width":{{"type":"number","min":0,"max":10,"default":0.5,"label":"Width","unit":"pt","group":"Outline",
-                 "visibleWhen":{{"outline":[true]}}}}}}}}"#
-    )
-}
-
-type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
-
-/// The dialog of plug-in `id` in a window running whole app frames.
-fn harness(id: &str) -> Harness {
-    harness_of(id, &manifest(id))
-}
-
-/// The dialog of plug-in `id`, installed from `manifest`, in a window running whole app frames.
-fn harness_of(id: &str, manifest: &str) -> Harness {
-    let mut h = installed_harness(manifest);
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    h.run_steps(4);
-    h
-}
-
-/// A whole-app window with the plug-in installed, before opening a parameter dialog.
-fn installed_harness(manifest: &str) -> Harness {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let wasm = wat::parse_str(tpl::module(manifest, tpl::ECHO, "", 1)).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-    let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 800.0)).build_ui_state(
-        move |ui, app: &mut VectorcraftApp| {
-            if !std::mem::replace(&mut fonts, true) {
-                crate::testing::install(ui.ctx());
-                return;
-            }
-            // As the hosts run a frame: the tick (which opens the links asked for since the last), then the window.
-            app.tick(ui.ctx());
-            app.ui(ui);
-        },
-        app,
-    );
-    h.run_steps(2);
-    h
-}
+include!("../tests/support/dialogs/tests_plugin_fields.rs");
 
 /// Sets `key` of the open dialog as `ui.dialog.set` does, then draws two frames.
 fn set(h: &mut Harness, key: &str, value: Value) -> Result<(), String> {
@@ -77,10 +24,6 @@ fn set(h: &mut Harness, key: &str, value: Value) -> Result<(), String> {
     let done = h.state().dialogs().ok_or("no dialog host")?.with(|host| host.set_json_field(&ctx, id, key, value));
     h.run_steps(2);
     done
-}
-
-fn remove(h: &mut Harness, id: &str) {
-    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
 #[test]
@@ -231,45 +174,6 @@ fn a_declared_preset_parameter_keeps_its_existing_field() {
     let mut h = harness_of(id, &manifest);
     set(&mut h, "preset", json!(true)).unwrap();
     assert_eq!(fields(h.state())["preset"], true);
-    remove(&mut h, id);
-}
-
-/// The URLs the last frame asked egui to open.
-fn opened(h: &Harness) -> Vec<String> {
-    // PLAN: assumed `Harness::output()` gives the last frame's `FullOutput`.
-    h.output()
-        .platform_output
-        .commands
-        .iter()
-        .filter_map(|c| match c {
-            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn the_help_button_opens_the_parameter_s_page() {
-    let id = "test.ui.fields.help";
-    let mut h = harness(id);
-    // The window's Help menu has the button's name too: look inside the dialog.
-    let press = |h: &mut Harness| {
-        {
-            let dialog = h.get_by_role(egui::accesskit::Role::Dialog);
-            assert_eq!(dialog.query_all_by_label("Help").count(), 1, "only Spacing has a page");
-            dialog.get_by_label("Help").click();
-        }
-        // The click asks for the page in one frame, and the next frame's tick opens it.
-        h.step();
-        h.step();
-    };
-    press(&mut h);
-    assert_eq!(opened(&h), ["https://example.org/params/spacing"]);
-    // Automation can't send the person's browser anywhere: the press while a control request is answered.
-    h.state_mut().ui.answering_control = true;
-    press(&mut h);
-    h.state_mut().ui.answering_control = false;
-    assert!(opened(&h).is_empty(), "nothing opened for automation");
     remove(&mut h, id);
 }
 

@@ -358,13 +358,15 @@ fn library_path(text: &str) -> Option<String> {
         (None, Some(rest)) if rest.starts_with('/') => Some(rest),
         _ => None,
     };
+    // Escapes whose bytes aren't UTF-8 stay as they are.
+    let decoded = |s: &str| percent_decoded(s).unwrap_or_else(|| s.to_string());
     let path = match url {
         Some(rest) => {
             if rest.starts_with('/') {
-                let p = percent_decoded(rest.trim_start_matches('/'));
+                let p = decoded(rest.trim_start_matches('/'));
                 if drive(&p) { p } else { format!("/{p}") }
             } else {
-                format!("//{}", percent_decoded(rest))
+                format!("//{}", decoded(rest))
             }
         }
         None => text.to_string(),
@@ -372,8 +374,8 @@ fn library_path(text: &str) -> Option<String> {
     (path.len() > 1 && (path.starts_with('/') || path.starts_with("\\\\") || drive(&path))).then_some(path)
 }
 
-/// `s` with its `%XX` escapes decoded, or as it is when the decoded bytes aren't UTF-8.
-fn percent_decoded(s: &str) -> String {
+/// `s` with its `%XX` escapes decoded. `None` when the decoded bytes aren't UTF-8.
+pub(crate) fn percent_decoded(s: &str) -> Option<String> {
     let hex = |b: u8| char::from(b).to_digit(16);
     let (mut out, mut rest) = (Vec::with_capacity(s.len()), s.as_bytes());
     while let Some((&b, tail)) = rest.split_first() {
@@ -388,7 +390,7 @@ fn percent_decoded(s: &str) -> String {
             }
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8(out).ok()
 }
 
 /// How a library writes the image value `path`: an absolute path from the root of a Unix file

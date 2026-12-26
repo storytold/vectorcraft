@@ -1424,6 +1424,53 @@ fn a_tone_curve_without_a_positive_gamma_is_refused() {
     }
 }
 
+/// The copy keeps the primaries, chromatic adaptation, and media white. A different white or
+/// different primaries require a copy. Ink profiles and profiles with noninvertible colorants have no copy.
+#[test]
+fn a_profile_with_srgbs_curve_keeps_its_primaries() {
+    let srgb = parse(&icc_bytes(SRGB).unwrap());
+    let copy = |p: &craft_cms::Profile| IccProfile::from_profile(None, p.clone().with_encoded_bytes()).unwrap().with_srgb_curve().map(|b| parse(&b));
+    for (name, adapted) in [(DISPLAY_P3, true), (PROPHOTO_RGB, false)] {
+        let source = parse(&icc_bytes(name).unwrap());
+        let made = copy(&source).unwrap();
+        assert_eq!((made.matrix, made.chad), (source.matrix, source.chad), "{name}");
+        assert_eq!((made.trc, made.chad.is_some()), (srgb.trc.clone(), adapted), "{name}");
+    }
+    assert!(copy(&srgb).is_none());
+    let assert_white = |made: &craft_cms::Profile, source: &craft_cms::Profile| {
+        for (i, (actual, expected)) in made.white_point.into_iter().zip(source.white_point).enumerate() {
+            assert!((actual - expected).abs() < 1e-4, "media white component {i}: expected {expected}, got {actual}");
+        }
+    };
+    let mut input = srgb.clone();
+    input.class = craft_cms::ProfileClass::Input;
+    input.white_point = [0.9505, 1.0, 1.0891];
+    let made = copy(&input).unwrap();
+    assert_eq!(made.class, input.class);
+    assert_white(&made, &input);
+    let mut output = input.clone();
+    output.class = craft_cms::ProfileClass::Output;
+    output.pcs = craft_cms::Pcs::Lab;
+    let made = copy(&output).unwrap();
+    assert_eq!(made.class, craft_cms::ProfileClass::Input);
+    assert_eq!(made.pcs, craft_cms::Pcs::Xyz);
+    assert_white(&made, &output);
+    let mut near = srgb.clone();
+    let mut matrix = near.matrix.unwrap();
+    for row in &mut matrix {
+        row[0] += 0.0025 * row[1];
+    }
+    near.matrix = Some(matrix);
+    assert!(copy(&near).is_some());
+    let mut singular = srgb.clone();
+    singular.matrix = Some([[0.0; 3]; 3]);
+    assert!(copy(&singular).is_none());
+    singular.matrix = Some(srgb.matrix.unwrap().map(|[r, _, b]| [r, r, b]));
+    assert!(copy(&singular).is_none());
+    let press = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    assert!(press.with_srgb_curve().is_none());
+}
+
 /// A tone curve whose inverse is infinite at black measures no black, though it is straight over the
 /// values a device has.
 #[test]

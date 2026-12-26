@@ -13,24 +13,7 @@ use crate::panel_docking::PANEL_MIN_WIDTH;
 use crate::tests::panel_harness::{Panel, Place, ROOM, floated};
 use crate::{Services, VectorcraftApp, script_runs};
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({})).unwrap();
-    app
-}
-
-/// Runs `source` to its end, a frame at a time, as the app does.
-fn run(app: &mut VectorcraftApp, source: &str) {
-    app.session.script_frames = true;
-    app.run("script.run", json!({"source": source, "name": "c.js"})).unwrap();
-    for _ in 0..10_000 {
-        if !app.session.script_running() {
-            return;
-        }
-        script_runs::poll(app);
-    }
-    panic!("the script did not end");
-}
+include!("../tests/support/panels/tests_script_console.rs");
 
 /// Whether `menu_states` enables the console command `id`.
 fn enabled(app: &VectorcraftApp, id: &str) -> bool {
@@ -123,25 +106,6 @@ fn copy_line_follows_its_number_when_older_output_is_dropped() {
     panel.frame();
     panel.click_menu_item("Copy Line");
     assert_eq!(panel.app().clipboard_out.take().as_deref(), Some("#1 c.js: target"));
-}
-
-#[test]
-fn the_focused_console_row_opens_its_menu_from_the_keyboard() {
-    use craft::ui::contract::Role;
-    use egui::{Key, Modifiers};
-
-    let mut app = app();
-    run(&mut app, "$.writeln('one')");
-    let mut panel = Panel::new(app, show);
-    panel.click("#1 c.js: one");
-    let list_focus = panel.ctx().memory(|memory| memory.focused()).expect("the console list has focus");
-
-    panel.key(Key::F10, Modifiers::SHIFT);
-    assert!(panel.menu_item_enabled("Copy Line"));
-    assert!(panel.menu_item_enabled("Copy Selected"));
-    panel.key(Key::Escape, Modifiers::NONE);
-    assert!(!panel.shows_role("Copy Line", Role::MENU_ITEM));
-    assert_eq!(panel.ctx().memory(|memory| memory.focused()), Some(list_focus));
 }
 
 #[test]

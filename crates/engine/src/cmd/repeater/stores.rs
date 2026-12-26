@@ -8,7 +8,10 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
-use super::{boundary_distortion, fit_hex_cell, last, layouts_valid, replacing, sample_backdrop, validate_containing, validate_template_sources};
+use super::{
+    FIRST_CHOICE, boundary_distortion, first_choice, fit_hex_cell, last, layouts_valid, replacing, sample_backdrop, validate_containing,
+    validate_template_sources,
+};
 
 const COPY: &str = "object.repeater.geometry.copy";
 const PASTE: &str = "object.repeater.geometry.paste";
@@ -33,7 +36,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Paste Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard)} apply copied geometry in one undo step; no undo step when nothing changes → {changed}",
+            "{id?: Repeater, data?: {format, geometry} (otherwise the session clipboard), resizeChangesCountDefault?: bool (as object.repeater.options's)} apply copied geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             paste
         ),
@@ -60,7 +63,7 @@ pub(super) fn specs() -> [CommandSpec; 5] {
             "Apply Repeater Geometry",
             [],
             None,
-            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup)} apply a saved geometry in one undo step; no undo step when nothing changes → {changed}",
+            "{id?: Repeater, name?: saved geometry name, scope?: style|preset, data?: {format, geometry} (recorded geometry, overrides name lookup), resizeChangesCountDefault?: bool (as object.repeater.options's)} apply a saved geometry in one undo step; no undo step when nothing changes → {changed}",
             has_doc,
             apply
         ),
@@ -148,7 +151,7 @@ pub(super) fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterG
 
 fn apply_geometry(s: &mut Session, params: &Value, geometry: RepeaterGrid, command: &str) -> Result<Value> {
     let packet = geometry_packet(&geometry);
-    let result = set_geometry(s, target(s, params, command)?, geometry, command)?;
+    let result = set_geometry(s, target(s, params, command)?, geometry, params, command)?;
     if params.get("data").is_none() {
         s.note_journal("data", packet);
     }
@@ -191,7 +194,8 @@ fn apply(s: &mut Session, params: &Value) -> Result<Value> {
     apply_geometry(s, params, geometry, APPLY)
 }
 
-fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command: &str) -> Result<Value> {
+fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, params: &Value, command: &str) -> Result<Value> {
+    let first = first_choice(s, params, command)?;
     let doc = &s.doc()?.doc;
     if !doc.is_editable(id) {
         return Err(bad(command, "the Repeater is hidden or locked"));
@@ -200,6 +204,9 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     let RepeatKind::Repeater(target) = &spec.kind else { return Err(bad(command, "the Repeater no longer exists")) };
     // Geometry replacement leaves the target's source artwork in its current orientation.
     geometry.guide_art_angle = target.guide_art_angle;
+    // Geometry copied from a Repeater without a Resize Changes Copy Count option leaves the target's as it is.
+    geometry.resize_changes_count = geometry.resize_changes_count.or(target.resize_changes_count);
+    let undecided = geometry.resize_changes_count.is_none();
     fit_hex_cell(&spec, &mut geometry, doc, command)?;
     // A boundary without live effects keeps the distortion the target stored, as a refresh does.
     geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
@@ -212,10 +219,19 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     if !changed {
         return Ok(json!({ "changed": false }));
     }
+    let noted = first.filter(|_| undecided);
+    if let RepeatKind::Repeater(geometry) = &mut spec.kind
+        && undecided
+    {
+        geometry.resize_changes_count = first;
+    }
     let staged = replacing(doc, id, &spec);
     validate_containing(doc, &staged, &[id], command)?;
     if !layouts_valid(&staged, &[id]) {
         return Err(bad(command, "the geometry exceeds the Repeater layout limits"));
+    }
+    if let Some(on) = noted {
+        s.note_journal(FIRST_CHOICE, json!(on));
     }
     let changed = s.edit("Set Repeater Geometry", |doc, _| {
         let node = doc.node_mut(id).ok_or_else(|| bad(command, "the Repeater no longer exists"))?;

@@ -1234,8 +1234,14 @@ impl Writer<'_> {
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
                     let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
-                    let d = sided.map_or("", |_| path_data(self));
-                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let side = sided.map_or_else(String::new, |side| {
+                        let shape = &*bp.get_or_insert_with(|| doc_path(paths));
+                        // Type's bounds leave out an underline under trailing spaces.
+                        let shape_box = craft_geom::kurbo::Shape::bounding_box(shape);
+                        let reach = w.reach(s, bounds.map_or(shape_box, |b| b.union(shape_box)));
+                        let d = path_data(self);
+                        self.side_attr(side, (shape, d), rule, reach)
+                    });
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
@@ -1493,10 +1499,31 @@ impl Writer<'_> {
         };
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => add(self.symbol_blends(symbol, Some(n))),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|g| add(self.symbol_blends(&g.symbol, None))),
+            NodeKind::Text(t) => {
+                let drawn = self.drawn_inline_runs(n.id, t).into_iter().filter_map(|run| t.runs.get(run)?.inline.as_ref());
+                drawn.for_each(|g| add(self.symbol_blends(&g.symbol, None)));
+            }
             _ => {}
         }
         found
+    }
+
+    /// The runs of `t`, the type of object `id`, whose inline graphics are written if they have one, by
+    /// index, as [`Self::text_node`] lays the type out: not those past the end of its frame or path. The
+    /// type is laid out for this once.
+    fn drawn_inline_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> Vec<usize> {
+        if matches!(t.kind, vectorcraft_doc::TextKind::Point) {
+            return (0..t.runs.len()).collect();
+        }
+        if let Some((_, runs)) = self.inline_runs.borrow().get(&id).filter(|(of, _)| of == t) {
+            return runs.clone();
+        }
+        let db = vectorcraft_text::FontDb::global();
+        let resolved = self.doc.inline_resolved(t);
+        let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
+        let runs: Vec<usize> = lay.inlines.iter().map(|ig| ig.run).collect();
+        self.inline_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
+        runs
     }
 
     /// The blend modes in the art of the symbol named `name`, as instance `inst` shows it or as an inline

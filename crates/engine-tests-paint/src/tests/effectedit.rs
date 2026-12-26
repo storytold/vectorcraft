@@ -180,6 +180,25 @@ fn warps_keep_the_map_their_version_names() {
     assert_eq!(node(&s, id).appearance.effects.len(), 2);
 }
 
+/// A Free Distort applied now bends the whole outline (no `version`), an edit of its corners keeps
+/// the map it has, and a map this build doesn't draw is refused.
+#[test]
+fn a_free_distort_keeps_the_map_its_version_names() {
+    let (mut s, id) = session_with_rect();
+    let version = |s: &Session| node(s, id).appearance.effects[0].params.get("version").cloned();
+    run(&mut s, "effect.apply", json!({"effect": "distort.freeDistort", "params": {"corners": [[0, 0], [1, 0.2], [1, 1], [0, 1]]}}));
+    assert_eq!(version(&s), None);
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"version": 1.0}}));
+    assert_eq!(version(&s), Some(json!(1)));
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"corners": [[0, 0], [1, 0.4], [1, 1], [0, 1]]}}));
+    assert_eq!(version(&s), Some(json!(1)));
+    for bad in [json!(2), json!(-1), json!(0.5), json!("1")] {
+        assert!(s.execute("effect.apply", &json!({"effect": "distort.freeDistort", "params": {"version": bad}})).is_err(), "{bad}");
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"version": bad}})).is_err(), "{bad}");
+    }
+    assert_eq!(node(&s, id).appearance.effects.len(), 1);
+}
+
 #[test]
 fn rendered_warning_is_in_effect_command_results() {
     let (mut s, _) = session_with_rect();

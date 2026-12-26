@@ -931,10 +931,12 @@ impl Realm {
 
     /// Sets the time zone `Date` uses for local time: `offset` gives local time's offset from UTC
     /// in milliseconds at a time value (milliseconds since 1970-01-01 UTC), so it can follow
-    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. By
-    /// default local time is UTC.
+    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. Each
+    /// call of `offset` takes 128 units of [`Limits::fuel`]. By default local time is UTC.
+    /// A local time that a change repeats or skips is read with the offset before the change when
+    /// the offset changes at most once within two days, as in the zones of the IANA database.
     pub fn set_time_zone(&mut self, offset: impl Fn(f64) -> f64 + 'static) {
-        self.interp.date_host.offset = std::rc::Rc::new(offset);
+        self.interp.date_host.offset = Some(std::rc::Rc::new(offset));
     }
 
     /// Calls `observe` with the text of each source the realm's scripts evaluate at run time, before

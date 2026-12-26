@@ -1388,7 +1388,7 @@ fn report_deferred(app: &mut VectorcraftApp, effects: &vectorcraft_plugins::defe
 pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
     if !app.canvas.worker_started {
         app.canvas.worker_started = true;
-        if !cfg!(test) && std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_none() {
+        if !crate::under_test() && std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_none() {
             app.canvas.worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
             app.canvas.fill_worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
         }
@@ -1610,16 +1610,18 @@ struct Frame<'a> {
 /// shows the document's paper without the art: about a frame at 60 Hz.
 pub(crate) const FIRST_FRAME_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// How long a render on this thread that began at `t0` ([`monotonic_ms`]) took, in milliseconds.
+/// How long a render on this thread that began at `t0` ([`monotonic_ms`]) took, in milliseconds. In the crates that hold
+/// this crate's tests it is the time `TEST_RENDER_MS` starts with.
 #[cfg(not(test))]
 fn render_ms(t0: f64) -> f64 {
-    monotonic_ms() - t0
+    if crate::under_test() { 1.0 } else { monotonic_ms() - t0 }
 }
 
-/// How long the UI thread waits for a document's first frame: [`FIRST_FRAME_GRACE`].
+/// How long the UI thread waits for a document's first frame: [`FIRST_FRAME_GRACE`], and not at all in the crates that
+/// hold this crate's tests.
 #[cfg(not(test))]
 fn first_frame_grace() -> std::time::Duration {
-    FIRST_FRAME_GRACE
+    if crate::under_test() { std::time::Duration::ZERO } else { FIRST_FRAME_GRACE }
 }
 
 #[cfg(test)]
@@ -1865,6 +1867,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 view,
                 opts: opts.clone(),
                 scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
+                fonts: vectorcraft_text::FontWait::current(),
                 effects: effects.clone(),
                 may_copy,
                 may_keep: true,

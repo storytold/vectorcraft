@@ -527,6 +527,12 @@ fn color_mask_keys<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
 /// when given, otherwise the symbol's art with the instance's own appearance changes, stained by
 /// the instance's fill ([`vectorcraft_doc::symbol_overrides::instance_art`]).
 pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
+    adjust_noting_images(d, n, symbol_art, &mut |_| {})
+}
+
+/// [`adjust_in_document`] that calls `added` with the key of each image it adds to `d`: not with that
+/// of a recolored copy that `d` had already.
+pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Option<Node>, added: &mut dyn FnMut(&str)) -> Option<Node> {
     let art;
     let src = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } if has_adjustment(n) => {
@@ -547,7 +553,14 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
         let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
         let from = source.bytes.clone();
         let k = blob.content_key();
-        let to = &d.images.entry(k.clone()).or_insert(blob).bytes;
+        let to = &d
+            .images
+            .entry(k.clone())
+            .or_insert_with(|| {
+                added(&k);
+                blob
+            })
+            .bytes;
         if let Some(each) = recolored {
             each(&from, to);
         }

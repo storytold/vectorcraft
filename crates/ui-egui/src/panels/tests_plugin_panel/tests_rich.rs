@@ -1,4 +1,5 @@
 //! Rich controls use synthetic WAT and the existing offscreen panel harness, never a binary fixture.
+
 use super::*;
 use craft::ui::contract::Role;
 

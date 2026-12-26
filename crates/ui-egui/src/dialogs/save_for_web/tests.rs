@@ -58,7 +58,7 @@ pub(super) fn host(app: &VectorcraftApp) -> WindowDialogs {
     app.dialogs().expect("the app has a window")
 }
 
-fn is_open(app: &VectorcraftApp) -> bool {
+pub(super) fn is_open(app: &VectorcraftApp) -> bool {
     host(app).with(|h| h.get::<HostedSaveForWeb>().is_some())
 }
 
@@ -78,14 +78,15 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
-/// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
+/// The dialog's options and its colour table give every setting the engine has but the output settings, which
+/// [`export_of`] adds: Save and Done lose none.
 #[test]
 fn the_dialog_gives_every_engine_setting() {
     let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
     let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
     let settings = engine.to_json();
     let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
-    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(missing, ["outputSettings"], "missing from {given}");
     assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
 }
 
@@ -115,7 +116,7 @@ pub(super) fn frame(app: &mut VectorcraftApp) {
 }
 
 /// Enough frames for a request to be filed, answered and shown.
-fn settle(app: &mut VectorcraftApp) {
+pub(super) fn settle(app: &mut VectorcraftApp) {
     for _ in 0..4 {
         frame(app);
     }
@@ -143,7 +144,7 @@ pub(super) fn save(app: &mut VectorcraftApp) {
 }
 
 /// Closes the dialog with Cancel.
-fn close(app: &mut VectorcraftApp) {
+pub(super) fn close(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().expect("the app has a window");
     let id = id(app);
     host(app).with(|h| h.cancel_by_id(&ctx, id));
@@ -714,6 +715,56 @@ fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
 }
 
+/// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
+/// for its second point, both are made from the type laid out in the fonts now, and the open document
+/// stays.
+#[test]
+fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+    use vectorcraft_doc::{NodeId, NodeKind, TextKind};
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slices-fonts");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+    let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+    app.run("object.slice.create", json!({"x": 20, "y": 20, "width": 30, "height": 20})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let (render, slices) = opening(&mut app, &natural);
+    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+
+    let view = ViewInfo::default();
+    app.session.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    // A frame as other fonts sized it.
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+        && let TextKind::Area { frame } = &mut text.kind
+    {
+        let b = frame.bounds().unwrap();
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
+        text.cached_bounds = Some(sized);
+    }
+    doc.type_measured.set(0);
+    let open = app.session.doc().unwrap().doc.clone();
+    let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
+    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+
+    let (render, slices) = opening(&mut app, &natural);
+    let drawn = render.unwrap().1;
+    assert_eq!((drawn.width, drawn.height), (image.width, image.height));
+    let now = covered(&slices);
+    assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
+    assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
+}
+
 /// A page's image that is there already, which the save panel did not ask about, is asked about
 /// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
 /// explicit path is also checked before replacement.
@@ -753,26 +804,6 @@ fn save_asks_before_replacing_the_images_beside_the_page() {
     assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"), "OK writes the page");
     assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"), "OK replaces the image");
     assert_eq!(exports(&app), 1);
-}
-
-/// A request before a window is ready must fail explicitly rather than lose its continuation.
-#[test]
-fn an_early_web_export_refuses_a_replacement_without_a_window() {
-    for exists in [false, true] {
-        let dir = vectorcraft_testkit::TempDir::new("sfw-early-request");
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({})).unwrap();
-        app.services.exists = Some(Arc::new(move |_| exists));
-        let path = dir.join("page.gif");
-        let result = app.run("file.saveForWeb", json!({"path": path.to_string_lossy(), "format": "gif"}));
-        if exists {
-            assert!(result.unwrap_err().contains("window is not ready"));
-            assert!(!path.exists());
-        } else {
-            result.unwrap();
-            assert!(std::fs::read(path).unwrap().starts_with(b"GIF89a"));
-        }
-    }
 }
 
 /// OK of the replace question writes nothing once the drawing was reverted.

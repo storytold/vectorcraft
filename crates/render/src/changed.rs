@@ -163,7 +163,7 @@ impl crate::Renderer {
 }
 
 fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) {
+    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));

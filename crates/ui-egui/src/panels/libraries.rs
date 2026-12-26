@@ -199,7 +199,7 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
     let PanelDrag::Paint { paint, params, library: from, .. } = drag else { return None };
     let swatch = || params.get("swatch").and_then(Value::as_str);
     match paint {
-        Paint::Solid { color, .. } if from.as_ref().is_none_or(|(l, _)| l != library) => {
+        Paint::Solid { color, .. } if from.as_ref().is_none_or(|own| own.0 != library) => {
             // A spot swatch's name (and tint) come along, so the library keeps the ink.
             let mut add = json!({ "kind": "fillColor", "color": color });
             if let Some(s) = swatch() {
@@ -246,7 +246,7 @@ impl Membership {
         }
         let library = &self.library;
         match drag {
-            PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(Grab::Item(ItemKind::Color, item.clone())),
+            PanelDrag::Paint { library: Some(own), .. } if own.0 == *library => Some(Grab::Item(ItemKind::Color, own.1.clone())),
             PanelDrag::LibraryGraphic { library: l, item } if l == library => Some(Grab::Item(ItemKind::Graphic, item.clone())),
             PanelDrag::LibraryItem { library: l, kind, item } if l == library => Some(Grab::Item(*kind, item.clone())),
             PanelDrag::Art { .. } => {
@@ -714,7 +714,7 @@ impl<'a> View<'a> {
                         paint: Paint::solid(color),
                         params: json!({ "color": color }),
                         rows: None,
-                        library: Some((library.clone(), item)),
+                        library: Some(Box::new((library.clone(), item))),
                         source: None,
                     }
                 }

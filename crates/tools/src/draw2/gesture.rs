@@ -2121,9 +2121,10 @@ impl Tool for GestureTool {
     fn overlays_pending(&self) -> bool {
         self.area_pending.get() || self.band_pending.get()
     }
-    /// `[` and `]` are the Blob Brush's and the Eraser's: their size (#1661).
+    /// `[` and `]` are the Blob Brush's and the Eraser's, for their size, and the Paintbrush's, for the stroke
+    /// weight (#1661).
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
-        matches!(key, ToolKey::BracketLeft | ToolKey::BracketRight) && matches!(self.id, "blobBrush" | "eraser")
+        matches!(key, ToolKey::BracketLeft | ToolKey::BracketRight) && matches!(self.id, "blobBrush" | "eraser" | "paintbrush")
     }
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, _m: Mods) -> Vec<Action> {
         match key {
@@ -2148,6 +2149,12 @@ impl Tool for GestureTool {
             ToolKey::BracketRight if matches!(self.id, "blobBrush" | "eraser") => {
                 self.size = (self.size + 1.0).min(1000.0);
                 vec![]
+            }
+            // The Paintbrush has no size of its own: its strokes take the stroke weight, which steps as Stroke
+            // Weight Up and Down step it. A stroke being drawn keeps its weight.
+            ToolKey::BracketLeft | ToolKey::BracketRight if self.id == "paintbrush" && !self.active => {
+                let command = if key == ToolKey::BracketRight { "stroke.weightUp" } else { "stroke.weightDown" };
+                vec![Action::Exec(command.into(), json!({"orNewArt": true}))]
             }
             _ => vec![],
         }

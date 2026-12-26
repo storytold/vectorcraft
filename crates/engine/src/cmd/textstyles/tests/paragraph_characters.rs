@@ -155,8 +155,8 @@ fn redefining_a_character_style_shows_the_paragraph_style_under_it() {
     assert_eq!(looks(&s, id)[0], ("One".to_string(), 24.0, 20.0));
     s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"size": 9.0, "baseline_shift": 2.0}})).unwrap();
     let sizes: Vec<_> = runs(&s, id).into_iter().map(|r| (r.text, r.style.size, r.style.baseline_shift)).collect();
-    // "One" is in a style of its own, which a change of the Normal character style leaves alone.
-    let expected = [("One", 24.0, 0.0), ("\n", 24.0, 2.0), ("Two", 30.0, 2.0), ("\n", 24.0, 2.0), ("Three", 9.0, 2.0)];
+    // "One" is in Emphasis, which does not set the baseline shift either.
+    let expected = [("One", 24.0, 2.0), ("\n", 24.0, 2.0), ("Two", 30.0, 2.0), ("\n", 24.0, 2.0), ("Three", 9.0, 2.0)];
     assert_eq!(sizes, look(&expected));
     // Taken out of Body, the size is the redefined Normal's.
     s.execute("paraStyle.setAttrs", &json!({"name": "Body", "charAttrs": {"tracking": 20.0}})).unwrap();
@@ -607,6 +607,7 @@ fn changing_a_style_goes_through_the_type_once() {
             ("paraStyle.setAttrs", json!({"name": "Body", "attrs": {"space_after": 9.0}})),
             ("paraStyle.setAttrs", json!({"name": "Body", "attrs": {"space_after": 3.0}, "charAttrs": {"tracking": 10.0}})),
             ("charStyle.setAttrs", json!({"name": NORMAL_CHAR, "attrs": {"size": 10.0}})),
+            ("paraStyle.setAttrs", json!({"name": NORMAL_PARA, "attrs": {"space_before": 2.0}, "charAttrs": {"baseline_shift": 1.0}})),
         ] {
             let passes = PASSES.with(std::cell::Cell::get);
             s.execute(command, &params).unwrap();

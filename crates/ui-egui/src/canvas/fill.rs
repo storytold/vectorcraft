@@ -113,6 +113,7 @@ pub(super) fn fill_uncovered(
             view,
             opts,
             scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
+            fonts: vectorcraft_text::FontWait::current(),
             effects,
             may_copy: false,
             may_keep: false,

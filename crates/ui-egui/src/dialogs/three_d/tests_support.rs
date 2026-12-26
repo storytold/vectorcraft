@@ -1,5 +1,6 @@
 //! The test driver of the 3D dialog: the whole app frame in a framework fixture, so the dialog host and the
 //! canvas run once per frame after the shell pass, as in the app.
+
 use std::{
     cell::{RefCell, RefMut},
     rc::Rc,

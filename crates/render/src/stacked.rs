@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use crate::images::ImageKey;
 use crate::placed_document::LayerMode;
@@ -80,8 +80,9 @@ pub(crate) struct Stacks {
     /// The document's images ([`images_state`]): whether an image takes its colorize paint
     /// depends on its pixels. Checked once a frame: with the stamp of the frame that last checked them.
     images: (u64, u64),
-    /// Templates and guides left out, the objects drawn hidden, and the layer mode.
-    view: (bool, bool, HashSet<NodeId>, LayerMode),
+    /// Templates and guides left out, the objects drawn hidden, the layer mode, and the document's
+    /// color mode, which decides the profile a CMYK image's inks show through.
+    view: (bool, bool, HashSet<NodeId>, LayerMode, ColorMode),
     /// Each stacked image by its address.
     stacks: HashMap<usize, Stack>,
     /// What each stack draws with, by its address ([`Stack::id`]), dropped with the stacks when the
@@ -138,6 +139,7 @@ impl Renderer {
                 && s.view.1 == guides
                 && s.view.2 == f.opts.hidden
                 && s.view.3 == mode
+                && s.view.4 == doc.color_mode
                 && s.layers.len() == doc.layers.len()
                 && s.layers.iter().zip(&doc.layers).all(|(h, l)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(l)))
         };
@@ -152,7 +154,7 @@ impl Renderer {
         };
         if !kept {
             let stacks = find(doc, f.opts, mode);
-            let view = (templates, guides, f.opts.hidden.clone(), mode);
+            let view = (templates, guides, f.opts.hidden.clone(), mode, doc.color_mode);
             let images = (images_state(doc), stamp);
             let layers = doc.layers.iter().map(Arc::downgrade).collect();
             self.stacks = Some(Stacks { layers, images, view, stacks, memo: HashMap::new(), checked: Some(here) });

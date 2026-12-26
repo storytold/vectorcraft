@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 11, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 12, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -20,7 +20,9 @@
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
 //! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
 //! and recorded batches. `dialog: true` keeps a step whose dialog playback shows, and a set with one
-//! uses version 11, so older builds refuse it rather than play the step without its dialog.
+//! uses version 11, so older builds refuse it rather than play the step without its dialog. A step
+//! that says whether a Repeater's copy count follows its size ([`names_a_resize_choice`]) uses version
+//! 12, also in excluded steps and recorded batches, since older builds would ignore the choice.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
 //! [`super::recorded`] describes.
@@ -226,9 +228,21 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
     }
 }
 
+/// Whether a step holds a Repeater's Resize Changes Copy Count choice, on or off: the option itself, the value for a
+/// Repeater that has none (`repeaterExtentDefault` of the transform commands, which a `repeaterExtent` overrides, and
+/// `resizeChangesCountDefault` of the Repeater commands), or the option in the Repeater geometry in `data`. Playback in
+/// a build from before the option ignores them all.
+fn names_a_resize_choice(command: &str, params: &Value) -> bool {
+    let holds = |pointer: &str| params.pointer(pointer).is_some_and(|value| !value.is_null());
+    command.starts_with("object.")
+        && (holds("/repeaterExtentDefault") && !holds("/repeaterExtent")
+            || ["/resizeChangesCount", "/resizeChangesCountDefault", "/data/geometry/resizeChangesCount"].into_iter().any(holds))
+}
+
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
+        _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
         "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
         "edit.clear" if params.get("meshPoints").is_some() => 9,
@@ -243,6 +257,38 @@ fn step_version(command: &str, params: &Value) -> u32 {
             .max()
             .unwrap_or(1),
         _ => 1,
+    }
+}
+
+/// The most bytes that added steps give the file's version: one, when it goes from one digit to two.
+pub(super) const VERSION_GROWTH_BYTES: usize = 1;
+
+/// The bytes that the step `(command, params)` gives the version of a file whose version is `version` without it.
+pub(super) fn version_growth(version: u32, command: &str, params: &Value) -> usize {
+    if version < 10 && step_version(command, params) >= 10 { VERSION_GROWTH_BYTES } else { 0 }
+}
+
+/// The version of the action set file that holds `actions`: the lowest that every build able to play them reads.
+pub(super) fn set_version(actions: &[Action]) -> u32 {
+    let steps = || actions.iter().flat_map(|a| &a.steps);
+    let has_select_object = steps().any(|s| !select_objects_in(&s.command, &s.params).is_empty());
+    let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
+    let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
+    let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
+    let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
+    match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
+        _ if step_version == 12 => 12,
+        _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
+        _ if step_version == 10 => 10,
+        _ if step_version == 9 => 9,
+        _ if step_version == 8 => 8,
+        _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
+        _ if has_ui_step => 6,
+        (true, ..) => 5,
+        (false, true, ..) => 4,
+        (false, false, true, _) => 3,
+        (false, false, false, true) => 2,
+        (false, false, false, false) => 1,
     }
 }
 
@@ -268,26 +314,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
             automatic_align_to: model::automatic_align_to(a),
         })
         .collect();
-    let steps = || actions.iter().flat_map(|a| &a.steps);
-    let has_select_object = steps().any(|s| !select_objects_in(&s.command, &s.params).is_empty());
-    let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
-    let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
-    let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
-    let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
-    let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
-        _ if step_version == 10 => 10,
-        _ if step_version == 9 => 9,
-        _ if step_version == 8 => 8,
-        _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
-        _ if has_ui_step => 6,
-        (true, ..) => 5,
-        (false, true, ..) => 4,
-        (false, false, true, _) => 3,
-        (false, false, false, true) => 2,
-        (false, false, false, false) => 1,
-    };
-    let file = SetFile { format: ACTIONS_EXT.into(), version, name: name.to_string(), actions: file_actions };
+    let file = SetFile { format: ACTIONS_EXT.into(), version: set_version(actions), name: name.to_string(), actions: file_actions };
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
@@ -301,7 +328,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=11) {
+    if !matches!(f.version, 1..=12) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {

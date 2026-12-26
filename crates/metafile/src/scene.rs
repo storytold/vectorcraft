@@ -14,9 +14,10 @@ use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{
-    AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
+    AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef, StrokeLayer,
+    SymbolBoxes,
 };
-use vectorcraft_effects::stroke;
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
 
 use craft_metafile::write::Image;
 
@@ -25,6 +26,10 @@ const MAX_NEST: u32 = 8;
 /// Most pattern tiles written in all. One fill tiles at most 250,000 (`PatternDef::offsets_covering`),
 /// but a tile whose art is filled with a pattern again multiplies that at every level of nesting.
 const MAX_TILES: usize = 250_000;
+/// The most dashes and gaps in the pattern of an EMF pen, and the shortest of them in points: half
+/// a device unit of 0.01 mm, which rounds to one (`craft_metafile::write::Dash::emf_pen_draws`).
+pub(crate) const PEN_DASHES: usize = 16;
+pub(crate) const PEN_SHORTEST_DASH: f64 = 0.5 * 72.0 / 2540.0;
 /// Most pixels along a side of a gradient's image (its colours are smooth).
 const MAX_GRADIENT_PX: f64 = 512.0;
 /// Most pixels of gradient images written in all (about 256 MB of RGBA). One gradient's image is
@@ -222,6 +227,8 @@ pub(crate) struct Scene<'a> {
     pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
+    /// What the pattern tiles in the file may still hold.
+    tile_work: TileWork,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
     gradient_px_left: usize,
     /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
@@ -259,6 +266,7 @@ impl<'a> Scene<'a> {
             nest: 0,
             pattern_depth: 0,
             tiles_left: MAX_TILES,
+            tile_work: TileWork::default(),
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
             crop: None,
@@ -287,6 +295,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tiles(mut self, tiles: usize) -> Self {
         self.tiles_left = tiles;
+        self
+    }
+
+    /// The scene with pattern tiles of at most `limit` objects and points.
+    #[cfg(test)]
+    pub fn with_tile_work(mut self, limit: usize) -> Self {
+        self.tile_work = TileWork::with_limit(limit);
         self
     }
 
@@ -626,6 +641,9 @@ impl<'a> Scene<'a> {
                 if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                     return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
                 }
+                if !self.tiles_fit(def, *xf, offsets.len()) {
+                    return self.stand_in_fill(bp, rule, pattern, opacity, TILES_TOO_DETAILED);
+                }
                 self.tiles_left -= count;
                 let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
                 for o in offsets {
@@ -684,11 +702,36 @@ impl<'a> Scene<'a> {
         self.flat_fill(bp, rule, &found.paint, opacity * found.opacity);
     }
 
+    /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve`]). No round pen draws the strokes in tiles that are stretched or slanted,
+    /// and dashes an EMF pen can't draw are cut into lines when the file is written.
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let placed = self.placed * paint_xf;
+        let scale = stroke::placed_width_scale(placed);
+        let dash_pen = scale.map(|scale| DashPen::from_start(PEN_DASHES, PEN_SHORTEST_DASH, scale));
+        let writer = TileWriter {
+            type_outlines: true,
+            inline_depth: MAX_INLINE_DEPTH,
+            stroke_outlines: scale.is_none(),
+            trimmed_outlines: true,
+            dash_pen,
+            ..TileWriter::default()
+        }
+        .drawn_under(placed);
+        let doc = self.doc;
+        let brushes = &self.brushes;
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
     /// original budgets and diagnostics.
     fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
-        let (first, whole, left, gradient_px, warned, painted) =
-            (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
+        let (first, whole, left, work, gradient_px, warned, painted) =
+            (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
@@ -710,6 +753,7 @@ impl<'a> Scene<'a> {
         }
         self.ops.truncate(first);
         self.tiles_left = left;
+        self.tile_work.give_back(work);
         self.gradient_px_left = gradient_px;
         self.warnings.truncate(warned);
         self.painted = painted;

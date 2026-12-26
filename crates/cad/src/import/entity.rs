@@ -1,7 +1,7 @@
 //! Entities to drawing items: their geometry in world coordinates (drawing units, y up) and the
 //! properties they take from their layer or block (resolved when the items become art).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
@@ -14,7 +14,8 @@ use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
-use super::reader::{aci_paper, point};
+use super::reader::{aci_paper, block_name, is_keyword_linetype, point};
+use super::refs::{PointStyle, Refs};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
 const DESCENT: f64 = 0.3;
@@ -28,6 +29,11 @@ const MAX_TOTAL_CELLS: i64 = 2_000_000;
 const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
 /// The most segment midpoints sampled just inside each loop for island nesting.
 const MAX_ISLAND_SAMPLES: usize = 16;
+/// The most path elements the points, leaders and multilines of a file have together: as many as an
+/// import makes of all its art.
+const MAX_PART_ELEMENTS: usize = if cfg!(test) { 4_000 } else { MAX_ELEMENTS };
+/// The layer CAD apps put a dimension's definition points on.
+const DEFPOINTS: &str = "DEFPOINTS";
 /// Art farther than this from the origin (drawing units) is damaged data, left out.
 const MAX_COORD: f64 = 1e12;
 /// How far fit and aligned text may be squeezed or stretched to span their two points: at width
@@ -42,6 +48,24 @@ pub(crate) enum Col {
     Rgb([u8; 3]),
 }
 
+impl From<model::Color> for Col {
+    fn from(c: model::Color) -> Self {
+        match c {
+            model::Color::Rgb(rgb) => Self::Rgb(rgb),
+            model::Color::ByBlock => Self::ByBlock,
+            model::Color::ByLayer => Self::ByLayer,
+            model::Color::Index(i) => Self::Rgb(aci_paper(i)),
+        }
+    }
+}
+
+impl Col {
+    /// The color of a part of an entity of this color: `part`, unless that is "by block".
+    pub fn of_part(self, part: model::Color) -> Self {
+        if part == model::Color::ByBlock { self } else { part.into() }
+    }
+}
+
 /// An entity's lineweight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Lw {
@@ -50,6 +74,17 @@ pub(crate) enum Lw {
     Default,
     /// Hundredths of a millimetre.
     Hundredths(i32),
+}
+
+impl From<model::Lineweight> for Lw {
+    fn from(lw: model::Lineweight) -> Self {
+        match lw {
+            model::Lineweight::ByBlock => Self::ByBlock,
+            model::Lineweight::Default => Self::Default,
+            model::Lineweight::Hundredths(v @ 0..=211) => Self::Hundredths(i32::from(v)),
+            _ => Self::ByLayer,
+        }
+    }
 }
 
 /// An entity's opacity.
@@ -74,18 +109,6 @@ pub(crate) struct Props {
 
 impl Props {
     fn read(c: &model::Common) -> Self {
-        let color = match c.color {
-            model::Color::Rgb(rgb) => Col::Rgb(rgb),
-            model::Color::ByBlock => Col::ByBlock,
-            model::Color::ByLayer => Col::ByLayer,
-            model::Color::Index(i) => Col::Rgb(aci_paper(i)),
-        };
-        let lineweight = match c.lineweight {
-            model::Lineweight::ByBlock => Lw::ByBlock,
-            model::Lineweight::Default => Lw::Default,
-            model::Lineweight::Hundredths(v @ 0..=211) => Lw::Hundredths(i32::from(v)),
-            _ => Lw::ByLayer,
-        };
         let alpha = match c.transparency {
             model::Transparency::Alpha(a) => Alpha::Opacity(f32::from(a) / 255.0),
             model::Transparency::ByBlock => Alpha::ByBlock,
@@ -93,8 +116,8 @@ impl Props {
         };
         Self {
             layer: c.layer.clone(),
-            color,
-            lineweight,
+            color: c.color.into(),
+            lineweight: c.lineweight.into(),
             linetype: c.linetype.as_deref().unwrap_or("BYLAYER").to_uppercase(),
             ltscale: c.ltscale,
             alpha,
@@ -102,7 +125,7 @@ impl Props {
     }
 }
 
-/// A line of text.
+/// Text, of one line or several.
 #[derive(Clone, Debug)]
 pub(crate) struct TextItem {
     pub text: String,
@@ -122,6 +145,8 @@ pub(crate) struct TextItem {
     pub leading: Option<f64>,
     /// The distance aligned and fit text run along their baseline.
     pub span: Option<Span>,
+    /// The width the drawing wraps the lines of multiline text to (drawing units).
+    pub column: Option<f64>,
 }
 
 /// How text fills the distance between its two points (drawing units).
@@ -192,7 +217,8 @@ pub(crate) enum Geom {
         fill: bool,
         width: f64,
     },
-    /// A hatch filled with a gradient, or a pattern hatch's lines (`bp`, world coordinates).
+    /// A hatch filled with a gradient, a pattern hatch's lines, or areas that may overlap (`bp`,
+    /// world coordinates).
     Shaded {
         bp: BezPath,
         shade: Shade,
@@ -210,13 +236,25 @@ pub(crate) enum Shade {
     /// Pattern lines, stroked at the lineweight without a linetype; `dots`: some pieces have no
     /// length and need round caps to show.
     Pattern { dots: bool },
+    /// The area filled with the entity's color by the non-zero rule: where outlines drawn the same
+    /// way round overlap, it stays filled.
+    Solid,
 }
 
-/// An entity as art: its geometry and its properties.
+/// An entity as art, or a part of one: its geometry and its properties.
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub props: Props,
     pub geom: Geom,
+    /// For one of several parts of an entity: the entity's number. Its parts follow each other,
+    /// and are drawn as one group.
+    pub entity: Option<u32>,
+}
+
+impl Item {
+    pub fn new(props: &Props, geom: Geom) -> Self {
+        Self { props: props.clone(), geom, entity: None }
+    }
 }
 
 /// Turns entity records into items, noting what it leaves out.
@@ -229,8 +267,29 @@ pub(crate) struct Converter {
     cells: i64,
     /// The pattern budget shared by entity sections and blocks.
     patterns: hatch::Budget,
-    /// The binary solid-modeler data of regions, by handle (DXF 2013 and later).
-    regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// The lookups of the drawing whose entities are converted.
+    pub(super) refs: Rc<Refs>,
+    /// How points show: as the imported drawing says, in referenced drawings too.
+    pub(super) points: PointStyle,
+    /// The entities being converted are a block's.
+    pub(super) in_block: bool,
+    /// That block is a dimension's art.
+    in_dimension: bool,
+    /// How many entities came in as several parts.
+    entities: u32,
+    /// How many attributes the blocks of multileaders have so far.
+    pub(super) leader_attribs: usize,
+    /// How many bytes of names the parts of multilines have so far.
+    pub(super) mline_names: usize,
+    /// How many path elements the entities in several parts have so far.
+    part_elements: usize,
+    /// The layers of the imported drawing that are off or frozen (upper case).
+    hidden: HashSet<String>,
+    /// What `rename` in `build` puts before the names the block being converted uses, with the bar;
+    /// empty in the imported drawing.
+    prefix: String,
+    /// How many bytes that is, in upper case too.
+    prefix_bytes: usize,
 }
 
 const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
@@ -243,6 +302,7 @@ const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertic
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
+const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
 const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
@@ -252,12 +312,13 @@ const REGION_BROKEN: &str = "regions whose outlines break off are closed with st
 const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
-    /// A converter reading regions' binary data from `regions`.
-    pub fn new(regions: Rc<HashMap<u64, Vec<u8>>>) -> Self {
-        Self { regions, ..Self::default() }
+    /// A converter for the imported drawing, whose lookups are `refs` and whose layers `hidden`
+    /// (upper case) are off or frozen.
+    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>) -> Self {
+        Self { points: refs.points, refs, hidden, ..Self::default() }
     }
 
-    fn warn(&mut self, w: &str) {
+    pub(super) fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
@@ -276,9 +337,13 @@ impl Converter {
             if !m.common.visible {
                 continue;
             }
+            if let Some(parts) = self.parts(e, &m) {
+                self.add_parts(parts, &mut out);
+                continue;
+            }
             match self.geom(e, &m).map(usable_paint) {
                 Some(geom) if !in_range(&geom) => self.warn(FAR_AWAY),
-                Some(geom) => out.push(Item { props: Props::read(&m.common), geom }),
+                Some(geom) => out.push(Item::new(&Props::read(&m.common), geom)),
                 None if is_known(e.kind) => {}
                 None => self.skip(e.kind),
             }
@@ -286,12 +351,80 @@ impl Converter {
         out
     }
 
-    /// Convert a block with its own drawing's region data, keeping shared limits and warnings.
-    pub fn block_items(&mut self, records: &[EntityRecord<'_>], regions: Rc<HashMap<u64, Vec<u8>>>) -> Vec<Item> {
-        let previous = std::mem::replace(&mut self.regions, regions);
+    /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
+    /// `prefix`: the name of the external reference its art's names get put before them.
+    pub fn block_items(&mut self, name: &str, prefix: Option<&str>, records: &[EntityRecord<'_>], refs: Rc<Refs>) -> Vec<Item> {
+        let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
+        let prefix = prefix.map_or_else(String::new, |p| format!("{p}|"));
+        // Upper case, as linetypes take it, can be longer.
+        let prefix_bytes = prefix.len().max(prefix.to_uppercase().len());
+        let refs = std::mem::replace(&mut self.refs, refs);
+        let in_block = std::mem::replace(&mut self.in_block, true);
+        let in_dimension = std::mem::replace(&mut self.in_dimension, dimension);
+        let prefix = std::mem::replace(&mut self.prefix, prefix);
+        let prefix_bytes = std::mem::replace(&mut self.prefix_bytes, prefix_bytes);
         let items = self.items(records);
-        self.regions = previous;
+        (self.refs, self.in_block, self.in_dimension) = (refs, in_block, in_dimension);
+        (self.prefix, self.prefix_bytes) = (prefix, prefix_bytes);
         items
+    }
+
+    /// Whether a block's art on `layer` shows: art on layer 0 is on the layer of what places the
+    /// block.
+    pub(super) fn shows_in_block(&self, layer: &str) -> bool {
+        layer == "0" || !self.hidden.contains(&format!("{}{layer}", self.prefix).to_uppercase())
+    }
+
+    /// The bytes of `layer` and `linetype` as the import keeps them: with the name of their external
+    /// reference before them, where `rename` in `build` puts it.
+    pub(super) fn name_bytes(&self, layer: &str, linetype: &str) -> usize {
+        let layer_prefix = if layer == "0" { 0 } else { self.prefix_bytes };
+        let linetype_prefix = if is_keyword_linetype(linetype) { 0 } else { self.prefix_bytes };
+        [layer.len(), layer_prefix, linetype.len(), linetype_prefix].into_iter().fold(0, usize::saturating_add)
+    }
+
+    /// The parts of an entity that can have several: points, leaders and multilines. `None` for
+    /// any other entity.
+    fn parts(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Vec<Item>> {
+        use model::EntityKind::{Leader, MLeader, MLine, Point};
+        // A block's art on a hidden layer is never drawn, so it takes nothing from the limits.
+        if self.in_block && matches!(m.kind, Point { .. } | Leader(_) | MLeader(_) | MLine(_)) && !self.shows_in_block(&m.common.layer) {
+            return Some(vec![]);
+        }
+        match &m.kind {
+            // The points a dimension's block measures between, which don't print.
+            model::EntityKind::Point { .. } if self.in_dimension && m.common.layer.eq_ignore_ascii_case(DEFPOINTS) => Some(vec![]),
+            model::EntityKind::Point { location, angle } => Some(self.mark(point(*location), *angle, &Props::read(&m.common))),
+            model::EntityKind::Leader(l) => Some(self.leader(l, e, &Props::read(&m.common))),
+            model::EntityKind::MLeader(l) => Some(self.mleader(l, e, &Props::read(&m.common))),
+            model::EntityKind::MLine(l) => Some(self.mline(l, &Props::read(&m.common))),
+            _ => None,
+        }
+    }
+
+    /// Add the parts of one entity to `out`, unless one is out of range or they go past
+    /// [`MAX_PART_ELEMENTS`].
+    fn add_parts(&mut self, mut parts: Vec<Item>, out: &mut Vec<Item>) {
+        if !parts.iter().all(|p| in_range(&p.geom)) {
+            self.warn(FAR_AWAY);
+            return;
+        }
+        let elements = parts.iter().fold(self.part_elements, |n, p| match &p.geom {
+            Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => n.saturating_add(bp.elements().len()),
+            Geom::Text(_) | Geom::Insert(_) | Geom::Image(_) => n,
+        });
+        if elements > MAX_PART_ELEMENTS {
+            self.warn(MANY_PART_ELEMENTS);
+            return;
+        }
+        self.part_elements = elements;
+        if parts.len() > 1 {
+            self.entities = self.entities.wrapping_add(1);
+            for p in &mut parts {
+                p.entity = Some(self.entities);
+            }
+        }
+        out.append(&mut parts);
     }
 
     fn geom(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Geom> {
@@ -316,6 +449,7 @@ impl Converter {
             model::EntityKind::LwPolyline(p) => lwpolyline(p, ocs),
             model::EntityKind::Polyline(p) => self.polyline(p, &g, ocs),
             model::EntityKind::Spline(s) => path(spline(s)?),
+            model::EntityKind::Helix(h) => path(spline(&h.spline)?),
             model::EntityKind::Solid { corners } | model::EntityKind::Trace { corners } => {
                 let [a, b, c, d] = corners.map(point);
                 // The corners zigzag: the outline runs 1, 2, 4, 3.
@@ -331,6 +465,8 @@ impl Converter {
             model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
+            // The block shows its constant attributes itself.
+            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(|(t, _)| Geom::Text(t)),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
             // A dimension draws the anonymous block of its lines, arrows and text.
             model::EntityKind::Dimension(d) => {
@@ -466,12 +602,15 @@ impl Converter {
             .flat_map(|r| (0..cols).map(move |c| (r, c)))
             .map(|(r, c)| place * Affine::translate((c as f64 * cs, r as f64 * rs)) * Affine::scale_non_uniform(sx, sy))
             .collect();
-        let attribs = self.attribs(followers);
+        let attribs = self.attribs(&block, followers);
         Some(Geom::Insert(InsertItem { block, cells, attribs }))
     }
 
-    /// An insert's attributes as text.
-    fn attribs(&mut self, followers: &[model::Record<'_>]) -> Vec<Item> {
+    /// The attributes of an insert of `block` (upper case) as text, without the ones that repeat a
+    /// constant attribute the block shows.
+    fn attribs(&mut self, block: &str, followers: &[model::Record<'_>]) -> Vec<Item> {
+        let refs = self.refs.clone();
+        let constants = refs.constants.get(block);
         let mut out = Vec::new();
         for r in followers {
             let c = model::Common::read(r.tags);
@@ -479,13 +618,33 @@ impl Converter {
                 continue;
             }
             let a = model::Attrib::read("ATTRIB", r.tags);
-            match text(&a.text, &r.groups(), true, ocs(c.extrusion)) {
-                Some(t) if !in_range(&Geom::Text(t.clone())) => self.warn(FAR_AWAY),
-                Some(t) => out.push(Item { props: Props::read(&c), geom: Geom::Text(t) }),
-                None => {}
+            let Some((t, multiline)) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
+            if let Some(constants) = constants.filter(|c| !c.is_empty()) {
+                // An insert may repeat multiline text on one line, with its codes. In the text of any
+                // other attribute they are characters.
+                let coded = (!multiline).then(|| super::text::mtext(&r.groups().s(1).unwrap_or_default()).0);
+                let same = [(t.text.clone(), false), (t.text.clone(), true)];
+                let repeats = same.into_iter().chain(coded.map(|text| (text, true))).any(|(text, multiline)| {
+                    let layers = constants.get(&(a.tag.to_uppercase(), text, multiline));
+                    layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
+                });
+                if repeats {
+                    continue;
+                }
             }
+            out.extend(self.attribute(&Props::read(&c), t));
         }
         out
+    }
+
+    /// An attribute's text, unless it is out of range.
+    pub(super) fn attribute(&mut self, props: &Props, t: TextItem) -> Option<Item> {
+        let geom = Geom::Text(t);
+        if !in_range(&geom) {
+            self.warn(FAR_AWAY);
+            return None;
+        }
+        Some(Item::new(props, geom))
     }
 
     /// A region as a filled path: its solid-modeler data as text in groups 1 (a line each) and 3
@@ -493,7 +652,7 @@ impl Converter {
     fn region(&mut self, e: &EntityRecord<'_>) -> Option<Geom> {
         let text = acis::text_data(e)?;
         let outline = if text.trim().is_empty() {
-            acis::from_binary(self.regions.get(&e.record().handle()?)?, MAX_ELEMENTS)
+            acis::from_binary(self.refs.regions.get(&e.record().handle()?)?, MAX_ELEMENTS)
         } else {
             acis::from_text(&text, MAX_ELEMENTS)
         }?;
@@ -657,14 +816,13 @@ fn usable_paint(g: Geom) -> Geom {
 
 /// Is the geometry within [`MAX_COORD`] of the origin? A gradient's handles may lie beyond it.
 fn in_range(g: &Geom) -> bool {
-    let near = |p: Point| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD;
     let origin = |m: &Affine| near(m.translation().to_point());
     match g {
         Geom::Path { bp, width, .. } => {
             curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))) && *width <= MAX_COORD
         }
         Geom::Shaded { bp, .. } => curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))),
-        Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
+        Geom::Text(t) => text_in_range(t),
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),
         Geom::Image(i) => {
             let [w, h] = i.size;
@@ -672,6 +830,15 @@ fn in_range(g: &Geom) -> bool {
             near(i.insert) && near(far) && [i.u.x, i.u.y, i.v.x, i.v.y, w, h].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
         }
     }
+}
+
+fn near(p: Point) -> bool {
+    p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD
+}
+
+/// [`in_range`] of a text.
+pub(super) fn text_in_range(t: &TextItem) -> bool {
+    near(t.xf.translation().to_point()) && t.height <= MAX_COORD
 }
 
 /// The clip boundary of IMAGE `im` in pixel space ([`ImageItem::placement`]): two opposite corners
@@ -723,14 +890,14 @@ fn ccw_sweep(start: f64, end: f64) -> f64 {
     if s < 1e-9 { 360.0 } else { s }
 }
 
-fn transformed(mut bp: BezPath, m: Affine) -> BezPath {
+pub(super) fn transformed(mut bp: BezPath, m: Affine) -> BezPath {
     if m != Affine::IDENTITY {
         bp.apply_affine(m);
     }
     bp
 }
 
-fn polygon(pts: &[Point]) -> BezPath {
+pub(super) fn polygon(pts: &[Point]) -> BezPath {
     let mut bp = BezPath::new();
     for (i, p) in pts.iter().enumerate() {
         if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
@@ -740,7 +907,7 @@ fn polygon(pts: &[Point]) -> BezPath {
 }
 
 /// Adds the line through `pts` to `bp`, closed if `closed` (nothing for fewer than two points).
-fn line(bp: &mut BezPath, pts: &[Point], closed: bool) {
+pub(super) fn line(bp: &mut BezPath, pts: &[Point], closed: bool) {
     if pts.len() < 2 {
         return;
     }
@@ -918,9 +1085,77 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
     if s.trim().is_empty() {
         return None;
     }
-    let height = Some(t.height).filter(|h| *h > 0.0)?;
     // An ATTRIB's 73 is its field length: its vertical alignment is 74.
-    let (h, v) = (t.halign, if attrib { g.i_or(74, 0) } else { t.valign });
+    placed_text(t, s, if attrib { g.i_or(74, 0) } else { t.valign }, ocs)
+}
+
+/// The text of a constant attribute (bit 2 of group 70), which ATTDEF `e` holds and every insert of
+/// its block shows, and whether it is multiline text. `None` for any other definition, and for one
+/// that shows nothing.
+pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool)> {
+    let c = model::Common::read(e.tags);
+    let a = model::Attrib::read("ATTDEF", e.tags);
+    if !c.visible || a.flags & 2 == 0 {
+        return None;
+    }
+    attribute_text(&a, e.tags, ocs(c.extrusion))
+}
+
+/// The text of `a`, an ATTRIB or ATTDEF with the groups `tags`: its embedded multiline text, else its
+/// own line; and whether it is the multiline text. `None` for an invisible one.
+fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<(TextItem, bool)> {
+    if a.flags & 1 != 0 {
+        return None;
+    }
+    match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
+        Some((m, embedded)) => mtext(&m, embedded).map(|t| (t, true)),
+        None => text(&a.text, &Groups(tags), true, ocs).map(|t| (t, false)),
+    }
+}
+
+/// The embedded multiline text of `a`, an ATTRIB or ATTDEF with the groups `tags`, and its groups.
+/// It takes the attribute's place, angle, style and height where it has none.
+fn embedded_text<'t>(a: &model::Attrib, tags: &'t [craft_dxf::Tag]) -> Option<(model::MText, &'t [craft_dxf::Tag])> {
+    let embedded = model::text::split_embedded(tags).1?;
+    let mut m = a.multiline.clone()?;
+    let has = |code: i32| embedded.iter().any(|t| t.code == code);
+    if !has(10) {
+        m.insert = a.text.insert;
+    }
+    if !has(11) && !has(50) {
+        m.rotation = a.text.rotation;
+    }
+    if embedded.iter().find(|t| t.code == 7).is_none_or(|t| t.str().trim().is_empty()) {
+        m.style.clone_from(&a.text.style);
+    }
+    if m.height <= 0.0 {
+        m.height = a.text.height;
+    }
+    Some((m, embedded))
+}
+
+/// How the text of the attributes of ATTDEF `e` is set when it has several lines.
+pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
+    let (m, _) = embedded_text(&model::Attrib::read("ATTDEF", e.tags), e.tags)?;
+    Some(model::MText { contents: String::new(), ..m })
+}
+
+/// The properties of an ATTDEF, and where and how the text of its attributes goes (the text itself
+/// is empty). `None` for an invisible one.
+pub(super) fn attribute_definition(e: &EntityRecord<'_>) -> Option<(Props, TextItem)> {
+    let c = model::Common::read(e.tags);
+    let a = model::Attrib::read("ATTDEF", e.tags);
+    if !c.visible || a.flags & 1 != 0 {
+        return None;
+    }
+    let text = placed_text(&a.text, String::new(), e.groups().i_or(74, 0), ocs(c.extrusion))?;
+    Some((Props::read(&c), text))
+}
+
+/// `s` set as `t` says, with vertical alignment `v`.
+fn placed_text(t: &model::Text, s: String, v: i64, ocs: Affine) -> Option<TextItem> {
+    let height = Some(t.height).filter(|h| *h > 0.0)?;
+    let h = t.halign;
     let (p1, p2) = (point(t.insert), t.align.map(point));
     let mut angle = t.rotation.to_radians();
     let mut span = None;
@@ -955,23 +1190,58 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
         family: None,
         leading: None,
         span,
+        column: None,
     })
 }
 
 /// MTEXT. The contents are read from groups 3 and 1 as written, as for [`text`].
-fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextItem> {
+pub(super) fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextItem> {
     // The text comes in 250-character chunks (3) before the last (1), up to an embedded object.
     let (own, _) = model::text::split_embedded(tags);
     let g = Groups(own);
     let raw: String = own.iter().filter(|t| t.code == 3).map(craft_dxf::Tag::str).chain(g.s(1)).collect();
-    let (s, family) = super::text::mtext(&raw);
+    multiline_as(t, &raw)
+}
+
+/// The multiline text value `raw` set as `t`.
+pub(super) fn multiline_as(t: &model::MText, raw: &str) -> Option<TextItem> {
+    let lines = Lines {
+        height: t.height,
+        spacing: t.line_spacing,
+        attach: i64::from(t.attach),
+        at: point(t.insert),
+        angle: t.angle(),
+        style: &t.style,
+        column: t.columns.as_ref().map(|c| c.width).filter(|w| *w > 0.0).unwrap_or(t.width),
+    };
+    multiline(raw, &lines)
+}
+
+/// How multiline text is set.
+pub(super) struct Lines<'a> {
+    pub height: f64,
+    /// The line spacing factor.
+    pub spacing: f64,
+    /// The attachment point: 1 to 9, left to right, then top to bottom.
+    pub attach: i64,
+    /// Where the attachment point goes, and the lines' angle in radians.
+    pub at: Point,
+    pub angle: f64,
+    pub style: &'a str,
+    /// The width the lines wrap to; 0 when they don't.
+    pub column: f64,
+}
+
+/// The multiline text value `raw` set as `l` says, its lines not wrapped.
+pub(super) fn multiline(raw: &str, l: &Lines<'_>) -> Option<TextItem> {
+    let (s, family) = super::text::mtext(raw);
     if s.trim().is_empty() {
         return None;
     }
-    let height = Some(t.height).filter(|h| *h > 0.0)?;
-    let leading = height * LINE_SPACING * Some(t.line_spacing).filter(|f| *f > 0.0).unwrap_or(1.0);
+    let height = Some(l.height).filter(|h| *h > 0.0)?;
+    let leading = height * LINE_SPACING * Some(l.spacing).filter(|f| *f > 0.0).unwrap_or(1.0);
     let lines = s.lines().count().max(1) as f64;
-    let attach = i64::from(t.attach) - 1;
+    let attach = l.attach - 1;
     let justify = [Justify::Left, Justify::Center, Justify::Right].get((attach % 3) as usize).copied().unwrap_or_default();
     // The first baseline below the attachment point: under the top, around the middle, above
     // the bottom of the lines.
@@ -981,6 +1251,7 @@ fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextItem> {
         1 => total / 2.0 - height,
         _ => (lines - 1.0) * leading,
     };
-    let xf = Affine::translate(point(t.insert).to_vec2()) * Affine::rotate(t.angle()) * Affine::translate((0.0, first));
-    Some(TextItem { text: s, height, xf, width: 1.0, justify, style: t.style.to_uppercase(), family, leading: Some(leading), span: None })
+    let xf = Affine::translate(l.at.to_vec2()) * Affine::rotate(l.angle) * Affine::translate((0.0, first));
+    let column = Some(l.column).filter(|w| *w > 0.0);
+    Some(TextItem { text: s, height, xf, width: 1.0, justify, style: l.style.to_uppercase(), family, leading: Some(leading), span: None, column })
 }

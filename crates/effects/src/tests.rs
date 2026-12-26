@@ -15,6 +15,7 @@ mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
+mod tilework;
 mod transformfx;
 mod typereach;
 mod typestroke;
@@ -475,6 +476,33 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
     let mut g = Node::group(id, vec![Arc::new(image())]);
     g.appearance.effects.push(fx("distort.transform", json!({"moveH": 70, "copies": 1000})));
     assert_eq!(count(&evaluate_container(None, &g).unwrap()), 1001);
+}
+
+/// The art of an image's linked opacity mask is moved only for the copies that there is room for.
+#[test]
+fn the_mask_of_an_image_is_not_copied_without_room() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room};
+    use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+
+    use crate::distort::MASKS_MOVED;
+    let mut image = (*warp_test_image(1)).clone();
+    let mask = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    image.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    let copied = |room: usize| {
+        let mut art = Node::group(NodeId(9), vec![Arc::new(image.clone())]);
+        MASKS_MOVED.set(0);
+        let ((), made) = with_copy_room(room, || crate::reshape::transform_placed_within(&mut art, Affine::translate((70.0, 0.0)), 3, 100));
+        let mut xs = vec![];
+        image_xs(&art, &mut xs);
+        (xs.len(), MASKS_MOVED.get(), made)
+    };
+    // Each copy holds the 4 anchors of the mask.
+    assert_eq!(copied(12), (4, 3, CopiesMade { copied: true, cut: false }));
+    // GUARDS: the mask of the copy that was then refused was moved as well.
+    assert_eq!(copied(4), (2, 1, CopiesMade { copied: true, cut: true }));
+    assert_eq!(copied(0), (1, 0, CopiesMade { copied: false, cut: true }));
 }
 
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
@@ -2971,6 +2999,46 @@ fn free_distort_identity_and_corner_move() {
     assert!(close(b.x1, 150.0, 1e-6), "{b:?}");
 }
 
+/// Free Distort with map `version` 1 moves each anchor and each handle to its place on the bilinear
+/// map of the corners and adds no anchor, on straight sides and curves, in every subpath; without a
+/// version the whole outline follows the map, in pieces.
+#[test]
+fn free_distort_moves_each_point_by_itself_with_map_version_1() {
+    let mut path = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 50.0), Point::new(0.0, 50.0)], true));
+    let corners = json!([[0.1, 0.0], [1.0, -0.2], [1.4, 1.0], [0.0, 1.2]]);
+    let map = |q: Point| {
+        let (u, v) = (q.x / 100.0, q.y / 50.0);
+        let at = |tl: f64, tr: f64, br: f64, bl: f64| (1.0 - v) * ((1.0 - u) * tl + u * tr) + v * ((1.0 - u) * bl + u * br);
+        Point::new(100.0 * at(0.1, 1.0, 1.4, 0.0), 50.0 * at(0.0, -0.2, 1.0, 1.2))
+    };
+    let out = run("distort.freeDistort", json!({"corners": corners, "version": 1}), &path);
+    assert_eq!(out.subpaths.len(), 2);
+    for (got, from) in out.subpaths.iter().zip(&path.subpaths) {
+        assert_eq!((got.anchors.len(), got.closed), (from.anchors.len(), from.closed));
+        for (g, f) in got.anchors.iter().zip(&from.anchors) {
+            for (g, f) in [(g.p, f.p), (g.h_in, f.h_in), (g.h_out, f.h_out)] {
+                assert!(g.distance(map(f)) < 1e-9, "{f:?}: {g:?}, not {:?}", map(f));
+            }
+        }
+    }
+    // The triangle's long side stays a line.
+    assert!(out.subpaths[1].segment_is_line(0));
+    for version in [json!(null), json!(0)] {
+        let bent = run("distort.freeDistort", json!({"corners": corners, "version": version}), &path);
+        assert!(bent.anchor_count() > path.anchor_count(), "version {version}");
+    }
+}
+
+/// A new Free Distort names no map unless one is given, and a map given as a whole float is stored
+/// as the integer.
+#[test]
+fn a_new_free_distort_keeps_the_map_it_is_given() {
+    let version = |p: Value| new_effect("distort.freeDistort", &p).unwrap().params.get("version").cloned();
+    assert_eq!(version(json!({})), None);
+    assert_eq!(version(json!({"version": 1.0})), Some(json!(1)));
+}
+
 #[test]
 fn bad_params_fall_back_to_defaults() {
     let out = run("distort.roughen", json!({"size": "abc", "detail": null, "points": 7}), &square());
@@ -3182,6 +3250,131 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert_eq!(charged.get(), 200);
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
+
+fn mask_clip_blend() -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+    Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec })
+}
+
+fn linked_mask_with_clip(clip: Node) -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(clipfx::clip_group(100, clip), true)));
+    Node::group(NodeId(202), vec![Arc::new(masked)])
+}
+
+fn assert_projected_mask_clip_region(plain: Node, effected: Node) {
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let region = |art: &Node| {
+        let mask = art.children().unwrap()[0].extras().mask.as_ref().unwrap();
+        crate::clip_outline(&mask.art.children().unwrap()[0]).expect("a clipping region").0
+    };
+    let mut ordinary = linked_mask_with_clip(effected);
+    let mut reserved = ordinary.clone();
+    let mut plain = linked_mask_with_clip(plain);
+    project_leaves(&mut ordinary, &h, None);
+    project_leaves(&mut plain, &h, None);
+    assert!(project_leaves_reserving(&mut reserved, &h, None, &|_| true));
+    let (expected, actual, plain) = (region(&ordinary), region(&reserved), region(&plain));
+    let (p, q) = (expected.bounding_box(), actual.bounding_box());
+    for edge in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1] {
+        assert!(edge.abs() < 1e-3, "{p:?} and {q:?}");
+    }
+    assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+    assert!((expected.area().abs() - plain.area().abs()).abs() > 0.1, "Offset Path changes the clipping region");
+}
+
+#[test]
+fn projecting_a_linked_mask_keeps_live_clipping_effects() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec};
+
+    let tile = Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let mut repeat = RepeatSpec::grid(vec![tile], 20.0, 20.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+    (*rows, *cols) = (2, 2);
+    for plain in [mask_clip_blend(), Node::new(NodeId(5), NodeKind::Repeat(repeat))] {
+        let mut effected = plain.clone();
+        effected.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        assert_projected_mask_clip_region(plain, effected);
+    }
+}
+
+#[test]
+fn projecting_a_linked_mask_charges_its_blend_clipping_region_once() {
+    let mut blend = mask_clip_blend();
+    blend.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let art = linked_mask_with_clip(blend);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    for budget in [10_usize, 11] {
+        let mut projected = art.clone();
+        let remaining = std::cell::Cell::new(budget);
+        let reserve = |nodes| {
+            let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+            remaining.set(left);
+            true
+        };
+        assert_eq!(project_leaves_reserving(&mut projected, &h, None, &reserve), budget == 11);
+        assert_eq!(remaining.get(), 0);
+    }
+}
+
+/// The blend steps that only make a clipping region do not pay for the outlines of the type beside
+/// them, in a Repeat with an effect of its own: each step adds to what the mask is charged.
+#[test]
+fn projecting_a_linked_mask_charges_a_clipping_region_apart_from_outlined_type() {
+    use std::sync::Arc;
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let charged = |steps: u32, grouped: bool| {
+        let mut clip = mask_clip_blend();
+        let NodeKind::Blend { spec, .. } = &mut clip.kind else { panic!("a blend") };
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(steps);
+        clip.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        let mut source = clipfx::clip_group(100, clip);
+        // Each outlines to a group of three paths, one per run: far more objects than the region has steps.
+        let letters = (0..40).map(|i| {
+            let mut text = TextObject::point(Point::new(0.0, 10.0), "A", CharStyle::default());
+            for red in [0.5, 1.0] {
+                let mut run = text.runs[0].clone();
+                run.style.fill = Paint::solid(Color::rgb(red, 0.0, 0.0));
+                text.runs.push(run);
+            }
+            Arc::new(Node::new(NodeId(300 + i), NodeKind::Text(Box::new(text))))
+        });
+        source.children_mut().unwrap().extend(letters);
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let mut mask = Node::new(NodeId(400), NodeKind::Repeat(repeat));
+        mask.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        if grouped {
+            mask = Node::group(NodeId(401), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(202), vec![Arc::new(masked)]);
+        let total = std::cell::Cell::new(0_usize);
+        let reserve = |nodes: usize| {
+            total.set(total.get() + nodes);
+            true
+        };
+        assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "in a group: {grouped}");
+        total.get()
+    };
+    for grouped in [false, true] {
+        let (few, many) = (charged(2, grouped), charged(8, grouped));
+        assert!(many >= few + 6, "in a group: {grouped}, {few} with 2 steps and {many} with 8");
+    }
 }
 
 /// A Repeat with an effect of its own in a linked mask is charged as one without, and generating

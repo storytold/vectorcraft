@@ -9,18 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
-use craft::suite_account::Memory;
 use egui::accesskit::{Action, NodeId, TreeUpdate};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session as Engine;
 
-use super::super::{PAGE, Settings};
+use super::super::PAGE;
 use super::*;
 use crate::Services;
-use crate::state::UiState;
 
-const SESSION: &str = "needle-session.signed_value";
+include!("../../tests/support/artcraft_account/desktop/tests.rs");
+
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
 const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
 const CREATE: &str = "/v1/login_challenges/create";
@@ -166,6 +165,8 @@ struct Kept {
     /// The list of accounts can't be read.
     unlisted: AtomicBool,
     locked: AtomicBool,
+    /// The session is gone, though the list has its account.
+    lost: AtomicBool,
     no_saving: AtomicBool,
     /// Saving fails after it removed what was there.
     loses: AtomicBool,
@@ -202,7 +203,7 @@ impl SignInStore for Kept {
             let _ = slow.recv();
         }
         self.refuse(&self.locked)?;
-        Ok(self.saved.lock().unwrap().clone())
+        Ok(self.saved.lock().unwrap().clone().filter(|_| !self.lost.load(Ordering::SeqCst)))
     }
 
     fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
@@ -472,25 +473,6 @@ fn named(tree: &TreeUpdate) -> Vec<(String, Pos2)> {
         Some((name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
     };
     tree.nodes.iter().filter_map(|(_, node)| of(node)).collect()
-}
-
-/// The preferences with `artcraft` set to `value` (left out for `None`), read as at a start.
-fn read_settings(value: Option<Value>) -> Settings {
-    let mut saved = serde_json::to_value(UiState::default()).unwrap();
-    let fields = saved.as_object_mut().unwrap();
-    match value {
-        Some(value) => fields.insert("artcraft".into(), value),
-        None => fields.remove("artcraft"),
-    };
-    UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui.artcraft
-}
-
-#[test]
-fn artcraft_is_on_unless_the_person_turned_it_off() {
-    assert!(VectorcraftApp::new(Engine::new(), Services::default()).ui.artcraft.on);
-    assert!(read_settings(None).on, "preferences from before the page");
-    assert!(read_settings(Some(json!({}))).on);
-    assert!(!read_settings(Some(json!({"on": false}))).on, "off stays off");
 }
 
 #[test]
@@ -918,6 +900,37 @@ fn signing_out_ends_the_session_and_removes_it() {
     assert!(rig.app.ui.artcraft.known.is_empty());
 }
 
+/// An account that the list still has once the person signed out is no sign-in, until another app signs somebody in.
+#[test]
+fn an_account_left_in_the_list_does_not_count_after_a_sign_out() {
+    let signed_in = |rig: &Rig| match access(&rig.app) {
+        Access::SignedOut => false,
+        Access::Ask(ask) => ask(),
+    };
+    let mut rig = Rig::signed_in();
+    assert!(signed_in(&rig));
+    rig.kept.lost.store(true, Ordering::SeqCst);
+    rig.click("Sign Out...");
+    rig.click("Sign Out");
+    rig.jobs_end();
+    assert!(rig.kept.holds_session(), "the list has it");
+    assert!(!signed_in(&rig));
+    rig.kept.sign_in_as("user_2", "ana");
+    assert!(signed_in(&rig));
+}
+
+/// Another app can sign somebody in between the end of a sign-out and its news.
+#[test]
+fn a_sign_in_just_after_a_sign_out_counts() {
+    let mut rig = Rig::signed_in();
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+    rig.settle();
+    assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+    let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
+    assert!(ask());
+}
+
 #[test]
 fn a_sign_out_without_the_service_offers_to_remove_the_sign_in_here() {
     let mut rig = Rig::signed_in();
@@ -1258,20 +1271,4 @@ fn a_failed_save_of_a_sign_in_that_was_given_up_is_said() {
     rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::NotSaved }).unwrap();
     rig.settle();
     assert!(rig.app.ui.status.contains("could not save your ArtCraft sign-in"), "{}", rig.app.ui.status);
-}
-
-#[test]
-fn the_shared_list_names_the_account_without_the_password_storage() {
-    let folder = tempfile::tempdir().unwrap();
-    let store = |tokens: Memory| Store::at(Some(folder.path().to_path_buf()), tokens);
-    let tokens = Memory::new();
-    let shared = SharedStore::new(store(tokens.clone()), store(tokens));
-    assert_eq!(shared.listed().unwrap(), None);
-    shared.set(&SavedSignIn::new(Person::new("user_1", "mira"), Secret::new(SESSION))).unwrap();
-    // Another app on this computer, whose password storage is locked.
-    let locked = SharedStore::new(store(Memory::refusing("locked")), store(Memory::refusing("locked")));
-    assert_eq!(locked.listed().unwrap(), Some(("user_1".to_owned(), "mira".to_owned())));
-    assert!(locked.get().is_err());
-    shared.delete().unwrap();
-    assert_eq!(locked.listed().unwrap(), None);
 }

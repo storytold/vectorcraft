@@ -5,16 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 default-run = "vectorcraft"
-autotests = false
 
 [lints]
 workspace = true
-
-# CI selects this package beside a group's crates for its features, without building its targets
-# (xtask/src/gate_groups.rs), so its test target has a name that no other crate's has.
-[[test]]
-name = "app_it"
-path = "tests/it/main.rs"
 
 [features]
 default = ["wgpu", "accessibility"]
@@ -42,6 +35,11 @@ log = { workspace = true }
 # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
 # account service with the Craft apps' shared sign-in (src/host_services.rs).
 craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
+# The enlarging model Image Trace's AI Enlarge runs on this computer, and its download into the Craft apps' shared
+# model folder (src/enlarger.rs).
+craft-ai-client = { workspace = true, features = ["rten"] }
+craft-ai-features = { workspace = true }
+craft-ai-native = { workspace = true }
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
@@ -162,9 +160,10 @@ pollster = "1"
 # Cargo resolves features over the packages a command selects, so when a pull request's test
 # selection leaves those crates out, the packages would lose them, and CI would compile each package
 # and every crate above it again instead of taking them from its cached build of the whole workspace.
-# Every selection that holds this crate keeps them, and each group of ci.yml selects it
-# (xtask/src/gate_groups.rs). `cargo xtask shards` names a missing feature. `cargo build` leaves
-# dev-dependencies out, so the app ships without them.
+# Every selection that holds this crate, as one for a change to the engine or the panels does, keeps
+# them. `cargo xtask shards` names a missing feature. `cargo build` leaves dev-dependencies out, so
+# the app ships without them.
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-svg = { workspace = true, features = ["tree-text"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
@@ -174,12 +173,18 @@ vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["default", "test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

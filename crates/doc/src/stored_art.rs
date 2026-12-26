@@ -213,6 +213,7 @@ fn settle(n: &mut Node) {
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.cached_fit = None;
         t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|a| a.bounds = None);
     }
     if let Some(e) = n.extras_if_any() {

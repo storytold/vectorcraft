@@ -150,7 +150,9 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     save(&mut s, &dir.file("doc.vectorcraft"));
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"][0]["family"], family, "{loaded}");
-    assert_eq!(run(&mut s, "text.fonts", json!({})), json!([]));
+    let fonts = run(&mut s, "text.fonts", json!({}));
+    assert_eq!(fonts.as_array().unwrap().len(), 1, "{fonts}");
+    assert_eq!((&fonts[0]["family"], &fonts[0]["objects"], &fonts[0]["status"]), (&json!(family), &json!(1), &json!("exact")), "{fonts}");
 
     let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
     assert_eq!(r["fonts"], 1, "{r}");

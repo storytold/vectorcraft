@@ -508,16 +508,16 @@ impl Reader<'_> {
         }
         let run = run_at(chpx, ch.1).and_then(|i| chpx.get(i));
         self.cells.read += run.map_or(0, |r| r.grpprl.len());
-        let own = run.map_or_else(Direct::default, |r| Direct::of(r.grpprl));
+        let own = run.map_or_else(Direct::default, |r| Direct::of(r.grpprl, self.sheet));
         let direct = match modifier {
-            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars),
+            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
             Some(m) => {
                 self.cells.read += m.listed.len();
                 self.listed(own, &base, &m.listed)
             }
             None => own,
         };
-        base.with(&self.change(&direct)).deleted
+        base.with(&direct.over_style(self.sheet)).deleted
     }
 
     /// Is the anchor of the text box, or the reference of the note, `part` in a covered cell?
@@ -561,7 +561,7 @@ impl Reader<'_> {
                 self.cell(para, Chars { underline: 0, strike: false, dstrike: false, ..mark });
             } else if !ended {
                 // The marks of the cells before it in the set were left out, so this one ends the set's cell.
-                self.cell(self.para, Chars { location: None, data: false, ..*chars });
+                self.cell(self.para, Chars { symbol: None, location: None, data: false, ..*chars });
             }
             self.cells.marked = after;
         }

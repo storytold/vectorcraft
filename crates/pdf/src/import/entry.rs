@@ -45,7 +45,8 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB).
+/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
+/// are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -907,6 +908,54 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     }
 }
 
+/// Mask art that several objects use, by its address: as it was read, and moved. The first is kept so
+/// that no other art gets its address.
+type MovedMasks = HashMap<*const Node, (Arc<Node>, Arc<Node>)>;
+
+/// Moves `n` by `shift` with its masks, which imported objects are all linked to. Mask art that several
+/// objects use ([`Builder::fresh_mask`]) is moved once, and they still share it.
+fn shift_art(n: &mut Arc<Node>, shift: Affine, moved: &mut MovedMasks) {
+    let n = Arc::make_mut(n);
+    shift_masks(n, shift, moved);
+    n.transform(shift, false);
+    link_masks(n);
+}
+
+/// Moves the masks of `n` and of the objects in it by `shift`, and unlinks them, so that they stay there
+/// when `n` moves.
+fn shift_masks(n: &mut Node, shift: Affine, moved: &mut MovedMasks) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        if Arc::strong_count(&m.art) == 1 {
+            shift_art(&mut m.art, shift, moved);
+        } else {
+            let read = Arc::clone(&m.art);
+            m.art = match moved.get(&Arc::as_ptr(&read)) {
+                Some((_, art)) => Arc::clone(art),
+                None => {
+                    let mut art = Arc::clone(&read);
+                    shift_art(&mut art, shift, moved);
+                    moved.insert(Arc::as_ptr(&read), (read, Arc::clone(&art)));
+                    art
+                }
+            };
+        }
+        m.linked = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        shift_masks(Arc::make_mut(c), shift, moved);
+    }
+}
+
+/// Links the masks of `n` and of the objects in it again ([`shift_masks`]).
+fn link_masks(n: &mut Node) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.linked = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        link_masks(Arc::make_mut(c));
+    }
+}
+
 /// Moves a `.ai` page's art (`art`, its bounds) right until it clears the art before it (at
 /// `clear`), and its lines of type with it. Gives how far.
 fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, first_id: u64, clear: f64, art: Rect) -> f64 {
@@ -914,9 +963,10 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     let dx = Some((clear - art.x0).max(0.0)).filter(|dx| dx.is_finite()).unwrap_or(0.0);
     if dx > 0.0 {
         let shift = Affine::translate((dx, 0.0));
+        let mut moved = MovedMasks::new();
         for (_, v) in parts.iter_mut() {
             for n in v.iter_mut() {
-                Arc::make_mut(n).transform(shift, false);
+                shift_art(n, shift, &mut moved);
             }
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
@@ -969,6 +1019,45 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+    }
+
+    /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
+    /// shared afterwards. A copy of its own moves as well.
+    #[test]
+    fn a_page_moves_mask_art_that_its_objects_share_once() {
+        use craft_geom::PathData;
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+        let square = |id: u64| {
+            let path = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1));
+            Node::path(NodeId(id), path, Appearance::default())
+        };
+        let masked = |id: u64, art: &Arc<Node>| {
+            let mut n = square(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::clone(art), ..OpacityMask::new(square(0), true) }));
+            Arc::new(n)
+        };
+        let inner = Arc::new(square(1));
+        let shared = Arc::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]));
+        let own = Arc::new(square(5));
+        let page = vec![masked(6, &shared), Arc::new(Node::group(NodeId(7), vec![masked(8, &shared)])), masked(9, &own)];
+        drop(own);
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(10, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        let mut parts = [(None, page)];
+        assert_eq!(shift_ai_page(&mut parts, &mut b, 0, 30.0, Rect::new(0.0, 0.0, 10.0, 10.0)), 30.0);
+        let [(_, art)] = parts;
+        let mask = |n: &Arc<Node>| n.extras().mask.as_deref().cloned().unwrap();
+        let first = |n: &Arc<Node>| n.children().and_then(|c| c.first()).cloned().unwrap();
+        let (a, b, c) = (mask(&art[0]), mask(&first(&art[1])), mask(&art[2]));
+        assert!(Arc::ptr_eq(&a.art, &b.art), "one art for both objects");
+        let (x, y) = (mask(&a.art.children().unwrap()[0]), mask(&a.art.children().unwrap()[1]));
+        assert!(Arc::ptr_eq(&x.art, &y.art), "one art for both objects of the mask");
+        let to = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+        for (what, n) in [("object", &art[0]), ("mask", &a.art), ("mask in the mask", &x.art), ("mask of its own", &c.art)] {
+            assert_eq!(n.geometric_bounds(), to, "{what}");
+        }
+        assert!([a, b, c, x, y].iter().all(|m| m.linked));
+        assert_eq!(shared.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "the art read stays");
     }
 
     #[test]

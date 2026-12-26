@@ -16,7 +16,7 @@ use vectorcraft_doc::text::CompositeClasses;
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
-use super::{Arc, FontDb, FontFace, FontMatch};
+use super::{Arc, FontDb, FontFace, FontMatch, FontWait};
 
 /// A face [`FontDb::resolve`] found and how it matched.
 type Resolved = Option<(Arc<FontFace>, FontMatch)>;
@@ -60,10 +60,12 @@ static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 
 /// Run `f` on a thread with a deep stack ([`vectorcraft_doc::depth::with_deep_stack`]), with the
 /// composite fonts the guards of this thread lend lent there too: a file read under a guard is
-/// measured in the same fonts on that thread.
+/// measured in the same fonts on that thread. This thread's [`FontWait`] is in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
+    let wait = FontWait::current();
     vectorcraft_doc::depth::with_deep_stack(|| {
+        let _wait = wait.clone().enter();
         let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
         f()
     })

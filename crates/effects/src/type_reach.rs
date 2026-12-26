@@ -49,6 +49,16 @@ fn laid_box(t: &TextObject) -> Rect {
 /// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
 /// doesn't.
 pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
+    // Type that is not laid out yet is laid out once, for its box and the size it is drawn at.
+    let laid = t.cached_bounds.is_none().then(|| {
+        let (layout, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), t);
+        let mut laid = t.clone();
+        laid.cached_bounds = Some(layout.bounds);
+        laid.cached_ink = Some((layout.bounds, ink));
+        laid.cache_fit(layout.fit_scale);
+        laid
+    });
+    let t = laid.as_ref().unwrap_or(t);
     let b = laid_box(t);
     let o = outset.max(t.char_paint_reach()).max(symbols.inline_outset(t));
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
@@ -433,8 +443,9 @@ fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
 /// ([`vectorcraft_doc::RepeatSpec::reach_of_copies`]). A Repeater counts the full reach of character
 /// paint because its copies scale the strokes while its visual bounds keep the source margin.
 /// Copies, spine-aligned steps and instances that don't keep the axes can turn it, which takes the
-/// corners of its box up to √2 as far. The copies are laid out but not made. Every member of a clip
-/// group counts, as Outline view draws them past the clip.
+/// corners of its box up to √2 as far. The copies are laid out but not made, except those that show
+/// how far 9-slice guides stretch the source of a Repeater. Every member of a clip group counts, as
+/// Outline view draws them past the clip.
 pub fn placed_type_reach(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
     placed_type_reach_inner(symbols, n, Counting::new(projected, false))
 }
@@ -556,8 +567,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
         }
         NodeKind::Repeat(r) => {
             let counting = Counting { paint: count_paint || matches!(&r.kind, RepeatKind::Repeater(_)), ..counting };
-            let reach: Vec<f64> = r.repeated().iter().map(|c| member_type_reach(symbols, c, counting)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
+            r.reach_of_copies(symbols, |c| member_type_reach(symbols, c, counting)) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
             let art_reach = |c: &Node, joined: bool| instance_art_reach(symbols, c, Counting { joined, ..counting });

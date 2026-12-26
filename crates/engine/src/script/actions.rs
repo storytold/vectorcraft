@@ -13,7 +13,7 @@
 //!   the run's transaction and its one undo step for each changed document, it is counted as a host
 //!   call, it reads and writes files only where the script may, and a step that fails is put back
 //!   and throws an error that names the step and the action, while the steps before it stay done.
-//! - A step a script may not run ([`super::refused_to_scripts`]), a step whose command the engine
+//! - A step a script may not run ([`super::refused_call`]), a step whose command the engine
 //!   does not have (a View menu step, or one that plays an action), and a stop throw before any step
 //!   runs, as does such a command among those an `action.batch` step plays. An action cannot play
 //!   another action, so it cannot play itself.
@@ -25,7 +25,7 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
 
-use super::{Host, Link, command_value, current, refused_to_scripts};
+use super::{Host, Link, command_value, current, refused_call};
 use crate::cmd::fileio::{KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, save_without_file};
 
 /// The most actions a run's request may carry.
@@ -328,8 +328,8 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
 /// batch's place and its own, as in `3.2`). A stop, a command a script may not run and a command the
 /// engine does not have are refused.
 fn refused_step(s: &Step) -> Option<(String, String)> {
-    let refused = |id: &str| id == STOP_STEP || refused_to_scripts(id) || crate::find_command(id).is_none();
-    if refused(&s.id) {
+    let refused = |id: &str, params: &Value| id == STOP_STEP || refused_call(id, params) || crate::find_command(id).is_none();
+    if refused(&s.id, &s.params) {
         return Some((s.place.clone(), s.id.clone()));
     }
     if s.id != "action.batch" {
@@ -338,7 +338,7 @@ fn refused_step(s: &Step) -> Option<(String, String)> {
     let commands = s.params.get("commands").and_then(Value::as_array)?;
     commands.iter().enumerate().find_map(|(k, c)| {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("");
-        refused(id).then(|| (format!("{}.{}", s.place, k + 1), id.to_owned()))
+        refused(id, c.get("params").unwrap_or(&Value::Null)).then(|| (format!("{}.{}", s.place, k + 1), id.to_owned()))
     })
 }
 

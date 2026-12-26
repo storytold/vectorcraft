@@ -1533,6 +1533,51 @@ fn symbol_art_without_paint_reports_no_lost_blend_mode() {
     }
 }
 
+/// An inline graphic that its type's frame has no room for is not in the file, so its symbol's blend
+/// modes aren't lost: on translucent type, in a translucent group and in the art of a translucent
+/// instance. In a frame with room for its line, or with type that shrinks enough to fit, they are.
+#[test]
+fn an_inline_graphic_past_its_frame_reports_no_lost_blend_mode() {
+    use vectorcraft_doc::AreaFit;
+
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let shrink = |min_percent: f64| AreaFit::ShrinkText { min_percent };
+    // The height of the frame, how its type fits, and whether the graphic is drawn.
+    let frames = [(60.0, AreaFit::None, true), (14.0, AreaFit::None, false), (14.0, shrink(10.0), true), (14.0, shrink(100.0), false)];
+    for holder in ["type", "group", "symbol"] {
+        for (height, fit, drawn) in frames {
+            let mut d = Document::new(60.0, 60.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            let style = CharStyle { size: 10.0, ..CharStyle::default() };
+            let mut text = TextObject::point(Point::ZERO, "First\n", style.clone());
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, height)) };
+            text.area.fit = fit;
+            text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Badge"), style));
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            if holder == "group" {
+                n = Node::group(d.alloc_id(), vec![n.into()]);
+            }
+            if holder == "symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Label".into(), art: n.into() });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Label".into(), xf: craft_geom::Affine::IDENTITY });
+            }
+            n.opacity = 0.5;
+            add(&mut d, yellow);
+            add(&mut d, n);
+            let (warnings, svg) = lost_blends(&d);
+            let case = format!("{holder}, frame {height} pt tall, {fit:?}");
+            assert_eq!(svg.contains("mix-blend-mode"), drawn, "{case}: {svg}");
+            let want: &[&str] = if drawn { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{case}: {svg}");
+        }
+    }
+}
+
 /// An instance whose symbol's art is a cyan Multiply square, as the element of a knockout group that
 /// isn't isolated, multiplies with the yellow below the group, to green: on the canvas, in the file and
 /// in the file opened again, over another element too. Under one that blends, the instance needs a mask,

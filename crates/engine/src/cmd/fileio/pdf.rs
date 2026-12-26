@@ -16,7 +16,9 @@ use vectorcraft_pdf::{
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
+use super::super::flatten::{
+    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, live_instance_warning, see_through_images,
+};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -847,6 +849,8 @@ fn encode_carrying_at(
             notes.push(Note::loss(GAPS_COVERED));
         }
     }
+    // Convert Text to Outlines writes the type that stays as outlines too.
+    notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
     for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
@@ -910,9 +914,9 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// Resolution) and `p`'s `flattener` options over it; images with see-through pixels and colorized
 /// images, including those in pattern tiles, count as transparency. Rasterized areas are clipped to
 /// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
-/// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
+/// (`None`: `doc` as it is), the flattener's options when it was flattened, whether an image
 /// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
-/// couldn't be decoded.
+/// couldn't be decoded, and whether the outline options left type or strokes on the pages.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -931,7 +935,8 @@ fn flatten_for(
     let (flat, notes) = flatten_document_noting_in(doc, &o, regions)?;
     Ok(match flat {
         Some(flat) => (Some(flat), Some(o), notes),
-        None => (None, None, OutputNotes::default()),
+        // Art that stays as it is can be all the outline options find.
+        None => (None, None, notes),
     })
 }
 

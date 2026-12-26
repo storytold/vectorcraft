@@ -9,7 +9,7 @@ use super::docx_pictures::{ART, BLUE, BOXES, RED, TRANSITIONAL, boxed, images, i
 use super::links::png;
 use crate::*;
 
-const HEADERS: &str = "the Word document's headers and footers were placed after its text, each one once";
+pub(super) const HEADERS: &str = "the Word document's headers and footers were placed after its text, each one once";
 const UNUSED: &str = "the Word document's headers and footers for first or even pages that no section uses were left out";
 
 /// A reference of a section's properties to the header or footer (`kind`) `id` for the pages `page`.

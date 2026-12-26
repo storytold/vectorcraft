@@ -117,13 +117,15 @@ pub(crate) fn mesh_file_names(stem: &str, format: &str, images: &[bool]) -> Resu
 
 /// A picture painted on one part of a 3D object ([`SolidMesh`]): a PNG, and for each corner of the
 /// part's mesh where it falls on the picture (0 to 1 across from the left, 0 to 1 down from the
-/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque. `map_art`:
-/// the picture shows the symbol that Map Art maps onto the part, over its surface laid out flat.
+/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque, and
+/// `size` the picture's width and height in pixels. `map_art`: the picture shows the symbol that Map
+/// Art maps onto the part, over its surface laid out flat.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Texture {
     pub png: Arc<Vec<u8>>,
     pub opacity: Option<Arc<Vec<u8>>>,
     pub uv: Vec<[f64; 2]>,
+    pub size: (u32, u32),
     pub map_art: bool,
 }
 
@@ -144,6 +146,14 @@ fn images(parts: usize, textures: &[Option<Texture>]) -> (Vec<Picture>, Vec<Opti
         })
         .collect();
     (out, index)
+}
+
+/// For each of `textures`, whether another was drawn apart from it with sides within a pixel of its own. Only those can be
+/// the same picture at a larger `textureSize`, which needs sides of the same length there.
+pub(crate) fn may_match_larger(textures: &[Option<Texture>]) -> Vec<bool> {
+    let near = |a: &Texture, b: &Texture| a.size.0.abs_diff(b.size.0) <= 1 && a.size.1.abs_diff(b.size.1) <= 1;
+    let matched = |a: &Texture| textures.iter().flatten().any(|b| near(a, b) && !Arc::ptr_eq(&a.png, &b.png));
+    textures.iter().map(|t| t.as_ref().is_some_and(matched)).collect()
 }
 
 /// For each distinct picture of `textures`, whether it has an opacity map ([`mesh_file_names`]).
@@ -592,9 +602,9 @@ fn reaches(art: &Node, corners: &[Point], triangles: &[[u32; 3]], steps: &mut u6
 /// The pictures read their symbols through `reads`, which every call of one export shares too
 /// ([`TextureReads`]). A canceled export ([`cancel`]) stops with an error before the next part and
 /// never keeps the picture under way, which the renderer leaves half drawn.
-pub(crate) fn textures<'a>(
+pub(crate) fn textures<'a, 'p>(
     doc: &'a Document,
-    parts: &[SolidMesh],
+    parts: impl IntoIterator<Item = &'p SolidMesh>,
     size: u32,
     budget: &mut TextureBudget,
     reads: &mut TextureReads<'a>,
@@ -637,9 +647,7 @@ pub(crate) fn textures<'a>(
             out.push(None);
             continue;
         };
-        let scale = f64::from(size) / frame.width().max(frame.height());
-        let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
-        let (w, h) = (fit(frame.width()), fit(frame.height()));
+        let (scale, (w, h)) = picture_size(frame, size);
         // Every face reads its symbols through its effect's reader, a face whose picture was drawn
         // already included, so the effect's faces stay within one work limit.
         let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
@@ -676,16 +684,25 @@ pub(crate) fn textures<'a>(
         let art = g.map(|g| &g.art).or(part.paint.as_ref().map(|p| &p.art));
         out.push(png.zip(art).map(|((png, opacity), art)| {
             let uv = art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
-            Texture { png, opacity, uv, map_art }
+            Texture { png, opacity, uv, size: (w, h), map_art }
         }));
     }
     Ok(out)
 }
 
+/// The pixels a point of a picture over `frame` at `textureSize` `size`, and its width and height in
+/// pixels.
+fn picture_size(frame: Rect, size: u32) -> (f64, (u32, u32)) {
+    let scale = f64::from(size) / frame.width().max(frame.height());
+    let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
+    (scale, (fit(frame.width()), fit(frame.height())))
+}
+
 /// The picture of one face for [`textures`]: `art`, the graphics on it, drawn over its paint, or over
 /// its color without one ([`picture`]). `None` when it has neither art nor paint, when the picture of
 /// a paint alone passes the limits, and when no outline places its gradient: the face takes its one
-/// color. An error when the graphics pass the limits. The first picture makes `renderer`.
+/// color. An error when the graphics pass the limits. The first picture makes `renderer`. `budget`
+/// takes the pixels and lines of the picture at its `counted_size`, when it has one.
 fn face_picture(
     doc: &Document,
     renderer: &mut Option<vectorcraft_render::Renderer>,
@@ -696,11 +713,12 @@ fn face_picture(
     (w, h): (u32, u32),
 ) -> Result<Option<Picture>, String> {
     let (graphics, size) = (art.is_some(), w.max(h));
-    let paint = paint.filter(|(.., traced)| traced.is_none_or(|art| budget.trace(art, scale)));
+    let (counted_scale, (counted_w, counted_h)) = budget.counted_size.map_or((scale, (w, h)), |size| picture_size(frame, size));
+    let paint = paint.filter(|(.., traced)| traced.is_none_or(|art| budget.trace(art, counted_scale)));
     if !graphics && paint.is_none() {
         return Ok(None);
     }
-    if !budget.draw(u64::from(w) * u64::from(h), graphics) {
+    if !budget.draw(u64::from(counted_w) * u64::from(counted_h), graphics) {
         if graphics {
             return Err(format!("the graphics need more than {MAX_TEXTURE_PIXELS} pixels of textures: lower textureSize (now {size})"));
         }
@@ -767,6 +785,8 @@ pub(crate) struct TextureBudget {
     pub unmapped: bool,
     /// No gradient or pattern without graphics gets a picture.
     pub colors_only: bool,
+    /// The `textureSize` whose pixels each picture takes, when the pictures are drawn at another.
+    pub counted_size: Option<u32>,
 }
 
 impl TextureBudget {

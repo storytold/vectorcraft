@@ -2,7 +2,8 @@
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
 //! Hex Grid and its Gap (they set Space and Shift until one of those is edited), Space, Shift,
-//! Content, Angle, Fixed Tile Count, Vertical First, the four buttons that flip every other row or
+//! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
+//! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
 //! (`object.repeater.make`, on the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog), Expand (`object.repeat.expand`) and Convert to Symbol Set
@@ -13,7 +14,8 @@
 //! Repeater. A dimmed button's tooltip gives the reason. During an interaction with something selected, the panel skips the
 //! check, so Make keeps its last result for the active document or is dimmed with
 //! "Finish the active edit first." if there is no result. With no Repeater selected the panel
-//! shows how to make one, with the Repeater tool (`object.repeater.tool`). The panel lists
+//! shows how to make one, with the Repeater tool (`object.repeater.tool`), and Resize Changes Copy Count
+//! sets the `repeaterResizeChangesCount` preference, which new Repeaters start with. The panel lists
 //! the same rows for every setting of the chosen geometry, so changing an option does not move
 //! them. A row that the current settings turn off is dimmed, with a tooltip that says what turns
 //! it on. The panel menu saves the Repeater's geometry as a
@@ -36,7 +38,7 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -84,6 +86,17 @@ const FLIP_TONE_NOTE: &str = tl_later!("Rotate by Tone then turns each copy by a
 const FLIP_DISTORTED_NOTE: &str =
     tl_later!("Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.");
 
+/// The Grid option that makes a resize change the number of copies.
+pub(crate) const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
+
+/// What [`RESIZE_COUNT`] does.
+const RESIZE_COUNT_NOTE: &str = tl_later!(
+    "Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies."
+);
+
+/// The reason [`RESIZE_COUNT`] gives while the Repeater has template areas.
+const RESIZE_COUNT_TEMPLATE_NOTE: &str = tl_later!("Resizing a Repeater that has a template always stretches its copies.");
+
 /// The icon and the English description of a flip of alternate grid `rows` (or columns) that is
 /// `horizontal` (or vertical) along the axes of a grid turned by `angle` degrees. The icon draws
 /// the grid rows or columns that the button mirrors as straight bands running across or down the
@@ -94,10 +107,10 @@ const FLIP_DISTORTED_NOTE: &str =
 /// copies stop forming straight bands and the icon shows only the page direction of the mirror
 /// ([`turned_flip_icons`]). The description names the grid rows or columns that the button flips,
 /// wherever Shift X and Shift Y move them, and the page direction of the mirror, which swaps at a
-/// quarter turn too. It adds "tilted with the grid" when the turn the layout applies, read from
-/// the sine and cosine of the angle in radians, is more than a rounding tolerance away from a
-/// multiple of 90 degrees.
+/// quarter turn too. It adds "tilted with the grid" when the turn the layout applies
+/// ([`craft_geom::rotate_deg`]) is more than a rounding tolerance away from a multiple of 90 degrees.
 fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'static str, &'static str) {
+    let angle = applied_turn(angle);
     let turned = nearer_quarter_turn(angle);
     let icon = if staggered {
         let [h, v] = turned_flip_icons(angle);
@@ -126,7 +139,7 @@ fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'st
             tl_later!("Mirror every other grid column top to bottom, tilted with the grid"),
         ),
     };
-    let (sin, cos) = angle.to_radians().sin_cos();
+    let [cos, sin, ..] = craft_geom::rotate_deg(angle).as_coeffs();
     let on_page_axes = sin.abs().min(cos.abs()) <= 1e-9;
     (icon, if on_page_axes { on_axes } else { tilted })
 }
@@ -140,10 +153,14 @@ thread_local! {
     static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The key [`selected`] keeps its result for: document uid, revision, full selection and the preference
+/// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
+pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
+
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 fn selected(app: &mut VectorcraftApp) -> Option<Value> {
     let st = app.session.active()?;
-    let key = (st.uid, st.revision, st.selection.clone());
+    let key = (st.uid, st.revision, st.selection.clone(), app.session.prefs.repeater_resize_changes_count);
     let preview = app.session.in_interaction();
     if !preview
         && let Some((cached, value)) = &app.canvas.repeater_info
@@ -651,6 +668,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
+            let label = tl!(RESIZE_COUNT);
+            let note = tl!(RESIZE_COUNT_NOTE);
+            let check = Checkbox::new(Bind::given(flag("resizeChangesCount")))
+                .label(label)
+                .id_salt("resizeChangesCount")
+                .tooltip(format!("{label}\n{note}"))
+                .description(note);
+            let off = has_template.then(|| tl!(RESIZE_COUNT_TEMPLATE_NOTE));
+            let out = dimmed_for(check, label, off).show(ui);
+            edits.extend(out.events.committed().map(|on| json!({ "resizeChangesCount": on })));
             let toned = flag("rotateByTone") && num("toneRotation") != 0.0;
             let distorted = flag("distorted");
             let rows_staggered = num("shiftY") % 200.0 != 0.0;
@@ -756,7 +783,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// No Repeater selected: how to make one, the Repeater tool and the footer's icon buttons.
+/// No Repeater selected: how to make one, the Repeater tool, what new Repeaters start with as their
+/// [`RESIZE_COUNT`] option and the footer's icon buttons.
 fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
     Text::new(tl!(
         "Select the shapes to repeat and a path for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click the path."
@@ -778,6 +806,17 @@ fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
             run = Some(("object.repeater.make", json!({ "geometry": "template", "templateId": id })));
         }
     });
+    let label = tl!(RESIZE_COUNT);
+    let note = tl!("Sets how new Repeaters start. Select a Repeater to change it for that one.");
+    let starts = Checkbox::new(Bind::given(app.session.prefs.repeater_resize_changes_count))
+        .label(label)
+        .id_salt("resizeChangesCount")
+        .tooltip(format!("{label}\n{note}"))
+        .description(note)
+        .show(ui);
+    if let Some(on) = starts.events.committed() {
+        run = Some(("prefs.set", json!({ "key": "repeaterResizeChangesCount", "value": on })));
+    }
     Divider::horizontal().show(ui);
     let action = action_row(ui, actions, make_reason.as_ref(), no_document.as_deref());
     if let Some((id, params)) = run {
@@ -1016,21 +1055,7 @@ mod tests {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_engine::Session;
 
-    /// A panel over a non-square source and a 100 point boundary made into a Repeater.
-    fn panel() -> Panel {
-        panel_with(show)
-    }
-
-    /// Draws a panel over the same Repeater with the supplied drawing function.
-    fn panel_with(draw: fn(&mut VectorcraftApp, &mut Ui)) -> Panel {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        app.run("object.repeater.make", json!({})).unwrap();
-        Panel::new(app, draw)
-    }
+    include!("../tests/support/panels/repeater/tests.rs");
 
     fn option(panel: &Panel, key: &str) -> Value {
         let mut app = panel.app();
@@ -1082,20 +1107,6 @@ mod tests {
         assert!(crate::panel_docking::visible(&app, ID));
     }
 
-    /// The text the latest frames paint once the pointer has rested on `name`, its tooltip included.
-    fn tip(panel: &mut Panel, name: &str) -> String {
-        panel.hover(name);
-        panel.advance(2.0);
-        panel.frame();
-        panel.frame();
-        panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>().join("\n")
-    }
-
-    /// Whether the footer's Make, Release, Options…, Expand and Convert to Symbol Set buttons are on.
-    fn footer(panel: &Panel) -> [bool; 5] {
-        ["Make", "Release", "Options…", "Expand", "Convert to Symbol Set"].map(|name| panel.enabled(name))
-    }
-
     /// Whether node `id` of the active document is a Repeater.
     fn is_repeater(app: &VectorcraftApp, id: u64) -> bool {
         let Some(st) = app.session.active() else { return false };
@@ -1136,18 +1147,6 @@ mod tests {
         assert_eq!(footer(&panel), [true; 5], "the line's live rectangle outline can be filled");
     }
 
-    /// With no document open, all the footer buttons are dimmed and their tooltips give the no-document reason.
-    #[test]
-    fn the_footer_buttons_give_the_no_document_reason() {
-        let app = VectorcraftApp::new(Session::new(), Default::default());
-        let mut panel = Panel::new(app, show);
-        assert_eq!(footer(&panel), [false; 5]);
-        for name in ["Make", "Release"] {
-            let shown = tip(&mut panel, name);
-            assert!(shown.contains("no document open"), "{shown}");
-        }
-    }
-
     /// The footer's buttons other than Make follow whether the panel shows a Repeater, without asking whether their
     /// commands can run.
     #[test]
@@ -1165,20 +1164,6 @@ mod tests {
                 assert!(!asked.iter().any(|asked| asked == id), "{id} was checked");
             }
         }
-    }
-
-    /// Make is dimmed while the only shape to repeat has no size, a line whose ends meet, as Make Repeater refuses it
-    /// though the path to fill is valid.
-    #[test]
-    fn make_is_dimmed_for_zero_size_source_art() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.line", json!({"x1": 150, "y1": 10, "x2": 150, "y2": 10})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        let panel = Panel::new(app, show);
-        assert!(!panel.enabled("Make"), "Make is dimmed for zero-size source art");
-        assert!(panel.app().run("object.repeater.make", json!({})).is_err(), "Make Repeater refuses the selection");
     }
 
     /// Make is dimmed with a Repeater's boundary and its shape selected inside it, as Make Repeater refuses to take the
@@ -1936,15 +1921,6 @@ mod tests {
         assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row top to bottom"));
     }
 
-    /// The row flip description names grid rows even when Shift Y staggers the copies.
-    #[test]
-    fn the_row_flip_description_names_grid_rows_when_shift_y_staggers_copies() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "shiftY": 50 })).unwrap();
-        panel.frame();
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
-    }
-
     /// Shift Y can stagger the grid rows, and Shift X can stagger the grid columns. A flip of
     /// staggered lines shows only the page direction of its mirror, and the other two buttons keep
     /// their band icons. A shift that is a whole multiple of 200% keeps all four band icons.
@@ -1982,29 +1958,32 @@ mod tests {
         }
     }
 
-    /// Rotating a Repeater can leave its Angle a rounding residual away from a quarter turn
-    /// (`RepeaterGrid::transform` measures the angle again with `atan2`). Such an angle keeps the
-    /// flip descriptions on the page's axes.
+    /// The layout turns the grid by a whole number of quarter turns exactly, however large the angle
+    /// is, so the flip description keeps to the page's axes and gives the direction the copies mirror.
     #[test]
-    fn a_rounding_residual_in_the_angle_keeps_the_flip_descriptions_on_the_page_axes() {
-        let mut panel = panel();
-        for angle in [-1.4e-14, 180.0 - 3e-14] {
+    fn a_huge_multiple_of_a_quarter_turn_keeps_the_flip_descriptions_on_the_page_axes() {
+        for (angle, expected) in [
+            (90.0 * 2f64.powi(54), "Mirror every other grid row left to right"),
+            (90.0 * (2f64.powi(40) + 1.0), "Mirror every other grid row top to bottom"),
+        ] {
+            let mut panel = panel();
             panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
             panel.frame();
-            assert_eq!(
-                panel.description("Flip Alternate Rows Horizontally").as_deref(),
-                Some("Mirror every other grid row left to right"),
-                "at {angle}°"
-            );
+            panel.click("Flip Alternate Rows Horizontally");
+            let (_, left_right, tilted) = page_flip(&panel);
+            assert!(!tilted, "the layout keeps the grid on the page's axes at {angle}°");
+            assert_eq!(left_right, expected.ends_with("left to right"), "the direction the copies mirror at {angle}°");
+            panel.frame();
+            assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected), "at {angle}°");
         }
     }
 
-    /// An angle that is a large multiple of 90 degrees can turn the grid off the page's axes once
-    /// the layout converts it to radians. The flip description then says "tilted with the grid".
+    /// A huge angle that is no multiple of 90 degrees turns the grid off the page's axes. The flip
+    /// description then says "tilted with the grid".
     #[test]
     fn a_huge_angle_that_turns_the_grid_off_the_page_axes_is_described_as_tilted() {
         let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "angle": 90.0 * 2f64.powi(54) })).unwrap();
+        panel.app().run("object.repeater.options", json!({ "angle": (90.0 * 2f64.powi(54)).next_up() })).unwrap();
         panel.frame();
         panel.click("Flip Alternate Rows Horizontally");
         let (_, left_right, tilted) = page_flip(&panel);
@@ -2016,117 +1995,6 @@ mod tests {
             "Mirror every other grid row top to bottom, tilted with the grid"
         };
         assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected));
-    }
-
-    /// A flip description explains how mirrors combine when another flip button is on.
-    #[test]
-    fn the_flip_descriptions_say_how_mirrors_combine() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "flipColumnsHorizontal": true })).unwrap();
-        panel.frame();
-        assert_eq!(
-            panel.description("Flip Alternate Rows Horizontally").as_deref(),
-            Some(
-                "Mirror every other grid row left to right\n\
-                 Where two flips mirror the same copy, two mirrors the same way cancel, and a mirror each way turns it halfway around."
-            )
-        );
-        assert_eq!(panel.description("Flip Alternate Columns Horizontally").as_deref(), Some("Mirror every other grid column left to right"));
-
-        panel.app().run("object.repeater.options", json!({ "flipColumnsHorizontal": false })).unwrap();
-        panel.frame();
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
-    }
-
-    /// With Rotate by Tone on and a Tone Rotation other than 0, the copies turn after their flips by an
-    /// angle set by the darkness of the backdrop under each one, so the flip descriptions add a
-    /// sentence that says so. A Tone Rotation of 0, or Rotate by Tone off, leaves the descriptions as
-    /// they are.
-    #[test]
-    fn the_flip_descriptions_say_when_rotate_by_tone_turns_the_copies() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "rotateByTone": true, "toneRotation": 45 })).unwrap();
-        panel.frame();
-        assert_eq!(
-            panel.description("Flip Alternate Rows Horizontally").as_deref(),
-            Some(
-                "Mirror every other grid row left to right\n\
-                 Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it."
-            )
-        );
-
-        panel.app().run("object.repeater.options", json!({ "toneRotation": 0 })).unwrap();
-        panel.frame();
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
-
-        panel.app().run("object.repeater.options", json!({ "rotateByTone": false, "toneRotation": 45 })).unwrap();
-        panel.frame();
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
-    }
-
-    /// With Distorted on, any visible object-level geometry effects of the boundary apply to the
-    /// copies after their flips, so the flip descriptions add a sentence that says so, after the
-    /// Rotate by Tone sentence when there is one. Turning Distorted off removes the sentence.
-    #[test]
-    fn the_flip_descriptions_say_when_distorted_applies_boundary_effects() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "distorted": true })).unwrap();
-        panel.frame();
-        assert_eq!(
-            panel.description("Flip Alternate Rows Horizontally").as_deref(),
-            Some(
-                "Mirror every other grid row left to right\n\
-                 Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group."
-            )
-        );
-
-        panel.app().run("object.repeater.options", json!({ "rotateByTone": true, "toneRotation": 45 })).unwrap();
-        panel.frame();
-        assert_eq!(
-            panel.description("Flip Alternate Rows Horizontally").as_deref(),
-            Some(
-                "Mirror every other grid row left to right\n\
-                 Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it.\n\
-                 Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group."
-            )
-        );
-
-        panel.app().run("object.repeater.options", json!({ "distorted": false, "rotateByTone": false })).unwrap();
-        panel.frame();
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
-    }
-
-    /// A rest on a flip button shows a tooltip that names the button and says which way it mirrors.
-    /// The tooltip follows the grid's Angle.
-    #[test]
-    fn a_flip_buttons_tooltip_names_it_and_says_which_way_it_mirrors() {
-        let mut panel = panel();
-        panel.frame();
-        let painted = |panel: &Panel, text: &str| panel.texts().iter().any(|(shown, _)| shown.contains(text));
-        for (label, direction) in [
-            ("Flip Alternate Rows Horizontally", "Mirror every other grid row left to right"),
-            ("Flip Alternate Rows Vertically", "Mirror every other grid row top to bottom"),
-            ("Flip Alternate Columns Horizontally", "Mirror every other grid column left to right"),
-            ("Flip Alternate Columns Vertically", "Mirror every other grid column top to bottom"),
-        ] {
-            assert!(!painted(&panel, direction), "{label}: no tooltip says {direction} before the rest");
-            panel.hover(label);
-            panel.advance(2.0);
-            panel.frame();
-            panel.frame();
-            assert!(painted(&panel, label) && painted(&panel, direction), "{label}: the tooltip names it and says {direction}");
-        }
-
-        panel.app().run("object.repeater.options", json!({ "angle": 90.0 })).unwrap();
-        panel.frame();
-        let label = "Flip Alternate Rows Horizontally";
-        let direction = "Mirror every other grid row top to bottom";
-        assert!(!painted(&panel, direction), "{label}: no tooltip says {direction} before the rest");
-        panel.hover(label);
-        panel.advance(2.0);
-        panel.frame();
-        panel.frame();
-        assert!(painted(&panel, label) && painted(&panel, direction), "{label}: the tooltip names it and says {direction}");
     }
 
     #[test]
@@ -2221,83 +2089,69 @@ mod tests {
         assert_eq!(option(&panel, "rotateByTone"), json!(true));
     }
 
-    /// Shows the panel twice and gives the rects of `controls`, each a name and a role.
-    fn rects(panel: &mut Panel, controls: &[(&'static str, Role)]) -> Vec<(&'static str, egui::Rect)> {
-        panel.frame();
-        panel.frame();
-        controls.iter().map(|&(name, role)| (name, panel.rect_role(name, role))).collect()
+    /// The Repeater's own `resizeChangesCount`, set to `choice` when the caller gives one.
+    fn resize_choice(panel: &Panel, choice: Option<Option<bool>>) -> Option<bool> {
+        let mut app = panel.app();
+        let id = NodeId(shown_id(&app).unwrap());
+        if let Some(choice) = choice {
+            app.session
+                .edit("Older file", |doc, _| {
+                    let Some(NodeKind::Repeat(spec)) = doc.node_mut(id).map(|node| &mut node.kind) else { panic!("a Repeat") };
+                    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                    grid.resize_changes_count = choice;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let NodeKind::Repeat(spec) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a Repeat") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &spec.kind else { panic!("a Repeater") };
+        grid.resize_changes_count
     }
 
-    /// An option that another option of the same geometry turns off keeps its row, dimmed: turning it on or off moves
-    /// no control of the panel (#13885).
+    /// Resize Changes Copy Count sets the Repeater's own option in one undo step and leaves the preference alone.
     #[test]
-    fn turning_an_option_on_keeps_every_row_in_place() {
-        let field = Role::SPIN_BUTTON;
-        let check = Role::CHECK_BOX;
-        for (start, change, off_before, off_after, off_stays) in [
-            (json!({}), json!({"rotateByTone": true}), vec![("Tone Rotation", field)], vec![], vec![]),
-            (json!({}), json!({"scaling": "backdropContent"}), vec![("Scale Min", field), ("Scale Max", field)], vec![], vec![]),
-            (
-                json!({"geometry": "offsetPath"}),
-                json!({"pathOptions": {"mode": "nodes"}}),
-                vec![],
-                vec![("Shift", field), ("Spacing", field), ("Fixed Count (0 = Auto)", field)],
-                vec![],
-            ),
-            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
-            (
-                json!({"geometry": "alongPath"}),
-                json!({"pathOptions": {"shape": "ellipse"}}),
-                vec![("Scaled Path", check), ("Proportional Scaling", check), ("Rotation", field)],
-                vec![],
-                vec![],
-            ),
-            (
-                json!({"geometry": "alongPath", "pathOptions": {"shape": "default"}}),
-                json!({"pathOptions": {"shape": "line"}}),
-                vec![("Scaled Path", check), ("Rotation", field)],
-                vec![],
-                vec![("Proportional Scaling", check)],
-            ),
-            (json!({"geometry": "polygonalSpiral"}), json!({"radialOptions": {"sideShape": "curved"}}), vec![("Bending", field)], vec![], vec![]),
-        ] {
-            let mut panel = panel();
-            panel.app().run("object.repeater.options", start).unwrap();
-            // Tone Rotation's field starts where the label column ends, and Release is below every row.
-            let mut controls = vec![("Clipped Content", check), ("Rotate by Tone", check), ("Tone Rotation", field), ("Release", Role::BUTTON)];
-            controls.extend(off_before.iter().chain(&off_after).chain(&off_stays).filter(|(name, _)| *name != "Tone Rotation"));
-            let before = rects(&mut panel, &controls);
-            let enabled = |panel: &Panel, options: &[(&str, Role)], on: bool| {
-                for &(name, role) in options {
-                    assert_eq!(panel.enabled_role(name, role), on, "{change}: {name}");
-                }
-            };
-            let try_dimmed = |panel: &mut Panel, options: &[(&str, Role)]| {
-                for &(name, role) in options {
-                    let info = panel.app().session.execute("object.repeater.info", &json!({})).unwrap();
-                    let steps = panel.app().session.active().unwrap().history.undo.len();
-                    if role == field {
-                        panel.type_into(name, "17");
-                    } else {
-                        panel.click_role(name, check);
-                    }
-                    assert_eq!(panel.app().session.execute("object.repeater.info", &json!({})).unwrap(), info, "{change}: {name}");
-                    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps, "{change}: {name}");
-                }
-            };
-            enabled(&panel, &off_before, false);
-            enabled(&panel, &off_after, true);
-            enabled(&panel, &off_stays, false);
-            try_dimmed(&mut panel, &off_before);
-            try_dimmed(&mut panel, &off_stays);
-            panel.app().run("object.repeater.options", change.clone()).unwrap();
-            assert_eq!(rects(&mut panel, &controls), before, "{change}: no control moves");
-            enabled(&panel, &off_before, true);
-            enabled(&panel, &off_after, false);
-            enabled(&panel, &off_stays, false);
-            try_dimmed(&mut panel, &off_after);
-            try_dimmed(&mut panel, &off_stays);
+    fn resize_changes_copy_count_is_the_repeaters_own_option() {
+        let mut panel = panel();
+        panel.frame();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let before = steps(&panel);
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert_eq!((resize_choice(&panel, None), steps(&panel)), (Some(true), before + 1));
+        assert!(!panel.app().session.prefs.repeater_resize_changes_count);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+    }
+
+    /// With no Repeater selected, Resize Changes Copy Count sets what new Repeaters start with, and a Repeater made
+    /// before keeps its own option.
+    #[test]
+    fn with_no_repeater_selected_the_resize_option_is_for_new_ones() {
+        let mut panel = panel();
+        let id = shown_id(&panel.app()).unwrap();
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert!(panel.app().session.prefs.repeater_resize_changes_count);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps, "a preference is no undo step");
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+    }
+
+    /// A Repeater from an older file shows the preference, also right after the preference changes, until a click gives
+    /// it an option of its own.
+    #[test]
+    fn a_repeater_without_the_resize_option_shows_the_preference() {
+        let mut panel = panel();
+        resize_choice(&panel, Some(None));
+        for on in [true, false, true] {
+            panel.app().run("prefs.set", json!({"key": "repeaterResizeChangesCount", "value": on})).unwrap();
+            assert_eq!(option(&panel, "resizeChangesCount"), json!(on));
         }
+        panel.frame();
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert_eq!(resize_choice(&panel, None), Some(false), "the click turned the shown option off");
     }
 
     #[test]
@@ -2369,6 +2223,12 @@ mod tests {
         panel.click_role("Use Selected Template Group", Role::BUTTON);
         assert_eq!(option(&panel, "templateAreas"), json!(2), "the Repeater takes the selected group's areas");
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+
+        // In the Grid layout the Repeater keeps its template, so a resize stretches its copies whatever the option is.
+        panel.app().run("object.repeater.options", json!({"geometry": "grid"})).unwrap();
+        panel.frame();
+        assert!(!panel.enabled_role(RESIZE_COUNT, Role::CHECK_BOX));
+        assert!(panel.enabled_role("Vertical First", Role::CHECK_BOX));
     }
 
     #[test]
@@ -2390,17 +2250,6 @@ mod tests {
         panel.frame();
         panel.type_into("Copy Rotation", "45");
         assert_eq!(option(&panel, "copyRotation"), json!(45.0));
-    }
-
-    #[test]
-    fn release_gives_the_shapes_and_the_boundary_back() {
-        let mut panel = panel();
-        panel.frame();
-        panel.click("Release");
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        assert_eq!(st.selection.objects.len(), 2);
-        assert!(st.selection.objects.iter().all(|id| matches!(st.doc.node(*id).unwrap().kind, vectorcraft_doc::NodeKind::Path { .. })));
     }
 
     #[test]

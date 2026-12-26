@@ -655,8 +655,8 @@ fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behi
 
 /// Recolor stop `index` with `write`. When an open interaction's preview shows that stop (`Session::shown_stop`),
 /// or a Location gesture moves it, the recolor changes the stops they found it among, so both are pointed at the
-/// recolored stop after the write and later updates of the same drag keep editing it. The Color Wheel's stop writes
-/// go through it too.
+/// recolored stop after the write and later updates of the same drag keep editing it. A held drag on the gradient
+/// slider that marks the stop follows it too. The Color Wheel's stop writes go through it too.
 pub(crate) fn recolor_stop(
     app: &mut VectorcraftApp,
     index: usize,
@@ -664,6 +664,7 @@ pub(crate) fn recolor_stop(
 ) -> Result<(), String> {
     let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
     let moved = super::gradient::location_scrub_moves(app, index);
+    let marked = super::gradient::ramp_marks(app, index);
     // The write can commit and synchronize views. Keep its Location record out of settlement
     // until it names the recolored stop with its updated color and swatch link.
     let scrub = moved.then(|| app.ui.gradient_panel.location_scrub.take()).flatten();
@@ -673,6 +674,9 @@ pub(crate) fn recolor_stop(
     }
     if shown && result.is_ok() {
         app.session.preview_stop(Some(index));
+    }
+    if marked && result.is_ok() {
+        super::gradient::follow_recolored_ramp_stop(app, index);
     }
     if moved {
         if result.is_ok() {

@@ -286,7 +286,8 @@ pub fn image_rows_overprint(n: &Node, discard_white: &DiscardWhite) -> bool {
 /// stronger ink of each plate (and each additive channel), so a colour overprinting itself stays
 /// that colour, where Multiply would darken it. White fills and strokes that `discard_white`
 /// (Document Setup → Discard White Overprint) knocks out do so instead. A colorized image
-/// darkens as a whole ([`image_overprints_whole`], with the document's `images`).
+/// darkens as a whole ([`image_overprints_whole`], with the document's `images`). The fills and
+/// strokes it changes are marked ([`crate::FillLayer::darkened`]).
 pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) {
     darken_overprints_except(a, discard_white, images, &|_| false);
 }
@@ -309,9 +310,11 @@ pub fn darken_overprints_except(
     };
     for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
         match it {
-            crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
+            crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => {
+                (l.blend, l.darkened) = (BlendMode::Darken, true);
+            }
             crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {
-                l.blend = BlendMode::Darken;
+                (l.blend, l.darkened) = (BlendMode::Darken, true);
             }
             _ => {}
         }
@@ -645,6 +648,26 @@ mod tests {
         };
         assert_eq!(blend(spot), Some(BlendMode::Darken));
         assert_eq!(blend(paper), Some(BlendMode::Normal));
+    }
+
+    /// A fill and a stroke that overprinting darkens knock out with Normal; ones that have a blend
+    /// mode of their own keep it.
+    #[test]
+    fn darkened_fills_and_strokes_knock_out_with_their_own_blend() {
+        let ink = cmyk(1.0, 0.0, 0.0, 0.0);
+        for (own, drawn) in [(BlendMode::Normal, BlendMode::Darken), (BlendMode::Darken, BlendMode::Darken), (BlendMode::Screen, BlendMode::Screen)] {
+            let mut n = Node::path(NodeId(1), Default::default(), Appearance::basic(ink.clone(), ink.clone(), 2.0));
+            for item in &mut n.appearance.items {
+                match item {
+                    crate::AppearanceItem::Fill(f) => (f.overprint, f.blend) = (true, own),
+                    crate::AppearanceItem::Stroke(s) => (s.overprint, s.blend) = (true, own),
+                }
+            }
+            let mut a = Arc::new(n);
+            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new());
+            let blends: Vec<_> = a.appearance.items.iter().map(|i| (i.blend(), i.knockout_blend())).collect();
+            assert_eq!(blends, [(drawn, own); 2]);
+        }
     }
 
     #[test]

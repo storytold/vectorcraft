@@ -557,13 +557,16 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         let path = path.transformed(xf);
         worked(anchors(&path).saturating_mul(ANCHOR_WORK));
         for item in n.appearance.items.iter().filter(|i| i.visible()) {
-            let (area, rule, paint, item_opacity, blend) = match item {
-                AppearanceItem::Fill(f) => (path.clone(), rule, f.paint.clone(), f.opacity, f.blend),
+            let (area, rule, paint, item_opacity) = match item {
+                AppearanceItem::Fill(f) => (path.clone(), rule, f.paint.clone(), f.opacity),
                 AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => {
-                    (crate::stroke::outline_region(&path, rule, s), FillRule::EvenOdd, s.paint.clone(), s.opacity, s.blend)
+                    (crate::stroke::outline_region(&path, rule, s), FillRule::EvenOdd, s.paint.clone(), s.opacity)
                 }
                 AppearanceItem::Stroke(_) => continue,
             };
+            // Mapped art does not overprint, so an overprinting item knocks out in Overprint
+            // Preview as it does in exported and printed art.
+            let blend = item.knockout_blend();
             worked(anchors(&area).saturating_mul(ANCHOR_WORK).saturating_add(crate::revolve::paint_bytes(&paint) / COPIED_BYTES));
             if matches!(paint, Paint::None) || area.bounds().is_none() {
                 continue;
