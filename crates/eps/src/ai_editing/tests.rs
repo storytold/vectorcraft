@@ -8428,42 +8428,94 @@ fn korean_line_break_anywhere_is_reported_only_for_korean_paragraphs() {
     }
 }
 
-/// The text document holds no Mojikumi set: a paragraph with any of the predefined sets other
-/// than None is reported as left out, and reads back without the set; None and Line-end
-/// Punctuation Half Width are not reported.
+/// Each predefined Mojikumi set comes back by its name in the document's list of sets, and nothing is
+/// reported. Type with no set but None or Line-end Punctuation Half Width, which reads back as None,
+/// is written the same, without a set or a list of them.
 #[test]
-fn predefined_mojikumi_sets_are_reported_as_left_out() {
-    use vectorcraft_doc::{Mojikumi, TextObject};
-    for (set, reported) in [
-        (Mojikumi::None, false),
-        (Mojikumi::LineEndHalf, false),
-        (Mojikumi::YakumonoHankaku, true),
-        (Mojikumi::GyomatsuYakumonoHankaku, true),
-        (Mojikumi::GyomatsuYakumonoZenkaku, true),
-        (Mojikumi::YakumonoZenkaku, true),
-        (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, true),
-        (Mojikumi::TsumeGumi, true),
-        (Mojikumi::BetaGumi, true),
+fn predefined_mojikumi_sets_come_back() {
+    use vectorcraft_doc::{Mojikumi, ParaStyle};
+    let of = |set: Mojikumi| in_paragraph_styles((200.0, 100.0), &[], &[ParaStyle { mojikumi: set, ..ParaStyle::default() }]);
+    for (set, back) in [
+        (Mojikumi::None, Mojikumi::None),
+        (Mojikumi::LineEndHalf, Mojikumi::None),
+        (Mojikumi::YakumonoHankaku, Mojikumi::YakumonoHankaku),
+        (Mojikumi::GyomatsuYakumonoHankaku, Mojikumi::GyomatsuYakumonoHankaku),
+        (Mojikumi::GyomatsuYakumonoZenkaku, Mojikumi::GyomatsuYakumonoZenkaku),
+        (Mojikumi::YakumonoZenkaku, Mojikumi::YakumonoZenkaku),
+        (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        (Mojikumi::TsumeGumi, Mojikumi::TsumeGumi),
+        (Mojikumi::BetaGumi, Mojikumi::BetaGumi),
     ] {
-        let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "「かな」。", style(14.0, Color::BLACK));
-        t.para.mojikumi = set;
-        let mut doc = Document::new(200.0, 200.0);
-        let layer = doc.layers[0].id;
-        let n = text_node(&mut doc, t);
-        doc.insert(Some(layer), usize::MAX, n).unwrap();
-        let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(!out.warnings.is_empty(), reported, "{set:?}: {:?}", out.warnings);
-        let mut all = vec![];
-        paths(&read_back(&doc).layers, &mut all);
-        let sets: Vec<Mojikumi> = all
-            .iter()
-            .filter_map(|n| match &n.kind {
-                NodeKind::Text(t) => Some(t.para_at(0).mojikumi),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sets.len(), 1, "{set:?}");
-        assert!(matches!(sets[0], Mojikumi::None | Mojikumi::LineEndHalf), "{set:?} reads back as {:?}", sets[0]);
+        let doc = of(set);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{set:?}: {warnings:?}");
+        assert_eq!(first_type(&read_back(&doc)).para_at(0).mojikumi, back, "{set:?}");
+        let decoded = text_document(&program(&doc));
+        let named = usize::from(back != Mojikumi::None);
+        assert_eq!((decoded.matches("/28 ").count(), decoded.matches("TsumeGumi)").count()), (named, named), "{set:?}: {decoded}");
+        assert_eq!(decoded.matches("/2 << /0 [ ] >> /3 << /0 [ ] >> /4 ").count(), 1 - named, "{set:?}: {decoded}");
+    }
+    assert_eq!(program(&of(Mojikumi::LineEndHalf)), program(&of(Mojikumi::None)));
+}
+
+/// The paragraphs of one object keep a Mojikumi set each. A custom set is reported, and its paragraph
+/// has the set it is based on.
+#[test]
+fn paragraphs_keep_their_own_mojikumi_sets() {
+    use vectorcraft_doc::{Mojikumi, MojikumiSet, ParaStyle};
+    let with = |mojikumi: Mojikumi| ParaStyle { mojikumi, ..ParaStyle::default() };
+    // The set's base counts, whatever the paragraph has beside it.
+    let custom = |base: Mojikumi| ParaStyle { mojikumi_set: Some(Arc::new(MojikumiSet::new("Own spacing".into(), base))), ..ParaStyle::default() };
+    let sets = |doc: &Document| -> Vec<_> {
+        first_type(&read_back(doc)).paragraph_styles().iter().map(|p| (p.mojikumi, p.mojikumi_set.is_some())).collect()
+    };
+    let mut paras = vec![with(Mojikumi::YakumonoZenkaku), with(Mojikumi::None), with(Mojikumi::BetaGumi), with(Mojikumi::YakumonoZenkaku)];
+    let held = in_paragraph_styles((200.0, 100.0), &[], &paras);
+    let warnings = export_ai_editing(&held, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut want = vec![(Mojikumi::YakumonoZenkaku, false), (Mojikumi::None, false), (Mojikumi::BetaGumi, false), (Mojikumi::YakumonoZenkaku, false)];
+    assert_eq!(sets(&held), want);
+
+    paras.extend([custom(Mojikumi::TsumeGumi), custom(Mojikumi::LineEndHalf)]);
+    want.extend([(Mojikumi::TsumeGumi, false), (Mojikumi::None, false)]);
+    let lossy = in_paragraph_styles((200.0, 100.0), &[], &paras);
+    assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(sets(&lossy), want);
+    assert!(!text_document(&program(&lossy)).contains("Own spacing"));
+}
+
+/// Paragraphs keep their Mojikumi set over a paragraph style and a Normal style that set others, None
+/// too, and one with its style's set writes none.
+#[test]
+fn paragraphs_keep_their_mojikumi_set_over_a_style_that_sets_another() {
+    use serde_json::json;
+    use vectorcraft_doc::{Mojikumi, ParaStyle};
+    let styles = [
+        ("Tight", json!({"mojikumi": Mojikumi::YakumonoHankaku})),
+        ("Line end", json!({"mojikumi": Mojikumi::LineEndHalf})),
+        (NORMAL_PARAGRAPH, json!({"mojikumi": Mojikumi::GyomatsuYakumonoZenkaku})),
+    ];
+    let cases = [
+        (Some("Tight"), Mojikumi::YakumonoHankaku, Mojikumi::YakumonoHankaku),
+        (Some("Tight"), Mojikumi::None, Mojikumi::None),
+        (Some("Tight"), Mojikumi::BetaGumi, Mojikumi::BetaGumi),
+        (Some("Line end"), Mojikumi::LineEndHalf, Mojikumi::None),
+        (None, Mojikumi::GyomatsuYakumonoZenkaku, Mojikumi::GyomatsuYakumonoZenkaku),
+        (None, Mojikumi::None, Mojikumi::None),
+    ];
+    let paras = cases.map(|(name, mojikumi, _)| ParaStyle { style_name: name.map(Into::into), mojikumi, ..ParaStyle::default() });
+    let doc = in_paragraph_styles((200.0, 100.0), &styles, &paras);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let back = read_back(&doc);
+    let read: Vec<_> = first_type(&back).paragraph_styles().iter().map(|p| (p.style_name.clone(), p.mojikumi)).collect();
+    assert_eq!(read, cases.map(|(name, _, back)| (name.map(String::from), back)));
+    for (name, set) in [("Tight", Mojikumi::YakumonoHankaku), ("Line end", Mojikumi::None), (NORMAL_PARAGRAPH, Mojikumi::GyomatsuYakumonoZenkaku)] {
+        assert_eq!(paragraph_style_attr(&back, name, "mojikumi"), json!(set), "{name}");
+    }
+    let decoded = text_document(&program(&doc));
+    for run in ["/5 << >> /6 1 ", "/5 << /28 /nil >> /6 1 ", "/5 << >> /6 2 "] {
+        assert_eq!(decoded.matches(run).count(), 1, "{run}: {decoded}");
     }
 }
 
@@ -10180,7 +10232,9 @@ fn paragraph_styles_the_reader_would_not_take_are_reported() {
 #[test]
 fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     use serde_json::json;
-    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaDirection, ParaStyle, SingleWordJustify, TabAlign, TabStop};
+    use vectorcraft_doc::{
+        HyphenationOptions, JustificationOptions, Mojikumi, MojikumiSet, ParaDirection, ParaStyle, SingleWordJustify, TabAlign, TabStop,
+    };
     let stop = |position: f64, align: TabAlign, leader: &str, align_on: char| TabStop { position, align, leader: leader.into(), align_on };
     let leading = JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() };
     for (attrs, set) in [
@@ -10201,6 +10255,10 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         (
             json!({"hyphenation": HyphenationOptions { words_longer_than: 26, after_first: 2, ..HyphenationOptions::default() }}),
             json!({"hyphenation": HyphenationOptions { after_first: 2, ..HyphenationOptions::default() }}),
+        ),
+        (
+            json!({"mojikumi": Mojikumi::TsumeGumi, "mojikumi_set": MojikumiSet::new("Own spacing".into(), Mojikumi::TsumeGumi)}),
+            json!({"mojikumi": Mojikumi::TsumeGumi, "mojikumi_set": null}),
         ),
     ] {
         let doc = in_paragraph_styles((200.0, 100.0), &[("Body", attrs.clone())], &[ParaStyle::default()]);
@@ -10313,7 +10371,7 @@ fn paragraph_style_tab_stops_past_the_readers_limit_are_reported() {
 #[test]
 fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
     use serde_json::json;
-    use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Kinsoku, KinsokuShoriType, ParaDirection};
+    use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Kinsoku, KinsokuShoriType, Mojikumi, ParaDirection};
     let (hyphenation, justification, tabs) = paragraph_options();
     let same = |name: &'static str, attrs: serde_json::Value| (name, attrs.clone(), attrs);
     let styles = [
@@ -10335,6 +10393,9 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         ("Burasagari", json!({"burasagari": Burasagari::Forced}), json!({"burasagari": Burasagari::Forced})),
         ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
         ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
+        ("Mojikumi", json!({"mojikumi": Mojikumi::BetaGumi}), json!({"mojikumi": Mojikumi::BetaGumi, "mojikumi_set": null})),
+        ("No Mojikumi", json!({"mojikumi": Mojikumi::None}), json!({"mojikumi": Mojikumi::None, "mojikumi_set": null})),
+        ("Line end", json!({"mojikumi": Mojikumi::LineEndHalf}), json!({"mojikumi": Mojikumi::None, "mojikumi_set": null})),
         ("Direction", json!({"direction": ParaDirection::RightToLeft}), json!({"direction": ParaDirection::RightToLeft, "justify": "Left"})),
         ("None", json!({}), json!({})),
     ];

@@ -44,7 +44,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -93,6 +93,14 @@ impl V {
     }
 
     /// The value at the keys `path` of the dictionaries nested in `self`.
+    fn get(&self, path: &[u32]) -> Option<&V> {
+        path.iter().try_fold(self, |v, key| match v {
+            V::Dict(d) => d.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        })
+    }
+
+    /// [`Self::get`], to change it.
     fn at(&mut self, path: &[u32]) -> Option<&mut V> {
         path.iter().try_fold(self, |v, key| match v {
             V::Dict(d) => d.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -196,6 +204,26 @@ fn dict(pairs: Vec<(u32, V)>) -> V {
 /// The document's Kinsoku sets, in order, each by its name: a paragraph's key 27 is its set's index
 /// here (0 Hard, 1 Soft), as the reader's `kinsoku_sets` reads them.
 const KINSOKU_SETS: [&str; 2] = ["PhotoshopKinsokuHard", "PhotoshopKinsokuSoft"];
+
+/// The key of a paragraph's Mojikumi set.
+const MOJIKUMI: u32 = 28;
+/// The document's Mojikumi sets, in order, each with its name: a paragraph's key 28 is its set's index
+/// here, as the reader's `mojikumi_sets` reads them. None is `/nil`, and Line-end Punctuation Half
+/// Width has no name there.
+const MOJIKUMI_SETS: [(Mojikumi, &str); 7] = [
+    (Mojikumi::GyomatsuYakumonoHankaku, "GyomatsuYakumonoHankaku"),
+    (Mojikumi::YakumonoHankaku, "YakumonoHankaku"),
+    (Mojikumi::GyomatsuYakumonoZenkaku, "GyomatsuYakumonoZenkaku"),
+    (Mojikumi::YakumonoZenkaku, "YakumonoZenkaku"),
+    (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "GyomatsuYakumonoZenkakuOrHankaku"),
+    (Mojikumi::TsumeGumi, "TsumeGumi"),
+    (Mojikumi::BetaGumi, "BetaGumi"),
+];
+
+/// The place of Mojikumi set `set` in the document's sets ([`MOJIKUMI_SETS`]), if it is one of them.
+fn mojikumi_index(set: Mojikumi) -> Option<i64> {
+    MOJIKUMI_SETS.iter().position(|(s, _)| *s == set).and_then(|i| i64::try_from(i).ok())
+}
 
 /// A resource set: its resources, each `<< /0 resource >>`, and its display list.
 fn set(resources: Vec<V>, display: bool) -> V {
@@ -1018,9 +1046,10 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
         tabs: held_tabs(&p.tabs, scale),
         style_name,
         direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
-        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
-        // changes no other script's lines.
-        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
+        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported, though it
+        // reads back as None: it changes no other script's lines. A custom set isn't held: its
+        // paragraphs have the set it is based on.
+        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf || mojikumi_index(p.mojikumi).is_some() { p.mojikumi } else { Mojikumi::None },
         kinsoku: p.kinsoku,
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
@@ -1887,6 +1916,10 @@ impl TextDoc {
                 },
             ),
         ]);
+        // The Mojikumi set, or the one a custom set is based on: its index in the document's sets. No
+        // key is None, except where the paragraph's style sets another ([`para_sheets::unset`]).
+        let mojikumi = p.mojikumi_set.as_ref().map_or(p.mojikumi, |custom| custom.base);
+        d.extend(mojikumi_index(mojikumi).map(|i| (MOJIKUMI, V::Int(i))));
         if !tabs.is_empty() {
             d.push(tab_entry(tabs, scale));
         }
@@ -2394,6 +2427,16 @@ impl TextDoc {
         if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
     }
 
+    /// Does a paragraph or a paragraph style name one of the document's Mojikumi sets
+    /// ([`MOJIKUMI_SETS`])?
+    fn names_mojikumi_set(&self) -> bool {
+        let runs = |story: &V| match story.get(&[0, 5, 0]) {
+            Some(V::List(runs)) => runs.iter().any(|run| matches!(run.get(&[0, 0, 5, MOJIKUMI]), Some(V::Int(_)))),
+            _ => false,
+        };
+        self.para_sheets.0.written(MOJIKUMI).any(|v| matches!(v, V::Int(_))) || self.stories.iter().any(runs)
+    }
+
     fn resources(&self) -> V {
         let mut fonts: Vec<V> = self
             .font_set()
@@ -2413,11 +2456,14 @@ impl TextDoc {
             .collect();
         fonts.push(dict(vec![(99, V::Name("CoolTypeFont")), (0, dict(vec![(0, V::Str(HIDDEN_GLYPH_FONT.into())), (2, V::Int(0))]))]));
         let empty = || set(vec![], false);
+        let named = |name: &str| dict(vec![(0, V::Str(name.into()))]);
+        // The Mojikumi sets, all of them once one is named: an index doesn't depend on which others are.
+        let mojikumi = if self.names_mojikumi_set() { MOJIKUMI_SETS.iter().map(|(_, name)| named(name)).collect() } else { vec![] };
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
-            (3, empty()),
-            (4, set(KINSOKU_SETS.iter().map(|name| dict(vec![(0, V::Str((*name).into()))])).collect(), false)),
+            (3, set(mojikumi, false)),
+            (4, set(KINSOKU_SETS.iter().map(|name| named(name)).collect(), false)),
             (5, set(self.char_sheets.resources(), true)),
             (6, set(self.para_sheets.resources(), true)),
             (8, set(self.frames.iter().map(clone_v).collect(), false)),
