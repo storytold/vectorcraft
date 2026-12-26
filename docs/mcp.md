@@ -17510,7 +17510,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   a row with no art to select, or a Shift-click whose range holds only such rows, leaves them where the click before in the
   panel, or a Tab into the rows since, put them. See The Layers panel › Keys after a click.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
-  single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
+  single path, image, mesh or placed file, a live blend (its keys, #6618) or a repeat (its source art, #5054) (not type,
+  envelopes or symbol instances); off, it no longer does.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
