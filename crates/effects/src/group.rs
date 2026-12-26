@@ -2088,12 +2088,12 @@ pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
 }
 
 /// Is `n` a path or compound path that draws nothing: without a fill or stroke that paints, or a visible
-/// effect on it or on one of them?
+/// effect on it or on a visible fill or stroke?
 pub fn is_unpainted_path(n: &Node) -> bool {
     let shown = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && !shown(&n.appearance.effects)
-        && !n.appearance.items.iter().any(|i| paints(i) || shown(i.effects()))
+        && !n.appearance.items.iter().any(|i| paints(i) || (i.visible() && shown(i.effects())))
 }
 
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?

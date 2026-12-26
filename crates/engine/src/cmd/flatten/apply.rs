@@ -371,6 +371,8 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
         let (region, _) = effects::clip_outline(src.node(id)?.children()?.first()?)?;
         PathData::from_bezpath(&region).bounds()
     };
+    let mut known: HashMap<NodeId, Option<Rect>> = HashMap::new();
+    let mut clip_bounds = |id: NodeId| *known.entry(id).or_insert_with(|| clip_bounds(id));
     let reaches = roots.iter().zip(ids).map(|(root, &id)| {
         let shows = !shows_nothing(src, id, root) || (src.is_visible(id) && clear_shape(src, id).shows());
         let own = reach(root).filter(|_| shows)?;
