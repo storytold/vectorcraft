@@ -9,20 +9,20 @@ use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, RetypeIndex};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::{
-    COMPARED, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Part, PartReading, Piece, Reading, Run, Search, Step, Touching,
-    anchors, best_row, cut_parts, fitted, near_keys, on_one_line, read, read_batch, reading_from_fits, reading_of, runs, separated,
+    COMPARED, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Part, PartReading, Piece, Reading, Room, Run, Search, Step,
+    Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, read, read_batch, reading_from_fits, reading_of, runs, separated,
 };
 use crate::Session;
 
 const TOLERANCE: f64 = super::super::image::DEFAULT_TOLERANCE;
 
 /// The bundled fonts alone: a copy of one that another test adds ties with its original.
-fn bundled() -> &'static FontDb {
+pub(in super::super) fn bundled() -> &'static FontDb {
     static DB: OnceLock<FontDb> = OnceLock::new();
     DB.get_or_init(|| FontDb::with_font_dirs(vec![]))
 }
 
-fn sans() -> Arc<FontFace> {
+pub(in super::super) fn sans() -> Arc<FontFace> {
     bundled().face("Source Sans 3", "Regular").unwrap()
 }
 
@@ -33,7 +33,7 @@ fn document() -> Arc<Document> {
 }
 
 /// Letter `n` of an image, with the ink `path`.
-fn piece(n: u64, path: BezPath) -> Piece {
+pub(in super::super) fn piece(n: u64, path: BezPath) -> Piece {
     Piece {
         id: NodeId(1000 + n),
         parent: None,
@@ -50,7 +50,7 @@ fn piece(n: u64, path: BezPath) -> Piece {
 }
 
 /// `ch` of Source Sans 3 Regular at `size` points, its baseline start at 0, 0.
-fn glyph(ch: char, size: f64) -> BezPath {
+pub(in super::super) fn glyph(ch: char, size: f64) -> BezPath {
     let face = sans();
     let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
     Affine::scale(size / face.units_per_em()) * (*bundled().outline(&face, gid)).clone()
@@ -58,7 +58,7 @@ fn glyph(ch: char, size: f64) -> BezPath {
 
 /// The ink of `text`'s letters at `size` points on one baseline, each one reaching a hundredth of
 /// the size into the one before it.
-fn touching(text: &str, size: f64) -> BezPath {
+pub(in super::super) fn touching(text: &str, size: f64) -> BezPath {
     let mut ink = PathData::default();
     for ch in text.chars() {
         let next = glyph(ch, size);
@@ -73,7 +73,7 @@ fn touching(text: &str, size: f64) -> BezPath {
 fn read_in_sans(pieces: &[Piece], fitted: &[Fitted]) -> Vec<Touching> {
     let d = document();
     let search = Search { db: bundled(), d: &d, pieces, fitted, script: None, tolerance: TOLERANCE };
-    let (read, truncated) = read(&search, || vec![sans()]).unwrap();
+    let (read, truncated) = read(&search, &mut Room::new(pieces.len()), || vec![sans()]).unwrap();
     assert!(!truncated);
     read
 }
@@ -386,7 +386,7 @@ fn combining_mark_fits_supply_neither_beside_letters_nor_font_votes() {
     let pieces = [comb(0, 2), near(1, 15.0), near(2, 30.0)];
     let fitted = [vec![], fitted(&[vec![mark.clone()]]), fitted(&[vec![mark, n_match(regular.clone())]])];
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-    let (parts, _) = cut_parts(&search).unwrap();
+    let (parts, _) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
     let [part] = parts.as_slice() else { panic!("expected only the unmatched part") };
     assert_eq!(part.piece, 0);
     assert_eq!(part.beside, [2]);
@@ -415,7 +415,7 @@ fn the_faces_beside_each_part_come_before_the_images_faces() {
         distant,
     ];
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-    let (parts, truncated) = cut_parts(&search).unwrap();
+    let (parts, truncated) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
     assert!(!truncated);
     let [near, alone] = parts.as_slice() else { panic!("expected two parts") };
     let ids = |part: &Part| part.faces.iter().map(|f| f.id()).collect::<Vec<_>>();
@@ -581,7 +581,7 @@ fn a_part_too_complex_to_cut_is_reported() {
     }
     path.close_path();
     let search = Search { db: bundled(), d: &d, pieces: &[piece(0, path)], fitted: &[vec![]], script: None, tolerance: TOLERANCE };
-    let (read, truncated) = read(&search, || vec![sans()]).unwrap();
+    let (read, truncated) = read(&search, &mut Room::new(1), || vec![sans()]).unwrap();
     assert!(read.is_empty() && truncated);
 }
 
@@ -611,7 +611,7 @@ fn an_unread_part_over_the_valley_limit_is_reported() {
     for (valleys, limited) in [(MAX_VALLEYS, false), (MAX_VALLEYS + 1, true)] {
         let pieces = [comb(0, valleys as u32 + 1)];
         let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
-        let (read, truncated) = read(&search, Vec::new).unwrap();
+        let (read, truncated) = read(&search, &mut Room::new(1), Vec::new).unwrap();
         assert!(read.is_empty());
         assert_eq!(truncated, limited);
     }
@@ -623,10 +623,10 @@ fn a_page_of_parts_that_are_no_letters_is_compared_within_the_limits() {
     let parts_of = |pieces: &[Piece]| {
         let fitted = vec![vec![]; pieces.len()];
         let search = Search { db: bundled(), d: &d, pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-        let (parts, _) = cut_parts(&search).unwrap();
+        let (parts, _) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
         let runs: usize = parts.iter().map(|p| p.runs.len()).sum();
         let before = COMPARED.get();
-        let (_, truncated) = read(&search, || vec![sans()]).unwrap();
+        let (_, truncated) = read(&search, &mut Room::new(pieces.len()), || vec![sans()]).unwrap();
         assert!(truncated, "the parts left out are reported");
         (parts.len(), runs, parts.iter().map(|p| p.borders.len()).max().unwrap(), COMPARED.get() - before)
     };
