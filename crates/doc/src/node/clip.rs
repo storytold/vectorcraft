@@ -613,7 +613,7 @@ fn backgrounds_of(n: &Node, plate: bool) -> Option<Node> {
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
 /// holds none. Type keeps its own fills or strokes ([`Node::clip_paint_on`] with `plate`). A hidden
 /// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke. A
-/// member that shows a fill and a stroke has each in its own part.
+/// member that draws in the opposite pass keeps only the rows for this pass.
 /// `paints` is set when one of the kept fills or strokes paints.
 fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
@@ -643,8 +643,8 @@ fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearanc
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none(),
     };
-    let both = [true, false].map(|fills| items.iter().any(|i| i.is_fill() == fills && drawn(i))) == [true, true];
-    Some(match (both, fill) {
+    let opposite_draws = items.iter().any(|i| i.is_fill() != fill && drawn(i));
+    Some(match (opposite_draws, fill) {
         (false, _) => n.clone(),
         (true, true) => n.only_fills(),
         (true, false) => n.only_strokes(),

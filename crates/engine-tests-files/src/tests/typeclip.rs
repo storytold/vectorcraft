@@ -1048,8 +1048,9 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [art, story.0]})).unwrap()));
     let frames = [NodeId(a), NodeId(b)];
     s.edit("Painted story", |d, _| {
-        let marks = d.node_mut(story).unwrap().extras_mut();
-        (marks.clip_intersect, marks.clip_pieces) = (false, true);
+        let story = d.node_mut(story).unwrap();
+        story.extras_mut().clip_intersect = false;
+        story.extras_mut().clip_pieces = true;
         for frame in frames {
             let Some(NodeKind::Text(t)) = d.node_mut(frame).map(|n| &mut n.kind) else { panic!("type") };
             change(t);

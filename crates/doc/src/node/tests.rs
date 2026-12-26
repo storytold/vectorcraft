@@ -1742,6 +1742,32 @@ fn a_marked_group_of_type_paints_as_its_members_do() {
     assert!(!plain.clips_as_type(), "a group of pieces without type");
 }
 
+#[test]
+fn a_marked_group_keeps_path_paint_in_its_own_pass() {
+    use crate::text::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = Paint::solid(Color::BLACK);
+    let style = CharStyle { fill: black.clone(), stroke: black.clone(), stroke_width: 1.0, ..Default::default() };
+    let text = TextObject::point(Point::ORIGIN, "Ab", style);
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0));
+    let filled = Node::path(NodeId(3), rect.clone(), Appearance::basic(black.clone(), Paint::None, 1.0));
+    let stroked = Node::path(NodeId(4), rect, Appearance::basic(Paint::None, black, 1.0));
+    let mut group = Node::group(NodeId(1), vec![Arc::new(text), Arc::new(filled), Arc::new(stroked)]);
+    group.extras_mut().clip_pieces = true;
+
+    let paint = group.clip_paint();
+    let fill = paint.fill.unwrap();
+    let stroke = paint.stroke.unwrap();
+    let fill_members = fill.children().unwrap();
+    let stroke_members = stroke.children().unwrap();
+    assert!(fill_members[1].appearance.has_drawn_fill());
+    assert!(stroke_members[2].appearance.has_drawn_stroke());
+    assert!(!fill_members[2].appearance.has_drawn_stroke(), "a paintless fill row does not bring a stroke into the fill pass");
+    assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
+}
+
 /// The ids of `n` and the objects in it that have text wrap options, with those options.
 fn text_wraps(n: &Node) -> Vec<(u64, crate::TextWrap)> {
     let mut found = vec![];

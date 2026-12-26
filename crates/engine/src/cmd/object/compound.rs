@@ -313,8 +313,8 @@ fn as_clipping_group(g: &mut Node) {
     for c in g.children_mut().into_iter().flatten() {
         unpaint(Arc::make_mut(c));
     }
-    let marks = g.extras_mut();
-    (marks.clip_intersect, marks.clip_pieces) = (true, false);
+    g.extras_mut().clip_intersect = true;
+    g.extras_mut().clip_pieces = false;
     g.set_clipping_path(true);
 }
 
