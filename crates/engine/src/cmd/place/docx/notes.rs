@@ -192,15 +192,19 @@ impl<'a> Reader<'a> {
     /// and so which form of one is placed. Pictures are read there only when they can decide which text
     /// boxes or references are, in the forms after theirs, and when the document shows no others
     /// (`alone`): with those of its theme or its picture bullets, the text placed can come to a limit on
-    /// pictures before this reading does. When they aren't read, a reference in a
-    /// form that a picture takes the place of counts too. Every reference counts when a form in a run
-    /// holds a field character, since that form tells which text is a field's instructions.
+    /// pictures before this reading does. When they aren't read then, a reference in a form that a
+    /// picture takes the place of counts too, and every reference counts when a form in a run holds a
+    /// field character, since the form taken tells which text is a field's instructions.
     pub(super) fn refers(&self, body: &'a El, alone: bool) -> Referred {
         let held = KINDS.map(|kind| body.descendants().any(|n| local(n) == Some(kind.reference)));
-        if held == Referred::default() || field_in_form(body) {
+        if held == Referred::default() {
             return held;
         }
-        let drawn = alone && pictures::decide_references(body);
+        let drawn = pictures::decide_references(body);
+        if drawn && !alone && field_in_form(body) {
+            return held;
+        }
+        let drawn = drawn && alone;
         let mut text = Reader {
             theme: self.theme.clone(),
             fonts: self.fonts.clone(),
@@ -413,7 +417,7 @@ mod tests {
 
     /// A reference in a form of alternate content that isn't taken doesn't open a notes part. One in a
     /// text box does, and so does one in a form that is taken when the symbols or pictures before it
-    /// can't be read: pictures aren't read here.
+    /// can't be read, as none can here.
     #[test]
     fn references_in_forms_that_are_not_taken_do_not_open_a_notes_part() {
         let refers = |inside: &str| {
@@ -440,6 +444,7 @@ mod tests {
         let field =
             [forms(&[("w", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", r#"<w:fldChar w:fldCharType="begin"/>"#)]), foot.to_string()]
                 .concat();
+        let unused_field = forms(&[("w", "<w:t>a</w:t>"), ("", r#"<w:fldChar w:fldCharType="begin"/>"#)]);
         let hidden = |vanish: &str| format!("<w:p><w:r><w:rPr><w:vanish/>{vanish}</w:rPr>{foot}</w:r></w:p>");
         let cases = [
             ("the first of two that are read", run(&forms(&[("w", foot), ("", end)])), [true, false]),
@@ -451,7 +456,8 @@ mod tests {
             ("with a symbol", run(&forms(&[("w", &symbol), ("", end)])), [true, false]),
             ("a drawing of other namespaces", run(&forms(&[("new", &boxed), ("", end)])), [true, false]),
             ("after a picture", run(&forms(&[("new", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", end)])), [false, true]),
-            ("after a field character of a form that may not be taken", run(&field), [true, false]),
+            ("in a field that starts in the form taken after a picture", run(&field), [false, false]),
+            ("hidden, and a field character of a form that isn't taken", [hidden(""), run(&unused_field)].concat(), [false, false]),
             ("a drawing without a list of prefixes", run(&forms(&[(" ", &boxed), ("", end)])), [false, true]),
             ("a form in a form", run(&forms(&[("w", &forms(&[("new", foot), ("", end)]))])), [false, true]),
             ("forms of a drawing", run(&format!("<w:pict>{}</w:pict>", forms(&[("new", &boxed), ("", end)]))), [true, false]),
@@ -560,6 +566,20 @@ mod tests {
         assert_eq!(referred(&forms(picture, reference), &image), ([false, false], true));
         assert_eq!(referred(&forms(picture, reference), b"damaged"), ([false, true], true));
         assert_eq!(referred(&forms(&format!("{picture}{reference}"), reference), &image), ([false, true], false));
+        // A form before the picture that is never taken decides nothing.
+        let untaken = |form: &str| forms(picture, reference).replacen("<mc:Choice", &format!("{form}<mc:Choice"), 1);
+        for requires in ["", r#" Requires="undeclared""#, r#" xmlns:new="urn:new" Requires="new""#] {
+            let three = untaken(&format!("<mc:Choice{requires}>{reference}</mc:Choice>"));
+            assert_eq!(referred(&three, &image), ([false, false], true), "{requires}");
+            assert_eq!(referred(&three, b"damaged"), ([false, true], true), "{requires}");
+        }
+        // The picture tells whether the text after the forms is in a field that starts in the second.
+        let field = format!("{}{reference}", forms(picture, r#"<w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(referred(&field, &image), ([false, true], true));
+        assert_eq!(referred(&field, b"damaged"), ([false, false], true));
+        for image in [&image[..], b"damaged"] {
+            assert_eq!(referred_when(false, &field, image), ([false, true], true));
+        }
         // The pictures of the theme or of picture bullets could keep that picture out.
         assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
         // A picture that fills a shape shows with the text boxes of the next form.

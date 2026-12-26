@@ -1065,12 +1065,13 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
     doc.descendants().any(|n| n.name == "a:blipFill" || local(n) == Some("numPicBullet"))
 }
 
-/// Can a picture in `body` decide whether a text box ([`Drawings::first`]) or a reference to a note
-/// ([`super::alternate`]) is read? One in a form can when the text box or reference is in a later form
-/// and no form up to the picture's has one: the text boxes of the first form that has any are placed
-/// whatever its pictures are, and a form with a reference is taken whatever they are. A picture that
-/// fills a shape decides on a reference, but not on a text box ([`Found::settles_boxes`]). What a text
-/// box holds is in drawings of its own.
+/// Can a picture in `body` decide whether a text box ([`Drawings::first`]), or a reference to a note or
+/// a field character ([`super::alternate`]), is read? One in a form can when the text box, reference or
+/// field character is in a later form and no form up to the picture's has one: the text boxes of the
+/// first form that has any are placed whatever its pictures are, and a form with a reference or a field
+/// character is taken whatever they are. A picture that fills a shape decides on these two, but not on a
+/// text box ([`Found::settles_boxes`]). What a text box holds is in drawings of its own. The forms of a
+/// run that are never taken decide on nothing; those in a drawing are all read.
 pub(super) fn decide_references(body: &El) -> bool {
     #[derive(Clone, Copy, Default)]
     struct Holds {
@@ -1079,11 +1080,15 @@ pub(super) fn decide_references(body: &El) -> bool {
         fill: bool,
         /// A text box with WordprocessingML text.
         text_box: bool,
-        /// A reference to a note, in a run of the text.
+        /// A reference to a note or a field character, in a run of the text.
         reference: bool,
     }
-    /// What `n` holds; None: a picture in it decides on such a text box or reference.
-    fn held(n: &El) -> Option<Holds> {
+    /// What `n`, which is in a drawing or not (`drawing`), holds; None: a picture in it decides on such
+    /// a text box, reference or field character.
+    fn held(n: &El, drawing: bool) -> Option<Holds> {
+        // What a text box holds is text again.
+        let drawing = n.name != "w:txbxContent" && (drawing || matches!(n.name.as_str(), "w:drawing" | "w:pict" | "w:object"));
+        let alternate = n.name == "mc:AlternateContent";
         // Only what [`Drawings::shape`] reads of a drawing counts.
         let read = match n.name.as_str() {
             "v:shapetype" => return Some(Holds::default()),
@@ -1096,10 +1101,13 @@ pub(super) fn decide_references(body: &El) -> bool {
             ..Holds::default()
         };
         for c in read.into_iter().flat_map(El::elements) {
-            let next = held(c)?;
+            if alternate && !drawing && !super::alternate::can_be_taken(c) {
+                continue;
+            }
+            let next = held(c, drawing)?;
             // The forms are the children, in their order.
             let decides = (all.picture && next.text_box) || ((all.picture || all.fill) && next.reference);
-            if n.name == "mc:AlternateContent" && !all.text_box && !all.reference && decides {
+            if alternate && !all.text_box && !all.reference && decides {
                 return None;
             }
             all = Holds {
@@ -1111,13 +1119,13 @@ pub(super) fn decide_references(body: &El) -> bool {
         }
         match n.name.as_str() {
             "w:txbxContent" => Some(Holds { text_box: true, ..Holds::default() }),
-            "w:footnoteReference" | "w:endnoteReference" => Some(Holds { reference: true, ..Holds::default() }),
+            "w:footnoteReference" | "w:endnoteReference" | "w:fldChar" => Some(Holds { reference: true, ..Holds::default() }),
             // Its forms aren't in the order of its children.
             "w:object" if all.picture && all.text_box => None,
             _ => Some(all),
         }
     }
-    held(body).is_none()
+    held(body, false).is_none()
 }
 
 /// The images of `fill` (`a:blipFill`) that name a file. They can be in alternate content too.

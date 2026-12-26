@@ -4,6 +4,7 @@
 use vectorcraft_doc::{Justify, TextObject};
 
 use super::docx_pictures::{ART, BOXES, RED, TRANSITIONAL, boxed, inline, main_part, package, paragraph, place, run, session, words};
+use super::docx_shape_fills::{filled, picture_fill};
 use super::docx_symbols::{LEFT_OUT, item, listed, lists, runs, sym};
 use super::links::png;
 
@@ -251,6 +252,22 @@ fn text_and_drawings_are_placed_from_one_form() {
         let (t, warnings) = placed(&paragraph(&[words("."), hidden(&forms)].concat()), &[]);
         assert_eq!((t.plain_text().as_str(), warnings), (".", vec![]), "{prefix}");
     }
+}
+
+/// A drawing whose only picture fills a shape takes its text box from the next form, in alternate
+/// content of its own or not. A form that something else can be placed of is not one of that drawing.
+#[test]
+fn a_filled_shape_takes_its_text_box_from_a_form_in_a_form() {
+    let fill = filled((30, 15), &picture_fill("<a:stretch/>"));
+    let text_box = boxed(&paragraph(&words("Box")));
+    let nested = |inside: &str| alternate(&[choice("new", ""), fallback(inside)]);
+    for later in [text_box.clone(), nested(&text_box), nested(&nested(&text_box))] {
+        let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
+        assert_eq!((t.plain_text(), warnings), (format!("{ART}\nBox"), vec![BOXES.to_string()]), "{later}");
+    }
+    let later = nested(&[text("A"), text_box].concat());
+    let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
+    assert_eq!((t.plain_text(), warnings), (ART.to_string(), vec![]));
 }
 
 /// Forms of runs, paragraphs, table rows and cells are read as those in a run are, in text boxes and

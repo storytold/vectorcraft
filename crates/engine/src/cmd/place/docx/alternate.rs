@@ -58,7 +58,7 @@ fn is_alternate(n: &El) -> bool {
 }
 
 /// Does a form of what is inside a run of `n` hold a field character? The text after it can then be a
-/// field's instructions or not, depending on the drawings and symbols that can be read.
+/// field's instructions or not, depending on the pictures that can be read.
 pub(super) fn field_in_form(n: &El) -> bool {
     n.descendants().filter(|n| is_alternate(n)).flat_map(forms).flat_map(El::elements).any(|c| c.name == "w:fldChar")
 }
@@ -78,11 +78,26 @@ fn is_drawn(form: &El) -> bool {
     form.attr("Requires") == Some(OTHER) && drawings(form).is_some_and(|n| n > 0)
 }
 
-/// Is `form`, one that can be taken, a form of the drawing that the ones next to it are forms of? It holds
-/// drawings, and nothing else can be placed of it. A form whose namespaces are read and that holds
-/// alternate content is read for itself, since something else in that can be placed.
+/// Can `form`, a form of what is inside a run, be taken?
+pub(super) fn can_be_taken(form: &El) -> bool {
+    is_read(form) || is_drawn(form)
+}
+
+/// Is `form`, one that can be taken, a form of the drawing that the ones next to it are forms of? It
+/// holds drawings, and nothing else can be placed of it. A form whose namespaces are read and that
+/// holds alternate content with something else is read for itself, since that can be placed.
 fn is_one_drawing(form: &El) -> bool {
-    is_drawn(form) || (!form.elements().any(is_alternate) && drawings(form).is_some_and(|n| n > 0))
+    is_drawn(form) || (only_drawings(form) && drawings(form).is_some_and(|n| n > 0))
+}
+
+/// Can nothing other than drawings be placed of `form`, whose namespaces are read, or of the forms of
+/// alternate content in it?
+fn only_drawings(form: &El) -> bool {
+    form.elements().all(|c| match c.name.as_str() {
+        "mc:AlternateContent" => forms(c).filter(|form| is_read(form)).all(only_drawings),
+        "w:sym" | "w16se:symEx" => false,
+        _ => !always_read(c),
+    })
 }
 
 /// The forms of the alternate content `n`, in a form of a drawing, that are read: those that hold
@@ -142,7 +157,7 @@ impl<'a> Reader<'a> {
         let (mut held, mut first) = (Held::Nothing, None);
         // The drawings of text that isn't shown aren't read.
         let shown = !self.skipped(&chars);
-        let mut forms = forms(n).filter(|form| is_read(form) || (shown && is_drawn(form))).peekable();
+        let mut forms = forms(n).filter(|form| if shown { can_be_taken(form) } else { is_read(form) }).peekable();
         while let Some(form) = forms.next() {
             // Tells a symbol left out of this form from one before it.
             self.symbols.left_out = false;
