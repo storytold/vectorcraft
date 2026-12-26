@@ -1325,6 +1325,7 @@ pub(crate) fn answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &C
         let here_only = matches!(request, SignOutRequest::RemoveHere { .. });
         let forget = matches!(request, SignOutRequest::SignOut { forget: true, .. } | SignOutRequest::RemoveHere { forget: true, .. });
         let (shown, tried) = (out.shown.clone(), out.tried.clone());
+        app.artcraft_generate.stop_unsent();
         let job = runtime.start(ctx, move |report| {
             let account = tried.as_ref().map(|tried| tried.account.id.clone()).or_else(|| shown.clone());
             let news = sign_out(&host, here_only, shown.as_deref(), tried);

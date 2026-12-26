@@ -50,6 +50,8 @@ pub struct Running {
     from_panel: bool,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
+    /// The warnings of the place that put the image in ([`start_placed`]), which show once the trace ends.
+    placed: Vec<String>,
     done: Receiver<Done>,
 }
 
@@ -126,7 +128,8 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         })
         .map_err(|e| e.to_string())?;
     let started = crate::export_progress::now(app);
-    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, from_panel, hidden: false, done });
+    let placed = vec![];
+    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, from_panel, hidden: false, placed, done });
     // This frame may have asked for its next one before the trace started (`tick`): ask now.
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
@@ -134,6 +137,52 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let status = format!("{}…", crate::i18n::msg(LABEL));
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+fn forget_old_notes(app: &mut VectorcraftApp) {
+    if app.ui.script_print_failure_notes.is_empty() && app.ui.status_notes.as_ref().is_some_and(|(shown, _)| *shown != app.ui.status) {
+        app.ui.status_notes = None;
+    }
+}
+
+/// [`start`] for an image that was just placed with the warnings `placed`: they show once the trace ends, with what the
+/// trace says. An error when the trace doesn't start, and `placed` doesn't show then.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) fn start_placed(app: &mut VectorcraftApp, command: &str, p: Value, placed: Vec<String>) -> Result<(), String> {
+    if !placed.is_empty() {
+        // What the status bar says once the trace ends came after the place.
+        app.status("");
+        forget_old_notes(app);
+    }
+    let reply = start(app, command, p, false)?;
+    if reply["background"] == true
+        && let Some(run) = app.trace_runs.running.last_mut()
+    {
+        run.placed = placed;
+    } else {
+        show_placed(app, placed);
+    }
+    Ok(())
+}
+
+/// Shows the warnings `placed` of the place that put a traced image in, once the trace has ended. The trace's notes are
+/// counted after them. Any other message that came since the place stays, with `placed` in its hover.
+/// Traces canceled in the same frame share a message with all their warnings.
+fn show_placed(app: &mut VectorcraftApp, mut placed: Vec<String>) {
+    if placed.is_empty() {
+        return;
+    }
+    let status = app.ui.status.clone();
+    let notes = app.ui.status_notes.as_ref().filter(|(shown, _)| *shown == status).map(|(_, notes)| notes.as_slice()).unwrap_or_default();
+    let counted = notes.first().is_some_and(|first| status == traced_with_notes(notes.len(), first));
+    if !status.is_empty() && !counted {
+        for note in placed.into_iter().rev() {
+            crate::background::add_note(app, note);
+        }
+    } else {
+        placed.extend_from_slice(notes);
+        crate::placing::Placed::with_warnings(placed).report(app);
+    }
 }
 
 /// Applies the traces that are done (each frame), in the order they were started. Not while a
@@ -191,12 +240,15 @@ pub(crate) fn finish_all(app: &mut VectorcraftApp) {
 
 /// Takes trace `i`, which has ended with `done`, off the list and applies it.
 fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
-    let r = app.trace_runs.running.remove(i);
+    let mut r = app.trace_runs.running.remove(i);
     // The status bar no longer says it is tracing.
     if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
         app.ui.status.clear();
     }
+    forget_old_notes(app);
+    let placed = std::mem::take(&mut r.placed);
     finish(app, r, done);
+    show_placed(app, placed);
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command
