@@ -1422,6 +1422,31 @@ fn workspace_picas_enable_the_bare_points_preference() {
     }
 }
 
+/// A Selection Options command shows its new value in the open window. A row edited in the window keeps the edit, and OK
+/// saves both.
+#[test]
+fn a_selection_options_command_updates_its_row_in_the_open_window() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    set_field(&mut a, "selectInsideUnfilledShapes", json!(true)).unwrap();
+    a.run("selectionOptions.boxEnclosed", json!({})).unwrap();
+    a.run("selectionOptions.objectByPathOnly", json!({})).unwrap();
+    assert_eq!(field(&a, "marqueeSelection"), json!("enclosed"));
+    assert_eq!(field(&a, "objectSelectionByPathOnly"), json!(true));
+    // The rule in use already: the row shows it all the same.
+    a.run("prefs.set", json!({"key": "marqueeSelection", "value": "directional"})).unwrap();
+    a.run("selectionOptions.boxDirectional", json!({})).unwrap();
+    assert_eq!(field(&a, "marqueeSelection"), json!("directional"));
+    // The command turns the saved value on and off again; the row's own edit stays on.
+    for on in [true, false] {
+        assert_eq!(a.run("selectionOptions.insideUnfilledShapes", json!({})).unwrap(), json!(on));
+        assert_eq!(field(&a, "selectInsideUnfilledShapes"), json!(true), "the edit stays while the saved value is {on}");
+    }
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.marquee_selection, "directional");
+    assert!(a.session.prefs.object_selection_by_path_only && a.session.prefs.select_inside_unfilled_shapes);
+}
+
 /// Reset Preferences asks first, over Preferences. Cancel shows Preferences again as it was: its
 /// edits and page kept, and nothing applied.
 #[test]

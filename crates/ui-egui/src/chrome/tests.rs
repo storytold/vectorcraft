@@ -3292,6 +3292,157 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     check(&bar, "Snap to Slices", true);
 }
 
+/// The Control bar over a new document with the Selection tool, in English, and the guard that puts the language back.
+fn selection_tool_bar() -> (Shown, impl Drop) {
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    (bar, language)
+}
+
+/// Each row of the Selection Options menu writes its preference, which `prefs.get` and the saved preferences then hold,
+/// and the menu shows the choice when it opens again. The three rules of the selection box replace each other.
+#[test]
+fn the_selection_options_menu_sets_each_selection_preference() {
+    let (mut bar, _language) = selection_tool_bar();
+    let rows = [
+        ("Fully Enclosed", "marqueeSelection", json!("enclosed")),
+        ("Drag Direction", "marqueeSelection", json!("directional")),
+        ("Touching", "marqueeSelection", json!("touching")),
+        ("Object Selection by Path Only", "objectSelectionByPathOnly", json!(true)),
+        ("Type Object Selection by Path Only", "typeSelectionByPathOnly", json!(true)),
+        ("Select Inside Unfilled Shapes", "selectInsideUnfilledShapes", json!(true)),
+        ("Select Blends and Envelopes by Artwork", "selectBlendsAndEnvelopesByArt", json!(true)),
+        ("Double-Click to Isolate", "doubleClickToIsolate", json!(false)),
+    ];
+    for (label, key, value) in rows {
+        bar.click("Selection Options").settle();
+        let row = bar.find(label).unwrap_or_else(|| panic!("no {label}: {:?}", bar.names()));
+        let on = value != json!(false);
+        assert_eq!(bar.checked(&row), !on, "{label} before the click");
+        bar.click_on(&row).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), value, "{label}");
+        assert_eq!(bar.app().ui.engine_prefs[key], value, "{label} is saved");
+        assert!(bar.find(label).is_none(), "{label} closes the menu");
+        bar.click("Selection Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label} after the click");
+        if key == "marqueeSelection" {
+            let chosen: Vec<&str> = ["Touching", "Fully Enclosed", "Drag Direction"]
+                .into_iter()
+                .filter(|rule| bar.find(rule).is_some_and(|row| bar.checked(&row)))
+                .collect();
+            assert_eq!(chosen, [label], "one rule at a time");
+        }
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Selection Options menu follows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_selection_options_menu_follows_the_preferences() {
+    let (mut bar, _language) = selection_tool_bar();
+    bar.app()
+        .run("prefs.set", json!({"values": {"marqueeSelection": "directional", "typeSelectionByPathOnly": true, "doubleClickToIsolate": false}}))
+        .unwrap();
+    bar.click("Selection Options").settle();
+    for (label, on) in [
+        ("Touching", false),
+        ("Drag Direction", true),
+        ("Type Object Selection by Path Only", true),
+        ("Object Selection by Path Only", false),
+        ("Double-Click to Isolate", false),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Selection Options menu shows only with the Selection tool, a document open and the bar's Tool Options on.
+#[test]
+fn the_selection_options_menu_shows_only_with_the_selection_tool() {
+    let (mut bar, _language) = selection_tool_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Selection Options").is_some();
+    assert!(shows(&mut bar));
+    for tool in ["directSelection", "groupSelection", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("selection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    assert!(!shows(&mut bar), "Tool Options is off");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": true})).unwrap();
+    assert!(shows(&mut bar));
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With nothing selected and with a rectangle selected, a narrow bar leaves Snapping out before the Selection Options
+/// menu.
+#[test]
+fn the_selection_options_menu_stays_on_a_narrow_bar_after_snapping() {
+    let (mut bar, _language) = selection_tool_bar();
+    for case in ["nothing selected", "a rectangle"] {
+        if case == "a rectangle" {
+            bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        }
+        let seen = control_bar_widths(&mut bar, &["Selection Options", "Snapping", "Stroke:"]);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{case}: a wide bar shows them all");
+        assert!(seen.iter().any(|s| s[0] && !s[1]), "{case}: some width shows it without Snapping");
+        assert!(seen.iter().all(|s| !s[1] || s[0]), "{case}: Snapping shows only with it");
+        assert!(seen.iter().all(|s| !s[0] || s[2]), "{case}: it shows only with Stroke");
+    }
+}
+
+/// The Selection Options menu takes no room from the controls of a selected rectangle or of selected type: every width
+/// that shows it shows them too, and some width shows them without it.
+#[test]
+fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
+    let (mut bar, _language) = selection_tool_bar();
+    let [x, y, w, h] = BAR_FIELDS;
+    let shared = ["Opacity:", "Recolor Artwork", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
+    let cases = [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20}), ["Profile", "Global Edit Options"]),
+        ("text.create", json!({"x": 10, "y": 100, "text": "Hi"}), ["Character:", "Paragraph:"]),
+    ];
+    for (command, params, own) in cases {
+        let id = bar.app().run(command, params).unwrap()["id"].clone();
+        bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+        let names: Vec<&str> = ["Selection Options"].into_iter().chain(own).chain(shared).collect();
+        let seen = control_bar_widths(&mut bar, &names);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{command}: a wide bar shows {names:?}");
+        for s in &seen {
+            assert!(!s[0] || s[1..].iter().all(|shown| *shown), "{command}: it shows only with {:?}: {s:?}", &names[1..]);
+        }
+        let without = seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown));
+        assert!(without, "{command}: some width shows {:?} without it", &names[1..]);
+    }
+}
+
+/// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's
+/// rule during a drag. It comes after the hint to duplicate, which a narrow Help Bar would cut off otherwise.
+#[test]
+fn the_selection_hints_name_the_key_that_switches_the_selection_box() {
+    for tool in ["selection", "selection.repeater"] {
+        let hint = super::tool_hint(tool, false).unwrap();
+        let key = hint.iter().position(|(text, bold)| *bold && text == "E").unwrap_or_else(|| panic!("{tool}: {hint:?}"));
+        assert!(hint.get(key + 1).is_some_and(|(text, _)| text.contains("selection box")), "{tool}: {hint:?}");
+        let duplicate = hint.iter().position(|(text, _)| text.contains("to duplicate"));
+        assert!(duplicate.is_some_and(|at| at < key), "{tool}: {hint:?}");
+    }
+}
+
 /// The labels of the Control bar panel menu's groups of options, in the menu's order.
 const CONTROL_BAR_GROUP_LABELS: [&str; 15] = [
     "Snapping",

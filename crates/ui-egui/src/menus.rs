@@ -69,6 +69,7 @@ pub(crate) mod model;
 pub mod native;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
+pub(crate) mod selection_options;
 mod slots;
 pub(crate) mod snapping_presets;
 mod state;

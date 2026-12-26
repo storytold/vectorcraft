@@ -30,27 +30,32 @@ pub(crate) mod rank {
     pub const LOCKED_ART: u8 = 1;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
+    /// The Selection tool's Selection Options menu: it leaves after Select Similar and Snapping, and takes no room
+    /// from the controls of the selected objects.
+    pub const SELECTION_OPTIONS: u8 = 3;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
-    pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
+    /// show: they leave after Select Similar, Snapping and Selection Options and before the type groups, the reference
+    /// point first.
+    pub const TYPE_FIELDS: [u8; 3] = [4, 5, 6];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
-    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
-    pub const TYPE: u8 = 6;
+    /// they leave after Select Similar, Snapping, Selection Options and, while they show, the X/Y/W/H fields
+    /// ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork show while
+    /// type is selected.
+    pub const TYPE: u8 = 7;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
-    pub const DETAIL: u8 = 7;
+    pub const DETAIL: u8 = 8;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 8;
+    pub const OPACITY: u8 = 9;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 9;
+    pub const FIELDS: u8 = 10;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 10;
+    pub const GROUP: u8 = 11;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 11;
+    pub const SIZE: u8 = 12;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 12;
+    pub const EDIT_MODE: u8 = 13;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -852,7 +857,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -898,7 +903,12 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),
-            SnapChecks::of(app),
+            (
+                SnapChecks::of(app),
+                crate::menus::selection_options::states(&session.prefs),
+                crate::icons::ToolIcons::of(&session.prefs),
+                crate::i18n::current(),
+            ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
