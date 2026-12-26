@@ -602,7 +602,8 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
     // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`.
     let same = |at: usize| {
         let (bound, param, other) = binders(at);
-        bound.max(param.map(|(at, _)| at)).max(other).is_none_or(|at| at <= from)
+        // In `let id = { id = "b"; "c" };` it goes to an older `id`.
+        bound.max(param.map(|(at, _)| at)).max(other).is_none_or(|at| at == from)
     };
     let again = || {
         words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
@@ -610,7 +611,8 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
             let head = m[..at].trim_ascii_end();
             // The start of a statement or of a `match` arm.
             let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}'));
-            is_assignment(m, equals) && starts && equals < pos && same(at)
+            let plain = (is_assignment(m, equals) && starts).then_some(equals);
+            plain.or_else(|| destructured(m, (at, at + name.len()))).is_some_and(|equals| equals < pos) && same(at)
         })
     };
     let source = if again() {
@@ -621,6 +623,58 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
         param.map(|(_, source)| source)
     };
     Some((from, source))
+}
+
+/// Where the place whose name ends at `end` ends, after its fields and entries: `pair.0[i]`, `pair /* one */ .0`.
+pub(super) fn place_end(m: &[u8], mut end: usize) -> usize {
+    loop {
+        let next = skip_ws(m, end);
+        end = match m.get(next) {
+            Some(b'[') => match matching(m, next) {
+                Some(close) => close + 1,
+                None => return end,
+            },
+            Some(b'.') => {
+                let field = skip_ws(m, next + 1);
+                match m[field..].iter().take_while(|&&c| is_ident(c)).count() {
+                    0 => return end,
+                    len => field + len,
+                }
+            }
+            _ => return end,
+        };
+    }
+}
+
+/// The `=` of the assignment whose pattern gives the place a new value: `(id, other) = …`, `[_, (id, _)] = …`,
+/// `Pair { id, .. } = …`. `None` for a `let`, and for a name in an index or an argument (`ids[id] = …`).
+pub(super) fn destructured(m: &[u8], (mut from, mut to): Span) -> Option<usize> {
+    loop {
+        let head = m[..from].trim_ascii_end();
+        let head = head.strip_suffix(b"*").map_or(head, <[u8]>::trim_ascii_end);
+        let entry = matches!(head.last(), Some(b'(' | b'[' | b'{' | b',' | b':')) && matches!(m.get(skip_ws(m, to)), Some(b',' | b')' | b']' | b'}'));
+        let open = enclosing_open(m, from).filter(|_| entry)?;
+        let before = m[..open].trim_ascii_end();
+        let name = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+        from = if name == before.len() {
+            // `ids[0][id]`, `of::<T>(id)`, `vec![id]` and a block.
+            let value = matches!(before.last(), Some(b')' | b']' | b'!' | b'?')) || before.ends_with(b">") && !before.ends_with(b"=>");
+            if value || m[open] == b'{' {
+                return None;
+            }
+            open
+        } else if before[name].is_ascii_uppercase() && m[open] != b'[' {
+            path_start(m, name)
+        } else {
+            return None;
+        };
+        to = matching(m, open)? + 1;
+        let equals = skip_ws(m, to);
+        if is_assignment(m, equals) {
+            let head = m[..from].trim_ascii_end();
+            return (head.ends_with(b"=>") || matches!(head.last(), Some(b';' | b'{' | b'}'))).then_some(equals);
+        }
+    }
 }
 
 /// The names in `m[from..to]` that can be locals: not a field, a method, a function that is called,
@@ -685,12 +739,28 @@ mod tests {
             // Another local of the name gets the value.
             ("match Some(\"c\") { Some(mut id) => id = \"b\", None => {} }", Some(Source::Param(0, 0))),
             ("{ let mut id = \"c\"; id = \"b\"; }", Some(Source::Param(0, 0))),
+            // A pattern on the left of an assignment, and an index or an argument there.
+            ("(id, other) = (\"b\", id);", None),
+            ("[_, (id, _)] = [one, two];", None),
+            ("Pair { name: id, .. } = two;", None),
+            ("(ids[id], other) = (1, 2);", Some(Source::Param(0, 0))),
+            ("(of(id).name, other) = (1, 2);", Some(Source::Param(0, 0))),
+            ("Pair { id: other, .. } = two;", Some(Source::Param(0, 0))),
         ] {
             let src = format!("fn run(mut id: &str, first: bool) {{\n    {set}\n    use_it(id);\n}}\n");
             let m = mask(&src);
             let at = src.find("use_it(").unwrap() + "use_it(".len();
             assert_eq!(source(&m, &callables(&m), "id", at), found, "{set}");
         }
+    }
+
+    #[test]
+    fn an_assignment_in_the_value_of_a_let_is_one_to_the_older_local() {
+        let src = "fn run(mut id: &str) {\n    let mut id = { id = \"b\"; \"c\" };\n    use_it(id);\n}\n";
+        let m = mask(src);
+        let at = src.find("use_it(").unwrap() + "use_it(".len();
+        let Some(Source::Let((from, to))) = source(&m, &callables(&m), "id", at) else { panic!("no let") };
+        assert_eq!(&src[from..to], "{ id = \"b\"; \"c\" }");
     }
 
     /// Four functions `seed`, one of them in an `impl`, and a closure of that name.
