@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_testkit::TempDir;
 
-use super::picks::{answer_replace, poll, scripted};
-use crate::dialogs::confirm::{open_replace_files, open_replace_note};
+use super::picks::{answer_dialog, answer_replace, open_dialogs, poll, scripted};
+use crate::dialogs::confirm::{open_question, open_replace_files, open_replace_note};
 use crate::io::export::stage_joint_assets;
 use crate::io::export_files;
 use crate::io::save::ReplaceAsk;
@@ -148,6 +148,74 @@ fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
             assert_eq!(files_under(&out), files, "{case}: OK writes every file");
         }
     }
+}
+
+/// The question about several files the document was read from says what replacing each one loses.
+#[test]
+fn replacing_two_files_read_with_losses_says_what_each_loses() {
+    let dir = TempDir::new("lossy-exports-two");
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+    let mut app = app(false);
+    export(&mut app, "file.exportAs", &p);
+    let files = files_under(&out);
+    let [first, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+    for file in &files {
+        std::fs::write(file, b"the original").unwrap();
+    }
+    opened_with_losses(&mut app, first);
+    app.session.doc_mut().unwrap().other_losses =
+        serde_json::from_value(json!({"files": [{"file": second.to_string_lossy(), "losses": ["hidden type"]}]})).unwrap();
+
+    export(&mut app, "file.exportAs", &p);
+    let asked = open_replace_files(&app).expect("the export asks");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let note = open_replace_note(&app).expect("the question is open");
+    let lines: Vec<&str> = note.lines().collect();
+    assert_eq!(lines.len(), 2, "{note}");
+    for (file, loss) in [(first, "hidden layers"), (second, "hidden type")] {
+        let name = format!("“{}”", file.file_name().unwrap().to_string_lossy());
+        assert!(lines.iter().any(|line| line.contains(&name) && line.contains(loss)), "{name}: {note}");
+        assert_eq!(std::fs::read(file).unwrap(), b"the original", "{name}: nothing is written while it asks");
+    }
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(open_replace_files(&app).is_none(), "asked once");
+    for file in &files {
+        assert_ne!(std::fs::read(file).unwrap(), b"the original", "{}: {}", file.display(), app.ui.status);
+    }
+}
+
+/// The OK about the path of an export doesn't answer for a file per artboard beside it, which the
+/// document was read from too: that one is asked about next, with what it loses.
+#[test]
+fn the_answer_about_the_path_of_an_export_does_not_cover_its_other_files() {
+    let dir = TempDir::new("lossy-exports-beside");
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let path = out.join("Art.png");
+    let p = json!({"format": "png", "useArtboards": true, "path": path.to_string_lossy()});
+    let mut app = app(false);
+    export(&mut app, "file.exportAs", &p);
+    let files = files_under(&out);
+    let sibling = files.iter().find(|file| **file != path).unwrap_or_else(|| panic!("a file per artboard: {files:?}")).clone();
+    std::fs::write(&path, b"the original").unwrap();
+    std::fs::write(&sibling, b"the original").unwrap();
+    opened_with_losses(&mut app, &path);
+    app.session.doc_mut().unwrap().other_losses =
+        serde_json::from_value(json!({"files": [{"file": sibling.to_string_lossy(), "losses": ["hidden type"]}]})).unwrap();
+
+    export(&mut app, "file.exportAs", &p);
+    let (_, detail, _) = open_question(&app).expect("the export asks about its path");
+    assert!(detail.contains("hidden layers"), "{detail}");
+    let id = open_dialogs(&app).pop().map(|d| d.id).expect("the question is open");
+    answer_dialog(&mut app, id, &[], true);
+    crate::background::wait_all(&mut app);
+    let note = open_replace_note(&app).expect("the export asks about the other file");
+    let name = sibling.file_name().unwrap().to_string_lossy();
+    assert!(note.contains("hidden type") && note.contains(&format!("“{name}”")), "{note}");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"the original");
 }
 
 /// OK of a question about another file doesn't allow the loss: when the path has come to lead to

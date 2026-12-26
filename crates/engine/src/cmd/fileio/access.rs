@@ -651,13 +651,13 @@ pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
-/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// come to lead to a file of `lossy` (a [`super::lossy_source`] and the command) since the command
 /// checked its files.
 pub(crate) fn write_export_file(
     path: &str,
     bytes: &[u8],
     check: Option<&super::ReplaceCheck>,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<bool> {
     let write_file = |path: &str, bytes: &[u8]| {
         if let Some((source, cmd)) = lossy {

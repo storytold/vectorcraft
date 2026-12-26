@@ -398,10 +398,12 @@ fn the_new_document_keeps_what_guards_the_source() {
     let st = s.active_mut().unwrap();
     st.imported_from = Some("art.ai".into());
     st.import_losses = vec!["hidden text".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": "art.svg", "losses": ["a filter"]}]})).unwrap();
     st.opened_by = Some(roots.clone());
     s.execute(CMD, &json!({})).unwrap();
     assert_eq!(s.active_index(), Some(1), "the new document");
     let st = s.doc().unwrap();
     assert_eq!((st.imported_from.as_deref(), st.import_losses.as_slice()), (Some("art.ai"), &["hidden text".to_string()][..]));
+    assert_eq!(vectorcraft_engine::cmd::fileio::overwrite_losses(st, "art.svg", &json!({})), Some(&["a filter".to_string()][..]));
     assert!(st.opened_by.as_ref().is_some_and(|r| Arc::ptr_eq(r, &roots)));
 }

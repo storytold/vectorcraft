@@ -23,9 +23,9 @@ use super::export::{export_crop, export_reads, isolated, selected_artwork, witho
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite, create_dir,
-    distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output, writable,
-    write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
+    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
+    writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -1508,9 +1508,9 @@ pub struct ScreenExport {
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
     document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
-    /// The file the document was read from and what reading it left out, while the export may not
-    /// replace that file ([`lossy_source`]).
-    lossy: Option<(String, Vec<String>)>,
+    /// The files the document was read from and what reading each left out, while the export may not
+    /// replace them ([`lossy_source`]).
+    lossy: Option<LossySource>,
 }
 
 impl Session {
