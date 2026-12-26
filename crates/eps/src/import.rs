@@ -104,13 +104,13 @@ pub(crate) use ai::objects_read;
 #[cfg(test)]
 pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, MAX_COPY_CHECKS, PAINTED_VISITS};
 pub(crate) use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS,
-    MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS,
-    MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS,
-    MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, designs_read_within, envelope_outline,
-    envelope_upright, holds_type, last_copy_shows, mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern,
-    pathfinder_command, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
-    type_as_read, warp_number, wrapped_around,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
+    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,
+    MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED,
+    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, designs_read_within,
+    envelope_outline, envelope_upright, holds_type, image_draws_as, last_copy_shows, mesh_reads, parse_art_style, parsed_moves_with,
+    parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, texts_in,
+    transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
