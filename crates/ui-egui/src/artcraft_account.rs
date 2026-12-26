@@ -3,8 +3,8 @@
 //! to.
 //!
 //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
-//! is on at first and applies at once. While it is off, the sign-in is read and ArtCraft is asked only to finish pictures
-//! that were started before. While it is on, nothing is sent before the person presses Sign In with Browser.
+//! is on by default and applies at once. When enabled, opening the page or Generate Image panel reads the balance
+//! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off.
 //!
 //! Only the person at the keyboard acts here. No command, script, action, plug-in or control request signs anyone in or
 //! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.

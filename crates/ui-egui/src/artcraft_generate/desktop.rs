@@ -1166,6 +1166,9 @@ fn submit(
     permission: Option<Permission>,
     unsent: &CancelToken,
 ) -> Result<Submitted, NotSent> {
+    if unsent.is_cancelled() {
+        return Err(NotSent::Cancelled);
+    }
     let once = match permission {
         Some(Permission::Once) => permission,
         Some(lasting) => {
@@ -1215,7 +1218,7 @@ fn take_sent(app: &mut VectorcraftApp, ctx: &Context, sent: Result<Submitted, No
     read_list(app, ctx);
 }
 
-/// Nothing was sent and nothing was spent.
+/// Reports why the request stopped.
 fn take_not_sent(app: &mut VectorcraftApp, ctx: &Context, not_sent: NotSent) {
     match not_sent {
         NotSent::Automation => app.status(tl!("Only the person using the app can spend ArtCraft credits.")),
@@ -1245,7 +1248,11 @@ fn take_not_sent(app: &mut VectorcraftApp, ctx: &Context, not_sent: NotSent) {
         NotSent::Record(error) => app.artcraft_generate.trouble = Some(convert::trouble(&error)),
         NotSent::Unreachable(error) => {
             note_error(app, ctx, &error);
-            app.status(tl!("ArtCraft could not be reached, so nothing was sent."));
+            app.status(if error.kind == ErrorKind::Internal {
+                tl!("The request stopped, and it is not known whether a picture was started. Look in Recent Pictures.")
+            } else {
+                tl!("ArtCraft could not be reached, so nothing was sent.")
+            });
         }
         _ => {}
     }

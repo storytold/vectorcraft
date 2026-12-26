@@ -1136,12 +1136,24 @@ fn revoking_permission_stops_an_unsent_request() {
 }
 
 #[test]
+fn a_canceled_submission_saves_no_permission() {
+    let rig = Rig::ready();
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    let unsent = CancelToken::new();
+    unsent.cancel();
+    let sent = submit(&open.following.generator, &open.records, open.quote.as_ref().unwrap(), DESCRIPTION, Some(Permission::Always), &unsent);
+    assert!(matches!(sent, Err(NotSent::Cancelled)));
+    assert!(open.records.permission(SystemTime::now()).is_none());
+}
+
+#[test]
 fn a_request_that_went_out_before_artcraft_was_turned_off_is_finished_and_told() {
     let mut rig = Rig::ready();
     let answer = rig.service.hold(GENERATE);
     rig.click("Generate for 5 credits");
     rig.click("Send for 5 credits");
     rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
     turn(&mut rig, false);
     let asked = [COST, MODELS, CREDITS, RECENT].map(|path| rig.service.count(path));
     answer.send(rig.service.usual(GENERATE)).unwrap();
@@ -1187,6 +1199,7 @@ fn what_came_of_a_picture_is_told_also_with_artcraft_turned_off() {
 #[test]
 fn a_start_with_artcraft_turned_off_finishes_a_picture_that_was_paid_for() {
     let (mut rig, state) = Rig::making();
+    rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
     turn(&mut rig, false);
     let service = Arc::clone(&rig.service);
     rig.app.artcraft_generate.work.cancel();
@@ -1390,22 +1403,33 @@ fn turned_on_again_the_panel_asks_nothing_until_the_sign_in_was_read() {
 }
 
 #[test]
-fn a_question_that_was_open_when_artcraft_was_turned_off_is_asked_again() {
-    let mut rig = Rig::ready();
-    let answer = rig.service.hold(GENERATE);
-    rig.click("Generate for 5 credits");
-    rig.click("Send for 5 credits");
-    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
-    turn(&mut rig, false);
-    let searches = rig.service.count(RECENT);
-    answer.send(None).unwrap();
-    rig.until("the notice", |rig| rig.app.ui.status.contains("did not answer about your picture. Turn on ArtCraft"));
-    assert_eq!(rig.service.count(RECENT), searches, "nobody sees the question");
+fn an_unanswered_request_is_asked_about_after_artcraft_is_turned_back_on() {
+    for stopped_before in [true, false] {
+        let mut rig = Rig::ready();
+        let answer = rig.service.hold(GENERATE);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+        if !stopped_before {
+            turn(&mut rig, false);
+        }
+        answer.send(None).unwrap();
+        if stopped_before {
+            rig.see("Did ArtCraft start this picture?");
+            rig.until("the first search", |rig| rig.service.count(RECENT) == 1);
+            turn(&mut rig, false);
+        } else {
+            rig.until("the notice", |rig| rig.app.ui.status.contains("did not answer about your picture. Turn on ArtCraft"));
+        }
+        let searches = usize::from(stopped_before);
+        assert_eq!(rig.service.count(RECENT), searches);
 
-    turn(&mut rig, true);
-    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
-    rig.see("Did ArtCraft start this picture?");
-    assert_eq!(rig.service.count(GENERATE), 1);
+        turn(&mut rig, true);
+        rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+        rig.see("Did ArtCraft start this picture?");
+        rig.until("one more search", |rig| rig.service.count(RECENT) == searches + 1);
+        assert_eq!(rig.service.count(GENERATE), 1);
+    }
 }
 
 #[test]
@@ -1436,9 +1460,14 @@ fn a_request_without_an_answer_is_told_once_the_account_that_left_is_back() {
 
     // A thread that stopped does not tell whether its request had gone out, so nothing is said about credits.
     let following = rig.app.artcraft_generate.open.as_ref().unwrap().following.clone();
-    let news = News::Sent(Box::new((Err(NotSent::Unreachable(lost())), following)));
+    let news = News::Sent(Box::new((Err(NotSent::Unreachable(lost())), following.clone())));
     take(&mut rig.app, &ctx, Update { account: "user_2".to_owned(), opening: 0, news });
     assert!(!rig.app.ui.status.contains("no credits were used"), "{}", rig.app.ui.status);
+
+    let opening = rig.app.artcraft_generate.opening;
+    let news = News::Sent(Box::new((Err(NotSent::Unreachable(lost())), following)));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert!(rig.app.ui.status.contains("it is not known whether a picture was started"), "{}", rig.app.ui.status);
 }
 
 #[test]
