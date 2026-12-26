@@ -125,6 +125,19 @@ fn trap_skips_a_hidden_fill() {
     assert_eq!(trap(vec![Arc::new(only_hidden), sq(2, 10.0, blue)]).len(), 2, "no trap");
 }
 
+/// Trap traps the shapes that a nested group's own fill paints, as those of a member's fill.
+#[test]
+fn trap_takes_a_nested_groups_own_fill() {
+    let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let mut inner = Node::group(NodeId(11), vec![bare_sq(1, 0.0)]);
+    inner.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(yellow)))];
+    let g = Node::group(NodeId(10), vec![Arc::new(inner), sq(2, 10.0, Color::cmyk(1.0, 0.6, 0.0, 0.0))]);
+    let params = serde_json::json!({"thickness": 1.0, "tintReduction": 100});
+    let out = pathfinder_children(None, &with_effect(g, effect(crate::trap::TRAP, params)), None).unwrap();
+    assert_eq!(out.len(), 3, "the group, the square and one trap");
+    assert_eq!(out[2].appearance.fill().unwrap().paint.color(), Some(yellow));
+}
+
 #[test]
 fn hard_mix_takes_the_highest_of_each_cmyk_channel_and_drops_strokes() {
     let mut g = two_overlapping_cmyk_squares();
@@ -654,6 +667,25 @@ fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
     };
     assert_eq!(areas(red), [150.0]);
     assert_eq!(areas(blue), [50.0, 100.0]);
+}
+
+/// Merge leaves a member with Isolate Blending apart from one without it when their fills are the same
+/// and have a shadow in Multiply, which only the other one shows on the art below, and joins them when
+/// the shadow is in Normal mode.
+#[test]
+fn merge_keeps_a_member_that_isolates_its_shadow_apart() {
+    let areas = |mode: &str| {
+        let mut members = vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+        for m in &mut members {
+            let shadow = effect("stylize.dropShadow", serde_json::json!({"mode": mode}));
+            Arc::make_mut(m).appearance.items[0].effects_mut().push(shadow);
+        }
+        Arc::make_mut(&mut members[1]).isolate = true;
+        let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.merge", serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas("multiply"), [50.0, 100.0]);
+    assert_eq!(areas("normal"), [150.0]);
 }
 
 /// Outline strokes each edge with the top fill that paints, keeping that fill's opacity, blend
@@ -6103,6 +6135,11 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
         leaves(None, &inner, Some(&hook), &nodes, &mut out);
         assert_eq!(calls.get(), expected_calls, "budget: {left}");
         assert_eq!(nodes.spent(), spent, "budget: {left}");
+        // The shapes of the operation alone are incomplete too when only the geometry check passes the budget.
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
+        let shapes = crate::try_whole_effects(|| member_leaves_in(None, &inner, Some(&hook), &nodes).len());
+        assert_eq!(shapes, if spent { Err(crate::IncompleteEffect) } else { Ok(0) }, "whole effects, budget: {left}");
     }
 }
 
@@ -6427,6 +6464,1411 @@ fn a_compound_shape_takes_a_nested_pathfinder_result() {
     let twice = effect("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200}));
     let got = area_of(vec![sq(1, 0.0, Color::BLACK), sq_with_fill_effect(2, 40.0, twice)]);
     assert!((got - 200.0).abs() < 0.01, "{got}");
+}
+
+/// A green 30 by 30 square with a 10 by 10 hole in its middle, as a compound shape with effect `id`.
+fn framed_shape(id: &str, params: serde_json::Value) -> Node {
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), black());
+    let mut hole = square(12, Rect::new(10.0, 10.0, 20.0, 20.0));
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut g = Node::group(NodeId(10), vec![Arc::new(square(11, Rect::new(0.0, 0.0, 30.0, 30.0))), Arc::new(hole)]);
+    g.extras_mut().compound_shape = true;
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    with_effect(g, effect(id, params))
+}
+
+/// Does `n` take part in an operation around it as one shape without area?
+fn takes_part_without_area(n: &Node) -> bool {
+    let mut out = vec![];
+    leaves(None, n, None, &SymbolNodes::default(), &mut out);
+    matches!(out.as_slice(), [one] if is_empty_operand(one))
+}
+
+/// A compound shape takes part in the operation around it as one path of the area it draws. Outline
+/// leaves the two outlines of an area with a hole, and the shape's fill fills both, so the hole is
+/// filled: in a group with a Pathfinder effect, in a plain group and in a group with a Transform effect
+/// there, and in another compound shape. The path has the shape's own paint, without Outline's stroke.
+/// Divide leaves the hole open, and so does Outline without a fill that paints.
+#[test]
+fn a_nested_compound_shapes_outline_takes_part_with_its_hole_filled() {
+    let mut unfilled = framed_shape("pathfinder.outline", serde_json::json!({}));
+    unfilled.appearance.items = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).items;
+    let shapes = [
+        ("outline", framed_shape("pathfinder.outline", serde_json::json!({})), 900.0),
+        ("divide", framed_shape("pathfinder.divide", serde_json::json!({})), 800.0),
+        ("outline without a fill", unfilled, 800.0),
+    ];
+    for (what, shape, want) in shapes {
+        let own = || Arc::new(shape.clone());
+        for member in [own(), Arc::new(Node::group(NodeId(13), vec![own()])), Arc::new(moved_group(vec![own()], 5.0, 0.0))] {
+            let leaves = member_leaves(None, &member, None);
+            assert_eq!(leaves.len(), 1, "{what}: one path");
+            assert_eq!(leaves[0].appearance.items, shape.appearance.items, "{what}: its own paint");
+            for op in ["pathfinder.add", "pathfinder.divide"] {
+                let g = with_effect(Node::group(NodeId(20), vec![member.clone()]), effect(op, serde_json::json!({})));
+                let out = pathfinder_children(None, &g, None).unwrap();
+                let got: f64 = out.iter().map(|n| area(n)).sum();
+                assert!((got - want).abs() < 0.01, "{what}, {op}: {got}, not {want}");
+            }
+        }
+        let mut outer = Node::group(NodeId(20), vec![own()]);
+        outer.extras_mut().compound_shape = true;
+        let got = po::area(&compound_shape_area(None, &outer, None).unwrap(), FillRule::NonZero).abs();
+        assert!((got - want).abs() < 0.01, "{what}, in a compound shape: {got}, not {want}");
+    }
+}
+
+/// The area a compound shape takes part as is the one its own effects leave: with a fill that paints
+/// only closed paths, the open outlines of Outline stay unfilled and the hole open, and a part of the
+/// area thinner than the precision of its Divide effect is gone. Add after Outline closes the outlines,
+/// so the hole is filled.
+#[test]
+fn a_nested_compound_shape_takes_part_as_the_area_its_effects_leave() {
+    let mut closed_only = framed_shape("pathfinder.outline", serde_json::json!({}));
+    let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+    fill.effects.push(effect(open_fills::CLOSED_PARTS, serde_json::Value::Null));
+    closed_only.appearance.items = vec![AppearanceItem::Fill(fill)];
+    let bar = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 0.0, 20.5, 20.0)), black()));
+    let mut thin =
+        with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), bar]), effect("pathfinder.divide", serde_json::json!({"precision": 1.0})));
+    thin.extras_mut().compound_shape = true;
+    let united = with_effect(closed_only.clone(), effect("pathfinder.add", serde_json::json!({})));
+    let outlined = with_effect(thin.clone(), effect("pathfinder.outline", serde_json::json!({})));
+    for (what, shape, want) in [
+        ("a fill of closed paths", closed_only, 800.0),
+        ("closed outlines", united, 900.0),
+        ("a thin part", thin, 100.0),
+        ("a thin part, then outlines", outlined, 100.0),
+    ] {
+        let out = member_leaves(None, &shape, None);
+        let [one] = &out[..] else { panic!("{what}: one path: {out:?}") };
+        assert!((area(one) - want).abs() < 0.01, "{what}: {}, not {want}", area(one));
+    }
+}
+
+/// An effect that leaves nothing of a compound shape's area, or nothing its fills paint, makes it
+/// take part without area: Crop, which has nothing below the area to crop, and Divide or Outline with
+/// Remove Unpainted Artwork on a compound shape without a visible fill that has a paint.
+#[test]
+fn a_nested_compound_shape_its_effect_leaves_nothing_of_takes_part_without_area() {
+    let mut unfilled = framed_shape("pathfinder.divide", serde_json::json!({"removeUnpainted": true}));
+    unfilled.appearance.items = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).items;
+    let moved = with_effect(framed_shape("pathfinder.crop", serde_json::json!({})), effect("distort.transform", serde_json::json!({"moveH": 2})));
+    // Only a visible fill that has a paint keeps the pieces and outlines.
+    let hidden_fill = |id: &str| {
+        let mut shape = framed_shape(id, serde_json::json!({"removeUnpainted": true}));
+        assert!(!takes_part_without_area(&shape), "{id}: its fill paints");
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        fill.visible = false;
+        shape.appearance.items = vec![AppearanceItem::Fill(fill)];
+        shape
+    };
+    let mut no_paint = framed_shape("pathfinder.outline", serde_json::json!({"removeUnpainted": true}));
+    no_paint.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
+    let gone = [
+        framed_shape("pathfinder.crop", serde_json::json!({})),
+        unfilled,
+        moved,
+        hidden_fill("pathfinder.divide"),
+        hidden_fill("pathfinder.outline"),
+        no_paint,
+    ];
+    for (k, gone) in gone.into_iter().enumerate() {
+        assert!(takes_part_without_area(&gone), "member {k}");
+        let gone = Arc::new(gone);
+        assert_eq!(combined(vec![sq(1, 0.0, Color::BLACK), gone.clone()], "pathfinder.intersect"), (0.0, None), "member {k}");
+        let (got, _) = combined(vec![sq(1, 0.0, Color::BLACK), gone], "pathfinder.subtract");
+        assert!((got - 100.0).abs() < 0.01, "member {k}: {got}");
+    }
+}
+
+/// Crop crops to the front shape alone: the whole area of a compound shape of two squares apart, also
+/// with a Divide effect of its own, and one of the two squares of a group with that effect.
+#[test]
+fn crop_takes_a_nested_compound_shape_with_an_effect_as_one_shape() {
+    let bar = || Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(-5.0, 2.0, 35.0, 4.0)), black()));
+    let mut shape = Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    shape.extras_mut().compound_shape = true;
+    let divided = with_effect(shape.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    let mut group = divided.clone();
+    group.extras_mut().compound_shape = false;
+    for (front, want, width) in [(shape, 40.0, 30.0), (divided, 40.0, 30.0), (group, 20.0, 10.0)] {
+        let (got, bounds) = combined(vec![bar(), Arc::new(front)], "pathfinder.crop");
+        assert!((got - want).abs() < 0.01, "{got}, not {want}");
+        assert!((bounds.unwrap().width() - width).abs() < 0.01, "{bounds:?}");
+    }
+}
+
+/// A compound shape's Pathfinder effect runs before its geometry effects, and its opacity and blend
+/// mode apply once to the one path it takes part as.
+#[test]
+fn a_nested_compound_shapes_effect_runs_before_its_geometry_effects() {
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 100}));
+    let mut shape = with_effect(framed_shape("pathfinder.outline", serde_json::json!({})), moved);
+    (shape.opacity, shape.blend) = (0.5, BlendMode::Multiply);
+    let out = member_leaves(None, &shape, None);
+    let [one] = &out[..] else { panic!("one path: {out:?}") };
+    assert!((area(one) - 900.0).abs() < 0.01, "{}", area(one));
+    let bounds = one.geometric_bounds().unwrap();
+    assert!((bounds.x0 - 100.0).abs() < 0.01 && (bounds.x1 - 130.0).abs() < 0.01, "{bounds:?}");
+    assert!((one.opacity - 0.5).abs() < 1e-6, "{}", one.opacity);
+    assert_eq!(one.blend, BlendMode::Multiply);
+}
+
+/// The area that Outline leaves of a filled compound shape takes part with its hole filled after the
+/// compound shape's geometry effects too: a Transform effect that copies it, and Roughen, which moves
+/// its sides. The pieces of a Divide around it cover the hole.
+#[test]
+fn a_nested_compound_shapes_reshaped_outlines_take_part_filled() {
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 40, "copies": 1}));
+    let rough = effect("distort.roughen", serde_json::json!({"size": 1, "relative": false, "points": "corner"}));
+    // Two 30 by 30 squares apart; one whose sides move by up to 1 in or out.
+    for (e, least, most, right) in [(copied, 1799.9, 1800.1, 70.0), (rough, 784.0, 1024.0, 30.0)] {
+        let id = e.id.clone();
+        let shape = with_effect(framed_shape("pathfinder.outline", serde_json::json!({})), e);
+        let g = with_effect(Node::group(NodeId(20), vec![Arc::new(shape)]), effect("pathfinder.divide", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        let got: f64 = out.iter().map(|n| area(n)).sum();
+        assert!(got > least && got < most, "{id}: {got}");
+        let bounds = out.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(bounds.x0.abs() < 1.01 && (bounds.x1 - right).abs() < 1.01, "{id}: {bounds:?}");
+        for n in &out {
+            assert_eq!(n.appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "{id}: the compound shape's fill");
+        }
+    }
+}
+
+/// Past the budget a compound shape's members take part as their own shapes, as without an effect,
+/// and an evaluation that requires whole effects fails.
+#[test]
+fn a_nested_compound_shape_past_its_budget_takes_part_as_its_members() {
+    for id in ["pathfinder.divide", "pathfinder.outline"] {
+        let mut shape = crossing_bars(130, id);
+        shape.extras_mut().compound_shape = true;
+        assert_eq!(member_leaves(None, &shape, None).len(), 260, "{id}");
+        assert_eq!(crate::try_whole_effects(|| member_leaves(None, &shape, None).len()), Err(crate::IncompleteEffect), "{id}");
+        // They keep their own paint.
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let own = member_leaves(None, &shape, None);
+        assert_eq!(own.len(), 260, "{id}");
+        assert!(own.iter().all(|n| n.appearance.fill_paint() == red), "{id}: the members' own fill");
+    }
+}
+
+/// The one path of a compound shape without fills and strokes has none, also with Outline. An unplaced
+/// gradient stays unplaced on it, across both of its squares.
+#[test]
+fn a_nested_compound_shape_with_an_effect_has_the_paint_of_its_own() {
+    let gradient = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    for id in ["pathfinder.divide", "pathfinder.outline"] {
+        for items in [vec![], vec![gradient.clone()]] {
+            let mut shape =
+                with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]), effect(id, serde_json::json!({})));
+            shape.extras_mut().compound_shape = true;
+            shape.appearance.items = items.clone();
+            let out = member_leaves(None, &shape, None);
+            let [one] = &out[..] else { panic!("{id}: one path: {out:?}") };
+            assert_eq!(one.appearance.items, items, "{id}");
+            assert!((area(one) - 200.0).abs() < 0.01, "{id}: {}", area(one));
+        }
+    }
+}
+
+/// A Trap effect or a hidden Pathfinder effect on a nested compound shape leaves its area, with the
+/// hole.
+#[test]
+fn a_nested_compound_shape_without_an_operation_takes_part_as_its_area() {
+    let mut hidden = framed_shape("pathfinder.outline", serde_json::json!({}));
+    hidden.appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    for shape in [framed_shape(crate::trap::TRAP, serde_json::json!({})), hidden] {
+        let (got, _) = combined(vec![Arc::new(shape)], "pathfinder.add");
+        assert!((got - 800.0).abs() < 0.01, "{got}");
+    }
+}
+
+/// `n` with one fill of its own, in green.
+fn with_green_fill(mut n: Node) -> Node {
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))))];
+    n
+}
+
+/// A square from `x` to `x + 10` without a fill or stroke.
+fn bare_sq(id: u64, x: f64) -> Arc<Node> {
+    let mut n = (*sq(id, x, Color::BLACK)).clone();
+    n.appearance.items.clear();
+    Arc::new(n)
+}
+
+/// The paths that `n` takes part in a Pathfinder effect as, back to front.
+fn operands(n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
+    let mut out = vec![];
+    operand_leaves(None, n, hook, &SymbolNodes::default(), Some(&OwnPaint::default()), &mut out);
+    out
+}
+
+/// With Remove Unpainted Artwork, Divide keeps the pieces that a nested group's own fill paints, at
+/// any depth of plain groups and after a Pathfinder effect of the nested group, and paints them with
+/// that fill. Without the fill it leaves them out.
+#[test]
+fn divide_keeps_the_pieces_a_nested_groups_own_fill_paints() {
+    let green = Some(Color::rgb(0.0, 1.0, 0.0));
+    let plain = Node::group(NodeId(11), vec![bare_sq(2, 5.0)]);
+    let deeper = |n: Node| Node::group(NodeId(12), vec![Arc::new(n)]);
+    let cut = with_effect(Node::group(NodeId(11), vec![bare_sq(2, 5.0), bare_sq(3, 12.0)]), effect("pathfinder.subtract", serde_json::json!({})));
+    // The red square, 0 to 10, keeps 0 to 5; the nested group draws from 5 to 15, or to 12 when cut.
+    for (inner, filled, painted) in [
+        (plain.clone(), with_green_fill(plain.clone()), 100.0),
+        (deeper(plain.clone()), deeper(with_green_fill(plain.clone())), 100.0),
+        (deeper(plain.clone()), with_green_fill(deeper(plain)), 100.0),
+        (cut.clone(), with_green_fill(cut), 70.0),
+    ] {
+        for (member, want) in [(inner, 0.0), (filled, painted)] {
+            let g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), Arc::new(member)]);
+            let g = with_effect(g, effect("pathfinder.divide", serde_json::json!({"removeUnpainted": true})));
+            let out = pathfinder_children(None, &g, None).unwrap();
+            let of = |color: Option<Color>| -> f64 { out.iter().filter(|n| n.appearance.fill_paint().color() == color).map(|n| area(n)).sum() };
+            assert!((of(Some(Color::rgb(1.0, 0.0, 0.0))) - 50.0).abs() < 0.01, "{out:?}");
+            assert!((of(green) - want).abs() < 0.01, "{}, not {want}: {out:?}", of(green));
+            let total: f64 = out.iter().map(|n| area(n)).sum();
+            assert!((total - 50.0 - want).abs() < 0.01, "{total}: {out:?}");
+        }
+    }
+}
+
+/// The result of Add takes the fill of a nested group in front with the fill of its member, in the
+/// order that the group's contents slot gives.
+#[test]
+fn add_takes_a_nested_groups_own_fill_in_its_order() {
+    let (blue, green) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(0.0, 1.0, 0.0));
+    for (slot, want) in [(0, [blue, green]), (1, [green, blue])] {
+        let mut front = with_green_fill(Node::group(NodeId(11), vec![sq(2, 5.0, blue)]));
+        front.appearance.set_contents_at(slot);
+        let g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(front)]);
+        let out = pathfinder_children(None, &with_effect(g, effect("pathfinder.add", serde_json::json!({}))), None).unwrap();
+        assert_eq!(out.len(), 1, "slot {slot}");
+        assert!((area(&out[0]) - 150.0).abs() < 0.01, "slot {slot}");
+        let fills: Vec<Color> = out[0].appearance.items.iter().filter(|i| paints(i)).filter_map(|i| i.paint().color()).collect();
+        assert_eq!(fills, want, "slot {slot}: bottom to top");
+    }
+}
+
+/// A member's opacity and blend mode stay on its own fill, and those of a group inside a reshaped
+/// one are on the path with that group's fill.
+#[test]
+fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
+    let seen = |i: &AppearanceItem| (i.opacity(), i.blend());
+    let mut member = (*sq(1, 0.0, Color::BLACK)).clone();
+    (member.opacity, member.blend) = (0.5, BlendMode::Multiply);
+    let filled = with_green_fill(Node::group(NodeId(11), vec![Arc::new(member)]));
+    let out = operands(&filled, None);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].opacity, out[0].blend), (1.0, BlendMode::Normal));
+    let got: Vec<_> = out[0].appearance.items.iter().map(seen).collect();
+    assert_eq!(got, [(0.5, BlendMode::Multiply), (1.0, BlendMode::Normal)], "the member's fill, then the group's");
+    // The area of a compound shape takes the paths alone.
+    let out = member_leaves(None, &filled, None);
+    assert_eq!(out.iter().map(|l| l.appearance.items.iter().filter(|i| paints(i)).count()).collect::<Vec<_>>(), [1]);
+
+    let mut inner = with_green_fill(Node::group(NodeId(11), vec![bare_sq(1, 0.0)]));
+    (inner.opacity, inner.blend) = (0.5, BlendMode::Multiply);
+    let moved = with_effect(Node::group(NodeId(12), vec![Arc::new(inner)]), effect("distort.transform", serde_json::json!({"moveH": 10})));
+    let out = operands(&moved, None);
+    assert_eq!(out.len(), 1);
+    assert!((out[0].geometric_bounds().unwrap().x0 - 10.0).abs() < 0.01);
+    assert_eq!((out[0].opacity, out[0].blend), (0.5, BlendMode::Multiply));
+    let got: Vec<_> = out[0].appearance.items.iter().map(seen).collect();
+    assert_eq!(got, [(1.0, BlendMode::Normal)], "the group's fill");
+}
+
+/// Where a group further out paints the same path, the opacity and blend mode of a nested group are on
+/// each fill inside it. A fill that an opaque one hides does not show through that one.
+#[test]
+fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() {
+    let (black, green) = (Color::BLACK, Color::rgb(0.0, 1.0, 0.0));
+    let (multiply, outer) = (BlendMode::Multiply, (Some(green), 1.0, BlendMode::Normal));
+    for (fill_opacity, want) in
+        [(1.0, vec![(Some(green), 0.5, multiply), outer]), (0.5, vec![(Some(black), 0.5, multiply), (Some(green), 0.25, multiply), outer])]
+    {
+        let mut inner = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
+        inner.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, fill_opacity, BlendMode::Normal));
+        let around = with_green_fill(Node::group(NodeId(12), vec![Arc::new(half(inner))]));
+        let out = operands(&around, None);
+        assert_eq!(out.len(), 1);
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect();
+        assert_eq!(got, want, "the fills inside, then the fill of the group around");
+    }
+}
+
+/// A hidden effect on a fill does not change what the fill covers: with one on the hiding fill, on the
+/// fill below it or on both, the lower fill still does not show through the opacity of the group, and
+/// an isolated fill above an opaque one keeps its blend mode.
+#[test]
+fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
+    let shadow = |visible: bool| Effect { visible, ..effect("stylize.dropShadow", serde_json::json!({})) };
+    // The color, opacity and blend mode of each fill: the lower one is black and the upper one green.
+    let looks = |member: Node| -> Vec<(Option<Color>, f32, BlendMode)> {
+        let out = operands(&with_green_fill(Node::group(NodeId(12), vec![Arc::new(member)])), None);
+        assert_eq!(out.len(), 1);
+        out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect()
+    };
+    let (lower, upper) = (Some(Color::BLACK), Some(Color::rgb(0.0, 1.0, 0.0)));
+    let once = |fill| (fill, 0.5, BlendMode::Multiply);
+    let (whole, outer) = ((lower, 1.0, BlendMode::Normal), (upper, 1.0, BlendMode::Normal));
+    let two = |on: &[usize], visible: bool| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        // `sq` has a stroke without paint above its fill, which would be the second item.
+        n.appearance.items.retain(AppearanceItem::is_fill);
+        n.appearance.items.extend(with_green_fill(Node::group(NodeId(11), vec![])).appearance.items.clone());
+        assert!(n.appearance.items.len() == 2 && n.appearance.items.iter().all(paints), "two painted fills");
+        on.iter().for_each(|&i| n.appearance.items[i].effects_mut().push(shadow(visible)));
+        n
+    };
+    for on in [&[0][..], &[1], &[0, 1]] {
+        assert_eq!(looks(half(two(on, false))), [once(upper), outer], "a hidden effect on the fills {on:?}");
+        assert_eq!(looks(half(two(on, true))), [once(lower), once(upper), outer], "a visible effect on the fills {on:?}");
+
+        let isolated = |visible: bool| {
+            let mut n = two(on, visible);
+            item_drawn_in(&mut n.appearance.items[1], 0.5, BlendMode::Multiply);
+            n.isolate = true;
+            n
+        };
+        assert_eq!(looks(isolated(false)), [whole, once(upper), outer], "isolated, with a hidden effect on the fills {on:?}");
+        let normal = (upper, 0.5, BlendMode::Normal);
+        assert_eq!(looks(isolated(true)), [whole, normal, outer], "isolated, with a visible effect on the fills {on:?}");
+    }
+}
+
+/// `n` at 50% opacity in Multiply.
+fn half(mut n: Node) -> Node {
+    (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+    n
+}
+
+/// Every path that a member of an operation takes part as has the opacity and blend mode of that
+/// member once, whether it is a group, a layer or an object with art of its own. A plain group, and a
+/// group with a geometry effect, each at 50% around it, halve the opacity once more.
+#[test]
+fn each_path_of_a_nested_group_has_the_transparency_of_the_group_once() {
+    let moved = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by}));
+    let group = |members: Vec<Arc<Node>>| Node::group(NodeId(11), members);
+    let square = || sq(1, 0.0, Color::BLACK);
+    let moved_square = || Arc::new(with_effect((*square()).clone(), moved(20.0)));
+    let instance = || Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut layer = Node::layer(NodeId(11), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+    layer.children_mut().unwrap().push(square());
+    let mut plain_shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    plain_shape.appearance.effects.clear();
+    let blend = NodeKind::Blend { children: vec![square()], spec: Default::default() };
+    for (name, n) in [
+        ("a group", group(vec![square(), sq(2, 5.0, Color::BLACK)])),
+        ("a layer", layer),
+        ("a plain group deeper", group(vec![Arc::new(Node::group(NodeId(12), vec![square()]))])),
+        ("a clipping group", Node::new(NodeId(11), NodeKind::Group { children: vec![square(), sq(2, 5.0, Color::BLACK)], clip: true })),
+        ("a group with an opacity mask", masked_by(group(vec![square()]), white_square(5), true)),
+        ("a group with a fill and an opacity mask", masked_by(with_green_fill(group(vec![square()])), white_square(5), true)),
+        ("a group with a fill", with_green_fill(group(vec![bare_sq(1, 0.0)]))),
+        ("a group with a fill and a moved member", with_green_fill(group(vec![moved_square()]))),
+        (
+            "a group with an operation",
+            with_effect(group(vec![square(), sq(2, 5.0, Color::BLACK)]), effect("pathfinder.divide", serde_json::json!({}))),
+        ),
+        ("a group with a Transform effect", with_effect(group(vec![square()]), moved(5.0))),
+        ("a compound shape", plain_shape),
+        ("a compound shape with an operation", framed_shape("pathfinder.outline", serde_json::json!({}))),
+        ("a blend", Node::new(NodeId(4), blend)),
+        ("an envelope", in_an_envelope(square())),
+        ("a symbol instance", instance()),
+        ("a symbol instance with a Transform effect", with_effect(instance(), moved(5.0))),
+    ] {
+        let n = half(n);
+        let around = half(Node::group(NodeId(20), vec![Arc::new(n.clone())]));
+        let reshaped = with_effect(around.clone(), moved(1.0));
+        for (n, opacity) in [(n, 0.5), (around, 0.25), (reshaped, 0.25)] {
+            let out = operands(&n, Some(&holder_hook));
+            assert_ne!(out.len(), 0, "{name}");
+            for l in &out {
+                assert_eq!((l.opacity, l.blend), (opacity, BlendMode::Multiply), "{name}: {l:?}");
+            }
+        }
+    }
+}
+
+/// The blend modes inside a member that isolates its blending do not reach the art below the results
+/// of an operation around it: those in a nested group or a symbol instance, and those of the fills of
+/// a path or compound shape. The own blend mode of the member does.
+#[test]
+fn a_member_that_isolates_its_blending_keeps_the_blend_modes_inside_it() {
+    let isolated = |member: Node| {
+        let mut n = Node::group(NodeId(12), vec![Arc::new(member)]);
+        n.isolate = true;
+        n
+    };
+    let multiplied = || half(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
+    let mut multiplied_fill = (*sq(1, 0.0, Color::BLACK)).clone();
+    multiplied_fill.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.5, BlendMode::Multiply));
+    let screen = |mut n: Node| {
+        n.blend = BlendMode::Screen;
+        n
+    };
+    let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    shape.appearance.effects.clear();
+    shape.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 1.0, BlendMode::Multiply));
+    shape.isolate = true;
+    let moved_shape = with_effect(shape.clone(), effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let mut isolated_path = multiplied_fill.clone();
+    isolated_path.isolate = true;
+    let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.isolate = true;
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| Node::group(n.id, vec![Arc::new(multiplied_fill.clone())]));
+    // A shadow has a blend mode of its own.
+    let with_shadow = |mode: &str| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        n.appearance.items[0].effects_mut().push(effect("stylize.dropShadow", serde_json::json!({"mode": mode})));
+        n
+    };
+    let mut two_fills = multiplied_fill.clone();
+    two_fills.appearance.items.extend(multiplied_fill.appearance.items.clone());
+    let mut overprinting = multiplied_fill.clone();
+    overprinting.appearance.items.iter_mut().for_each(|i| {
+        if let AppearanceItem::Fill(f) = i {
+            f.overprint = true;
+        }
+    });
+    // The transparency of the result, whether it is isolated and the blend mode of its fills. A lone
+    // plain fill of an isolated result is in Normal mode in place of the isolation.
+    let (normal_mode, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    for (n, opacity, blend, isolate, fills) in [
+        (isolated(multiplied()), 0.5, normal_mode, false, normal_mode),
+        (screen(isolated(multiplied())), 0.5, BlendMode::Screen, false, normal_mode),
+        (isolated(multiplied_fill.clone()), 1.0, normal_mode, false, normal_mode),
+        (isolated(two_fills.clone()), 1.0, normal_mode, true, multiply),
+        (isolated(overprinting), 1.0, normal_mode, true, multiply),
+        (multiplied_fill.clone(), 1.0, normal_mode, false, multiply),
+        (isolated_path.clone(), 1.0, normal_mode, false, normal_mode),
+        (screen(isolated_path.clone()), 1.0, BlendMode::Screen, false, normal_mode),
+        (instance, 1.0, normal_mode, false, normal_mode),
+        (with_shadow("multiply"), 1.0, normal_mode, false, normal_mode),
+        (isolated(with_shadow("multiply")), 1.0, normal_mode, true, normal_mode),
+        (isolated(with_shadow("normal")), 1.0, normal_mode, false, normal_mode),
+        (shape, 1.0, normal_mode, false, normal_mode),
+        (moved_shape, 1.0, normal_mode, false, normal_mode),
+    ] {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.divide", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, Some(&hook)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].opacity, out[0].blend, out[0].isolate), (opacity, blend, isolate));
+        let got: Vec<_> = out[0].appearance.items.iter().filter(|i| paints(i)).map(AppearanceItem::blend).collect();
+        assert_ne!(got.len(), 0);
+        assert!(got.iter().all(|b| *b == fills), "{got:?}, not {fills:?}");
+    }
+    // Outline draws the edges in the paint of the fill, without its shadow.
+    for (n, stroke) in
+        [(multiplied_fill.clone(), multiply), (isolated(multiplied_fill.clone()), normal_mode), (isolated(with_shadow("multiply")), normal_mode)]
+    {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.outline", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_ne!(out.len(), 0);
+        for edge in &out {
+            assert_eq!((edge.isolate, edge.appearance.items[0].blend()), (false, stroke));
+        }
+    }
+    // With the fill of a group further out, on the same path, above the contents.
+    let mut on_opaque = (*sq(1, 0.0, Color::BLACK)).clone();
+    on_opaque.appearance.items.extend(multiplied_fill.appearance.items.clone());
+    // An isolated path of two opaque fills, red below black in Multiply, at 50% and in Screen.
+    let mut covering = (*sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0))).clone();
+    let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    item_drawn_in(&mut top, 1.0, multiply);
+    covering.appearance.items.push(top);
+    covering.isolate = true;
+    let mut faded = covering.clone();
+    faded.opacity = 0.5;
+    let normal = |opacity: f32| (opacity, BlendMode::Normal);
+    for (member, want) in [
+        // The top fill is in Normal mode here, so the fill it hides does not show through it.
+        (faded, vec![normal(0.5), normal(1.0)]),
+        (screen(covering.clone()), vec![(1.0, BlendMode::Screen), normal(1.0)]),
+        (covering, vec![normal(1.0), (1.0, multiply), normal(1.0)]),
+        (isolated(multiplied()), vec![normal(0.5), normal(1.0)]),
+        (isolated_path, vec![normal(0.5), normal(1.0)]),
+        (isolated(two_fills), vec![normal(0.5), normal(0.5), normal(1.0)]),
+        // Nothing below the member shows through its opaque fill.
+        (isolated(on_opaque), vec![normal(1.0), (0.5, BlendMode::Multiply), normal(1.0)]),
+    ] {
+        let mut filled = with_green_fill(Node::group(NodeId(13), vec![Arc::new(member)]));
+        filled.appearance.set_contents_at(0);
+        let out = operands(&filled, None);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].isolate);
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        assert_eq!(got, want, "the member's fills, then the group's");
+        if got.len() == 2 {
+            assert_eq!(out[0].appearance.items[0].paint().color(), Some(Color::BLACK), "the member's top fill");
+        }
+    }
+}
+
+/// The opacity and blend mode of a group inside a symbol's art are on its paths, with those of the
+/// instance.
+#[test]
+fn a_group_in_a_symbol_has_its_transparency_and_that_of_the_instance() {
+    let hook = |n: &Node| {
+        matches!(n.kind, NodeKind::SymbolInstance { .. })
+            .then(|| Node::group(n.id, vec![Arc::new(half(Node::group(NodeId(12), vec![sq(4, 0.0, Color::BLACK)])))]))
+    };
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    let moved = with_effect(instance.clone(), effect("distort.transform", serde_json::json!({"moveH": 5})));
+    for n in [instance, moved] {
+        for (n, want) in [(n.clone(), 0.5), (half(n), 0.25)] {
+            let got: Vec<_> = operands(&n, Some(&hook)).iter().map(|l| (l.id, l.opacity, l.blend)).collect();
+            assert_eq!(got, [(NodeId(4), want, BlendMode::Multiply)]);
+        }
+    }
+}
+
+/// The pieces of Divide and the result of Add have the opacity and blend mode of the nested group
+/// that they take their paint from, multiplied by the opacity of the member.
+#[test]
+fn the_results_of_an_operation_have_the_transparency_of_a_nested_group() {
+    let results = |id: &str, front: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(front)]), effect(id, serde_json::json!({})));
+        let mut got: Vec<_> = pathfinder_children(None, &g, None).unwrap().iter().map(|n| (n.id, n.opacity, n.blend)).collect();
+        got.sort_by_key(|(id, ..)| *id);
+        got
+    };
+    let (back, multiply) = ((NodeId(1), 1.0, BlendMode::Normal), BlendMode::Multiply);
+    let member = sq(2, 5.0, Color::rgb(1.0, 0.0, 0.0));
+    let mut faded = (*member).clone();
+    faded.opacity = 0.5;
+    for (member, opacity) in [(member, 0.5), (Arc::new(faded), 0.25)] {
+        let nested = half(Node::group(NodeId(11), vec![member]));
+        let front = (NodeId(2), opacity, multiply);
+        assert_eq!(results("pathfinder.divide", nested.clone()), [back, front, front]);
+        assert_eq!(results("pathfinder.add", nested), [front]);
+    }
+}
+
+/// Where a nested group is in front, the faces of Hard Mix and Soft Mix have the opacity and blend mode
+/// of the group and of its front member. Where its own fill is in front on a path of its own, they have
+/// those of the group alone.
+#[test]
+fn mixes_have_the_transparency_of_a_nested_group() {
+    let cyan = (NodeId(1), 1.0, BlendMode::Normal);
+    let plain = Node::group(NodeId(11), vec![sq(2, 5.0, Color::BLACK)]);
+    let mut faded = plain.clone();
+    faded.children_mut().unwrap()[0] = Arc::new(half((*sq(2, 5.0, Color::BLACK)).clone()));
+    // The effect of the member moves its shape off the one that the fill paints.
+    let offset = with_effect((*bare_sq(2, 5.0)).clone(), effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    let mut filled = with_green_fill(Node::group(NodeId(11), vec![Arc::new(half(offset))]));
+    filled.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.25, BlendMode::Screen));
+    filled.appearance.set_contents_at(0);
+    let filled = half(filled);
+    let up = || effect("distort.transform", serde_json::json!({"moveV": 1}));
+    let nudged = with_effect(Node::group(NodeId(12), vec![Arc::new(with_effect(filled.clone(), up()))]), up());
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        for (n, opacity) in [(plain.clone(), 0.5), (faded.clone(), 0.25)] {
+            let front = (NodeId(2), opacity, BlendMode::Multiply);
+            assert_eq!(mixed_faces(id, half(n)), [cyan, front, front], "{id}");
+        }
+        for n in [filled.clone(), nudged.clone()] {
+            let got = mixed_faces(id, n);
+            let of_fill: Vec<_> = got.iter().filter(|(object, ..)| *object == NodeId(11)).collect();
+            assert!(of_fill.len() >= 2, "{id}: {got:?}");
+            for (_, opacity, blend) in of_fill {
+                assert_eq!((*opacity, *blend), (0.5, BlendMode::Multiply), "{id}: {got:?}");
+            }
+        }
+    }
+}
+
+/// A nested operation past the budget takes part as its members, each with the opacity and blend mode
+/// of the nested group once.
+#[test]
+fn the_members_of_a_nested_group_past_its_budget_have_its_transparency() {
+    let out = operands(&half(crossing_bars(130, "pathfinder.divide")), None);
+    assert_eq!(out.len(), 260);
+    for l in &out {
+        assert_eq!((l.opacity, l.blend), (0.5, BlendMode::Multiply));
+    }
+}
+
+/// The opacity and blend mode of a nested group or layer with a fill of its own apply once to the
+/// paths that it takes part as, over all the fills of a path together: a member's shape and a path
+/// of the group's fill. So they do with a Transform effect on the group or around it, in a group
+/// like it, whose fill does not take them, when the group is the art of an instance, and in a mix.
+#[test]
+fn a_nested_groups_own_transparency_is_once_on_each_of_its_paths() {
+    type Look = (f32, BlendMode);
+    // The transparency of each path and of each of its fills.
+    let look = |n: &Node, hook: Option<OutlineHook>| -> Vec<(NodeId, Look, Vec<Look>)> {
+        let fills = |l: &Node| l.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.opacity(), i.blend())).collect();
+        operands(n, hook).iter().map(|l| (l.id, (l.opacity, l.blend), fills(l))).collect()
+    };
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 20}));
+    let (plain, once) = ((1.0, BlendMode::Normal), (0.5, BlendMode::Multiply));
+    let filled = |member: Arc<Node>| half(with_green_fill(Node::group(NodeId(11), vec![member])));
+    let mut layer = half(with_green_fill(Node::layer(NodeId(11), "Layer", vectorcraft_doc::LayerColor::Preset(0))));
+    layer.children_mut().unwrap().push(bare_sq(1, 0.0));
+    let away = Arc::new(with_effect((*sq(1, 0.0, Color::BLACK)).clone(), moved()));
+    let around = |member: Arc<Node>| half(with_green_fill(Node::group(NodeId(12), vec![Arc::new(filled(member))])));
+    let in_moved = with_effect(Node::group(NodeId(12), vec![Arc::new(filled(sq(1, 0.0, Color::BLACK)))]), moved());
+    for (name, n, want) in [
+        ("an unfilled member", filled(bare_sq(1, 0.0)), vec![(NodeId(1), once, vec![plain])]),
+        ("a filled member", filled(sq(1, 0.0, Color::BLACK)), vec![(NodeId(1), once, vec![plain, plain])]),
+        ("a layer", layer, vec![(NodeId(1), once, vec![plain])]),
+        ("a member that an effect moves", filled(away), vec![(NodeId(1), once, vec![plain]), (NodeId(11), once, vec![plain])]),
+        ("a group that an effect moves", with_effect(filled(bare_sq(1, 0.0)), moved()), vec![(NodeId(1), once, vec![plain])]),
+        ("a group in one that an effect moves", in_moved, vec![(NodeId(1), once, vec![plain, plain])]),
+        ("a group like it around", around(bare_sq(1, 0.0)), vec![(NodeId(1), once, vec![once, plain])]),
+        // The fill of the inner group hides that of the member, which must not show through it.
+        ("a filled member with a group like it around", around(sq(1, 0.0, Color::BLACK)), vec![(NodeId(1), once, vec![once, plain])]),
+    ] {
+        assert_eq!(look(&n, None), want, "{name}");
+    }
+
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| filled(bare_sq(1, 0.0)));
+    let instance = half(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }));
+    for n in [instance.clone(), with_effect(instance, moved())] {
+        assert_eq!(look(&n, Some(&hook)), [(NodeId(1), once, vec![plain])], "the art of an instance");
+    }
+
+    // A face of a mix has it too where the group's fill is in front on a path of its own.
+    let member = Arc::new(with_effect((*bare_sq(2, 0.0)).clone(), moved()));
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        assert_eq!(mixed_faces(id, filled(member.clone())), [(NodeId(2), 0.5, BlendMode::Multiply), (NodeId(11), 0.5, BlendMode::Multiply)], "{id}");
+    }
+}
+
+/// A group's own fill does not paint the art of a symbol instance in it, at any depth of plain
+/// groups, with a Transform effect on the instance or without one: the canvas leaves it out
+/// ([`member_shapes`]). The fill is above the contents, so the squares it paints come last.
+#[test]
+fn a_nested_groups_own_fill_leaves_symbol_instances_as_they_are() {
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    let moved = with_effect(instance.clone(), effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let hook = |n: &Node| {
+        matches!(n.kind, NodeKind::SymbolInstance { .. })
+            .then(|| Node::group(n.id, vec![sq(4, 20.0, Color::rgb(1.0, 0.0, 0.0)), sq(5, 40.0, Color::BLACK)]))
+    };
+    for n in [instance, moved] {
+        let n = Arc::new(n);
+        for inner in [n.clone(), Arc::new(Node::group(NodeId(12), vec![n]))] {
+            let g = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), inner, sq(2, 60.0, Color::BLACK)]));
+            assert_eq!(member_shapes(None, &g).len(), 2, "the canvas paints the two squares");
+            let out = operands(&g, Some(&hook));
+            let got: Vec<(NodeId, usize)> = out.iter().map(|l| (l.id, l.appearance.items.iter().filter(|i| paints(i)).count())).collect();
+            assert_eq!(got, [(NodeId(4), 1), (NodeId(5), 1), (NodeId(1), 2), (NodeId(2), 2)]);
+        }
+    }
+}
+
+/// Gives an instance of the symbol "holder" as [`filled_group_with_instance`] and one of any
+/// other symbol as the red square 7.
+fn holder_hook(n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let art = if symbol == "holder" { filled_group_with_instance() } else { sq(7, 20.0, Color::rgb(1.0, 0.0, 0.0)) };
+    Some(Node::group(n.id, vec![art]))
+}
+
+/// A group with a green fill of its own over the black square 6 and an instance of "square".
+fn filled_group_with_instance() -> Arc<Node> {
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY });
+    Arc::new(with_green_fill(Node::group(NodeId(11), vec![sq(6, 0.0, Color::BLACK), Arc::new(instance)])))
+}
+
+/// The id of each path that `n` takes part as and the number of fills and strokes that paint it.
+fn painted_leaves(n: &Node) -> Vec<(NodeId, usize)> {
+    operands(n, Some(&holder_hook)).iter().map(|l| (l.id, l.appearance.items.iter().filter(|i| paints(i)).count())).collect()
+}
+
+/// The own fill of a group inside a symbol's art, a blend or a group with a geometry effect does not
+/// paint the instance of another symbol in that group: the canvas leaves it out ([`member_shapes`]).
+#[test]
+fn a_filled_group_in_a_symbol_or_a_live_object_leaves_the_instances_in_it_as_they_are() {
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 5}));
+    let filled = filled_group_with_instance();
+    assert_eq!(member_shapes(None, &filled).len(), 1, "the canvas paints the square");
+    let holder = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "holder".into(), xf: craft_geom::Affine::IDENTITY });
+    let blend = Node::new(NodeId(4), NodeKind::Blend { children: vec![filled.clone()], spec: Default::default() });
+    for (name, n) in [
+        ("an instance", holder.clone()),
+        ("an instance with an effect", with_effect(holder, moved())),
+        ("a blend", blend),
+        ("a group with an effect", with_effect((*filled).clone(), moved())),
+    ] {
+        let n = Node::group(NodeId(12), vec![Arc::new(n)]);
+        assert_eq!(painted_leaves(&n), [(NodeId(7), 1), (NodeId(6), 2)], "{name}");
+    }
+    // Inside another group with an effect, the fill is art of its own, over the square alone.
+    let inner = with_effect((*filled).clone(), moved());
+    let outer = with_effect(Node::group(NodeId(12), vec![Arc::new(inner)]), moved());
+    assert_eq!(painted_leaves(&outer), [(NodeId(6), 1), (NodeId(7), 1), (NodeId(11), 1)]);
+}
+
+/// `content` in an envelope with an Arc warp.
+fn in_an_envelope(content: Arc<Node>) -> Node {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![content],
+        kind: Box::new(kind),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    Node::new(NodeId(4), envelope)
+}
+
+/// An envelope distorts the art of the instances in it, so the own fill of a group in the envelope
+/// paints that art too, as on the canvas.
+#[test]
+fn a_filled_group_in_an_envelope_paints_the_instances_in_it() {
+    assert_eq!(painted_leaves(&in_an_envelope(filled_group_with_instance())), [(NodeId(6), 2), (NodeId(7), 2)]);
+}
+
+/// The same for an instance in the art of another symbol, also when the hook gives the art of the
+/// inner instance as a path and not as a group.
+#[test]
+fn a_filled_group_in_an_envelope_paints_the_nested_instances_in_it() {
+    let instance =
+        |id: u64, symbol: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY }));
+    let filled = Arc::new(with_green_fill(Node::group(NodeId(11), vec![sq(6, 0.0, Color::BLACK), instance(3, "outer")])));
+    for grouped in [true, false] {
+        let hook = |n: &Node| {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+            let square = sq(7, 20.0, Color::rgb(1.0, 0.0, 0.0));
+            Some(match (symbol.as_str(), grouped) {
+                ("outer", _) => Node::group(n.id, vec![instance(5, "inner")]),
+                (_, true) => Node::group(n.id, vec![square]),
+                (_, false) => (*square).clone(),
+            })
+        };
+        let got: Vec<(NodeId, usize)> = operands(&in_an_envelope(filled.clone()), Some(&hook))
+            .iter()
+            .map(|l| (l.id, l.appearance.items.iter().filter(|i| paints(i)).count()))
+            .collect();
+        assert_eq!(got, [(NodeId(6), 2), (NodeId(7), 2)], "the inner art as a group: {grouped}");
+    }
+}
+
+/// The own fill of a group around an envelope, or around a group with a Pathfinder effect, does not
+/// paint the instances in there: the canvas leaves them out ([`member_shapes`]).
+#[test]
+fn a_groups_own_fill_leaves_the_instances_deeper_inside_as_they_are() {
+    let instance = || Arc::new(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY }));
+    let in_envelope = in_an_envelope(Arc::new(Node::group(NodeId(12), vec![sq(6, 0.0, Color::BLACK), instance()])));
+    let divided =
+        with_effect(Node::group(NodeId(12), vec![sq(6, 0.0, Color::BLACK), instance()]), effect("pathfinder.divide", serde_json::json!({})));
+    for (name, n) in [("an envelope", in_envelope), ("an operation", divided)] {
+        let filled = with_green_fill(Node::group(NodeId(11), vec![Arc::new(n)]));
+        assert_eq!(member_shapes(None, &filled).len(), 1, "{name}: the canvas paints the square");
+        let got = painted_leaves(&filled);
+        let of = |id: u64| got.iter().filter(|(i, _)| *i == NodeId(id)).map(|(_, n)| *n).collect::<Vec<_>>();
+        assert_eq!(of(7), [1], "{name}: {got:?}");
+        assert_eq!(got.iter().map(|(_, n)| n).sum::<usize>(), 3, "{name}, the black square, the green fill over it and the instance: {got:?}");
+    }
+}
+
+/// `n`, a group with one fill or stroke of its own, with that below or above its contents.
+fn with_item_slots(n: &Node) -> [Node; 2] {
+    [1, 0].map(|slot| {
+        let mut n = n.clone();
+        n.appearance.set_contents_at(slot);
+        n
+    })
+}
+
+/// A nested group's own fill takes part where the canvas paints it: on the members' own paths, not
+/// where the geometry and Pathfinder effects of the members put them. The members take part as their
+/// effects draw them. Subtract with such a group in front cuts away both.
+#[test]
+fn a_nested_groups_own_fill_takes_part_on_the_members_own_paths() {
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 20}));
+    let object = Arc::new(with_effect((*sq(2, 0.0, Color::BLACK)).clone(), moved()));
+    let plain = |id: u64, members: Vec<Arc<Node>>| Node::group(NodeId(id), members);
+    let cut = with_effect(plain(12, vec![sq(2, 0.0, Color::BLACK), sq(3, 5.0, Color::BLACK)]), effect("pathfinder.subtract", serde_json::json!({})));
+    let mut fill_moved = with_green_fill(plain(11, vec![sq(2, 0.0, Color::BLACK)]));
+    fill_moved.appearance.items[0].effects_mut().push(moved());
+    // The black shape draws from 20 to 30, and the fill paints 0 to 10.
+    for (name, n, gone) in [
+        ("a fill's effect", with_green_fill(plain(11, vec![sq_with_fill_effect(2, 0.0, moved())])), 200.0),
+        ("an object's effect", with_green_fill(plain(11, vec![object.clone()])), 200.0),
+        ("a group deeper", with_green_fill(plain(11, vec![Arc::new(plain(12, vec![object]))])), 200.0),
+        // The operation leaves 0 to 5, and the fill paints 0 to 15.
+        ("an operation", with_green_fill(plain(11, vec![Arc::new(cut)])), 150.0),
+        // The fill draws from 20 to 30, and the black square stays.
+        ("the group's fill's effect", fill_moved, 200.0),
+    ] {
+        for n in with_item_slots(&n) {
+            let back = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), black());
+            let (got, _) = combined(vec![Arc::new(back), Arc::new(n)], "pathfinder.subtract");
+            assert!((got - (400.0 - gone)).abs() < 0.01, "{name}: {got}, not {}", 400.0 - gone);
+        }
+    }
+}
+
+/// The color and area of each piece that Divide with Remove Unpainted Artwork leaves of `n`.
+fn painted_pieces(n: Node) -> Vec<(Color, f64)> {
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.divide", serde_json::json!({"removeUnpainted": true})));
+    let out = pathfinder_children(None, &g, None).unwrap();
+    out.iter().map(|n| (top_painting_fill(&n.appearance).unwrap().paint().color().unwrap(), area(n))).collect()
+}
+
+/// Divide with Remove Unpainted Artwork keeps the piece that a nested group's own fill paints, where
+/// it paints it, and none where an effect moves an unpainted member to.
+#[test]
+fn divide_keeps_the_fill_of_a_group_whose_member_an_effect_moves() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    for by in [5.0, 30.0] {
+        let member = with_effect((*bare_sq(2, 0.0)).clone(), effect("distort.transform", serde_json::json!({"moveH": by})));
+        for n in with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![Arc::new(member)]))) {
+            let got = painted_pieces(n);
+            assert_ne!(got.len(), 0, "moved by {by}");
+            for (color, _) in &got {
+                assert_eq!(*color, green, "moved by {by}: {got:?}");
+            }
+            let total: f64 = got.iter().map(|(_, a)| a).sum();
+            assert!((total - 100.0).abs() < 0.01, "moved by {by}: {got:?}");
+        }
+    }
+}
+
+/// The own fill of a nested clipping group takes part in its clipping path, not on the whole members.
+#[test]
+fn a_nested_clipping_groups_own_fill_takes_part_in_its_clipping_path() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let clipped = Node::new(NodeId(11), NodeKind::Group { children: vec![bare_sq(1, 0.0), bare_sq(2, 5.0)], clip: true });
+    for n in with_item_slots(&with_green_fill(clipped)) {
+        let got = painted_pieces(n);
+        assert_ne!(got.len(), 0);
+        for (color, _) in &got {
+            assert_eq!(*color, green, "{got:?}");
+        }
+        let total: f64 = got.iter().map(|(_, a)| a).sum();
+        assert!((total - 100.0).abs() < 0.01, "{got:?}");
+    }
+}
+
+/// `n` with one 2 pt stroke of its own, in black.
+fn with_black_stroke(mut n: Node) -> Node {
+    n.appearance.items = vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+    n
+}
+
+/// A nested group's own stroke does not cover or replace the fill of a member, or of an object behind
+/// the group, when the stroke and the member have different shapes because an effect moves the member
+/// or reshapes the stroke. The stroke then takes no part.
+#[test]
+fn a_nested_groups_own_stroke_keeps_the_fills_of_its_members() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 5}));
+    let group = |member: Arc<Node>| with_black_stroke(Node::group(NodeId(11), vec![member]));
+    let stroke_with = |e: Effect| {
+        let mut n = group(sq(2, 0.0, red));
+        n.appearance.items[0].effects_mut().push(e);
+        n
+    };
+    for (name, n) in [
+        ("a moved member", group(Arc::new(with_effect((*sq(2, 0.0, red)).clone(), moved())))),
+        ("a moved fill", {
+            let mut member = (*sq(2, 0.0, red)).clone();
+            member.appearance.items[0].effects_mut().push(moved());
+            group(Arc::new(member))
+        }),
+        ("a moved stroke", stroke_with(moved())),
+        ("an offset stroke", stroke_with(effect("path.offsetPath", serde_json::json!({"offset": 5})))),
+    ] {
+        for n in with_item_slots(&n) {
+            let got = painted_pieces(n.clone());
+            assert_ne!(got.len(), 0, "{name}");
+            for (color, _) in &got {
+                assert_eq!(*color, red, "{name}: {got:?}");
+            }
+            let total: f64 = got.iter().map(|(_, a)| a).sum();
+            assert!((total - 100.0).abs() < 0.01, "{name}: {got:?}");
+
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.add", serde_json::json!({})));
+            let out = pathfinder_children(None, &g, None).unwrap();
+            assert_eq!(out.len(), 1, "{name}");
+            assert_eq!(top_painting_fill(&out[0].appearance).and_then(|i| i.paint().color()), Some(red), "{name}");
+            assert!((area(&out[0]) - 100.0).abs() < 0.01, "{name}: {}", area(&out[0]));
+        }
+    }
+    // The member draws from 20 to 30, in front of a square from 0 to 10.
+    let away = with_effect((*sq(2, 0.0, red)).clone(), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    for n in with_item_slots(&group(Arc::new(away))) {
+        let got = painted_pieces(Node::group(NodeId(12), vec![sq(1, 0.0, red), Arc::new(n)]));
+        let total: f64 = got.iter().map(|(_, a)| a).sum();
+        assert!((total - 200.0).abs() < 0.01, "{got:?}");
+    }
+}
+
+/// On a path of its own, a nested group's fill has the group's strokes on the other side of the
+/// contents with it.
+#[test]
+fn a_nested_groups_own_strokes_go_with_its_fill() {
+    let moved = with_effect((*sq(1, 0.0, Color::BLACK)).clone(), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let group = Node::group(NodeId(11), vec![Arc::new(moved)]);
+    let (fill, stroke) = (with_green_fill(group.clone()).appearance.items[0].clone(), with_black_stroke(group.clone()).appearance.items[0].clone());
+    // Back to front: the member is above a fill below the contents, and below one above them.
+    for (items, want) in [([fill.clone(), stroke.clone()], [(NodeId(11), 2), (NodeId(1), 1)]), ([stroke, fill], [(NodeId(1), 1), (NodeId(11), 2)])] {
+        let mut n = group.clone();
+        n.appearance.items = items.to_vec();
+        n.appearance.set_contents_at(1);
+        assert_eq!(painted_leaves(&n), want);
+    }
+}
+
+/// Hard Mix and Soft Mix keep the opacity and blend mode of a member whose group has a stroke of its
+/// own, also with another operation or a group with a geometry effect between.
+#[test]
+fn mixes_keep_the_transparency_of_a_member_in_a_painted_group() {
+    let mut member = (*sq(2, 5.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))).clone();
+    (member.opacity, member.blend) = (0.5, BlendMode::Multiply);
+    let plain = Node::group(NodeId(11), vec![Arc::new(member)]);
+    let added =
+        with_effect(Node::group(NodeId(12), vec![Arc::new(with_black_stroke(plain.clone()))]), effect("pathfinder.add", serde_json::json!({})));
+    let nudged = with_effect(Node::group(NodeId(13), vec![Arc::new(added.clone())]), effect("distort.transform", serde_json::json!({"moveV": 1})));
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        // The operation that is drawn on its own after a mix has them on the member's fill.
+        drop(mixed_faces(id, added.clone()));
+        let alone = pathfinder_children(None, &added, None).unwrap();
+        assert_eq!(alone.len(), 1);
+        assert_eq!((alone[0].opacity, alone[0].blend), (1.0, BlendMode::Normal));
+        assert_eq!(top_painting_fill(&alone[0].appearance).map(|i| (i.opacity(), i.blend())), Some((0.5, BlendMode::Multiply)));
+        for n in [plain.clone(), with_black_stroke(plain.clone()), added.clone(), nudged.clone()] {
+            let got = mixed_faces(id, n);
+            assert_eq!(got.len(), 3, "{id}: {got:?}");
+            for (object, opacity, blend) in got {
+                let want = if object == NodeId(1) { (1.0, BlendMode::Normal) } else { (0.5, BlendMode::Multiply) };
+                assert_eq!((opacity, blend), want, "{id}: {object:?}");
+            }
+        }
+    }
+}
+
+/// The opacity and blend mode of each face that the mix `id` leaves of a cyan square from 0 to 10
+/// and `front`, with the id of the object that it takes them from, by id.
+fn mixed_faces(id: &str, front: Node) -> Vec<(NodeId, f32, BlendMode)> {
+    let g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), Arc::new(front)]);
+    let out = pathfinder_children(None, &with_effect(g, effect(id, serde_json::json!({}))), None).unwrap();
+    let mut got: Vec<_> = out.iter().map(|n| (n.id, n.opacity, n.blend)).collect();
+    got.sort_by_key(|(id, ..)| *id);
+    got
+}
+
+/// The opacity and blend mode of a fill or stroke of the front object are not on the faces of Hard
+/// Mix and Soft Mix, for an object with only a stroke too, and with a stroke of the group around it.
+#[test]
+fn mixes_leave_out_the_transparency_of_a_members_own_fill_or_stroke() {
+    let member = |stroke: bool| {
+        let mut m = if stroke { with_black_stroke((*bare_sq(2, 5.0)).clone()) } else { (*sq(2, 5.0, Color::BLACK)).clone() };
+        m.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.5, BlendMode::Multiply));
+        m
+    };
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        for stroke in [true, false] {
+            let grouped = Node::group(NodeId(11), vec![Arc::new(member(stroke))]);
+            for n in [member(stroke), grouped.clone(), with_black_stroke(grouped)] {
+                let plain = |id: u64| (NodeId(id), 1.0, BlendMode::Normal);
+                assert_eq!(mixed_faces(id, n), [plain(1), plain(2), plain(2)], "{id}, only a stroke: {stroke}");
+            }
+        }
+    }
+}
+
+/// The own fill of a nested group gives the faces of Hard Mix and Soft Mix its color. They keep the
+/// opacity and blend mode of the front member, and do not take those of that fill.
+#[test]
+fn mixes_keep_the_transparency_of_a_member_under_a_nested_groups_own_fill() {
+    let group = |mut member: Node| {
+        (member.opacity, member.blend) = (0.5, BlendMode::Multiply);
+        let mut n = with_green_fill(Node::group(NodeId(11), vec![Arc::new(member)]));
+        n.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.25, BlendMode::Screen));
+        with_item_slots(&n)
+    };
+    let front = (NodeId(2), 0.5, BlendMode::Multiply);
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        for member in [bare_sq(2, 5.0), sq(2, 5.0, Color::BLACK)] {
+            for n in group((*member).clone()) {
+                assert_eq!(mixed_faces(id, n), [(NodeId(1), 1.0, BlendMode::Normal), front, front], "{id}");
+            }
+        }
+    }
+    // An unfilled member alone gives a face with the color of the group's fill.
+    let [n, _] = group((*bare_sq(2, 20.0)).clone());
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.hardMix", serde_json::json!({})));
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(!out[0].appearance.fill_paint().is_none(), "{:?}", out[0]);
+}
+
+/// Where the own fill of a nested group is a path of its own in front of a member that an effect
+/// reshapes, the faces of a mix are opaque and Normal, with or without a transparency on that fill.
+/// The art of a painted group with one or more shapes gives the same.
+#[test]
+fn mixes_leave_out_the_transparency_of_a_nested_groups_fill_on_a_path_of_its_own() {
+    let to_right = || effect("distort.transform", serde_json::json!({"moveH": 1}));
+    let filled = |members: Vec<Arc<Node>>| {
+        let mut n = with_green_fill(Node::group(NodeId(11), members));
+        n.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.25, BlendMode::Screen));
+        n.appearance.set_contents_at(0);
+        n
+    };
+    let mut member = with_effect((*bare_sq(2, 5.0)).clone(), effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    (member.opacity, member.blend) = (0.5, BlendMode::Multiply);
+    let around = |n: Node| with_effect(Node::group(NodeId(12), vec![Arc::new(with_effect(n, to_right()))]), to_right());
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        let one = around(filled(vec![bare_sq(2, 5.0)]));
+        let two = around(filled(vec![bare_sq(2, 5.0), bare_sq(3, 30.0)]));
+        for n in [filled(vec![Arc::new(member.clone())]), one, two] {
+            let got = mixed_faces(id, n);
+            let of_fill: Vec<_> = got.iter().filter(|(object, ..)| *object == NodeId(11)).collect();
+            assert!(of_fill.len() >= 2, "{id}: {got:?}");
+            for (_, opacity, blend) in of_fill {
+                assert_eq!((*opacity, *blend), (1.0, BlendMode::Normal), "{id}: {got:?}");
+            }
+        }
+    }
+}
+
+/// A nested mix past the budget takes part as its members, each with its opacity and blend mode on
+/// its own fill and not on the stroke of the group around it. Inside a mix they stay on the member.
+#[test]
+fn a_nested_mix_past_its_budget_takes_part_as_its_members_as_drawn() {
+    let mut member = (*sq(2, 0.0, Color::BLACK)).clone();
+    (member.opacity, member.blend) = (0.5, BlendMode::Multiply);
+    let mut mix = crossing_bars(130, "pathfinder.hardMix");
+    mix.children_mut().unwrap().push(Arc::new(with_black_stroke(Node::group(NodeId(11), vec![Arc::new(member)]))));
+    let look = |lv: Vec<Node>| {
+        assert_eq!(lv.len(), 261);
+        let n = lv.into_iter().find(|n| n.id == NodeId(2)).unwrap();
+        assert_eq!(n.appearance.items.len(), 2);
+        let fill = top_painting_fill(&n.appearance).unwrap();
+        ((n.opacity, n.blend), (fill.opacity(), fill.blend()))
+    };
+    let (plain, own) = ((1.0, BlendMode::Normal), (0.5, BlendMode::Multiply));
+    assert_eq!(look(member_leaves(None, &mix, None)), (plain, own));
+    let _mixing = Mixing::enter(true);
+    assert_eq!(look(member_leaves(None, &mix, None)), (own, plain));
+}
+
+/// A compound shape in a nested operation past the budget is one path with its own paint, without the
+/// stroke of its Outline effect, for a mix as for the other operations and as outside such an operation.
+#[test]
+fn a_nested_operation_past_its_budget_takes_a_compound_shape_as_one_path() {
+    let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    shape.id = NodeId(1000);
+    // The fills and strokes on each path of the compound shape.
+    let rows = |lv: Vec<Node>| -> Vec<(usize, usize)> {
+        let count = |l: &Node, fill: bool| l.appearance.items.iter().filter(|i| i.is_fill() == fill && paints(i)).count();
+        lv.iter().filter(|l| l.id == NodeId(1000)).map(|l| (count(l, true), count(l, false))).collect()
+    };
+    assert_eq!(rows(member_leaves(None, &shape, None)), [(1, 0)], "outside an operation");
+    for id in ["pathfinder.divide", "pathfinder.hardMix", "pathfinder.softMix"] {
+        let mut group = crossing_bars(130, id);
+        group.children_mut().unwrap().push(Arc::new(shape.clone()));
+        assert_eq!(rows(member_leaves(None, &group, None)), [(1, 0)], "{id}");
+    }
+}
+
+/// A plain stroke of a nested group beside an offset fill on its side of the contents goes with a
+/// plain fill on the other side when an effect gives the member another shape.
+#[test]
+fn a_nested_groups_own_stroke_goes_with_the_fill_that_it_does_not_hold_back() {
+    let moved = with_effect((*bare_sq(1, 0.0)).clone(), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let group = Node::group(NodeId(11), vec![Arc::new(moved)]);
+    let fill = with_green_fill(group.clone()).appearance.items[0].clone();
+    let stroke = with_black_stroke(group.clone()).appearance.items[0].clone();
+    let mut offset = fill.clone();
+    offset.effects_mut().push(effect("path.offsetPath", serde_json::json!({"offset": 5})));
+    let mut n = group;
+    n.appearance.items = vec![offset, stroke, fill];
+    n.appearance.set_contents_at(2);
+    assert_eq!(painted_leaves(&n), [(NodeId(1), 0), (NodeId(11), 1), (NodeId(11), 2)]);
+}
+
+/// A nested group's own fill with a geometry effect takes part where that effect draws it, also when
+/// the group has a stroke without the effect, on either side of the contents.
+#[test]
+fn a_nested_groups_own_stroke_does_not_hold_back_the_effect_of_its_fill() {
+    let group = Node::group(NodeId(11), vec![bare_sq(2, 0.0)]);
+    let mut fill = with_green_fill(group.clone()).appearance.items[0].clone();
+    fill.effects_mut().push(effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let stroke = with_black_stroke(group.clone()).appearance.items[0].clone();
+    for (items, slot) in [([&fill, &stroke], 1), ([&stroke, &fill], 1), ([&fill, &stroke], 0), ([&fill, &stroke], 2)] {
+        let mut n = group.clone();
+        n.appearance.items = items.into_iter().cloned().collect();
+        n.appearance.set_contents_at(slot);
+        // The stroke is on the member.
+        assert_eq!(painted_leaves(&n), [(NodeId(2), 1), (NodeId(11), 1)], "contents at {slot}");
+        // The member cuts away 0 to 10, and the fill 20 to 30.
+        let back = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), black());
+        let (got, _) = combined(vec![Arc::new(back), Arc::new(n)], "pathfinder.subtract");
+        assert!((got - 200.0).abs() < 0.01, "contents at {slot}: {got}");
+    }
+}
+
+/// A nested group's own stroke on the other side of the contents than its fill takes part when the
+/// stroke or the fill has a geometry effect: on the member, or with the group's fill when both have
+/// the same effect. A stroke with an effect that the fill does not have is on a member that has a
+/// fill, so the result of Add has both.
+#[test]
+fn a_nested_groups_own_stroke_takes_part_beside_a_fill_when_either_has_an_effect() {
+    let offset = || effect("path.offsetPath", serde_json::json!({"offset": 5}));
+    let group = |member: Node, fill_offset: bool, stroke_offset: bool, stroke_above: bool| {
+        let mut n = Node::group(NodeId(11), vec![Arc::new(member)]);
+        let mut fill = with_green_fill(n.clone()).appearance.items[0].clone();
+        let mut stroke = with_black_stroke(n.clone()).appearance.items[0].clone();
+        if fill_offset {
+            fill.effects_mut().push(offset());
+        }
+        if stroke_offset {
+            stroke.effects_mut().push(offset());
+        }
+        n.appearance.items = if stroke_above { vec![fill, stroke] } else { vec![stroke, fill] };
+        n.appearance.set_contents_at(1);
+        n
+    };
+    let bare = (*bare_sq(1, 0.0)).clone();
+    let filled = (*sq(1, 0.0, Color::BLACK)).clone();
+    let moved = with_effect(bare.clone(), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    for stroke_above in [true, false] {
+        for (name, n, want) in [
+            ("an offset stroke", group(bare.clone(), false, true, stroke_above), vec![(NodeId(1), 2)]),
+            ("an offset stroke on a filled member", group(filled.clone(), false, true, stroke_above), vec![(NodeId(1), 3)]),
+            ("an offset stroke and a moved member", group(moved.clone(), false, true, stroke_above), vec![(NodeId(1), 0), (NodeId(11), 2)]),
+            ("both offset", group(bare.clone(), true, true, stroke_above), vec![(NodeId(1), 0), (NodeId(11), 2)]),
+        ] {
+            assert_eq!(painted_leaves(&n), want, "{name}, above the contents: {stroke_above}");
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.add", serde_json::json!({})));
+            let out = pathfinder_children(None, &g, None).unwrap();
+            assert_eq!(out.len(), 1, "{name}");
+            let items = &out[0].appearance.items;
+            assert!(items.iter().any(|i| !i.is_fill() && paints(i)), "{name}: a stroke in {items:?}");
+            assert!(items.iter().any(|i| i.is_fill() && paints(i)), "{name}: a fill in {items:?}");
+        }
+        // A plain stroke is on the member and not with the group's offset fill, which it would hold back.
+        assert_eq!(painted_leaves(&group(bare.clone(), true, false, stroke_above)), [(NodeId(1), 1), (NodeId(11), 1)]);
+        assert_eq!(painted_leaves(&group(moved.clone(), true, false, stroke_above)), [(NodeId(1), 0), (NodeId(11), 1)]);
+        // With the same effect, the stroke is with the fill and not on the filled member.
+        for (stroke_offset, of_group, of_member) in [(false, 1, 2), (true, 2, 1)] {
+            let mut want = vec![(NodeId(11), of_group), (NodeId(1), of_member)];
+            if !stroke_above {
+                want.reverse();
+            }
+            assert_eq!(painted_leaves(&group(filled.clone(), true, stroke_offset, stroke_above)), want);
+        }
+    }
+}
+
+/// The members of a nested group with a stroke of its own that have no fill, with a stroke of their
+/// own or without one, do not hide the fill of a member under them, as on the canvas.
+#[test]
+fn a_nested_groups_own_stroke_keeps_the_fill_under_a_member_without_one() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let stroked = Arc::new(with_black_stroke((*bare_sq(2, 5.0)).clone()));
+    let g = with_black_stroke(Node::group(NodeId(11), vec![sq(1, 0.0, red), stroked, bare_sq(3, 5.0)]));
+    let [below, above] = with_item_slots(&g);
+    // The strokes are in the order of the canvas: the group's below or above the member's own.
+    assert_eq!(painted_leaves(&below), [(NodeId(3), 1), (NodeId(2), 2), (NodeId(1), 2)]);
+    assert_eq!(painted_leaves(&above), [(NodeId(2), 2), (NodeId(3), 1), (NodeId(1), 2)]);
+    for n in [below, above] {
+        let got = painted_pieces(n);
+        assert_ne!(got.len(), 0);
+        for (color, _) in &got {
+            assert_eq!(*color, red, "{got:?}");
+        }
+        let total: f64 = got.iter().map(|(_, a)| a).sum();
+        assert!((total - 100.0).abs() < 0.01, "{got:?}");
+    }
+}
+
+/// Crop cuts to the frontmost object, also when that object is in a nested group with a fill of its
+/// own and has none itself.
+#[test]
+fn crop_cuts_to_the_front_member_of_a_filled_group() {
+    let back = || Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), black()));
+    let stroked = Arc::new(with_black_stroke((*bare_sq(2, 5.0)).clone()));
+    let moved = Arc::new(with_effect((*bare_sq(2, 0.0)).clone(), effect("distort.transform", serde_json::json!({"moveH": 5}))));
+    for (name, front) in [("a member without paint", bare_sq(2, 5.0)), ("a stroked member", stroked), ("a moved member", moved)] {
+        for n in with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), front]))) {
+            let deeper = Node::group(NodeId(12), vec![Arc::new(n.clone())]);
+            let filled = with_green_fill(deeper.clone());
+            for n in [n, deeper, filled] {
+                let (got, bounds) = combined(vec![back(), Arc::new(n.clone())], "pathfinder.crop");
+                let b = bounds.unwrap();
+                assert!((got - 100.0).abs() < 0.01 && (b.x0 - 5.0).abs() < 0.01 && (b.x1 - 15.0).abs() < 0.01, "{name}: {got} {b:?}");
+                // With an object in front of the group, that object is the one.
+                let (got, bounds) = combined(vec![back(), Arc::new(n), sq(3, 2.0, Color::BLACK)], "pathfinder.crop");
+                let b = bounds.unwrap();
+                assert!((got - 100.0).abs() < 0.01 && (b.x0 - 2.0).abs() < 0.01 && (b.x1 - 12.0).abs() < 0.01, "{name}: {got} {b:?}");
+            }
+        }
+    }
+}
+
+/// Crop leaves nothing when the effects of the frontmost object leave nothing of it, in a nested group
+/// with a fill of its own or in front of that group. Behind another object, it does not count.
+#[test]
+fn crop_leaves_nothing_when_effects_empty_the_front_member() {
+    let back = Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), black()));
+    let inset = || effect("path.offsetPath", serde_json::json!({"offset": -10}));
+    let object = Arc::new(with_effect((*sq(3, 20.0, Color::BLACK)).clone(), inset()));
+    let group = |front: Option<Arc<Node>>| {
+        let members = [sq(1, 0.0, Color::BLACK), bare_sq(2, 5.0)].into_iter().chain(front).collect();
+        with_green_fill(Node::group(NodeId(11), members))
+    };
+    for empty in [object, sq_with_fill_effect(3, 20.0, inset())] {
+        // The fill of a group of that object alone is no object to cut to.
+        let alone = Arc::new(with_green_fill(Node::group(NodeId(12), vec![empty.clone()])));
+        for (name, filled, front) in [
+            ("in the group", group(Some(empty.clone())), None),
+            ("in front of it", group(None), Some(empty)),
+            ("in a filled group in front of it", group(None), Some(alone)),
+        ] {
+            for n in with_item_slots(&filled) {
+                let mut members: Vec<Arc<Node>> = [back.clone(), Arc::new(n)].into_iter().chain(front.clone()).collect();
+                assert_eq!(combined(members.clone(), "pathfinder.crop"), (0.0, None), "{name}");
+                members.push(sq(4, 5.0, Color::BLACK));
+                let (got, bounds) = combined(members, "pathfinder.crop");
+                let b = bounds.unwrap();
+                assert!((got - 100.0).abs() < 0.01 && (b.x0 - 5.0).abs() < 0.01 && (b.x1 - 15.0).abs() < 0.01, "{name}: {got} {b:?}");
+            }
+        }
+    }
+}
+
+/// When members have the same path, a nested group's own fill takes part once for each: on the
+/// leaves that have that path, and on paths of its own for the members that an effect moves. A leaf
+/// more than that, from a symbol instance, is left without the fill: the front one when the fill is
+/// below the contents, and the back one when it is above them.
+#[test]
+fn a_nested_groups_own_fill_counts_the_members_with_the_same_path() {
+    let moved = with_effect((*sq(2, 0.0, Color::BLACK)).clone(), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let two = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), Arc::new(moved)]));
+    let [below, above] = with_item_slots(&two);
+    assert_eq!(painted_leaves(&below), [(NodeId(11), 1), (NodeId(1), 2), (NodeId(2), 1)]);
+    assert_eq!(painted_leaves(&above), [(NodeId(2), 1), (NodeId(1), 2), (NodeId(11), 1)]);
+
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY });
+    let same = with_green_fill(Node::group(NodeId(11), vec![sq(1, 20.0, Color::BLACK), Arc::new(instance)]));
+    let [below, above] = with_item_slots(&same);
+    assert_eq!(painted_leaves(&below), [(NodeId(1), 2), (NodeId(7), 1)]);
+    assert_eq!(painted_leaves(&above), [(NodeId(1), 1), (NodeId(7), 2)]);
+}
+
+/// A nested group's own fill takes part on the characters of type in it: on each run, or on all of
+/// them as one path when the type has a fill of its own above its characters.
+#[test]
+fn a_nested_groups_own_fill_takes_part_on_the_runs_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let (blue, green, red) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let style = |color: Color| CharStyle { size: 40.0, fill: Paint::solid(color), ..Default::default() };
+    let mut text = TextObject::point(Point::new(5.0, 60.0), "H", style(Color::BLACK));
+    text.runs.push(vectorcraft_doc::TextRun::new("O", style(blue)));
+    let plain = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+    let mut filled = plain.clone();
+    filled.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(red)))];
+    for (n, want) in [(plain, vec![vec![green, Color::BLACK], vec![green, blue]]), (filled, vec![vec![Color::BLACK], vec![blue], vec![green, red]])] {
+        let [below, _] = with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![Arc::new(n)])));
+        assert_eq!(member_shapes(None, &below).len(), 1, "the canvas paints the characters as one shape");
+        let got: Vec<Vec<Color>> = operands(&below, crate::text_outliner())
+            .iter()
+            .map(|l| l.appearance.items.iter().filter(|i| paints(i)).filter_map(|i| i.paint().color()).collect())
+            .collect();
+        assert_eq!(got, want, "back to front, and bottom to top on each");
+    }
+}
+
+/// A nested group's own fill below its contents does not cover a filled member under one without a
+/// fill, with a stroke of the group above them or not, and a fill above the contents covers a member
+/// that an effect moves over it.
+#[test]
+fn a_nested_groups_own_fill_is_below_or_above_all_its_members() {
+    let (blue, green) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(0.0, 1.0, 0.0));
+    let moved = with_effect((*sq(2, 20.0, blue)).clone(), effect("distort.transform", serde_json::json!({"moveH": -15})));
+    let [below, _] = with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, blue), bare_sq(2, 5.0)])));
+    let [_, above] = with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), Arc::new(moved)])));
+    let mut both = below.clone();
+    both.appearance.items.extend(with_black_stroke(Node::group(NodeId(0), vec![])).appearance.items.iter().cloned());
+    let stroked = Arc::new(with_black_stroke((*bare_sq(2, 5.0)).clone()));
+    let [over_stroke, _] = with_item_slots(&with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, blue), stroked])));
+    // The blue square from 0 to 10, and the green fill from 10 to 15.
+    // The green fill from 0 to 10 and from 20 to 30, and the moved blue square from 10 to 15.
+    for (n, want_blue, want_green) in [(below, 100.0, 50.0), (both, 100.0, 50.0), (over_stroke, 100.0, 50.0), (above, 50.0, 200.0)] {
+        let got = painted_pieces(n);
+        for (color, want) in [(blue, want_blue), (green, want_green)] {
+            let sum: f64 = got.iter().filter(|(c, _)| *c == color).map(|(_, a)| a).sum();
+            assert!((sum - want).abs() < 0.01, "{color:?}: {sum}, not {want}: {got:?}");
+        }
+    }
+}
+
+/// [`add_own_paint`] compares a path only with those of the same key, so paths that share their number
+/// of anchors and their ends have different keys, also when only a handle differs. Equal ones have the
+/// same key, a negative zero included.
+#[test]
+fn different_paths_with_the_same_ends_have_different_shape_keys() {
+    use craft_geom::{Anchor, SubPath};
+    let path = |y: f64, handle: f64| {
+        let mut anchors = [(0.0, 0.0), (5.0, y), (10.0, 0.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+        anchors[1].h_out = Point::new(5.0, handle);
+        PathData::new(vec![SubPath::new(anchors.to_vec(), true)])
+    };
+    let keys: std::collections::HashSet<u64> = (0..200).map(|i| shape_key(&path(5.0, f64::from(i)))).collect();
+    assert_eq!(keys.len(), 200, "one key for each handle");
+    assert_ne!(shape_key(&path(5.0, 5.0)), shape_key(&path(6.0, 5.0)), "the middle anchor");
+    assert_eq!(path(5.0, 0.0), path(5.0, -0.0));
+    assert_eq!(shape_key(&path(5.0, 0.0)), shape_key(&path(5.0, -0.0)));
+}
+
+/// A group's own fill works out the compound shapes in the group once more, so nested ones count
+/// toward the budget of the evaluation, which stops them.
+#[test]
+fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
+    let nested = |levels: usize| {
+        (0..levels).fold(sq(1, 0.0, Color::BLACK), |inner, _| {
+            let filled = with_green_fill(Node::group(NodeId(11), vec![inner]));
+            let operation = with_effect(Node::group(NodeId(12), vec![Arc::new(filled)]), effect("pathfinder.add", serde_json::json!({})));
+            let mut shape = Node::group(NodeId(13), vec![Arc::new(operation)]);
+            shape.extras_mut().compound_shape = true;
+            Arc::new(shape)
+        })
+    };
+    for (levels, spent) in [(2, false), (6, true)] {
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(100);
+        operand_leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
+        assert_eq!(nodes.spent(), spent, "{levels} levels");
+    }
+}
+
+/// An unplaced gradient in a nested group's own fill spans the whole group.
+#[test]
+fn a_nested_groups_own_gradient_spans_its_members() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let place = |a: &Appearance| -> GradientGeom {
+        let Paint::Gradient(g) = a.fill_paint() else { panic!("a gradient fill: {a:?}") };
+        g.geom.expect("placed")
+    };
+    let mut g = Node::group(NodeId(11), vec![bare_sq(1, 0.0), bare_sq(2, 20.0)]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(gradient))];
+    let mut whole = (*g.appearance).clone();
+    whole.pin_gradients(Rect::new(0.0, 0.0, 30.0, 10.0));
+    let want = place(&whole);
+    let out = operands(&g, None);
+    assert_eq!(out.len(), 2, "{out:?}");
+    for l in &out {
+        let got = place(&l.appearance);
+        assert!(got.start.distance(want.start) < 0.01 && got.end.distance(want.end) < 0.01, "{got:?}, not {want:?}");
+    }
 }
 
 /// A Trap effect has a limit of its own, on the pairs of shapes near each other, which shapes that

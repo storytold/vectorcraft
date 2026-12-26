@@ -172,6 +172,10 @@ pub struct NodeExtras {
     /// gradients follow its own paths, and Outline view draws it hollow. Documents do not save
     /// this flag.
     pub inline_art: bool,
+    /// The group holds the art of a symbol instance that a Pathfinder operation works on: the own
+    /// fills and strokes of the groups around it do not paint it, as they do not paint the
+    /// instance. Documents do not save this flag. That of [`Self::instance_art`] they do.
+    pub operand_instance: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -405,6 +409,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     graph_design_art: false,
     type_outlines: false,
     inline_art: false,
+    operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
