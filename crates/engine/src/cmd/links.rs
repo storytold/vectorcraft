@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Relink",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
+            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file; a link whose path isn't followed counts as missing unless its file is found beside the document) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
             has_doc,
             relink
         ),
@@ -3936,13 +3936,15 @@ fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: Relin
         .collect()
 }
 
-/// The other stored objects of `doc` linked to the same files as `ids`, each once.
-fn other_instances(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+/// The other stored objects of `doc`, looking from `base`, linked to the same files as `ids`, each once.
+/// `there` tells whether a file is at a path. As in [`locate`], it is asked only about the [`places`] of
+/// a link, so a link whose path is not followed and that has no file at another place counts as missing.
+fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl Fn(&str) -> bool) -> Vec<NodeId> {
     // Missing files that a drawing stored in different folders can be linked to one path.
     let mut files: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
     // One missing file of drawings in different folders is linked to a path in each folder. Files that
     // are there now can differ.
-    let missing = |link: &LinkInfo| found_at(link.path.clone()).is_none();
+    let missing = |link: &LinkInfo| !places(link, base).any(|path| there(&path));
     let mut dropped = BTreeSet::new();
     for (link, key, _) in ids.iter().filter_map(|id| stored(doc, *id).and_then(linked)) {
         let source = unread_source(link, key);
@@ -4031,7 +4033,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select the images to relink, or pass ids"));
     }
     if scope == Scope::All {
-        let more = other_instances(&doc, &ids);
+        let more = other_instances(&doc, LinkBase::of(st), &ids, |path| file_stamp(path).is_some());
         ids.extend(more);
     }
     if copy_to.is_some() && ids.iter().any(|id| matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
@@ -5972,6 +5974,48 @@ mod tests {
             (r"Art\logo.tif", r"art\logo.tif", false),
         ] {
             assert_eq!(key(one) == key(other), same, "{one} and {other}");
+        }
+    }
+
+    /// Relink looks for the missing files of one drawing only at paths the document's links follow. A
+    /// link to a file on another computer counts as missing unless the file is beside the document.
+    #[test]
+    fn links_to_the_same_missing_file_are_looked_for_at_followed_paths_only() {
+        let dir = Folder::new("same-missing-file");
+        let (file, doc_path) = (dir.file("pictures/logo.png"), dir.file("art.vectorcraft"));
+        let folder = Path::new(&doc_path).parent().unwrap();
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        let key = dropped_path_key(&hash_bytes(b"preview"), "Disk:art:logo.png");
+        let [given, refused, local] = ["//server.invalid/one/logo.png", "//server.invalid/two/logo.png", file.as_str()].map(|path| {
+            let im = ImageObject {
+                key: key.clone(),
+                width: 40,
+                height: 20,
+                xf: Affine::IDENTITY,
+                link: Some(LinkInfo::new(path)),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+            id
+        });
+        // The one file that is there, and the other links to the same missing file as the first.
+        for (there, same) in [
+            (None, BTreeSet::from([refused, local])),
+            (Some(folder.join("pictures/logo.png")), BTreeSet::from([refused])),
+            (Some(folder.join("logo.png")), BTreeSet::new()),
+        ] {
+            let asked = RefCell::new(vec![]);
+            let more = other_instances(&d, LinkBase::file(Some(&doc_path)), &[given], |path| {
+                asked.borrow_mut().push(path.to_owned());
+                there.as_deref() == Some(Path::new(path))
+            });
+            let asked = asked.into_inner();
+            assert!(!asked.is_empty());
+            assert_eq!(asked.iter().find(|path| !Path::new(path).starts_with(folder)), None, "{asked:?}");
+            assert_eq!(more.into_iter().collect::<BTreeSet<_>>(), same, "{there:?} is there");
         }
     }
 
