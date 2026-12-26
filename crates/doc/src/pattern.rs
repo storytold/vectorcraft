@@ -2928,7 +2928,8 @@ impl RepeatSpec {
                 }
             }
         }
-        let farthest = |(index, ((source, guided, own), stretches)): (usize, (&(&Node, bool, Option<f64>), &CopyStretches))| {
+        let farthest = |index: usize, measured: &(&Node, bool, Option<f64>), stretches: &CopyStretches| {
+            let (source, guided, own) = measured;
             if own.is_some_and(|own| own <= 0.0) {
                 return 0.0;
             }
@@ -2947,7 +2948,7 @@ impl RepeatSpec {
             };
             enlarged * if shears { drawing_all.uneven.max(stretches.uneven) } else { 1.0 }
         };
-        sources.iter().zip(&drawing).enumerate().map(farthest).fold(0.0, f64::max)
+        sources.iter().zip(&drawing).enumerate().map(|(index, (measured, stretches))| farthest(index, measured, stretches)).fold(0.0, f64::max)
     }
 
     fn transforms_in(&self, count: &NestedCount) -> Vec<Affine> {
