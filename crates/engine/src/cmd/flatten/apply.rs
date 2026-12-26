@@ -432,9 +432,11 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
     if incomplete.iter().filter(|incomplete| !**incomplete).count() < 2 {
         return;
     }
-    // The symbols whose art shows transparency, that of the symbols in it included.
-    let holds: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), symbols_in(&s.art))).collect();
-    let mut clear: HashSet<&str> = d.symbols.iter().filter(|s| shows_transparency(&s.art)).map(|s| s.name.as_str()).collect();
+    // The symbols whose art shows transparency, that of the symbols in it included. Instances draw the art
+    // also when its root is hidden.
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
+    let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
+    let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
     loop {
         let before = clear.len();
         for (name, inner) in &holds {
@@ -4955,6 +4957,38 @@ mod tests {
             let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 3], &mut incomplete, &FlattenOptions::default());
             effects::with_repeater_allowance(cost, note);
             assert_eq!(incomplete, expected, "see-through: {see_through}");
+        }
+    }
+
+    /// An object that shows transparency only in a symbol whose art has a hidden root, which instances draw,
+    /// takes the room for one distorted Repeater before an opaque object under it. So does one that shows it
+    /// in a symbol inside such art.
+    #[test]
+    fn see_through_symbols_with_a_hidden_root_take_the_shared_limit_first() {
+        let instance = |d: &mut Document, symbol: &str| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }))
+        };
+        for (opacity, nested, expected) in [(1.0, false, [false, true]), (0.5, false, [true, false]), (0.5, true, [true, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            (art.visible, art.opacity) = (nested, opacity);
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+            if nested {
+                let member = instance(&mut d, "Art");
+                let mut outer = Node::group(d.alloc_id(), vec![member]);
+                outer.visible = false;
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            }
+            let shown = instance(&mut d, if nested { "Outer" } else { "Art" });
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), shown]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "opacity: {opacity}, nested: {nested}");
         }
     }
 
