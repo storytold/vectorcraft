@@ -49,7 +49,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Add Selection as Characters",
             [],
             None,
-            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, Global Edit is active, or the font uses a saved character sequence → {characters:[{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
+            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art, or the width of the widest object when no object has a height; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline, and the ends of smart connectors in it are unlinked from their shapes. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, Global Edit is active, or the font uses a saved character sequence → {characters:[{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
             has_doc,
             add_command
         ),
@@ -116,7 +116,7 @@ fn add_command(session: &mut Session, p: &Value) -> Result<Value> {
         let mut made = Vec::with_capacity(targets.len());
         for (id, placed) in targets.iter().zip(&placed) {
             if let Some(node) = d.node_mut(*id) {
-                leave_pixel_grid(node);
+                keep_as_drawn(node);
                 transform_node(node, placed.transform, scaling, true);
                 if !copy {
                     record(*id, placed.transform, scaling);
@@ -176,14 +176,20 @@ impl FontSettings {
     }
 }
 
-/// Turns Align to Pixel Grid off for `node` and the objects in it. A glyph stands on the baseline of its artboard, and
-/// snapping to whole pixels would move it off.
-fn leave_pixel_grid(node: &mut Node) {
+/// Turns Align to Pixel Grid off for `node` and the objects in it, and unlinks the ends of smart connectors. A glyph
+/// stands on the baseline of its artboard: snapping to whole pixels would move it off, and an end linked to a shape
+/// would go back to that shape.
+fn keep_as_drawn(node: &mut Node) {
     if node.extras().pixel_aligned {
         node.extras_mut().pixel_aligned = false;
     }
+    if node.extras().connector.is_some()
+        && let Some(connector) = &mut node.extras_mut().connector
+    {
+        (connector.start, connector.end, connector.keep_copied_route) = (None, None, false);
+    }
     for child in node.children_mut().into_iter().flatten() {
-        leave_pixel_grid(Arc::make_mut(child));
+        keep_as_drawn(Arc::make_mut(child));
     }
 }
 
@@ -230,14 +236,19 @@ fn plan(session: &Session, p: &Value) -> Result<Plan> {
         let base = baselines[item.row];
         (above, below) = (above.max(base - item.bounds.y0), below.max(item.bounds.y1 - base));
     }
-    if (above > 0. && settings.baseline == 0) || (below > 0. && settings.baseline == 1000) {
+    // Art belongs to the artboard its center is on, and the bottom edge is not on it: a level line can't lie there.
+    let level = || items.iter().any(|item| item.bounds.center().y >= baselines[item.row]);
+    if (above > 0. && settings.baseline == 0) || (settings.baseline == 1000 && (below > 0. || level())) {
         return Err(bad(ADD, "The font's baseline leaves no room for this art. Move the baseline between 0 and 1,000 units."));
     }
     let source = glyph_source(doc, &mapped);
     let ratio = |size: f64, share: f64| if size > 0. { size / share } else { 0. };
     let (height, scale) = if mapped.is_empty() {
         let scale = requested.map_or(1., |percent| percent / 100.);
-        (ratio(above, baseline).max(ratio(below, 1. - baseline)) / HEADROOM * scale, scale)
+        let size = ratio(above, baseline).max(ratio(below, 1. - baseline)) / HEADROOM;
+        // Level lines alone, such as a dash, have no height: the artboards get the width of the widest one as theirs.
+        let size = if size > 0. { size } else { items.iter().map(|item| item.bounds.width()).fold(0., f64::max) };
+        (size * scale, scale)
     } else {
         let fits = 1. / (ratio(above, baseline).max(ratio(below, 1. - baseline)) / source.height());
         // Rounding must not refuse art that fills the artboard, such as characters added at the largest scale before.

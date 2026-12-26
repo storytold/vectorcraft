@@ -432,10 +432,12 @@ Each character gets an artboard named by its `U+` code, with the margin on
 both sides. An omitted `baseline`, `margin` or `autoSpace` uses the saved font
 setting; the dialog uses the values the window shows. The art of a row stands
 on one baseline, and all of it takes one scale. **Align to Pixel Grid** is
-turned off for the placed art. In a drawing without characters, the art keeps its size
-unless `scale` is given and the artboards fit the art. Otherwise the artboards
+turned off for the placed art, and the ends of smart connectors in it are unlinked from their shapes.
+In a drawing without characters, the art keeps its size
+unless `scale` is given and the artboards fit the art; when no object has a height,
+as with a single dash, their height is the width of the widest one. Otherwise the artboards
 have the height of the first mapped character's artboard, and art that is too
-tall for them is made smaller. It returns
+tall for them is made smaller when `scale` is omitted. It returns
 `characters` (each with `character`, the artboard's zero-based `index` and the
 art's `id`), the `scale` in percent, and `issues`, what
 `document.auditFontOutlines` finds in the new characters with the saved font

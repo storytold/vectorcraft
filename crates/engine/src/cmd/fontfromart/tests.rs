@@ -354,6 +354,46 @@ fn art_that_cannot_export_yet_is_reported() {
     assert!(issues.iter().all(|(ch, _)| *ch != "I"), "{issues:?}");
 }
 
+/// A connector between two shapes that stay goes to its glyph artboard, alone and in a group.
+#[test]
+fn a_connector_leaves_its_shapes() {
+    for grouped in [false, true] {
+        let mut s = session(600., 400.);
+        let (from, to) = (rectangle(&mut s, 0., 0., 40., 40.), rectangle(&mut s, 100., 100., 40., 40.));
+        let ends = json!({"start": {"object": from, "port": "right"}, "end": {"object": to, "port": "left"}});
+        let connector = s.execute("connector.create", &ends).unwrap()["id"].as_u64().unwrap();
+        let drawn = bounds(&s, connector);
+        assert!(close(drawn.width(), 60.) && close(drawn.height(), 100.), "{drawn:?}");
+        select(&mut s, &[connector]);
+        if grouped {
+            let dot = rectangle(&mut s, 60., 60., 5., 5.);
+            select(&mut s, &[connector, dot]);
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let reply = s.execute(ADD, &json!({"characters": "N"})).unwrap();
+        let (_, board) = placed(&s, &reply, 'N');
+        let line = bounds(&s, connector);
+        assert_eq!(board.union(line), board, "the line is on its artboard");
+        assert!(close(line.width(), drawn.width()) && close(line.height(), drawn.height()), "{line:?}");
+        assert!(close(bounds(&s, from).x0, 0.) && close(bounds(&s, to).x0, 100.), "the shapes stay");
+    }
+}
+
+/// A level line has no height, so its artboard takes the line's width as its height, and the open path is reported.
+#[test]
+fn a_dash_drawn_as_a_line_starts_a_font() {
+    let mut s = session(600., 400.);
+    let dash = s.execute("path.create", &json!({"d": "M 0 0 L 60 0"})).unwrap()["id"].as_u64().unwrap();
+    refused(&mut s, &json!({"characters": "-", "ids": [dash], "baseline": 1000}), "baseline leaves no room");
+    let reply = s.execute(ADD, &json!({"characters": "-", "ids": [dash], "scale": 200})).unwrap();
+    let (_, board) = placed(&s, &reply, '-');
+    let line = bounds(&s, dash);
+    assert!(close(board.height(), 120.) && close(line.width(), 120.), "{board:?} {line:?}");
+    assert_eq!(board.union(line), board, "the line is on its artboard");
+    let open = |issue: &Value| issue["character"] == "-" && issue["message"] == "Close all paths on this artboard.";
+    assert!(reply["issues"].as_array().unwrap().iter().any(open), "{reply}");
+}
+
 /// Runs the command and checks that it fails with `message` and changes nothing.
 fn refused(s: &mut Session, p: &Value, message: &str) {
     let (before, undo) = (s.doc().unwrap().doc.clone(), steps(s));
