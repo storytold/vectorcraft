@@ -7,10 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by,
-    clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite,
-    flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
-    outlined_text_as_drawn, overlapping, paint_around, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape, clip_outline_path,
+    clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency,
+    finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -303,7 +303,7 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
                 return false;
             }
             let mut shown = (**root).clone();
-            drop_hidden_art(&mut shown, enclosing_transparency(src, id).1 || paint_around(src, id));
+            drop_hidden_art(&mut shown, clear_shape(src, id));
             let shown = Arc::new(shown);
             if fails(vec![shown.clone()], &[faces]) {
                 return true;
@@ -433,7 +433,9 @@ fn plan_keeping(
     }
     let mut clips = HashMap::new();
     for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
-        *incomplete = o.whole_effects && !shows_nothing(src, roots[i], &plain[i]) && (*incomplete || clip_incomplete(src, roots[i], &mut clips));
+        let id = roots[i];
+        let shows = || !shows_nothing(src, id, &plain[i]) || (src.is_visible(id) && clear_shape(src, id).shows());
+        *incomplete = o.whole_effects && shows() && (*incomplete || clip_incomplete(src, id, &mut clips));
         if *incomplete && error.is_none() {
             *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
