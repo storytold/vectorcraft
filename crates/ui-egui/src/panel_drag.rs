@@ -19,10 +19,10 @@ pub enum PanelDrag {
     /// panel's ramp takes its colour as a stop; the Swatches panel moves `rows`, or makes a swatch of a paint dragged from elsewhere.
     /// `library`: the Libraries panel colour it is (library id, colour name), which that panel
     /// moves to where it is dropped.
-    /// `source`: the uid of the document whose swatches the paint's links name, when it has any; in another
-    /// document the paint drops with its colors and without those links, and a pattern is added there
-    /// ([`run_with_pattern`]).
-    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)>, source: Option<u64> },
+    /// `source`: the uid and the revert count of the document whose swatches the paint's links name, when it has
+    /// any; in another document the paint drops with its colors and without those links, and a pattern is added
+    /// there ([`run_with_pattern`]).
+    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)>, source: Option<(u64, u64)> },
     /// The Appearance panel's thumbnail: art it is dropped on takes object `0`'s appearance
     /// (`appearance.copyFrom`); the Graphic Styles panel makes a style of it, or with Alt held
     /// replaces the style it is dropped on with it (`graphicStyle.redefine`). `document` is the uid of the
@@ -89,8 +89,8 @@ impl PanelDrag {
         Self::paint_from(paint, None)
     }
 
-    /// [`Self::paint`] dragged from document `source` (its uid), whose swatches the paint's links name.
-    pub fn paint_from(mut paint: Paint, source: Option<u64>) -> Self {
+    /// [`Self::paint`] dragged from document `source` (its uid and revert count), whose swatches the paint's links name.
+    pub fn paint_from(mut paint: Paint, source: Option<(u64, u64)>) -> Self {
         if let Paint::Gradient(g) = &mut paint {
             g.geom = None;
             g.freeform = None;
@@ -124,7 +124,7 @@ impl PanelDrag {
             return None;
         }
         let destination = destination.map(|d| d.0);
-        if let Some(source) = source
+        if let Some((source, _)) = source
             && destination.is_some_and(|uid| uid != *source)
             && let Some(unlinked) = unlinked_params(paint)
         {
@@ -143,7 +143,7 @@ impl PanelDrag {
     /// the paint shows without the links to the source document's swatches (see [`unlinked_paint`]).
     pub(crate) fn paint_in(&self, destination: u64) -> Option<Paint> {
         let Self::Paint { paint, source, .. } = self else { return None };
-        let unlinked = source.filter(|s| *s != destination).and_then(|_| unlinked_paint(paint));
+        let unlinked = source.filter(|(uid, _)| *uid != destination).and_then(|_| unlinked_paint(paint));
         Some(unlinked.unwrap_or_else(|| paint.clone()))
     }
 
@@ -157,7 +157,10 @@ impl PanelDrag {
         match rows {
             Some(rows) if rows.document == destination => None,
             Some(rows) => Some(DraggedPattern { document: rows.document, reverts: Some(rows.reverts), swatch: true, name: rows.grabbed.clone() }),
-            None => Some(DraggedPattern { document: source.unwrap_or(destination), reverts: None, swatch: false, name: pattern.clone() }),
+            None => {
+                let (document, reverts) = source.map_or((destination, None), |(uid, reverts)| (uid, Some(reverts)));
+                Some(DraggedPattern { document, reverts, swatch: false, name: pattern.clone() })
+            }
         }
     }
 }
@@ -174,7 +177,7 @@ pub(crate) struct DraggedPattern {
 
 /// Finds `pattern` in the active document, or adds it there with its swatch (`pattern.addFromDocument`), and runs
 /// `apply` with its name and its swatch's name in that document, as one undo step. When either fails, neither changes
-/// the document. Rows of contents File › Revert replaced apply nothing.
+/// the document. A pattern of contents File › Revert replaced applies nothing.
 pub(crate) fn run_with_pattern(
     app: &mut VectorcraftApp,
     pattern: &DraggedPattern,

@@ -1098,7 +1098,7 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     let grad = crate::panels::current_paints(&app).0;
     let Paint::Gradient(g) = &grad else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(grad.clone(), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
 
@@ -1128,9 +1128,9 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
 }
 
-/// A pattern dragged from the Fill/Stroke proxy of another document onto the panel adds that document's pattern with
-/// its swatch, not a swatch of this document's pattern of the same name; dropped again, it adds nothing; Alt-dropped on
-/// this document's pattern swatch, that swatch takes it.
+/// A pattern dragged from the Fill/Stroke proxy of another document onto the panel, or a pattern swatch row held from
+/// its panel, adds that document's pattern with its swatch, not a swatch of this document's pattern of the same name;
+/// dropped again, it adds nothing; Alt-dropped on this document's pattern swatch, that swatch takes it.
 #[test]
 fn a_pattern_dropped_from_another_document_brings_its_own_art() {
     let mut app = app();
@@ -1140,8 +1140,9 @@ fn a_pattern_dropped_from_another_document_brings_its_own_art() {
         app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
     };
     make(&mut app, "#ff0000");
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
+    let row = rows_drag(&app, "Checks", &["Checks"]);
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     make(&mut app, "#0000ff");
     // The color of the art of the pattern that swatch `w` paints with.
@@ -1160,6 +1161,12 @@ fn a_pattern_dropped_from_another_document_brings_its_own_art() {
     dropped(&mut app, drag, "Checks", alt());
     let own = doc(&app).swatch("Checks").cloned().unwrap();
     assert_eq!(tile(&app, &own), "#ff0000", "Alt-dropped on this document's Checks: {}", app.ui.status);
+    // The swatch row, in a third document.
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    make(&mut app, "#0000ff");
+    dropped_below(&mut app, row, none());
+    let made = newest_swatch(&app);
+    assert_eq!(tile(&app, &made), "#ff0000", "the dragged swatch's pattern: {}", app.ui.status);
 }
 
 #[test]

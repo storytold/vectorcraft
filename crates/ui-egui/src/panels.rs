@@ -1490,14 +1490,13 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
     let wells = paint_wells(&p.fill_display, &p.stroke_display, mixed, &p.names);
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
-    let source = current.map(|c| c.0);
     let pair = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(p.names[2].clone())
         .default_button(p.names[3].clone())
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
-        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
+        .drags([Some(PanelDrag::paint_from(p.fill.clone(), current)), Some(PanelDrag::paint_from(p.stroke.clone(), current))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current));
     let pair = if let Some(colors) = p.default_colors { pair.default_button_colors(colors) } else { pair };
     pair.show(ui)
@@ -2416,7 +2415,7 @@ mod tests {
             app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
         };
         make(&mut app, "#ff0000");
-        let source = app.session.active().map(|st| st.uid);
+        let source = app.session.active().map(|st| (st.uid, st.reverts));
         let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
         make(&mut app, "#0000ff");
         app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40})).unwrap();

@@ -13309,8 +13309,10 @@ nothing, when that document is no longer open or has no such pattern or pattern 
 and `swatch` is given.
 Plug-ins cannot call it. In the app, a pattern dragged from the Fill or Stroke box of another document, or a pattern
 swatch dragged from another document's Swatches panel, is added this way in the same undo step as the drop. A pattern
-from the Fill or Stroke box applies without the scale, rotation and offset of the object it came from. These are
-VectorCraft's own rules.
+from the Fill or Stroke box applies without the scale, rotation and offset of the object it came from. As with
+the document's own swatches, a pattern or pattern swatch that has no scale, rotation or offset of its own takes those of
+the pattern it replaces. A drop does nothing when File › Revert replaced the document it came from during the drag. These
+are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"pattern.options","params":{"showSwatchBounds":true}}}

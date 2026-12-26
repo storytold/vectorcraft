@@ -765,7 +765,7 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
     let red = g.gradient.stops[0].color;
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
 
@@ -816,7 +816,7 @@ fn a_dragged_pattern_brings_its_own_art_to_another_document() {
     let paint = vectorcraft_doc::pattern::pattern_paint("Checks");
     make_checks(&mut app, "#ff0000");
     let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
-    let proxy = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some(uid)));
+    let proxy = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts))));
     let rows = SwatchRows {
         document: uid,
         reverts,
@@ -856,9 +856,11 @@ fn a_dragged_pattern_brings_its_own_art_to_another_document() {
     let st = app.session.active().unwrap();
     let NodeKind::Group { children, .. } = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("the placed tile") };
     assert_eq!(children[1].appearance.fill_paint().color().unwrap().to_hex(), "#ff0000");
-    // Rows of contents that File › Revert replaced in the source place nothing.
+    // Rows, and a proxy's pattern, of contents that File › Revert replaced in the source place and paint nothing.
     let n = undo_len(&app);
     drop_at(&mut app, row(SwatchRows { reverts: reverts + 1, ..rows }), off, DropOperation::Move).unwrap();
+    let stale = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts + 1))));
+    drop_at(&mut app, stale, at, DropOperation::Move).unwrap();
     assert_eq!(undo_len(&app), n);
 }
 
@@ -869,7 +871,7 @@ fn a_dragged_pattern_of_a_closed_document_changes_nothing() {
     make_checks(&mut app, "#0000ff");
     app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap();
     let before = (undo_len(&app), app.session.active().unwrap().doc.clone());
-    let gone = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some(u64::MAX));
+    let gone = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some((u64::MAX, 0)));
     assert!(drop_at(&mut app, Payload::Panel(gone), Point::new(250.0, 70.0), DropOperation::Move).is_err());
     assert_eq!((undo_len(&app), &app.session.active().unwrap().doc), (before.0, &before.1));
 }
@@ -1006,7 +1008,7 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     drop_at(&mut app, Payload::Panel(PanelDrag::paint(gold.clone())), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), gold);
     let foreign = app.session.active().unwrap().uid + 1;
-    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some(foreign))), m.points[4].p, DropOperation::Move).unwrap();
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some((foreign, 0)))), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
 }
 
@@ -1117,7 +1119,7 @@ fn mesh_drops_keep_only_the_destination_documents_links() {
         let linked = mesh(&app).points[4].paint();
         let source = app.session.active().unwrap().uid;
         // A proxy from another drawing must not attach to a same-name, same-color swatch.
-        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some(source + 1))), at, DropOperation::Move).unwrap();
+        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some((source + 1, 0)))), at, DropOperation::Move).unwrap();
         assert!(mesh(&app).points[4].swatch.is_none());
         let before = mesh(&app);
         let mut stale = row.clone();

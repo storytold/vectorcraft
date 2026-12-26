@@ -4,6 +4,7 @@
 - A pattern swatch dragged from another document's Swatches panel onto art, empty canvas or the Fill and Stroke boxes follows the same rule, and keeps the scale, rotation and offset the swatch paints with.
 - The pattern keeps its own colors where the second document gives a global or spot color of the same name another color. Its RGB colors become CMYK in a CMYK document, as those of dropped art do.
 - A pattern dragged from the Fill or Stroke box onto art, or onto the other box, applies in its own document. It showed an error before. The box's pattern applies at its own size and angle, without the scale, rotation and offset of the object it came from.
-- Dropping a pattern whose document was closed during the drag changes nothing and shows a message.
+- A pattern swatch dragged from another document's Swatches panel onto the Swatches panel is added there.
+- Dropping a pattern whose document was closed during the drag changes nothing and shows a message. Dropping one whose document was reverted during the drag changes nothing.
 - The naming and the added swatch are VectorCraft's own rules.
 - Tests: `another_documents_pattern_is_added_with_its_swatch`, `another_documents_pattern_keeps_its_placement_and_colors` and `adding_another_documents_pattern_keeps_the_text_being_typed` in `crates/engine-tests-paint/src/tests/pattern.rs`, `a_dragged_pattern_brings_its_own_art_to_another_document` and `a_dragged_pattern_of_a_closed_document_changes_nothing` in `crates/ui-egui/src/canvas/drops/tests.rs`, `a_pattern_dropped_from_another_document_brings_its_own_art` in `crates/ui-egui/src/panels/swatches/tests.rs`, and `a_pattern_dropped_on_a_well_from_another_document_brings_its_own_art` in `crates/ui-egui/src/panels.rs`.

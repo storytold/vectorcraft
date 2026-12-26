@@ -10,10 +10,13 @@ use craft::ui::contract::{DropAt, ReorderMove};
 use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints, and take swatch rows or canvas art from the current document's current contents.
+/// Swatches take paints and another document's pattern swatch, and take swatch rows or canvas art from the current
+/// document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
-        PanelDrag::Paint { rows: Some(rows), .. } => (rows.document, rows.reverts) == (document, reverts),
+        PanelDrag::Paint { rows: Some(rows), .. } => {
+            (rows.document, rows.reverts) == (document, reverts) || drag.pattern_to_bring(Some(document)).is_some()
+        }
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }
@@ -32,8 +35,8 @@ pub(super) enum Drop {
     /// nor a tint swatch. With Cmd/Ctrl held (`spot`), a solid color other than Registration
     /// becomes a spot color swatch.
     New { paint: Paint, target: Option<String>, replace: bool, spot: bool },
-    /// Another document's pattern, dragged from a Fill/Stroke proxy, is added with its swatch, or the same
-    /// pattern the document has is used; with Alt held (`replace`) pattern swatch `target` also takes it.
+    /// Another document's pattern, dragged from a Fill/Stroke proxy or as a pattern swatch, is added with its swatch,
+    /// or the same pattern the document has is used; with Alt held (`replace`) pattern swatch `target` also takes it.
     Bring { pattern: DraggedPattern, target: Option<String>, replace: bool },
     /// Art dragged off the canvas becomes a pattern swatch made of a copy of it (the art stays);
     /// with Alt held (`replace`) over pattern swatch `target`, a copy of it becomes that pattern's
