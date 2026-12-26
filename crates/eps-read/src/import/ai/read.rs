@@ -205,7 +205,8 @@ pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub use ops::{
-    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list,
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style,
+    read_style_list,
 };
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
@@ -228,7 +229,7 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-// The `.ai` writer defines symbols as this reader keeps them.
+// The `.ai` writer defines symbols and patterns as this reader keeps them.
 pub use directives::symbol_art_member;
 pub use types::MAX_SYMBOLS;
 // The `.ai` writer writes the Asset Export collection within these.

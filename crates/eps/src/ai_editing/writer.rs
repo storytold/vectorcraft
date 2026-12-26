@@ -122,6 +122,8 @@ pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or com
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
+/// The warnings of the limits a save has in all, which art is left out for.
+pub(super) const SAVE_LIMITS: [&str; 3] = [OBJECT_LIMIT, images::IMAGE_DATA, SYMBOL_LIMIT];
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -227,6 +229,7 @@ struct Charges {
     missing_anchors: usize,
     /// [`Writer::depth_refusals`].
     depth_refusals: usize,
+    symbols_left_out: usize,
     /// The objects written with the graphic style they are linked to, and those of them in the
     /// definitions written.
     links: usize,
@@ -414,6 +417,9 @@ pub(super) struct Writer<'a> {
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
     shortfalls: usize,
+    /// How many times a symbol's art, an instance's or an inline graphic's, was left out for
+    /// [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+    symbols_left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -890,6 +896,7 @@ impl<'a> Writer<'a> {
             definition_effects_left_out: 0,
             image_left_out: false,
             shortfalls: 0,
+            symbols_left_out: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
@@ -953,6 +960,11 @@ impl<'a> Writer<'a> {
     /// ([`Self::take_objects`]).
     fn has_room(&self, count: usize) -> bool {
         self.objects.saturating_add(count) <= self.max_objects
+    }
+
+    /// Was art left out at the object limit so far ([`Self::take_objects`])?
+    pub(super) fn art_left_out(&self) -> bool {
+        self.left_out > 0
     }
 
     /// Whether `count` more objects may be written: the objects written so far, counted as the
@@ -1029,6 +1041,7 @@ impl<'a> Writer<'a> {
             left_out_anchors: self.left_out_anchors,
             missing_anchors: self.missing_anchors,
             depth_refusals: self.depth_refusals,
+            symbols_left_out: self.symbols_left_out,
             links: self.styles.links_written,
             kept_links: self.definition_links,
             brushed: self.brush_set.live_written,
@@ -1128,6 +1141,27 @@ impl<'a> Writer<'a> {
         self.mesh_order.truncate(c.meshes);
     }
 
+    /// No definition written since `c` is used: nothing charged for one ([`Self::keep_since`]) stays
+    /// charged when the art since `c` is given back ([`Self::give_back`]).
+    fn forget_definitions(&mut self, c: &Charges) {
+        self.definition_objects = c.kept_objects;
+        self.definition_symbol_nodes = c.kept_symbol_nodes;
+        self.definition_tile_work = c.kept_tile_work;
+        self.definition_copied_anchors = c.kept_copied_anchors;
+        self.definition_links = c.kept_links;
+        self.definition_brushed = c.kept_brushed;
+        self.definition_compared = c.kept_compared;
+        self.definition_checks = c.kept_checks;
+        self.definition_drawn_warps = c.kept_drawn_warps;
+        self.definition_image_shape_bytes = c.kept_image_shape_bytes;
+        self.definition_image_effects_short = c.kept_image_effects_short;
+        self.definition_effects_left_out = c.kept_effects_left_out;
+        self.definition_undistorted = c.kept_undistorted;
+        self.definition_freeform_patches = c.kept_freeform_patches;
+        self.definition_piece_stops = c.kept_piece_stops;
+        self.definition_copies = c.kept_copies;
+    }
+
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and
     /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the
     /// objects counted as written with their graphic style or a brush, the reader's work comparing the
@@ -1189,6 +1223,7 @@ impl<'a> Writer<'a> {
     fn take_symbol(&mut self, art: &Node) -> bool {
         let total = self.symbol_nodes.saturating_add(art.count() as u64);
         if total > vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.symbols_left_out += 1;
             self.warn(SYMBOL_LIMIT);
             return false;
         }
@@ -1708,6 +1743,7 @@ impl<'a> Writer<'a> {
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
+                        self.symbols_left_out += 1;
                         self.warn(SYMBOL_LIMIT);
                     }
                 }

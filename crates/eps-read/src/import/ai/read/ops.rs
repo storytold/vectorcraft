@@ -2990,9 +2990,10 @@ pub struct StyleRead {
     pub image_shape: bool,
     /// It has Effect › Pathfinder effects, which only a group with no fills or strokes is read with.
     pub pathfinder: bool,
-    /// The opacity, blending mode, isolation and knockout its blend filter gives.
-    pub transparency: Option<(f32, BlendMode, bool, Knockout)>,
 }
+
+/// An opacity, blending mode, isolation and knockout, as a style's blend filter gives them.
+pub type ReadTransparency = (f32, BlendMode, bool, Knockout);
 
 /// The names a style list section gives graphic styles, as the reader reads them.
 pub fn read_style_list(section: &[u8]) -> Vec<String> {
@@ -3079,6 +3080,32 @@ pub fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) -> Opti
         pathfinder: st.pathfinder,
         transparency: st.transparency,
     })
+}
+
+/// The appearance and transparency of the graphic style the reader makes of listed art style
+/// `parsed` ([`appearance_from_art_style`]), before a pattern takes the name it is shown with:
+/// `gradient` gives the file's gradient of a name, `tiles` holds the tiles of the file's patterns by
+/// name, and `space` takes art space to the document. `None` when the style isn't read, or names a
+/// gradient or pattern these don't have.
+pub fn read_panel_style(
+    parsed: &ParsedStyle,
+    gradient: impl Fn(&str) -> Option<Gradient>,
+    tiles: &HashMap<String, Rect>,
+    space: Affine,
+) -> Option<(Appearance, Option<ReadTransparency>)> {
+    use crate::import::ai::style::StyleItem;
+    let st = &parsed.style;
+    if st.scribbled_pattern() {
+        return None;
+    }
+    let named = |item: &StyleItem| match item {
+        StyleItem::Gradient { name: Some(name), .. } => Some((name.clone(), gradient(name)?)),
+        _ => None,
+    };
+    let gradients: HashMap<String, Gradient> = st.items.iter().filter_map(named).collect();
+    let (v7, names) = (HashSet::new(), ShownNames::default());
+    let pattern = |name: &str, matrix, controls: &[f64]| style_pattern(name, matrix, controls, tiles, &v7, &names, space);
+    Some((appearance_from_art_style(st, &gradients, &HashMap::new(), pattern)?, st.transparency))
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style

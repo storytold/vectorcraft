@@ -71,7 +71,7 @@ pub use image_look::image_draws_as;
 pub use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
-pub use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
+pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
 #[cfg(any(test, feature = "work-count"))]
@@ -83,7 +83,8 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list, symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list,
+    symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,

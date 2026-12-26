@@ -15,7 +15,7 @@ use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::folds::{Fold, NestedForm, TileForm};
-use super::{MAX_NEST, Writer, Xy};
+use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
@@ -47,14 +47,16 @@ pub(super) struct GradientDef {
 pub(in crate::ai_editing) const MAX_NAME: usize = 31;
 
 /// A pattern definition written: the document's name for it, the name it is written under
-/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), how high its box is
-/// as written and whether the art uses it.
+/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), its box as its header
+/// holds it ([`written_tile`]), whether the art uses it, and whether it has the art of all its
+/// symbols ([`super::SYMBOL_LIMIT`]).
 pub(super) struct PatternOut {
     name: String,
     written: String,
     text: String,
-    height: f64,
+    tile: Rect,
     used: bool,
+    whole: bool,
 }
 
 /// `name` cut to at most `max` bytes, at a character boundary.
@@ -145,6 +147,11 @@ impl GradientDefs {
         self.names.contains_key(name)
     }
 
+    /// The gradient of the definition named `name`.
+    pub(super) fn named(&self, name: &str) -> Option<&Gradient> {
+        self.names.get(name).and_then(|i| self.list.get(*i)).map(|d| &d.gradient)
+    }
+
     /// The place of the definition of `g`: the swatch `swatch` names when it is a gradient swatch
     /// of the same gradient, else the first definition of the same gradient that no swatch names.
     fn find(&self, g: &Gradient, swatch: Option<&str>) -> Option<usize> {
@@ -231,9 +238,21 @@ impl PatternDefs {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 
-    /// How high the box of pattern `name`'s definition is, as written.
-    fn height(&self, name: &str) -> Option<f64> {
-        self.find(name).and_then(|i| self.list.get(i)).map(|p| p.height)
+    /// Is pattern `name`'s definition one of those the reader reads, the first
+    /// [`crate::import::MAX_PATTERNS`]? For a pattern defined after the art's: the definitions are
+    /// then written in the order of `list`, those of `designs` graph designs before it.
+    pub(super) fn is_read(&self, name: &str, designs: usize) -> bool {
+        self.find(name).is_some_and(|i| i.saturating_add(designs) < crate::import::MAX_PATTERNS)
+    }
+
+    /// Does pattern `name`'s definition have the art of all its symbols?
+    pub(super) fn is_whole(&self, name: &str) -> bool {
+        self.find(name).and_then(|i| self.list.get(i)).is_some_and(|p| p.whole)
+    }
+
+    /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]).
+    pub(super) fn tile(&self, name: &str) -> Option<Rect> {
+        self.find(name).and_then(|i| self.list.get(i)).map(|p| p.tile)
     }
 
     /// The place of pattern `name`'s definition.
@@ -251,6 +270,31 @@ impl PatternDefs {
         self.written.insert(p.written.clone());
         self.list.push(p);
     }
+
+    /// Keep the first `len` definitions; the names of those removed are free again. The text of those
+    /// removed.
+    fn truncate(&mut self, len: usize) -> String {
+        let mut text = String::new();
+        for p in self.list.drain(len.min(self.list.len())..) {
+            self.names.remove(&p.name);
+            self.written.remove(&p.written);
+            text.push_str(&p.text);
+        }
+        text
+    }
+}
+
+/// The definitions written, and what was counted for them, when a graphic style started
+/// ([`Writer::definitions_mark`]).
+pub(super) struct DefinitionsMark {
+    gradients: GradientMark,
+    patterns: usize,
+    charges: Charges,
+    bound: usize,
+    assets: usize,
+    checks_left: usize,
+    styles: usize,
+    warnings: usize,
 }
 
 pub(in crate::ai_editing) const DIAMOND: &str =
@@ -276,6 +320,31 @@ pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
     }
     let curve = g.as_classic_curve();
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
+}
+
+/// `g` as the definition of a paint without a placement of its own (a swatch's, a graphic style's
+/// fill) holds it: one mixed by the Perceptual method or around the hue wheel as the stops on its
+/// curve ([`curve_as_stops`]), and one that repeats or reflects with its stops repeated along its
+/// vector. `None` when the data can't hold it as a gradient ([`writable_gradient`]).
+pub(super) fn unplaced_gradient(g: &Gradient) -> Option<Gradient> {
+    let held = curve_as_stops(g).unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned();
+    writable_gradient(&held).then_some(held)
+}
+
+/// Is each midpoint of `g` between two of its stops one the reader keeps
+/// ([`crate::import::STOP_MIDPOINTS`])? The last stop's has no place on the ramp, nor has that of a
+/// stop at the same place as the next, as where a gradient repeats.
+pub(super) fn midpoints_read(g: &Gradient) -> bool {
+    let (least, most) = crate::import::STOP_MIDPOINTS;
+    // Within the precision a stop holds its midpoint in.
+    let kept = |s: &GradientStop| (least - 1e-6..=most + 1e-6).contains(&f64::from(s.midpoint));
+    sorted_stops(g).windows(2).all(|w| matches!(w, [a, b] if a.offset == b.offset || kept(a)))
+}
+
+/// `tile` as its definition's header holds it: y up, its sides as written.
+pub(super) fn written_tile(tile: Rect) -> Rect {
+    let t = Affine::FLIP_Y.transform_rect_bbox(tile);
+    Rect::new(ps::written(t.x0), ps::written(t.y0), ps::written(t.x1), ps::written(t.y1))
 }
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
@@ -330,16 +399,12 @@ impl Writer<'_> {
     pub(in crate::ai_editing) fn reserve_swatch_gradients(&mut self) {
         let doc = self.doc;
         for sw in doc.swatches_iter() {
-            // As `swatch_paint` writes it: one mixed by the Perceptual method or around the hue
-            // wheel as the stops on its curve, and the stops of one that repeats or reflects
-            // repeated.
+            // As `swatch_paint` writes it.
             if let Paint::Gradient(g) = &sw.paint
-                && let stops = curve_as_stops(&g.gradient)
-                && let gradient = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS)
-                && writable_gradient(&gradient)
                 && !self.gradients.has_name(&sw.name)
+                && let Some(gradient) = unplaced_gradient(&g.gradient)
             {
-                self.gradients.push(GradientDef { name: sw.name.clone(), gradient: gradient.into_owned(), swatch: true, used: false });
+                self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
     }
@@ -371,6 +436,45 @@ impl Writer<'_> {
     pub(super) fn gradient_rollback(&mut self, mark: GradientMark) {
         self.gradients.truncate(mark.defs, mark.used);
         self.next_gradient = mark.next;
+    }
+
+    /// The gradient and pattern definitions' state, for [`Self::definitions_rollback`].
+    pub(super) fn definitions_mark(&self) -> DefinitionsMark {
+        DefinitionsMark {
+            gradients: self.gradient_mark(),
+            patterns: self.patterns.list.len(),
+            charges: self.charges(),
+            bound: self.bound.len(),
+            assets: self.asset_order.len(),
+            checks_left: self.checks_left,
+            styles: self.styles.written(),
+            warnings: self.warnings.len(),
+        }
+    }
+
+    /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
+    /// written since are taken back with the objects counted for them, the art styles their tiles'
+    /// masks name and the warnings given since, apart from those of the limits art was left out for
+    /// ([`SAVE_LIMITS`]).
+    pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
+        let limits = SAVE_LIMITS.map(|limit| self.warnings.iter().skip(mark.warnings).any(|w| w == limit).then_some(limit));
+        let removed = self.patterns.truncate(mark.patterns);
+        // No definition written since `mark` stays: nothing it was charged is kept. A tile's art
+        // defines no symbol here. Styles with pattern fills are written after [`Self::symbols`], which
+        // tried every symbol, and one that found no room then finds none now.
+        self.forget_definitions(&mark.charges);
+        self.give_back(mark.charges, &removed);
+        self.image_effects_short = mark.charges.image_effects_short;
+        self.effects_left_out = mark.charges.effects_left_out;
+        self.bound.truncate(mark.bound);
+        self.assets_back(mark.assets);
+        self.checks_left = mark.checks_left;
+        self.styles.truncate(mark.styles);
+        self.gradient_rollback(mark.gradients);
+        self.warnings.truncate(mark.warnings);
+        for limit in limits.into_iter().flatten() {
+            self.warn(limit);
+        }
     }
 
     /// `p` as the paint of a fill or stroke whose gradient is placed on `bounds`: a gradient is
@@ -864,7 +968,8 @@ impl Writer<'_> {
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
         }
-        let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
+        let whole = self.symbols_left_out == before.symbols_left_out;
+        let tile = written_tile(cell);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
@@ -880,34 +985,53 @@ impl Writer<'_> {
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        // As high as the reader finds the box from its written sides, so that both place it alike.
-        let height = ps::written(tile.y1) - ps::written(tile.y0);
-        self.patterns.push(PatternOut { name: name.to_string(), written, text, height, used });
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, tile, used, whole });
         true
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
-    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name
-    /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
-    /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
+    /// space → the document), as [`Self::pattern_line`] writes it. A pattern that can't be painted
+    /// with paints mid gray, with a warning.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
-        let defined = self.define_pattern(name);
-        let Some(h) = self.patterns.height(name).filter(|_| defined) else {
-            self.warn(super::PATTERNS);
-            return self.plain_color(Color::gray(0.5), stroke);
-        };
+        match self.pattern_line(name, xf, stroke) {
+            Ok(line) => {
+                // Indirect pattern paint (for example in brush art) also prevents a live symbol
+                // instance: the canvas keeps its pattern phase fixed when placing that instance.
+                self.wrote_pattern = true;
+                self.body.push_str(&line);
+            }
+            Err(warning) => {
+                self.warn(warning);
+                self.plain_color(Color::gray(0.5), stroke);
+            }
+        }
+    }
+
+    /// The line that sets the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf`
+    /// (the pattern's space → the document), once its definition is written:
+    /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name its definition is written
+    /// under). The warning to give when the pattern can't be defined or placed.
+    pub(super) fn pattern_line(&mut self, name: &str, xf: Affine, stroke: bool) -> Result<String, &'static str> {
+        if !self.define_pattern(name) {
+            return Err(super::PATTERNS);
+        }
+        let m = self.pattern_matrix(name, xf).ok_or(super::PATTERN_PLACEMENT)?;
+        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
+        Ok(format!("{written} 0 0 1 1 0 0 0 0 0 {} {}\n", super::images::matrix(m), if stroke { 'P' } else { 'p' }))
+    }
+
+    /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
+    /// (y up, the tile's lower left corner its origin) to the art's. `None` for a pattern the document
+    /// doesn't have, and for a matrix that is flat, or not finite, as it is written. The reader takes
+    /// the tile's height from its definition's header, so the height as written places it. Before the
+    /// definition is written, the height of the pattern's own tile takes its place.
+    pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
+        let tile = self.patterns.tile(name).or_else(|| self.doc.pattern(name).map(|def| written_tile(def.tile)));
+        let h = tile?.height();
         let m = self.to_art * xf * tile_flip(h);
         // Keep a definition's reference readable after serialization; a singular or rounded-flat
         // paint must not make the reader discard the entire symbol that contains it.
-        if !written_places(m) {
-            self.warn(super::PATTERN_PLACEMENT);
-            return self.plain_color(Color::gray(0.5), stroke);
-        }
-        // Indirect pattern paint (for example in brush art) also prevents a live symbol
-        // instance: the canvas keeps its pattern phase fixed when placing that instance.
-        self.wrote_pattern = true;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        let _ = writeln!(self.body, "{written} 0 0 1 1 0 0 0 0 0 {} {}", super::images::matrix(m), if stroke { 'P' } else { 'p' });
+        written_places(m).then_some(m)
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -944,40 +1068,38 @@ impl Writer<'_> {
         }
     }
 
-    /// A gradient swatch's or pattern swatch's paint in the palette: `Bb`, a radial gradient's
-    /// `0 0 0 0 Bh`, `2 (name) 0 0 0 1 1 0 0 1 0 0 1 Bg`, `0 BB`; a pattern's
+    /// The instance of a gradient `g` without a placement of its own, at `angle` degrees, naming its
+    /// definition ([`unplaced_gradient`]; the swatch `swatch` names, when it holds the same
+    /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
+    /// `0 BB`. `None` when the data can't hold it as a gradient.
+    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
+        let held = unplaced_gradient(g)?;
+        if !g.method.is_classic() {
+            self.warn_curve(g);
+        }
+        if g.is_spread() {
+            self.warn(SPREAD);
+        }
+        let name = self.define_gradient(&held, swatch);
+        let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
+        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))
+    }
+
+    /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
+    /// ([`Self::unplaced_instance`]) at 0 degrees, as a gradient swatch has no placement; a pattern's
     /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`, the matrix being the swatch's own placement of the
     /// pattern in the pattern's space (y up, the tile's lower left corner its origin), the identity
     /// for a swatch that doesn't move, turn or scale it. False for other paint, and for paint that
     /// can't be written.
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
-        // A gradient swatch has no placement: one that repeats or reflects holds its stops repeated
-        // along its vector, and one mixed by the Perceptual method or around the hue wheel the stops
-        // on its curve.
-        let stops = match &sw.paint {
-            Paint::Gradient(g) => Some(curve_as_stops(&g.gradient)),
-            _ => None,
-        };
-        let unrolled = stops.as_deref().map(|g| g.unrolled_within(crate::import::MAX_GRADIENT_STOPS));
         match &sw.paint {
-            Paint::Gradient(g) if unrolled.as_deref().is_some_and(writable_gradient) => {
-                if !g.gradient.method.is_classic() {
-                    self.warn_curve(&g.gradient);
-                }
-                if g.gradient.is_spread() {
-                    self.warn(SPREAD);
-                }
-                let swatch = Some(sw.name.as_str());
-                let name = self.define_gradient(unrolled.as_deref().unwrap_or(&g.gradient), swatch);
-                s.push_str("Bb\n");
-                if written_radial(g.gradient.kind) {
-                    s.push_str("0 0 0 0 Bh\n");
-                }
-                let _ = writeln!(s, "2 {} 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", ps::bytes(name.as_bytes()));
-                true
+            Paint::Gradient(g) => {
+                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name));
+                s.push_str(instance.as_deref().unwrap_or_default());
+                instance.is_some()
             }
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
-                let flip = tile_flip(self.patterns.height(pattern).unwrap_or_default());
+                let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
                 let mut placed = flip * *xf * flip;
                 if !written_places(placed) {
                     self.warn(SWATCH_PLACEMENT);
@@ -1175,10 +1297,12 @@ fn tile_check_room() -> PieceRoom {
 /// brushed strokes measured by the art of `doc` they show? Art past the tile would be cut off at
 /// the tile's edge. False too for a tile whose instances and brushed strokes together place more
 /// than [`MAX_TILE_CHECKS`] objects, or whose brushes with art of their own reach [`MAX_TILE_COPIED`]
-/// or [`MAX_TILE_POINTS`]. No more pieces of such a brush are made than show it.
+/// or [`MAX_TILE_POINTS`], and for one that has no width or height as written. No more pieces of such
+/// a brush are made than show it.
 fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
-    let t = def.tile;
-    let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && t.width() > 0.0 && t.height() > 0.0;
+    let (t, written) = (def.tile, written_tile(def.tile));
+    let sized = |t: Rect| t.width() > 0.0 && t.height() > 0.0;
+    let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && sized(t) && sized(written);
     if !tile_ok || def.tile_type != TileType::Grid {
         return false;
     }
@@ -1410,7 +1534,8 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), tile, used: false, whole: true });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }

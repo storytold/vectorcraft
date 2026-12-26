@@ -190,7 +190,9 @@
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
-//!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
+//!   Graphic Styles panel's first, apart from those with pattern fills; the panel's order follows the
+//!   palette (`%AI9_BeginArtStyleList`). A panel style's gradient fill names its definition at the
+//!   style's angle (`2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`), and its pattern fill is a pattern's `p`.
 //!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
 //!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
 //!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
@@ -495,13 +497,42 @@ fn export_held(
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page));
-    let mut out = out?;
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
+    let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     Ok(out)
 }
+
+/// The graphic styles the data is written again without ([`export_held_inner`]): the names whose
+/// styles with pattern fills are left out, the names of the styles past those the list holds, which
+/// objects are written without, and how many times names were added.
+#[derive(Default)]
+struct Refused {
+    names: HashSet<String>,
+    past: HashSet<String>,
+    times: usize,
+}
+
+impl Refused {
+    /// What to write the data again without, `None` when it isn't written again: the names in `late`
+    /// too when the art is `whole`, those in `past` too when some was left out
+    /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
+    /// objects linked to the styles of those in [`Self::past`] stay without their links.
+    fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
+        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1 };
+        let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
+        added.retain(|name| !names.contains(name) && !self.past.contains(name));
+        let any = !added.is_empty();
+        names.extend(added);
+        (any && self.times < MAX_LINK_RETRIES).then_some(again)
+    }
+}
+
+/// The most times the data is written again for objects' links to graphic styles
+/// ([`export_held_inner`]).
+const MAX_LINK_RETRIES: usize = 8;
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
 /// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image was
@@ -509,13 +540,23 @@ fn export_held(
 /// symbol, pattern or brush for the object limit ([`Writer::image_effects_crowd`],
 /// [`Writer::image_effects_crowd_panels`]). At the object limit the graphs are written as their art
 /// first, which looks the same.
+///
+/// Whether no art was left out for the limits on objects and image data comes with it, apart from the
+/// patterns only graphic styles use; false after such a retry. Graphic styles with pattern fills
+/// whose names are in `refused` are left out. When such a style has no room and a later one of its
+/// name that an object is linked to is written in its place, the data is written again with the name refused, so that the object keeps its link. When art was left out and
+/// objects were written with styles that the list then has no place for, the data is written again
+/// without those links, which the reader drops, so that the art takes their room. Both happen up to
+/// [`MAX_LINK_RETRIES`] times in all, and what is written again is kept only when it leaves no art
+/// out.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
     (keep_wraps, designs_live, image_effects): (bool, bool, writer::ImageEffects),
     eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+    refused: &Refused,
+) -> Result<(AiEditingOutput, bool), String> {
     let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages, until the document is baked.
@@ -631,7 +672,7 @@ fn export_held_inner(
         w.applied_groups = applied_groups;
         w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
-        w.panel_styles();
+        w.panel_styles(&refused.names, &refused.past);
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
@@ -652,22 +693,23 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    let retry = |held| export_held_inner(source, o, max_objects, held, eps_page, refused).map(|(out, _)| (out, false));
     // Each retry lets go of this pass's image data before it writes its own.
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.designs_cut_art() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+        return retry((keep_wraps, false, image_effects));
     }
     if let Some(fewer) = w.image_effects_crowd() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.wrapped_type_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (false, designs_live, image_effects), eps_page);
+        return retry((false, designs_live, image_effects));
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -678,15 +720,32 @@ fn export_held_inner(
     w.palette(&mut palette);
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.designs_cut_art() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+        return retry((keep_wraps, false, image_effects));
     }
     if let Some(fewer) = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels()) {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
+    }
+    let whole = !w.art_left_out();
+    // The panel's styles with pattern fills: their patterns add definitions.
+    let (late, past) = w.patterned_panel_styles();
+    if let Some(refused) = refused.again(whole, late, past) {
+        let held = (keep_wraps, designs_live, image_effects);
+        let (mut out, again_whole) = export_held_inner(source, o, max_objects, held, eps_page, &refused)?;
+        if again_whole {
+            // Why the styles refused are left out. Without the links to styles past the list, what is
+            // written again gives its own reasons.
+            for limit in writer::SAVE_LIMITS {
+                if whole && w.warnings.iter().any(|x| x == limit) && !out.warnings.iter().any(|x| x == limit) {
+                    out.warnings.push(limit.to_string());
+                }
+            }
+            return Ok((out, true));
+        }
     }
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
@@ -748,7 +807,7 @@ fn export_held_inner(
     s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n");
     // Lines end in CR LF, as in the files users sent; line breaks inside strings are escaped.
     let program = splice(&crlf(&s), &w.payloads);
-    Ok(AiEditingOutput { program, header: crlf(&header), warnings: w.warnings })
+    Ok((AiEditingOutput { program, header: crlf(&header), warnings: w.warnings }, whole))
 }
 
 /// `s` with each line ending in CR LF.
