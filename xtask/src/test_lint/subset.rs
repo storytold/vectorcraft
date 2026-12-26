@@ -12,12 +12,17 @@
 //! - the same check on the list that the set was collected from;
 //! - an assertion that always runs, also in a loop over a list that the test writes, and shows that a
 //!   local set contains an item or is not a subset of another set.
+//!
+//! For a set the accepted checks are narrower in two ways. A size check that an empty set passes
+//! (`shown.len() <= 3`) does not count. A size check or a panicking first item of something other than
+//! a plain local counts only when the set reads the same local (`report.rows.len()` and a set made
+//! from `ids(&report)`).
 
 use super::name_scopes::binders;
 use super::{
-    PLAIN_ASSERTS, Sizes, View, array_receiver, body_level_statement, boolean_operands, built_from, collection_operand, contains, expr_len,
-    inner_binding, keeping_base, let_init, let_value, literal_source_yields, loop_body, matching, may_be_empty, may_change, may_shrink, norm,
-    open_at_end, plain_local, skip_ws, statement_end, top_level_at, words,
+    MacroCall, PLAIN_ASSERTS, Sizes, View, array_receiver, body_level_statement, boolean_operands, built_from, collection_operand, contains,
+    expr_len, inner_binding, int_literal, is_ident, keeping_base, let_init, let_value, literal_source_yields, loop_body, matching, may_be_empty,
+    may_change, may_shrink, norm, open_at_end, plain_local, skip_ws, statement_end, top_level_at, words,
 };
 
 /// The set relations that an empty set passes, each with whether the empty set is the argument.
@@ -128,8 +133,7 @@ fn filled(name: &str, body: &[u8], sizes: &Sizes) -> bool {
     let bound = let_init(body, name, body.len()).map_or(0, |(_, at)| at);
     words(body, name.as_bytes(), bound, body.len()).into_iter().any(|at| {
         let call = skip_ws(body, at + name.len());
-        let end = statement_end(body, call);
-        let text = norm(&body[call..end]);
+        let text = norm(&body[call..statement_end(body, call)]);
         let extended = |list: &str| matching(list.as_bytes(), 0).is_some_and(|close| expr_len(&list[1..close], sizes, "") > 0);
         let added = [".insert(", ".push(", ".push_back("].iter().any(|m| text.starts_with(m));
         let adds = added || text.strip_prefix(".extend").is_some_and(extended);
@@ -137,21 +141,110 @@ fn filled(name: &str, body: &[u8], sizes: &Sizes) -> bool {
         let statement = body[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| skip_ws(body, p + 1));
         let head = norm(&body[statement.min(at)..at]);
         let start = if head == "assert!(" { statement } else { at };
-        adds && body_level_statement(body, start) && open_at_end(body, at) && !may_shrink(body, name.as_bytes(), end.min(body.len()))
+        // The rest of the statement can take the item out again (`xs.insert(1) && { xs.clear(); true }`).
+        let kept = || {
+            let close = (call..body.len()).find(|&k| body[k] == b'(').and_then(|open| matching(body, open));
+            close.is_some_and(|close| !may_shrink(body, name.as_bytes(), close))
+        };
+        adds && body_level_statement(body, start) && open_at_end(body, at) && kept()
     })
 }
 
 /// Each local that a plain assertion of the test shows to have an item without counting them, with
-/// where the assertion starts and where its condition ends in the test's body: `xs.contains(&x)` and
+/// where the assertion starts and where it reads the local in the test's body: `xs.contains(&x)` and
 /// `!xs.is_subset(&ys)`.
 pub(super) fn members(v: &View) -> Vec<(String, usize, usize)> {
     let mut out = vec![];
     for a in v.asserts.iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())) {
-        let Some(&(_, to)) = a.args.first() else { continue };
+        let Some(&(from, to)) = a.args.first() else { continue };
         let cond = v.first_arg(a);
         // A call or a field may give another set by the time the relation reads it.
-        let sets = required(&cond).into_iter().filter_map(member).filter(|set| plain_local(set));
-        out.extend(sets.map(|set| (set.to_owned(), a.at - v.t.open, to - v.t.open)));
+        for set in required(&cond).into_iter().filter_map(member).filter(|set| plain_local(set)) {
+            // `set` is a slice of `cond`, which is the argument without its whitespace.
+            let nth = set.as_ptr() as usize - cond.as_ptr() as usize;
+            if let Some(read) = (from..to).filter(|&k| !v.file.m[k].is_ascii_whitespace()).nth(nth) {
+                out.push((set.to_owned(), a.at - v.t.open, read - v.t.open));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the assertion `a` of the test body at `open` also passes when the collection that it checks
+/// with `read` (`xs.len()`, or a local that holds the count) is empty: `assert!(xs.is_empty())`,
+/// `assert_eq!(xs.len(), 0)`, `assert!(xs.len() <= 3)` and `assert!(!xs.iter().any(old))`.
+pub(super) fn holds_when_empty(a: &MacroCall, body: &[u8], open: usize, read: &str) -> bool {
+    let arg = |&(from, to): &(usize, usize)| norm(&body[from - open..to - open]);
+    let cond = match &a.args[..] {
+        [cond, ..] if PLAIN_ASSERTS.contains(&a.name.as_str()) => arg(cond),
+        // A comparison as one side (`assert_eq!(xs.len() <= 3, small)`) holds or fails by the other.
+        [left, right, ..] if a.name.ends_with("_eq") && [left, right].into_iter().any(|side| [read, "true", "false"].contains(&&*arg(side))) => {
+            format!("{}=={}", arg(left), arg(right))
+        }
+        _ => return false,
+    };
+    let mut operands = vec![];
+    boolean_operands(&cond, true, 0, &mut operands);
+    let mut about = operands.into_iter().filter(|(_, _, op)| op.contains(read)).peekable();
+    about.peek().is_some() && about.all(|(positive, _, op)| operand_holds_when_empty(positive, op, read))
+}
+
+/// Whether the operand `op` holds, or fails when it is not `positive`, for an empty collection. False
+/// when that is not known.
+fn operand_holds_when_empty(positive: bool, op: &str, read: &str) -> bool {
+    let (before, after) = match (op.strip_prefix(read), op.strip_suffix(read)) {
+        (Some(after), _) => ("", after),
+        (None, Some(before)) => (before, ""),
+        (None, None) => return false,
+    };
+    if !positive {
+        return before.is_empty() && read.ends_with(".any(");
+    }
+    if read.ends_with(".is_empty()") {
+        return before.is_empty() && after.is_empty();
+    }
+    if [".first()", ".next()", ".last()"].iter().any(|item| read.ends_with(item)) {
+        return before == "None==" || matches!(after, ".is_none()" | "==None");
+    }
+    // A count compared with an amount of itself (`xs.len() < 2 * xs.len()`) may need an item.
+    let count = plain_local(read) || read.ends_with(".len()") || read.ends_with(".count()");
+    if !count || op.matches(read).count() > 1 {
+        return false;
+    }
+    let zero = |count: Option<&str>| count.is_some_and(|count| int_literal(count) == Some(0));
+    let below = after.starts_with('<') && !after.starts_with("<<");
+    let at_most = below || (before.ends_with('>') && !before.ends_with(">>")) || before.ends_with(">=");
+    at_most || zero(after.strip_prefix("==")) || zero(after.strip_prefix(">=")) || zero(before.strip_suffix("=="))
+}
+
+/// Whether a check of `checked` (`report.rows` of `report.rows.len()`) is about a set that was made
+/// from `sources`: one of them is the same call or reads a local that `checked` reads.
+pub(super) fn is_about(checked: &str, sources: &[String]) -> bool {
+    let (whole, read) = (keeping_base(checked, false), locals(checked));
+    // The text before a call with a turbofish is part of `checked` (`!rows::<u32>()`).
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':');
+    let same = |source: &str| whole.strip_suffix(source).is_some_and(|before| !before.ends_with(part));
+    sources.iter().any(|source| source == checked || same(source) || locals(source).iter().any(|local| read.contains(local)))
+}
+
+/// The names in a whitespace-free expression that may be locals: not a field, a method, a call, a
+/// macro or a part of a path.
+fn locals(e: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut at = 0;
+    while at < e.len() {
+        let len = e.as_bytes()[at..].iter().take_while(|&&c| is_ident(c)).count();
+        if len == 0 {
+            at += 1;
+            continue;
+        }
+        let (before, name, after) = (&e.as_bytes()[..at], &e[at..at + len], &e.as_bytes()[at + len..]);
+        let part = (before.ends_with(b".") && !before.ends_with(b"..")) || before.ends_with(b"::");
+        if plain_local(name) && !part && !matches!(after.first(), Some(b'(' | b'!')) && !after.starts_with(b"::") {
+            // `&mut doc` has no space here.
+            out.push(name.strip_prefix("mut").filter(|rest| before.ends_with(b"&") && !rest.is_empty()).unwrap_or(name));
+        }
+        at += len;
     }
     out
 }
@@ -310,6 +403,105 @@ mod tests {
     }
 
     #[test]
+    fn a_check_of_an_unrelated_collection_does_not_guard_the_set() {
+        let subset = "assert!(during.is_subset(&before));";
+        let first = "let Some(first) = other.first() else { panic!(\"empty\") };";
+        for check in ["assert_eq!(report.rows.len(), 2);", "assert!(!rows().is_empty());", first] {
+            assert_eq!(in_test(&format!("{SETS}{check}\n{subset}")), [6], "{check}");
+            assert_eq!(in_test(&format!("{check}\nassert!(rows.iter().all(valid));")), NONE, "{check} guards `.all(…)` as before");
+        }
+        for check in [
+            "assert_eq!(open.rows.len(), 2);",
+            "assert_eq!(ids(&open).len(), 2);",
+            "assert_eq!(ids(&mut open).count(), 2);",
+            "assert!(during.iter().filter(valid).count() > 0);",
+            "let Some(first) = during.first() else { panic!(\"empty\") };",
+        ] {
+            assert_eq!(in_test(&format!("{SETS}{check}\n{subset}")), NONE, "{check}");
+        }
+        for (check, set) in [
+            ("assert_eq!(rows().len(), 2);", "rows()"),
+            ("assert_eq!(rows().iter().count(), 2);", "rows()"),
+            ("assert_eq!(rows::<u32>().len(), 2);", "rows::<u32>()"),
+            ("assert!(!rows::<u32>().is_empty());", "rows::<u32>()"),
+            ("assert_eq!(open().rows.iter().count(), 2);", "open().rows"),
+        ] {
+            assert_eq!(in_test(&format!("{check}\nassert!({set}.is_subset(&before));")), NONE, "{check} reads the same value");
+        }
+        let other = "assert!(!other_rows().is_empty());\nassert!(rows().is_subset(&before));";
+        assert_eq!(in_test(other), [4], "a call whose name ends in the other's name");
+    }
+
+    #[test]
+    fn a_size_check_that_an_empty_collection_passes_does_not_guard() {
+        for check in [
+            "assert!(during.is_empty());",
+            "assert!(true == during.is_empty());",
+            "assert_eq!(during.len(), 0);",
+            "assert_eq!(0, during.iter().count());",
+            "assert!(during.len() <= 3);",
+            "assert_eq!(during.len() <= 3, true);",
+            "assert_eq!(during.iter().any(old), false);",
+            "assert!(3 > during.len());",
+            "assert!(during.len() >= 0usize);",
+            "assert!(!during.iter().any(old));",
+            "assert!(during.first().is_none());",
+            "assert_eq!(during.first(), None);",
+            "let n = during.len();\nassert_eq!(n, 0);",
+            "assert!(ids(&open).is_empty());",
+        ] {
+            assert_eq!(in_test(&format!("{SETS}{check}\nassert!(during.is_subset(&before));")).len(), 1, "{check}");
+        }
+        for check in [
+            "assert_eq!(during.is_empty(), false);",
+            "assert_ne!(during.len(), 0);",
+            "assert!(!(during.len() == 0));",
+            "assert!(during.len() << 1 != 0);",
+            "assert!(8 >> during.len() < 8);",
+            "assert!(during.len() < 2 * during.len());",
+            "assert!(during.len() > 0 && during.len() <= 3);",
+            "assert!(during.len() <= 3);\nassert!(!during.is_empty());",
+            "assert!(during.iter().any(old));",
+            "assert!(during.first().is_some());",
+            "assert_eq!(during.len(), expected);",
+            "assert_eq!(during.len() <= 3, small);",
+            "let empty = during.is_empty();\nassert!(!empty);",
+        ] {
+            assert_eq!(in_test(&format!("{SETS}{check}\nassert!(during.is_subset(&before));")), NONE, "{check}");
+        }
+        let all = "assert!(left.len() <= 4 && left.iter().all(small));";
+        assert_eq!(in_test(all), NONE, "a limit still guards `.all(…)`, where no item can be the right answer");
+        assert_eq!(in_test(&format!("{all}\nassert!(known.is_subset(&wanted));")), [4], "also beside a relation");
+    }
+
+    #[test]
+    fn an_item_taken_out_inside_a_condition_does_not_guard() {
+        let new = "let mut during = BTreeSet::new();\n";
+        let from = "let mut during = BTreeSet::from([1]);\n";
+        for test in [
+            format!("{from}assert!({{ during.clear(); true }} && during.is_subset(&before));"),
+            format!("{SETS}assert!(during.contains(&3) && {{ during.clear(); true }} && during.is_subset(&before));"),
+            format!("{SETS}assert!(during.contains(&3) && {{ during.clear(); true }});\nassert!(during.is_subset(&before));"),
+            format!("{SETS}assert_eq!(during.len(), 2);\nassert!({{ during.clear(); true }} && during.is_subset(&before));"),
+            format!("{new}assert!(during.insert(1) && {{ during.clear(); true }});\nassert!(during.is_subset(&before));"),
+        ] {
+            assert_eq!(in_test(&test).len(), 1, "{test}");
+            let without = test.replace("{ during.clear(); true }", "true");
+            assert_eq!(in_test(&without), NONE, "{without}");
+        }
+        let read = format!("{SETS}assert!(during.is_subset(&before) && during.contains(&3));");
+        assert_eq!(in_test(&read), NONE, "an item read after the relation in the same assertion");
+        let added = read.replace("&& during", "&& { during.insert(3); true } && during");
+        assert_eq!(in_test(&added), [5], "an item added after the relation in the same assertion");
+        let borrowed = "let during = &mut ids(&open);\nassert!(before.is_superset(during) && during.contains(&3));";
+        assert_eq!(in_test(borrowed), NONE, "a relation that reads the set through a `&mut` local");
+        let taken = borrowed.replace("&& during", "&& take(during) && during");
+        assert_eq!(in_test(&taken), [4], "a call that may change the set through a `&mut` local");
+        let again = format!("{from}assert!({{ during = ids(); true }} && during.contains(&3) && during.is_subset(&before));");
+        assert_eq!(in_test(&again), NONE, "an item read after the set is replaced");
+    }
+
+    #[test]
     fn a_check_in_a_loop_over_a_written_list_guards_the_set() {
         let each = "for id in [1, 2] {\nassert!(during.contains(&id));\n}\n";
         let subset = "assert!(during.is_subset(&before));";
@@ -347,6 +539,10 @@ mod tests {
             ("assert!(during.is_subset(&before) != expected);", &[]),
             ("assert!(true == during.is_subset(&before));", &[5]),
             ("assert!(!during.is_empty() && true == during.is_subset(&before));", &[]),
+            ("assert!(true == !during.is_subset(&before));", &[]),
+            ("assert!(true == !before.is_superset(&during));", &[]),
+            ("assert!((during.is_subset(&before)) == true);", &[5]),
+            ("assert!((before.is_superset(&during)) == true);", &[5]),
         ] {
             assert_eq!(in_test(&format!("{SETS}{check}")), lines, "{check}");
         }
@@ -385,6 +581,10 @@ mod tests {
             "let want = BTreeSet::from([\"a\", \"b\"]);",
             "let want = std::collections::HashSet::<u32>::from([1]);",
             "let want = BTreeSet::from_iter([1, 2]);",
+            "let want = BTreeSet::from([#[cfg(unix)] 1, 2]);",
+            "let want = BTreeSet::from([#[cfg(test)] 1]);",
+            "let want = BTreeSet::from([#[cfg(all())] 1]);",
+            "let want = BTreeSet::from([#[cfg(unix)] 1, #[cfg(not(unix))] 2]);",
             "let want: BTreeSet<u32> = [1, 2].into();",
             "let want: HashSet<_> = [\"a\"].into_iter().map(str::to_owned).collect();",
             "let list = [1, 2];\nlet want: BTreeSet<_> = list.iter().copied().collect();",
@@ -400,6 +600,8 @@ mod tests {
         for set in [
             "let want: BTreeSet<u32> = BTreeSet::from([]);",
             "let want = BTreeSet::from(list());",
+            "let want: BTreeSet<u32> = BTreeSet::from_iter([#[cfg(any())] 1]);",
+            "let want: BTreeSet<u32> = BTreeSet::from([# [cfg(unix)] 1]);",
             "let mut want = BTreeSet::new();\nif ready() {\nwant.insert(id);\n}",
             "let mut want = BTreeSet::new();\nfor id in ids() {\nwant.insert(id);\n}",
             "let mut want = BTreeSet::new();\nwant.extend(ids());",
