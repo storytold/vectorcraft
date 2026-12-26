@@ -4417,34 +4417,93 @@ fn the_shape_of_a_live_clipping_path_has_the_effects_that_the_canvas_applies() {
     }
 }
 
-/// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
-/// envelope bends without paint there. So has that of a repeat of the envelope.
-#[test]
-fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
+/// An arc envelope of `square` with 60 pt type in front of it that has the fill `fill` and no stroke.
+fn envelope_of_type_over(square: Node, fill: Paint) -> Node {
     use vectorcraft_doc::{EnvelopeKind, live};
-    if skip_without_craft_fonts() {
-        return;
-    }
-    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
     let mut text = TextObject::point(Point::new(120.0, 180.0), "HH", CharStyle::default());
     for r in &mut text.runs {
-        (r.style.size, r.style.fill) = (60.0, blue.clone());
+        (r.style.size, r.style.fill, r.style.stroke) = (60.0, fill.clone(), Paint::None);
     }
     let envelope = NodeKind::Envelope {
-        content: vec![Arc::new(square_at_100()), Arc::new(Node::new(NodeId(31), NodeKind::Text(Box::new(text))))],
+        content: vec![Arc::new(square), Arc::new(Node::new(NodeId(31), NodeKind::Text(Box::new(text))))],
         kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET }),
         fidelity: 50.0,
         editing: false,
         options: Default::default(),
         frame: Box::new(craft_geom::Affine::IDENTITY),
     };
-    let envelope = Node::new(NodeId(42), envelope);
+    Node::new(NodeId(42), envelope)
+}
+
+/// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
+/// envelope bends without paint there. So has that of a repeat of the envelope.
+#[test]
+fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let envelope = envelope_of_type_over(square_at_100(), blue.clone());
     for (what, clip) in [("envelope", envelope.clone()), ("repeat", one_cell(envelope))] {
         let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
         let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
         let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
         assert_eq!(fill, Some(&blue), "{what}");
     }
+}
+
+/// Type without paint on top in a clipping envelope does not stand for the art below it: the shape has
+/// the fill, the opacity and the blend mode of the square there.
+#[test]
+fn unpainted_type_on_top_in_a_clipping_envelope_leaves_the_look_of_the_art_below() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut square = square_at_100();
+    (square.opacity, square.blend) = (0.5, BlendMode::Multiply);
+    let clip = with_effect(envelope_of_type_over(square, Paint::None), offset_10());
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let [shape, _] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(shape.appearance.items.iter().any(|i| i.is_fill() && paints(i)), "the fill of the square");
+    assert_eq!((shape.opacity, shape.blend), (0.5, BlendMode::Multiply));
+}
+
+/// A Distorted Repeater that adds nothing to a clipping path, as it is hidden or a clip group in the
+/// path clips it, does not change the region: the Intertwine clips by its square without that square's
+/// own Offset Path, as it does without the Repeater.
+#[test]
+fn a_distorted_repeater_that_adds_nothing_to_a_clipping_path_leaves_its_region() {
+    let square = || Arc::new(with_effect(square_at_100(), offset_10()));
+    let woven = |children| Node::new(NodeId(40), NodeKind::Intertwine { children });
+    let mut hidden = distorted_repeater(true);
+    hidden.visible = false;
+    let inside = Node::path(NodeId(41), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), black());
+    let clipped = NodeKind::Group { children: vec![Arc::new(inside), Arc::new(distorted_repeater(true))], clip: true };
+    let (area, want) = clipped_region(&woven(vec![square()]));
+    assert!(near(want, Rect::new(100.0, 100.0, 200.0, 200.0)), "{want:?}");
+    for (what, other) in [("hidden", hidden), ("clipped", Node::new(NodeId(42), clipped))] {
+        let (made, drawn) = clipped_region(&woven(vec![square(), Arc::new(other)]));
+        assert!(near(drawn, want) && (made - area).abs() < 1e-3, "{what}: {drawn:?}, area {made}");
+    }
+}
+
+/// A blend shows the steps made from a hidden Distorted Repeater, so as a clipping path it clips by
+/// them with the effects of the Repeater's boundary, which move them to the right.
+#[test]
+fn the_steps_of_a_hidden_distorted_repeater_clip_with_its_boundarys_effects() {
+    let left = |distorted: bool| {
+        let mut hidden = distorted_repeater(true);
+        hidden.visible = false;
+        let NodeKind::Repeat(spec) = &mut hidden.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        let far = Node::path(NodeId(41), shapes::rectangle(Rect::new(1000.0, 0.0, 1100.0, 100.0)), black());
+        let steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(far)], spec: Box::new(steps) };
+        clipped_region(&Node::new(NodeId(40), blend)).1.x0
+    };
+    let (moved, plain) = (left(true), left(false));
+    assert!(moved > plain + 1.0, "{moved}, not past {plain}");
 }
 
 /// A Repeater of a 10 pt square whose boundary, a 100 pt square at the origin, moves the copies 20 pt

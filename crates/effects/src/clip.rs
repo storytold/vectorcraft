@@ -381,11 +381,27 @@ fn holds_distortion(n: &Node) -> bool {
     live_holds(n, |c| matches!(&c.kind, NodeKind::Repeat(r) if r.distorted()))
 }
 
-/// Is `n` a live object other than a placed document for which, or for an object in which, `test` holds?
+/// Is `n` a live object other than a placed document for which, or for an object that adds to the region
+/// it clips to, `test` holds? Hidden members add nothing there, and neither does what a clip group in
+/// it clips ([`clip_members`]). A blend shows steps made from hidden objects too, so each object in one
+/// counts.
 fn live_holds(n: &Node, test: fn(&Node) -> bool) -> bool {
     use std::ops::ControlFlow;
 
-    vectorcraft_doc::live::is_live(n) && n.try_walk(&mut |c| if test(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+    fn holds(n: &Node, test: fn(&Node) -> bool) -> bool {
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            return n.try_walk(&mut |c| if test(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+        }
+        if test(n) {
+            return true;
+        }
+        if vectorcraft_doc::live::is_live(n) {
+            return n.children().into_iter().flatten().any(|c| c.visible && holds(c, test));
+        }
+        clip_members(n).any(|(_, c)| holds(c, test))
+    }
+
+    vectorcraft_doc::live::is_live(n) && holds(n, test)
 }
 
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
@@ -731,7 +747,7 @@ fn type_on_top(n: &Node) -> Option<bool> {
         return None;
     }
     match &n.kind {
-        NodeKind::Text(_) => Some(true),
+        NodeKind::Text(_) => topmost_paint(n, Default::default()).is_some().then_some(true),
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(crate::paints).then_some(false),
         NodeKind::Mesh(_) => Some(false),
         _ => n.children()?.iter().rev().find_map(|c| type_on_top(c)),
