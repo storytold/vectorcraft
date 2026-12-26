@@ -1348,6 +1348,24 @@ fn a_missing_patterns_swatch_takes_no_pattern_shown_by_its_name() {
     }
 }
 
+/// The name of a pattern in use keeps no note on the file name of an unused gradient that is shown by
+/// that name, whether the page has the pattern or the editing data's one was renamed beside it.
+#[test]
+fn a_pattern_named_like_an_unused_gradient_leaves_no_name_note() {
+    let dots = DOTS.replace("(Dots)", "(Pattern 1)");
+    let page = read_ok(&format!("{dots}{}", layer(""))).doc.patterns.clone();
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n(Pattern 1) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Tile)\nPc\nPB\n%AI5_EndPalette\n";
+    for (defs, shown) in [("", "Pattern 1"), (dots.as_str(), "Pattern 1 2")] {
+        let gradient = GRADIENT_G.replace("(G)", &format!("({shown}\\n\\351)"));
+        let mut names = obj::Names::default();
+        let data = stream(&format!("{defs}{gradient}{palette}"));
+        let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut names).expect("the palette");
+        assert!(matches!(&read.swatches[1].paint, Paint::Pattern { pattern, .. } if pattern == shown), "{shown}");
+        let notes = names.notes();
+        assert!(notes.is_empty(), "{shown}: {notes:?}");
+    }
+}
+
 /// A palette read without the layers keeps both notes on a gradient's name for the swatch it names.
 #[test]
 fn a_palette_swatch_keeps_the_notes_on_its_inherited_gradient_name() {

@@ -593,18 +593,24 @@ fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>
     (defined, renamed)
 }
 
-/// The names of the swatches and patterns `paint` is linked to, those of its gradient stops included.
-fn paint_links(paint: &Paint) -> Vec<&str> {
+/// The name a paint is linked to, with its kind: `None` for a color swatch.
+type PaintLink<'a> = (Option<Global>, &'a str);
+
+/// The links of `paint` to swatches and patterns, those of its gradient stops included.
+fn paint_links(paint: &Paint) -> Vec<PaintLink<'_>> {
     match paint {
         Paint::None => vec![],
-        Paint::Solid { swatch, .. } => swatch.as_deref().into_iter().collect(),
-        Paint::Gradient(g) => g.swatch.as_deref().into_iter().chain(g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref())).collect(),
-        Paint::Pattern { pattern, .. } => vec![pattern.as_str()],
+        Paint::Solid { swatch, .. } => swatch.iter().map(|s| (None, s.as_str())).collect(),
+        Paint::Gradient(g) => {
+            let stops = g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref()).map(|s| (None, s));
+            g.swatch.iter().map(|s| (Some(Global::Gradient), s.as_str())).chain(stops).collect()
+        }
+        Paint::Pattern { pattern, .. } => vec![(Some(Global::Pattern), pattern.as_str())],
     }
 }
 
 /// The object names in `art` and what it holds, masks included, and separately its paint links.
-fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> (Vec<&'a str>, Vec<&'a str>) {
+fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> (Vec<&'a str>, Vec<PaintLink<'a>>) {
     use vectorcraft_doc::swatches::{graph_paints, node_paints, override_paints};
     let mut stack: Vec<&Node> = art.into_iter().collect();
     let mut names = vec![];
@@ -614,7 +620,7 @@ fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> (Vec<&'a str>, Vec<
         names.extend(n.name.as_deref());
         paints.extend(node_paints(n).chain(override_paints(n)).chain(graph_paints(n)).flat_map(paint_links));
         if let NodeKind::Mesh(mesh) = &n.kind {
-            paints.extend(mesh.points.iter().filter_map(|p| p.swatch.as_deref()));
+            paints.extend(mesh.points.iter().filter_map(|p| p.swatch.as_deref()).map(|s| (None, s)));
         }
     }
     (names, paints)
@@ -622,21 +628,23 @@ fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> (Vec<&'a str>, Vec<
 
 /// The object names in the kept patterns, and separately their paint links and the patterns' names
 /// before and after renaming.
-fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections::BTreeMap<String, String>) -> (Vec<&'a str>, Vec<&'a str>) {
+fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections::BTreeMap<String, String>) -> (Vec<&'a str>, Vec<PaintLink<'a>>) {
     let shown: std::collections::HashSet<&str> = added.iter().map(|p| p.name.as_str()).collect();
     let (names, mut paints) = art_names(added.iter().flat_map(|p| p.art.iter().map(|a| &**a)));
-    paints.extend(renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str()));
-    paints.extend(shown);
+    let old = renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str());
+    paints.extend(old.chain(shown.iter().copied()).map(|name| (Some(Global::Pattern), name)));
     (names, paints)
 }
 
-/// Keep notes on the names in use, including the file names behind retained paint links.
-fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[&str]) {
-    let shown: std::collections::HashSet<&str> = paints.iter().copied().collect();
-    let read = r.global_names.read_as(|n| shown.contains(n));
-    let all: Vec<&str> = used.iter().chain(paints).copied().chain(read).collect();
+/// Keep notes on the names in use, including the file names behind retained paint links. A pattern of
+/// the page or a renamed one can have the name of a gradient of the editing data, so a link keeps the
+/// notes of its own kind only.
+fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>]) {
+    let shown: std::collections::HashSet<PaintLink<'_>> = paints.iter().copied().collect();
+    let read = r.global_names.read_as(|kind, n| shown.contains(&(Some(kind), n)));
+    let all: Vec<&str> = used.iter().copied().chain(paints.iter().map(|(_, n)| *n)).chain(read).collect();
     names.absorb_among(std::mem::take(&mut r.names), &all);
-    if paints.iter().any(|n| r.global_names.shortened(n)) {
+    if paints.iter().any(|(_, n)| r.global_names.shortened(n)) {
         names.note_shortened_paint();
     }
 }
@@ -924,7 +932,7 @@ pub fn graphic_styles(
     let (mut used, mut paints) = pattern_names_read(&shown.patterns, &renamed);
     used.extend(styles.iter().map(|s| s.name.as_str()));
     paints.extend(styles.iter().flat_map(|s| s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))));
-    paints.extend(swatches.iter().map(|s| s.name.as_str()));
+    paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
     absorb_used(names, &mut r, &used, &paints);
     GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
 }
@@ -1024,7 +1032,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .collect::<Vec<_>>();
     let (mut used, mut paints) = art_names(symbols.iter().map(|(s, _)| &*s.art));
     used.extend(symbols.iter().map(|(s, _)| s.name.as_str()));
-    paints.extend(swatches.iter().map(|s| s.name.as_str()));
+    paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
     absorb_used(names, &mut r, &used, &paints);
     Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
@@ -3108,9 +3116,9 @@ mod tests {
         let dots = filled(3, Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
         let group = Node::group(NodeId(4), vec![Arc::new(named), Arc::new(dots)]);
         let (names, mut paints) = art_names([&group]);
-        paints.sort_unstable();
+        paints.sort_unstable_by_key(|(_, name)| *name);
         assert_eq!(names, ["Cloud"]);
-        assert_eq!(paints, ["Dots", "Ink", "Sky", "Stop"]);
+        assert_eq!(paints, [(Some(Global::Pattern), "Dots"), (None, "Ink"), (Some(Global::Gradient), "Sky"), (None, "Stop")]);
     }
 
     /// Patterns whose names the page's patterns have take free numbers, also where long names that

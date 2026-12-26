@@ -561,7 +561,7 @@ impl ColorNames {
 }
 
 /// A kind of global object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Global {
     Gradient,
     Pattern,
@@ -623,12 +623,13 @@ impl ShownNames {
         self.others.push((name, shown));
     }
 
-    /// Return the original keys for accepted display names that differ from their keys.
-    /// Encoding notes are recorded under the original keys.
-    pub fn read_as(&self, used: impl Fn(&str) -> bool) -> Vec<&str> {
+    /// Return the original keys for display names that `used` accepts for their kind and that differ
+    /// from their keys. Encoding notes are recorded under the original keys.
+    pub fn read_as(&self, used: impl Fn(Global, &str) -> bool) -> Vec<&str> {
         let others = self.others.iter().map(|(name, shown)| (name, shown));
-        let shown = self.gradients.iter().chain(&self.patterns).chain(others);
-        shown.filter(|(name, shown)| name != shown && used(shown)).map(|(name, _)| name.as_str()).collect()
+        let gradients = self.gradients.iter().map(|names| (Global::Gradient, names));
+        let shown = gradients.chain(self.patterns.iter().chain(others).map(|names| (Global::Pattern, names)));
+        shown.filter(|(kind, (name, shown))| name != shown && used(*kind, shown)).map(|(_, (name, _))| name.as_str()).collect()
     }
 
     /// Is `shown` a name given for one that was shortened?
