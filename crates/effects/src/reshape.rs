@@ -4726,6 +4726,11 @@ pub fn placed_image_group(n: &Node) -> Option<Node> {
     })
 }
 
+/// Is the [`placed_image_group`] of `n` its [`item_image_group`]?
+pub fn places_item_images(n: &Node) -> bool {
+    has_item_image(n) && own_image_group(n).is_none() && crate::rasterize_stage(n).is_none() && item_image_group(n).is_some()
+}
+
 /// Does the Transform effect of a fill or stroke of `n` that draws, or one of `n` itself, follow a
 /// Rasterize effect of that fill or stroke? Checked before anything is made: this runs for every object
 /// with effects drawn.

@@ -2105,8 +2105,8 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
 
 /// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
 /// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
-/// object's id, so the fill's new object keeps the outline and the shadow they made, with or
-/// without a Transform effect on the object.
+/// object's id, so the fill's new object has the effect with those shares as its values and Random
+/// off, with or without a Transform effect on the object.
 #[test]
 fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
     use vectorcraft_render::effects::new_effect;
@@ -2133,11 +2133,13 @@ fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
         let before = render(&s);
         run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
         let what = format!("pattern {pattern}, turned {turned}");
+        let mut kept = vec![];
         selected(&s).walk(&mut |n| {
-            let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
-            assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            kept.extend(effects.filter(|e| e.id == "distort.transform").map(vectorcraft_render::effects::is_id_seeded));
             assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });
+        assert_eq!(kept, [false], "{what}: the fill keeps its Transform effect with Random off");
         let diff = mean_diff(&before, &render(&s));
         assert!(diff < 1.0, "{what}: mean difference {diff}");
     }
@@ -2180,12 +2182,72 @@ fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_ex
         let mut kept = vec![];
         selected(&s).walk(&mut |n| {
             let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0 && !st.paint.is_none()));
-            kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            let seeded = vectorcraft_render::effects::is_id_seeded;
+            kept.extend(strokes.map(|i| i.effects().iter().map(|e| (e.id.clone(), seeded(e))).collect::<Vec<_>>()));
             assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });
-        assert_eq!(kept, [["rasterize"]], "{what}: the stroke stays with its Rasterize effect, its Transform effect applied");
+        let effects = [("rasterize".to_owned(), false), ("distort.transform".to_owned(), false)];
+        assert_eq!(kept, [effects], "{what}: the stroke stays with its effects, Random off");
         let diff = mean_diff(&before, &render(&s));
         assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
+/// The white image that a Rasterize effect makes of a stroke of no weight stays in its place, at its
+/// size, when the gradient or pattern fill over it expands: a Transform effect listed after the
+/// Rasterize, the stroke's own with Random on or the object's, scales the image with the space that
+/// Rasterize adds around the art. One undo step brings the object back.
+#[test]
+fn an_image_that_a_transform_scales_keeps_its_place_and_size_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, own, object) in [
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            stroke.effects = vec![new_effect("rasterize", &json!({"background": "white", "addAround": 20})).unwrap()];
+            if own {
+                stroke.effects.push(new_effect("distort.transform", &json!({"scaleH": 20, "scaleV": 20, "random": true})).unwrap());
+            }
+            let n = d.node_mut(id).unwrap();
+            n.appearance.items.insert(0, AppearanceItem::Stroke(stroke));
+            if object {
+                n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 150})).unwrap()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let after = render(&s);
+        let what = format!("pattern {pattern}, own Transform {own}, the object's {object}");
+        // Outside the box of the expanded fill, whose edges can differ a little.
+        let outside = |a: &vectorcraft_render::Rendered, b: &vectorcraft_render::Rendered| {
+            let pixels = a.pixels.as_chunks::<4>().0.iter().zip(b.pixels.as_chunks::<4>().0).enumerate();
+            let beside = pixels.filter(|(i, _)| !(78..122).contains(&(i % 200)) || !(68..132).contains(&(i / 200)));
+            beside.filter(|(_, (p, q))| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count()
+        };
+        assert_eq!(outside(&before, &after), 0, "{what}: the image as on the canvas");
+        let mut transforms = vec![];
+        selected(&s).walk(&mut |n| {
+            let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+            transforms.extend(effects.filter(|e| e.id == "distort.transform").map(vectorcraft_render::effects::is_id_seeded));
+        });
+        assert_eq!(transforms, vec![false; usize::from(own) + usize::from(object)], "{what}: the Transform effects stay, Random off");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+        assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
     }
 }
 
