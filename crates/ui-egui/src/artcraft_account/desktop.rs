@@ -58,6 +58,12 @@ pub struct ListedAccount {
     pub sign_in: u32,
 }
 
+/// Whether `a` and `b` are the same sign-in, or neither is one. The list can leave a name out for a while.
+fn same_sign_in(a: Option<&ListedAccount>, b: Option<&ListedAccount>) -> bool {
+    let key = |listed: &ListedAccount| (listed.id.clone(), listed.sign_in);
+    a.map(key) == b.map(key)
+}
+
 /// The sign-in every Craft app on this computer shares.
 pub trait SharedSignIn: SignInStore + Send + Sync {
     /// Whether this computer can keep a sign-in.
@@ -519,7 +525,7 @@ pub(crate) fn access(app: &VectorcraftApp) -> Access {
     let on_list = runtime.on_list.clone();
     Access::Ask(Arc::new(move || match (host.store.listed(), read) {
         (Err(_), read) => read.unwrap_or(false),
-        (Ok(listed), Some(signed_in)) if listed == on_list => signed_in,
+        (Ok(listed), Some(signed_in)) if same_sign_in(listed.as_ref(), on_list.as_ref()) => signed_in,
         (Ok(listed), _) => listed.is_some(),
     }))
 }
@@ -1012,7 +1018,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             let out = runtime.sign_out.as_ref().filter(|out| out.job == Some(job));
             let (gone, before) = out.map_or((&runtime.shown, &runtime.on_list), |out| (&out.shown, &out.on_list));
             let is_gone = |listed: &ListedAccount| match before {
-                Some(before) if before.id == listed.id => before == listed,
+                Some(before) if before.id == listed.id => before.sign_in == listed.sign_in,
                 _ => gone.as_ref().is_none_or(|gone| *gone == listed.id),
             };
             runtime.on_list = match listed {
@@ -1207,7 +1213,7 @@ fn forget_if_changed(app: &mut VectorcraftApp) {
     }
     // A list that can't be read says nothing about who is signed in.
     let Ok(listed) = host.store.listed() else { return };
-    if listed != runtime.on_list {
+    if !same_sign_in(listed.as_ref(), runtime.on_list.as_ref()) {
         runtime.listed = Some(listed.is_some());
         runtime.on_list = listed;
         runtime.account = None;

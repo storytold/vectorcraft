@@ -937,6 +937,8 @@ fn a_new_sign_in_of_the_same_account_counts() {
     rig.open_page();
     assert!(rig.says("You were signed out of ArtCraft."));
     assert!(!signed_in(&rig));
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "", SESSION));
+    assert!(!signed_in(&rig), "another name is no new sign-in");
     rig.kept.sign_in_as("user_1", "mira");
     assert!(signed_in(&rig));
     // The page reads it when its window comes back to the front.
