@@ -423,7 +423,7 @@ fn say_error(app: &mut VectorcraftApp, result: Result<(), String>) {
     }
 }
 
-/// Reads the file of the picture `id` to place it in the active drawing ([`super::place_when_free`]).
+/// Reads the picture file and remembers the active drawing and its revert count.
 fn start_placing(app: &mut VectorcraftApp, ctx: &Context, id: &PictureId, trace: bool) {
     let (Some(file), Some(id), Some(drawing)) = (file_of(app, id), convert::job_id(id), place::active_drawing(app)) else { return };
     if app.artcraft_generate.placing.is_some() {

@@ -560,6 +560,21 @@ fn a_closed_panel_and_another_drawing_lose_no_picture() {
     assert!(rig.says(DESCRIPTION) && file.is_file());
 }
 
+#[test]
+fn a_picture_is_not_placed_after_revert() {
+    let mut rig = Rig::started(Service::start());
+    let folder = rig.service.folder.path();
+    let file = folder.join("small.png");
+    std::fs::write(&file, picture()).unwrap();
+    rig.app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rig.app.session.execute("document.save", &json!({"path": folder.join("drawing.vectorcraft")})).unwrap();
+    rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    rig.app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let error = place::place(&mut rig.app, &place::bytes(&file).unwrap(), drawing, false).unwrap_err();
+    assert!(error.contains("the drawing was reverted") && rig.images().is_empty());
+}
+
 /// A picture larger than the artboard is placed as large as the artboard allows.
 #[test]
 fn a_large_picture_is_placed_inside_the_artboard() {
@@ -1087,6 +1102,21 @@ fn a_request_that_has_not_gone_out_stops_with_artcraft_or_its_account() {
 }
 
 #[test]
+fn revoking_permission_stops_an_unsent_request() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let asked = rig.service.count(CHECK);
+    let session = rig.service.hold(CHECK);
+    let quote = rig.app.artcraft_generate.open.as_ref().unwrap().quote.clone().unwrap();
+    send(&mut rig.app, &ctx, quote, DESCRIPTION.to_owned(), Some(Term::ThisTime));
+    rig.until("the session check", |rig| rig.service.count(CHECK) == asked + 1);
+    forbid(&mut rig.app, &ctx);
+    let _ = session.send(rig.service.usual(CHECK));
+    rig.until("the end of the request", |rig| rig.app.artcraft_generate.sending == 0);
+    assert_eq!(rig.service.count(GENERATE), 0);
+}
+
+#[test]
 fn a_request_that_went_out_before_artcraft_was_turned_off_is_finished_and_told() {
     let mut rig = Rig::ready();
     let answer = rig.service.hold(GENERATE);
@@ -1152,6 +1182,18 @@ fn a_start_with_artcraft_turned_off_finishes_a_picture_that_was_paid_for() {
     assert_eq!((rig.service.pictures().len(), rig.service.count(GENERATE)), (1, 1));
     assert_eq!([COST, MODELS, CREDITS].map(|path| rig.service.count(path)), asked);
     assert!(rig.app.artcraft_account.account.is_none(), "the account page has read nothing");
+}
+
+#[test]
+fn a_saved_picture_with_failed_privacy_is_unfinished_at_start() {
+    let (rig, _state) = Rig::making();
+    let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
+    let file = PathBuf::from("picture.png");
+    job.private = Privacy::Failed;
+    for state in [JobState::Ready { file: file.clone() }, JobState::FileMissing { file }] {
+        job.state = state;
+        assert!(is_unfinished(&job));
+    }
 }
 
 #[test]

@@ -301,7 +301,7 @@ pub struct Runtime {
     open: Option<Open>,
     /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
     work: CancelToken,
-    /// Cancelled when the account changes or ArtCraft is turned off. It stops a request that has not gone out.
+    /// Stops an unsent request when the account changes, ArtCraft is turned off, or permission is revoked.
     unsent: CancelToken,
     /// The pictures being finished and whether a save failure was reported during that work.
     following: BTreeMap<JobId, bool>,
@@ -612,7 +612,11 @@ fn tell_not_finished(app: &mut VectorcraftApp, ctx: &Context) {
 }
 
 fn is_unfinished(job: &Job) -> bool {
-    matches!(job.state, JobState::Making { .. } | JobState::Finished { .. }) || is_not_private(job)
+    match job.state {
+        JobState::Making { .. } | JobState::Finished { .. } => true,
+        JobState::Ready { .. } | JobState::FileMissing { .. } => job.private != Privacy::Private,
+        _ => false,
+    }
 }
 
 /// It is not known whether the picture was started.
@@ -1505,11 +1509,12 @@ pub(crate) fn permission(app: &VectorcraftApp) -> Option<PermissionShown> {
     Some(convert::permission_shown(open.list.permission.filter(|permission| !convert::is_over(*permission, now))))
 }
 
-/// Takes back the permission to send descriptions.
+/// Takes back the permission to send descriptions and stops any unsent request.
 pub(crate) fn forbid(app: &mut VectorcraftApp, ctx: &Context) {
     if shown_open(app).is_none() {
         return;
     }
+    app.artcraft_generate.stop_unsent();
     if let Some(open) = &mut app.artcraft_generate.open {
         open.list.permission = None;
     }
