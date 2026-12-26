@@ -13,13 +13,17 @@
 //! (`assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)))`) can stand beside them.
 //!
 //! One check with anything else in it is enough to leave the test alone: a value from before the command, a
-//! number, a constant, a text, a calculation, a name that a loop or a parameter gives, or an assertion that
-//! the rule cannot read. So is a check of one moved object against another one, or of one part of an object
-//! against another one, which had to move to agree.
+//! number, a constant, a text, a calculation, a comparison, a name that a loop or a parameter gives, or an
+//! assertion that the rule cannot read. So is a check of one moved object against another one, or of one part
+//! of an object against another one, which had to move to agree.
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Source, Span, arguments, binding, callables, called, holder, locals, path_start, receiver, unborrowed, whole_call};
+use super::double_borrow::has_left;
+use super::flow::{
+    Callable, Source, Span, arguments, binding, callables, called, destructured, holder, locals, path_start, place_end, receiver, unborrowed,
+    whole_call,
+};
 use super::{
     File, Hit, Rule, angle_end, annotation_start, calls_at, closure_body_start, contains, enclosing_open, is_assert_macro, is_assignment, is_ident,
     let_pattern_end, macro_calls, matching, norm, skip_ws, split_args, statement_end, words,
@@ -253,6 +257,12 @@ impl<'a> After<'a> {
         if self.still_attached(left, right) || self.still_attached(right, left) {
             return Some(false);
         }
+        // `(got.x0, got.y0)` and `(want.y0, want.x0)`: the entries at the same place belong together.
+        let m = &self.file.m;
+        if let (Some(left), Some(right)) = (entries(m, left), entries(m, right)) {
+            let same = |(&left, &right): (&Span, &Span)| self.compares(&[left, right]) == Some(true);
+            return (left.len() == right.len() && left.iter().zip(&right).all(same)).then_some(true);
+        }
         // `anchors(&s, id)[0]` and `anchors(&s, id)[1]`: the command can bring one to the other.
         let parts = (self.part(left, 0), self.part(right, 0));
         if !parts.0.is_empty() && !parts.1.is_empty() && parts.0 != parts.1 {
@@ -323,9 +333,9 @@ impl<'a> After<'a> {
     /// after the command. `session` is its name there: a parameter in the body of a closure.
     fn follow(&self, (from, to): Span, session: &str, steps: usize, read: &mut Read) -> bool {
         let m = &self.file.m;
-        // `-right(&s, id)` is a place that the object has to come to.
-        let other = |c: &u8| matches!(c, b'"' | b'\'' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%');
-        if steps > STEPS || m[from..to].iter().any(other) || self.holds_value((from, to)) {
+        // `-right(&s, id)` is a place that the object has to come to, and `x0 < y0` holds for some places only.
+        let other = |c: &u8| matches!(c, b'"' | b'\'' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'!' | b'<' | b'>');
+        if steps > STEPS || m[from..to].iter().any(other) || self.holds_value((from, to)) || combines(m, (from, to)) {
             return false;
         }
         let names = m[from..to].split(|&c| !is_ident(c)).map(|name| String::from_utf8_lossy(name).into_owned());
@@ -335,10 +345,7 @@ impl<'a> After<'a> {
                 read.session = true;
             } else if is_object(m, at, from, session) {
                 // `ids[0]` and `ids[1]`, `pair.0` and `pair.1`: two objects.
-                let mut end = at + name.len();
-                while let Some(&c) = m[..to].get(end).filter(|&&c| is_ident(c) || matches!(c, b'.' | b'[')) {
-                    end = if c == b'[' { matching(m, end).map_or(to, |close| close + 1) } else { end + 1 };
-                }
+                let end = place_end(m, at + name.len()).min(to);
                 let bound = binding(m, self.all, &name, at);
                 // The parameter of a closure is what the call gives it, which is read there.
                 let given = bound.is_some_and(|(_, source)| matches!(source, Some(Source::Param(own, _)) if self.all[own].scope.is_some()));
@@ -411,7 +418,7 @@ fn own_statement(m: &[u8], at: usize, close: usize) -> Option<usize> {
 }
 
 /// Where the local `name` or a part of it last gets another value in `m[from..to]`: `got.x0 += 1.0;`,
-/// `ids[0] = target;` and `&mut got`. A `let` of the name makes another local.
+/// `ids[0] = target;`, `(id, other) = (other, id);` and `&mut got`. A `let` of the name makes another local.
 fn set_again(m: &[u8], name: &str, (from, to): Span) -> Option<usize> {
     words(m, name.as_bytes(), from, to).into_iter().rfind(|&own| {
         let head = m[..own].trim_ascii_end();
@@ -422,12 +429,40 @@ fn set_again(m: &[u8], name: &str, (from, to): Span) -> Option<usize> {
         if mutable.unwrap_or(head).ends_with(b"let") || head.ends_with(b".") {
             return false;
         }
-        let mut place = own;
-        while let Some(&c) = m[..to].get(place).filter(|&&c| is_ident(c) || matches!(c, b'.' | b'[')) {
-            place = if c == b'[' { matching(m, place).map_or(to, |close| close + 1) } else { place + 1 };
+        let end = place_end(m, own + name.len());
+        let next = skip_ws(m, end);
+        is_assignment(m, next)
+            || m.get(next + 1) == Some(&b'=') && matches!(m[next], b'+' | b'-' | b'*' | b'/')
+            || destructured(m, (own, end)).is_some()
+    })
+}
+
+/// The entries of a tuple or an array of two or more.
+fn entries(m: &[u8], span: Span) -> Option<Vec<Span>> {
+    let (from, to) = unborrowed(m, span);
+    let close = matching(m, from).filter(|&close| matches!(m[from], b'(' | b'[') && close + 1 == to)?;
+    let args = split_args(m, from + 1, close);
+    match args.as_slice() {
+        [] => None,
+        // `((x, y))`
+        [one] => entries(m, *one).filter(|_| m[from] == b'('),
+        _ => Some(args),
+    }
+}
+
+/// Whether the expression puts more than one value together, in an order that the rule does not follow: a tuple
+/// or an array of two or more, a struct, `a == b` or `a && b`.
+fn combines(m: &[u8], (from, to): Span) -> bool {
+    (from..to).any(|at| {
+        let head = m[from..at].trim_ascii_end();
+        match m[at] {
+            // `Point { x, y }`, not the block of a closure.
+            b'{' => head.last().copied().is_some_and(is_ident),
+            b'(' | b'[' if !has_left(m, at) => matching(m, at).is_some_and(|close| split_args(m, at + 1, close).len() > 1),
+            b'=' => m.get(at + 1) == Some(&b'='),
+            b'&' => has_left(m, at),
+            _ => false,
         }
-        let next = skip_ws(m, place);
-        is_assignment(m, next) || m.get(next + 1) == Some(&b'=') && matches!(m[next], b'+' | b'-' | b'*' | b'/')
     })
 }
 
@@ -490,6 +525,9 @@ mod tests {
             "let got = bounds(&s, id);\nlet x0 = got.x0;\nassert_eq!(x0, drawn(&s, id).x0);",
             "let id = moved(&s);\nassert_eq!(bounds(&s, id), drawn(&s, id));",
             "assert_eq!(bounds(&s, id), drawn(&s, id));\nid = target;",
+            "assert_eq!((bounds(&s, id).x0, bounds(&s, id).y0), (drawn(&s, id).x0, drawn(&s, id).y0));",
+            "assert_eq!([left(&s, id), top_edge(&s, id)], [left(&s, id), top_edge(&s, id)]);",
+            "let got = bounds(&s, id);\nlist[id] = 1;\n(list[id], other) = (1, 2);\nassert_eq!(got, drawn(&s, id));",
         ] {
             assert_eq!(in_test(&format!("{MOVE}{check}")), 1, "{check}");
         }
@@ -570,6 +608,23 @@ mod tests {
             "let got = bounds(&s, id);\nid = target;\nassert_eq!(got, bounds(&s, id));",
             "let got = bounds(&s, id);\nlet id = other(&s);\nassert_eq!(got, bounds(&s, id));",
             "let got = bounds(&s, ids[0]);\nids[0] = target;\nassert_eq!(got, bounds(&s, ids[0]));",
+            "let got = bounds(&s, pair.0);\npair /* the other one */ .0 = target;\nassert_eq!(got, bounds(&s, pair.0));",
+            "assert_eq!(bounds(&s, pair .0), bounds(&s, pair .1));",
+            "let got = bounds(&s, id);\n(id, target) = (target, id);\nassert_eq!(got, bounds(&s, id));",
+            "let got = bounds(&s, id);\n[_, (id, _)] = [first, second];\nassert_eq!(got, bounds(&s, id));",
+            "let got = bounds(&s, id);\nPair { id, .. } = other;\nassert_eq!(got, bounds(&s, id));",
+            "let got = bounds(&s, ids[0]);\n(ids[0], other) = (target, 1);\nassert_eq!(got, bounds(&s, ids[0]));",
+            // The move brought each part to the place of the other.
+            "assert_eq!((bounds(&s, id).x0, bounds(&s, id).y0), (bounds(&s, id).y0, bounds(&s, id).x0));",
+            "assert_eq!([left(&s, id), top_edge(&s, id)], [top_edge(&s, id), left(&s, id)]);",
+            "let got = (bounds(&s, id).x0, bounds(&s, id).y0);\nassert_eq!(got, (bounds(&s, id).y0, bounds(&s, id).x0));",
+            "assert_eq!(Point { x: left(&s, id), y: top_edge(&s, id) }, Point { x: top_edge(&s, id), y: left(&s, id) });",
+            // A comparison holds for some places only.
+            "assert_eq!(bounds(&s, id).x0 < bounds(&s, id).y0, bounds(&s, id).x0 > bounds(&s, id).y0);",
+            "assert_eq!(bounds(&s, id).x0 <= bounds(&s, id).y0, bounds(&s, id).x0 >= bounds(&s, id).y0);",
+            "assert_eq!(left(&s, id) == top_edge(&s, id), left(&s, id) != top_edge(&s, id));",
+            "assert_eq!(fits(&s, id), !fits(&s, id));",
+            "assert_eq!(fits(&s, id), fits(&s, id) && shown(&s, id));",
             "assert_eq!(art_bounds(&s, id).x0, mask_bounds(&s, id).x0);",
             "let _ = check(was, bounds(&s, id)).unwrap();",
             "let by = distance(was, bounds(&s, id)).unwrap();",
