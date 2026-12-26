@@ -420,6 +420,8 @@ pub struct Runtime {
     read: Option<Reading>,
     /// When the last reading started, on the frame clock.
     read_at: Option<f64>,
+    /// A picture was charged, and no reading started since.
+    charged: bool,
     /// The last balance read, of which account, and when.
     last: Option<(String, u64, DateTime)>,
     /// General errors in a row while reading the balance.
@@ -461,6 +463,7 @@ impl Default for Runtime {
             finishing: BTreeSet::new(),
             read: None,
             read_at: None,
+            charged: false,
             last: None,
             failures: 0,
             page: Seen::default(),
@@ -499,9 +502,21 @@ impl Runtime {
         self.last_job
     }
 
-    /// Whether the balance is being read.
-    pub(crate) fn is_reading(&self) -> bool {
-        self.read.is_some()
+    /// Whether the balance was read after the last charge, with no reading under way.
+    pub(crate) fn balance_is_current(&self) -> bool {
+        self.read.is_none() && !self.charged
+    }
+
+    /// Whether nobody, or an account other than `id`, is signed in. False before the first reading.
+    pub(crate) fn is_not(&self, id: &str) -> bool {
+        match (&self.login, &self.account) {
+            // A reading loads the sign-in before the page shows its account.
+            (Some(login), _) => login.person.id != id,
+            (None, None) => false,
+            (None, Some(Account::SignedOut(_))) => true,
+            // While a confirmed sign-in is being saved, `shown` is still the account before it.
+            (None, Some(_)) => self.sign_in.as_ref().is_some_and(|sign_in| sign_in.dialog.is_none()) || self.shown.as_deref() != Some(id),
+        }
     }
 
     /// The running sign-in, when `job` is its number.
@@ -733,6 +748,7 @@ pub(crate) fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool
     if runtime.read.is_some() {
         return;
     }
+    runtime.charged = false;
     let failed_before = runtime.failures > 0;
     let cancel = CancelToken::new();
     let stop = cancel.clone();
@@ -755,9 +771,10 @@ pub(crate) fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
     start_reading(app, ctx, true);
 }
 
-/// Reads the balance again after a picture was charged. A reading that runs began before that, so it is dropped. A
-/// sign-in under way is read when it is saved.
+/// Reads the balance again after a picture was charged. A reading that runs began before that, so it is dropped. While a
+/// sign-in is under way this waits until it is saved or given up ([`tick`]).
 pub(crate) fn read_after_charge(app: &mut VectorcraftApp, ctx: &Context) {
+    app.artcraft_account.charged = true;
     if app.artcraft_account.sign_in.is_none() {
         app.artcraft_account.read = None;
         start_reading(app, ctx, false);
@@ -1218,6 +1235,9 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
         settle(app, nested);
     });
     library::tick(app, ctx);
+    if app.artcraft_account.charged && app.artcraft_account.sign_in.is_none() {
+        read_after_charge(app, ctx);
+    }
     if app.artcraft_account.clear_tries > 0 {
         ctx.request_repaint_after(CLEAR_AGAIN);
     }
@@ -1477,6 +1497,7 @@ fn turn(app: &mut VectorcraftApp, on: bool) {
     runtime.sign_in = None;
     runtime.read = None;
     runtime.read_at = None;
+    runtime.charged = false;
     runtime.account = None;
     runtime.login = None;
     runtime.wanted = None;

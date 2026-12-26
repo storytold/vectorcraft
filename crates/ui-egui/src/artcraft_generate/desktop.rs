@@ -16,8 +16,11 @@ use craft::artcraft_account::{Account as Person, CancelToken, Error, ErrorKind, 
 use craft::artcraft_ui::{
     Account, Balance, Draft, FailedBecause, PermissionShown, Price, QuitDialog, Reach, RecordTrouble, SendDialog, SignedIn, Term, Thumbnail,
 };
+use craft::automation::access::Target;
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::DialogId;
+use craft::ui::runtime::windows::WindowHost;
+use egui::accesskit::{NodeId, Role};
 use egui::{ColorImage, Context, Rect};
 use serde_json::{Value, json};
 
@@ -38,6 +41,8 @@ const SMALL: u32 = 160;
 const LARGE: u32 = 1024;
 /// How long a picture waits before it goes on after its record could not be read or written.
 const RECORD_PAUSE: Duration = Duration::from_secs(10);
+/// How many times a start looks at records that cannot be read, [`RECORD_PAUSE`] apart.
+const LOOKS: u32 = 6;
 
 /// The rows of the list and what the account has saved beside them.
 struct Listing {
@@ -71,11 +76,22 @@ enum Again {
     Private,
 }
 
+/// What the app left when it last ran, as this computer's records of the listed account tell it.
+#[derive(Clone, Copy, Default)]
+struct Left {
+    /// A picture can be finished without the person.
+    unfinished: bool,
+    /// It is not known whether a picture was started.
+    unsure: bool,
+    /// The account or its records could not be read, or not all of them.
+    unread: bool,
+}
+
 /// What a thread reports.
 enum News {
-    /// Whether a picture of the account on this computer's list was left unfinished when the app last ran.
-    AtStart(bool),
-    Opened(Secret, Box<Result<Opened, Error>>),
+    /// What the app left, and the identifier of the account it left it in; empty when that is not known.
+    AtStart(String, Left),
+    Opened(Box<Result<Opened, Error>>),
     /// The list after a change, and what to say when the change could not be made.
     Listed(Result<Listing, Error>, Option<&'static str>),
     Unfinished(Vec<JobId>),
@@ -102,12 +118,15 @@ enum News {
 /// News of the account it is about. News of an account that left is dropped.
 struct Update {
     account: String,
+    /// The [`Runtime::opening`] its thread started in.
+    opening: u64,
     news: News,
 }
 
 /// Sends the news of one thread to the interface thread.
 struct Reporter {
     account: String,
+    opening: u64,
     updates: Sender<Update>,
     ctx: Context,
 }
@@ -115,7 +134,7 @@ struct Reporter {
 impl Reporter {
     fn send(&self, news: News) {
         // Without a receiver the app is gone, and nobody is left to tell.
-        let _ = self.updates.send(Update { account: self.account.clone(), news });
+        let _ = self.updates.send(Update { account: self.account.clone(), opening: self.opening, news });
         self.ctx.request_repaint();
     }
 }
@@ -243,10 +262,16 @@ enum Question {
 /// The state of the Generate Image panel.
 pub struct Runtime {
     updates: (Sender<Update>, Receiver<Update>),
-    /// The app looked for pictures that were left unfinished.
-    started: bool,
+    /// When the next look for what the app left is due, on the frame clock. `None` while one runs and after the last.
+    next_look: Option<f64>,
+    /// How many looks were made.
+    looks: u32,
+    /// The account with a picture without an answer that a look found while the account was not signed in.
+    untold: Option<String>,
     /// The account whose records are open or being opened, and its session.
     key: Option<(String, Secret)>,
+    /// How many times an account was left, so that news from before the last time can be told apart.
+    opening: u64,
     open: Option<Open>,
     /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
     work: CancelToken,
@@ -269,16 +294,29 @@ pub struct Runtime {
     placing: Option<Placing>,
     /// A picture of the account that left may be visible to other people.
     left_visible: bool,
-    /// The pass the panel was last drawn in, where in the main window, and whether its window had the focus.
-    drawn: Option<(u64, Rect, bool)>,
+    /// How the panel was last drawn.
+    drawn: Option<Drawn>,
+}
+
+struct Drawn {
+    pass: u64,
+    /// Where in the main window; nothing in another one.
+    place: Rect,
+    /// The [`egui::Ui`] that holds every control of the panel.
+    body: egui::Id,
+    /// Whether its window had the focus.
+    focused: bool,
 }
 
 impl Default for Runtime {
     fn default() -> Self {
         Self {
             updates: channel(),
-            started: false,
+            next_look: Some(0.0),
+            looks: 0,
+            untold: None,
             key: None,
+            opening: 0,
             open: None,
             work: CancelToken::new(),
             following: BTreeSet::new(),
@@ -301,7 +339,7 @@ impl Default for Runtime {
 impl Runtime {
     /// Runs `work` on a thread of its own and reports what it gives, or `lost` when it does not come to its end.
     fn start(&self, ctx: &Context, account: &str, lost: News, work: impl FnOnce(&Reporter) -> News + Send + 'static) {
-        let reporter = Reporter { account: account.to_owned(), updates: self.updates.0.clone(), ctx: ctx.clone() };
+        let reporter = Reporter { account: account.to_owned(), opening: self.opening, updates: self.updates.0.clone(), ctx: ctx.clone() };
         let mut last = Last { reporter, news: Some(lost) };
         let run = move || {
             let news = work(&last.reporter);
@@ -398,24 +436,70 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     place_when_free(app);
 }
 
-/// Looks once whether the app left a picture unfinished. Only then the sign-in is read without the person opening the
-/// panel or the account page. Nobody signed in means nothing is read or sent.
+/// Looks whether the app left a picture unfinished. Only then the sign-in is read without the person opening the panel or
+/// the account page. Nobody signed in means nothing is read or sent.
 fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
-    if app.artcraft_generate.started {
+    let Some(due) = app.artcraft_generate.next_look else { return };
+    let Some(host) = host(app) else { return };
+    let rest = due - ctx.input(|input| input.time);
+    if rest > 0.0 {
+        ctx.request_repaint_after(Duration::from_secs_f64(rest));
         return;
     }
-    let Some(host) = host(app) else { return };
-    app.artcraft_generate.started = true;
+    let runtime = &mut app.artcraft_generate;
+    runtime.next_look = None;
+    runtime.looks += 1;
     let Some(folders) = host.folders else { return };
-    app.artcraft_generate.start(ctx, "", News::AtStart(false), move |_| {
-        let Ok(Some((id, name))) = host.store.listed() else { return News::AtStart(false) };
-        let jobs = Records::open(&folders, &Person::new(id, name)).and_then(|records| records.jobs());
-        News::AtStart(jobs.is_ok_and(|list| list.jobs.iter().any(is_unfinished)))
+    let unread = Left { unread: true, ..Left::default() };
+    runtime.start(ctx, "", News::AtStart(String::new(), unread), move |_| {
+        let (id, name) = match host.store.listed() {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return News::AtStart(String::new(), Left::default()),
+            Err(_) => return News::AtStart(String::new(), unread),
+        };
+        let list = Records::open(&folders, &Person::new(id.clone(), name)).and_then(|records| records.jobs());
+        let left = list.map_or(unread, |list| Left {
+            unfinished: list.jobs.iter().any(is_unfinished),
+            unsure: list.jobs.iter().any(is_unsure),
+            unread: list.unreadable > 0,
+        });
+        News::AtStart(id, left)
     });
+}
+
+/// Goes on with what the app left in the account `id`. The question about a picture waits for the person, so the sign-in is
+/// not read for it, and while that account is not signed in it is told once its records are opened. What could not be read
+/// is looked at again a few times, unless the account was read since or the person was told to open the panel, which reads
+/// it.
+fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
+    if host(app).is_none() {
+        return;
+    }
+    if left.unsure {
+        if app.artcraft_account.is_not(id) {
+            app.artcraft_generate.untold = Some(id.to_owned());
+        } else {
+            tell_unsure(app, ctx);
+        }
+    }
+    if app.artcraft_account.account.is_some() {
+        return;
+    }
+    if left.unfinished {
+        artcraft_account::start_reading(app, ctx, false);
+    } else if left.unread && !left.unsure && app.artcraft_generate.looks < LOOKS {
+        app.artcraft_generate.next_look = Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64());
+        ctx.request_repaint_after(RECORD_PAUSE);
+    }
 }
 
 fn is_unfinished(job: &Job) -> bool {
     matches!(job.state, JobState::Making { .. } | JobState::Finished { .. }) || is_not_private(job)
+}
+
+/// It is not known whether the picture was started.
+fn is_unsure(job: &Job) -> bool {
+    job.state == JobState::Unsure
 }
 
 /// The picture is made, and other people may still see it.
@@ -442,13 +526,13 @@ fn follow_login(app: &mut VectorcraftApp, ctx: &Context) {
     let runtime = &mut app.artcraft_generate;
     runtime.left_visible = false;
     let (id, secret) = (login.person.id.clone(), login.secret.clone());
-    runtime.key = Some((id.clone(), secret.clone()));
+    runtime.key = Some((id.clone(), secret));
     let Some(folders) = host.folders.clone() else {
         runtime.trouble = Some(RecordTrouble::NoFolder);
         return;
     };
-    let failed = News::Opened(secret.clone(), Box::new(Err(lost())));
-    runtime.start(ctx, &id, failed, move |_| News::Opened(secret, Box::new(open(&host, &folders, &login))));
+    let failed = News::Opened(Box::new(Err(lost())));
+    runtime.start(ctx, &id, failed, move |_| News::Opened(Box::new(open(&host, &folders, &login))));
 }
 
 fn open(host: &artcraft_account::ArtCraftHost, folders: &Folders, login: &artcraft_account::Login) -> Result<Opened, Error> {
@@ -475,6 +559,7 @@ fn leave(app: &mut VectorcraftApp, ctx: &Context, signed_out: bool) {
         runtime.left_visible = gone.is_some_and(|open| open.list.jobs.iter().any(visible));
     }
     runtime.key = None;
+    runtime.opening += 1;
     runtime.front = Front::Form;
     runtime.trouble = None;
     runtime.reach = Reach::Online;
@@ -490,15 +575,12 @@ fn open_of<'a>(app: &'a mut VectorcraftApp, account: &str) -> Option<&'a mut Ope
 }
 
 /// Takes one report of a thread.
-fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, news }: Update) {
+fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news }: Update) {
+    let is_current = opening == app.artcraft_generate.opening;
     match news {
-        News::AtStart(left) => {
-            if left && host(app).is_some() && app.artcraft_account.account.is_none() {
-                artcraft_account::start_reading(app, ctx, false);
-            }
-        }
-        News::Opened(secret, opened) => {
-            if app.artcraft_generate.key.as_ref() == Some(&(account.clone(), secret)) {
+        News::AtStart(id, left) => take_left(app, ctx, &id, left),
+        News::Opened(opened) => {
+            if is_current {
                 take_opened(app, ctx, account, *opened);
             }
         }
@@ -528,10 +610,27 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, news }: Updat
             }
         }
         news => {
-            if open_of(app, &account).is_some() {
+            if open_of(app, &account).is_none() {
+                return;
+            }
+            // The work on a picture goes on when its account is opened again, and so does what the person asked for.
+            if is_current || matches!(news, News::Job(_) | News::RecordStuck | News::Retried(..) | News::Adopted(..) | News::Browser(_)) {
                 take_open(app, ctx, &account, news);
+            } else {
+                take_late(app, ctx, news);
             }
         }
+    }
+}
+
+/// Takes news from before the account was opened again. It is older than what is shown now, and what its thread changed is
+/// read from the records.
+fn take_late(app: &mut VectorcraftApp, ctx: &Context, news: News) {
+    if let News::Listed(_, said) = news {
+        if let Some(said) = said {
+            app.status(crate::i18n::t(said));
+        }
+        read_list(app, ctx);
     }
 }
 
@@ -565,8 +664,25 @@ fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened:
         large: None,
         previewing: false,
     });
+    tell_untold(app, ctx);
     follow_all(app, ctx, opened.unfinished);
     settle_front(app, ctx);
+}
+
+/// Tells of the picture without an answer that waited for the open account. It waits on while the list may lack its row.
+fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
+    let runtime = &mut app.artcraft_generate;
+    let Some(open) = &runtime.open else { return };
+    if runtime.untold.as_ref() != Some(&open.account) {
+        return;
+    }
+    let is_listed = open.list.jobs.iter().any(is_unsure);
+    if is_listed || open.list.unreadable == 0 {
+        runtime.untold = None;
+    }
+    if is_listed {
+        tell_unsure(app, ctx);
+    }
 }
 
 /// Finishes the pictures `left` that nobody works on.
@@ -635,7 +751,7 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
             }
         }
         // [`take`] has the others.
-        News::Quiet | News::AtStart(_) | News::Opened(..) | News::Sent(_) | News::Followed(..) => {}
+        News::Quiet | News::AtStart(..) | News::Opened(..) | News::Sent(_) | News::Followed(..) => {}
     }
 }
 
@@ -667,11 +783,12 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, mut list: Listing) {
     }
     open.previews.retain(|id, _| list.jobs.iter().any(|job| job.id == *id));
     // Another window can have finished a picture.
-    let states: Vec<_> = list.jobs.iter().filter_map(|job| Some((open.job(&job.id)?.state.clone(), job.clone()))).collect();
+    let known: Vec<_> = list.jobs.iter().filter_map(|job| Some((Known::of(open.job(&job.id)?), job.clone()))).collect();
     open.list = list;
-    for (before, job) in states {
+    for (before, job) in known {
         tell_done(app, ctx, &before, &job);
     }
+    tell_untold(app, ctx);
     settle_front(app, ctx);
 }
 
@@ -694,7 +811,7 @@ fn settle_front(app: &mut VectorcraftApp, ctx: &Context) {
             runtime.front = Front::Job(job.id.clone());
         }
     }
-    let unsure = |id: &&JobId| open.job(id).is_some_and(|job| job.state == JobState::Unsure);
+    let unsure = |id: &&JobId| open.job(id).is_some_and(is_unsure);
     let unasked = |id: &&JobId| open.question.as_ref().is_none_or(|question| question.id != **id || question.is_lost());
     let front = if let Front::Job(id) = &runtime.front { Some(id) } else { None };
     if let Some(id) = front.filter(unsure).filter(unasked).cloned() {
@@ -956,11 +1073,11 @@ fn take_job(app: &mut VectorcraftApp, ctx: &Context, job: Job) {
     open.stale = true;
     let place = open.list.jobs.iter().position(|known| known.id == job.id);
     let before = match place {
-        Some(place) => std::mem::replace(&mut open.list.jobs[place], job.clone()).state,
+        Some(place) => Known::of(&std::mem::replace(&mut open.list.jobs[place], job.clone())),
         // A row the person removed can still have work left, and stays off the list.
         None if runtime.front == Front::Job(job.id.clone()) => {
             open.list.jobs.insert(0, job.clone());
-            JobState::Sending
+            Known { state: JobState::Sending, private: Privacy::NotYet }
         }
         None => return,
     };
@@ -968,39 +1085,59 @@ fn take_job(app: &mut VectorcraftApp, ctx: &Context, job: Job) {
     settle_front(app, ctx);
 }
 
-/// Tells that a picture whose state was `before` is ready, was not made or saved, or needs the person's answer.
-fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &JobState, job: &Job) {
+/// What was known about a picture before its news.
+struct Known {
+    state: JobState,
+    private: Privacy,
+}
+
+impl Known {
+    fn of(job: &Job) -> Self {
+        Self { state: job.state.clone(), private: job.private }
+    }
+}
+
+/// Tells that the picture `job`, of which `before` was known, is ready, was not made or saved, stays visible to other
+/// people, or needs the person's answer.
+fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job) {
     let runtime = &mut app.artcraft_generate;
     let Some(open) = &mut runtime.open else { return };
     let was_made = |state: &JobState| matches!(state, JobState::Ready { .. } | JobState::FileMissing { .. });
+    let not_private = || tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more.").to_owned();
     match &job.state {
-        JobState::Ready { .. } if !was_made(before) => {
+        JobState::Ready { .. } if !was_made(&before.state) => {
             open.previews.remove(&job.id);
             runtime.used = Some((job.price, None));
-            let text = crate::i18n::tn(job.price, "Your picture is ready. It used {n} credit.", "Your picture is ready. It used {n} credits.");
-            tell_when_hidden(app, ctx, text);
+            let ready = || crate::i18n::tn(job.price, "Your picture is ready. It used {n} credit.", "Your picture is ready. It used {n} credits.");
+            tell_when_hidden(app, ctx, if job.private == Privacy::Failed { not_private() } else { ready() });
             artcraft_account::read_after_charge(app, ctx);
         }
-        JobState::Failed(why) if !matches!(before, JobState::Failed(_)) => {
+        // ArtCraft can ask for a long pause, so the last try can come after the picture was saved.
+        state if was_made(state) && job.private == Privacy::Failed && before.private != Privacy::Failed => {
+            tell_when_hidden(app, ctx, not_private());
+        }
+        JobState::Failed(why) if !matches!(before.state, JobState::Failed(_)) => {
             if runtime.front == Front::Job(job.id.clone()) {
                 runtime.front = Front::Failed(convert::why_failed(*why), Some(job.price));
             }
             tell_when_hidden(app, ctx, tl!("ArtCraft did not make the picture. Window > Generate Image tells more.").to_owned());
             artcraft_account::read_after_charge(app, ctx);
         }
-        JobState::Finished { why: Some(_) } if !matches!(before, JobState::Finished { why: Some(_) }) => {
+        JobState::Finished { why: Some(_) } if !matches!(before.state, JobState::Finished { why: Some(_) }) => {
             tell_when_hidden(app, ctx, tl!("Your picture is not saved on this computer yet. Window > Generate Image tells more.").to_owned());
         }
-        JobState::Unsure if *before != JobState::Unsure => {
-            tell_when_hidden(app, ctx, tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.").to_owned());
-        }
+        JobState::Unsure if before.state != JobState::Unsure => tell_unsure(app, ctx),
         _ => {}
     }
 }
 
-/// Says `text` in the status bar when the person sees neither the panel nor the account page.
+fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
+    tell_when_hidden(app, ctx, tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.").to_owned());
+}
+
+/// Says `text` in the status bar when the person does not see the panel. The account page shows no pictures.
 fn tell_when_hidden(app: &mut VectorcraftApp, ctx: &Context, text: String) {
-    if crate::panel_docking::visible(app, ID) || crate::prefs_dialog::page(app) == Some(artcraft_account::PAGE) {
+    if crate::panel_docking::visible(app, ID) {
         return;
     }
     announce(ctx, text.clone(), Politeness::Polite);
@@ -1116,47 +1253,64 @@ pub(crate) fn forbid(app: &mut VectorcraftApp, ctx: &Context) {
     if let Some(open) = &mut app.artcraft_generate.open {
         open.list.permission = None;
     }
-    change(app, ctx, tl_later!("The change could not be saved. This app does not send descriptions until you allow it again."), Records::forbid);
+    // The records hold it in this process alone then, and the next start reads the permission that is still on the disk.
+    let failed = tl_later!(
+        "The change could not be saved. This app does not send descriptions until it is closed. Turn the permission off again when it next starts."
+    );
+    change(app, ctx, failed, Records::forbid);
 }
 
 /// Removes the descriptions and the picture list of `account` from this computer. The pictures stay, and so do the rows
 /// of pictures that are not done. Whether nothing is left. Runs on the thread that signed the account out.
 pub(crate) fn forget_pictures(folders: &Folders, account: &str) -> bool {
     let Ok(records) = Records::open(folders, &Person::new(account, "")) else { return false };
-    let Ok(list) = records.jobs() else { return false };
-    let mut gone = list.unreadable == 0;
-    for job in &list.jobs {
-        gone &= records.remove(&job.id).is_ok();
+    let erase = || erase_records(&records, &folders.records, account).unwrap_or_else(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let mut erased = erase();
+    // A record whose file was lost or damaged can still be in memory. Taking its row off the list writes the file, which
+    // then goes as well.
+    for job in records.jobs().map(|list| list.jobs).unwrap_or_default() {
+        if records.remove(&job.id).is_ok() {
+            // One that could not be written stays in memory, and a later try can still write it.
+            let is_written = records.job(&job.id).is_ok_and(|job| job.is_none_or(|job| !job.unsaved));
+            erased = erase() && is_written && erased;
+        }
     }
-    // A removed row keeps its record for weeks, with the description in it.
-    match removed_records(&folders.records, account) {
-        Ok(files) => files.iter().fold(gone, |gone, file| std::fs::remove_file(file).is_ok() && gone),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound && gone,
-    }
+    erased && records.jobs().is_ok_and(|list| list.jobs.is_empty() && list.unreadable == 0)
 }
 
-/// The records of `account` whose rows are off the list. Each account has a folder of its own in `records`.
-fn removed_records(records: &Path, account: &str) -> std::io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for folder in std::fs::read_dir(records)? {
+/// Takes the rows of `account` that are done off the list and deletes their files, which would keep the descriptions for
+/// weeks. Whether none of its files is left. Each account has a folder of its own in `folder`.
+fn erase_records(records: &Records, folder: &Path, account: &str) -> std::io::Result<bool> {
+    let mut gone = true;
+    for folder in std::fs::read_dir(folder)? {
         let folder = folder?.path();
         if !folder.is_dir() {
             continue;
         }
         for file in std::fs::read_dir(folder)? {
             let file = file?.path();
-            let is_record = file.extension().is_some_and(|extension| extension == "json")
-                && file.file_stem().and_then(|name| name.to_str()).is_some_and(|name| JobId::parse(name).is_some());
-            if !is_record {
+            let is_json = file.extension().is_some_and(|extension| extension == "json");
+            let id = file.file_stem().and_then(|name| name.to_str()).and_then(JobId::parse);
+            let Some(id) = id.filter(|_| is_json) else { continue };
+            let read = || std::fs::read(&file).map(|text| serde_json::from_slice::<Value>(&text).unwrap_or_default());
+            let record = match read() {
+                Ok(record) => record,
+                // It can be a record of this account.
+                Err(error) => {
+                    gone &= error.kind() == std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            if record["account"] != account {
                 continue;
             }
-            let record: Value = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
-            if record["account"] == account && (record["removed"] == true || record["stage"] == "new_try") {
-                found.push(file);
-            }
+            let is_off = |record: &Value| record["removed"] == true || record["stage"] == "new_try";
+            // A row that could not be written is off the list in this process alone, so the file has the last word.
+            let off = is_off(&record) || (records.remove(&id).is_ok() && read().is_ok_and(|record| is_off(&record)));
+            gone &= off && std::fs::remove_file(&file).is_ok();
         }
     }
-    Ok(found)
+    Ok(gone)
 }
 
 /// Closes the panel, which goes with the setting.
@@ -1168,20 +1322,30 @@ pub(crate) fn close_panel(app: &mut VectorcraftApp) {
     }
 }
 
-/// Whether the control that `ui.find` describes as `found` stands in the panel, whose controls hold descriptions, or is
-/// one with a description that is scrolled out of it.
-pub(crate) fn hides(app: &VectorcraftApp, found: &Value) -> bool {
-    if !crate::panel_docking::visible(app, ID) {
+/// Whether the control that `ui.find` found for `params` and describes as `found` stands in the panel, whose controls hold
+/// descriptions, belongs to it and is scrolled out of it, or is a tooltip with a description in it.
+pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, params: &Value, found: &Value) -> bool {
+    let Some(drawn) = &app.artcraft_generate.drawn else { return false };
+    let Some(tree) = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT) else { return false };
+    let (nodes, body) = (&tree.update().nodes, drawn.body.accesskit_id());
+    // The tree is of the last pass, so it still has a panel that was closed since.
+    if !nodes.iter().any(|(id, _)| *id == body) {
         return false;
     }
-    let runtime = &app.artcraft_generate;
-    let jobs = runtime.open.iter().flat_map(|open| &open.list.jobs).map(|job| job.description.as_str());
-    let mut descriptions = jobs.chain([runtime.draft.description.as_str()]).filter(|description| !description.trim().is_empty());
-    let texts = [found["name"].as_str(), found["value"].as_str()];
     let side = |at: usize| found["rect"][at].as_f64().map(|side| side as f32);
     let center = || Some(egui::pos2(side(0)? + side(2)? * 0.5, side(1)? + side(3)? * 0.5));
-    let inside = center().is_some_and(|center| runtime.drawn.is_some_and(|(_, body, _)| body.contains(center)));
-    inside || descriptions.any(|description| texts.contains(&Some(description)))
+    if center().is_some_and(|center| drawn.place.contains(center)) {
+        return true;
+    }
+    let Ok(control) = Target::from_params(params).and_then(|target| target.find(&tree)) else { return false };
+    let mut at = Some(NodeId(control.raw()));
+    let mut in_tooltip = false;
+    while let Some(id) = at.filter(|id| *id != body) {
+        in_tooltip |= nodes.iter().any(|(node_id, node)| *node_id == id && node.role() == Role::Tooltip);
+        at = nodes.iter().find(|(_, node)| node.children().contains(&id)).map(|(parent, _)| *parent);
+    }
+    let mut jobs = app.artcraft_generate.open.iter().flat_map(|open| &open.list.jobs);
+    at.is_some() || (in_tooltip && jobs.any(|job| found["name"] == job.description.as_str()))
 }
 
 /// The credits of the signed-in account, as they were last read.

@@ -21,7 +21,7 @@ use egui::{Context, Ui};
 use serde_json::Value;
 
 use super::{
-    Again, Asked, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, ask, balance, change, close_question, look_for, person_may,
+    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, ask, balance, change, close_question, look_for, person_may,
     read_list, read_models, read_price, send, settle_front, start, try_again,
 };
 use crate::VectorcraftApp;
@@ -31,10 +31,16 @@ use crate::file_asks::{self, Owner};
 
 /// Draws the panel and does what the person asked for in it.
 pub(in crate::artcraft_generate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
     if host(app).is_none() {
         return off(app, ui);
     }
+    // In the accessibility tree the dock leaves out the `Ui` it gives, so the panel's controls stand in one of their own
+    // ([`super::hides`]).
+    ui.scope(|ui| show_account(app, ui));
+}
+
+fn show_account(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
     artcraft_account::read_when_due(app, &ctx, Place::Panel);
     let came_back = note_drawn(app, ui);
     if by_person(app) {
@@ -77,12 +83,12 @@ fn off(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// Notes where the panel is drawn. Whether it was just opened or its window has the focus again.
+/// Notes how the panel is drawn. Whether it was just opened or its window has the focus again.
 fn note_drawn(app: &mut VectorcraftApp, ui: &Ui) -> bool {
     let (pass, focused) = (ui.ctx().cumulative_pass_nr(), ui.input(|input| input.focused));
     let place = if ui.ctx().viewport_id() == egui::ViewportId::ROOT { ui.max_rect() } else { egui::Rect::NOTHING };
-    let last = app.artcraft_generate.drawn.replace((pass, place, focused));
-    last.is_none_or(|(drawn, _, was_focused)| pass > drawn + 1 || (focused && !was_focused))
+    let last = app.artcraft_generate.drawn.replace(Drawn { pass, place, body: ui.unique_id(), focused });
+    last.is_none_or(|last| pass > last.pass + 1 || (focused && !last.focused))
 }
 
 /// Asks for the models and for the price when the panel does not have them.
@@ -127,7 +133,7 @@ fn day(date: CalendarDate) -> String {
 
 /// Keeps the balance after the picture that finished last, once it was read. A later balance is about something else.
 fn keep_what_is_left(app: &mut VectorcraftApp) {
-    let now = balance(app).filter(|_| !app.artcraft_account.is_reading());
+    let now = balance(app).filter(|_| app.artcraft_account.balance_is_current());
     if let Some((_, left)) = &mut app.artcraft_generate.used
         && left.is_none()
     {

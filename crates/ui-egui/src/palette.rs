@@ -2134,10 +2134,11 @@ mod tests {
     /// as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let built = built_for(&app_on(Session::new()));
+        let app = app_on(Session::new());
+        let built = built_for(&app);
         let panels: std::collections::HashSet<_> = built.entries.iter().filter_map(|e| id_of(e).strip_prefix("panel:").map(str::to_owned)).collect();
-        let listed: std::collections::HashSet<_> =
-            crate::state::all_panels().map(|(id, _)| id.to_owned()).filter(|id| id != crate::artcraft_generate::ID).collect();
+        let is_listed = |id: &String| id != crate::artcraft_generate::ID || crate::artcraft_generate::listed(&app);
+        let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).filter(is_listed).collect();
         assert_eq!(panels, listed);
         #[cfg(not(target_arch = "wasm32"))]
         {
