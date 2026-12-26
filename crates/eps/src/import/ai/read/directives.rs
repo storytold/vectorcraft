@@ -429,10 +429,13 @@ impl<'a> Reader<'a> {
             [Some(r), Some(g), Some(b)] if !cmyk => vectorcraft_color::Color::rgb(*r, *g, *b),
             _ => return,
         };
-        if self.listed_inks.len() < MAX_CUSTOM_COLORS {
-            self.listed_inks.push(self.names.whole_bytes(&name));
-        } else {
-            self.custom_colors_left_out = true;
+        let whole = self.names.whole_bytes(&name);
+        if !self.listed_inks.contains(&whole) {
+            if self.listed_inks.len() < MAX_CUSTOM_COLORS {
+                self.listed_inks.push(whole);
+            } else {
+                self.custom_colors_left_out = true;
+            }
         }
         let name = self.names.swatch_bytes(&name);
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
