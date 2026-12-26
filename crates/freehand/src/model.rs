@@ -849,8 +849,8 @@ impl<'a> Builder<'a> {
         Ok(Some(self.with_content(path, true, contents, matrix)?))
     }
 
-    /// `sub`, unless it is one point, which draws nothing. A clipping path of one point stays, because
-    /// it hides the art it clips.
+    /// `sub`, unless it is a closed path of one point, which draws nothing. A clipping path like that
+    /// stays, because it hides the art it clips.
     fn with_segments(&self, sub: Option<Subpath>) -> Option<Subpath> {
         sub.filter(|sub| self.mask_only || !sub.cubics.is_empty())
     }
@@ -938,6 +938,7 @@ impl<'a> Builder<'a> {
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
+        // Text in `page_text` has left the fill, so the shape does not clip it. The page shows it whole.
         let mut clip = path;
         let outline = if let Some(stroke) = clip.stroke.take() {
             self.charge_geometry(path_segments(&clip))?;
@@ -3404,6 +3405,37 @@ mod tests {
             assert!(builder.notes.contains_key(warning), "{id}: {:?}", builder.notes);
             assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{id}: {:?}", builder.notes);
         }
+    }
+
+    #[test]
+    fn page_text_of_a_drawn_content_fill_is_shown_whole() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let square = |style| {
+            let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+            Rec::Path { style, closed: true, even_odd: false, nodes }
+        };
+        let mut file = path_text_file(Rec::Str("contents".into()));
+        file.names[0] = "MName".into();
+        file.names[1] = "MName".into();
+        // The square 13 is filled with the group 11 of the text 5 and the red square 9. Record 2 names
+        // the fill of that square, and is the string of the text as well.
+        file.recs[1] = Rec::Str("fill".into());
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
+            Rec::Fill(FillRec::Solid(6)),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 7)] },
+            square(8),
+            Rec::List { ids: vec![5, 9] },
+            Rec::Group { style: 0, elements: 10, xform: 0, clip: false },
+            Rec::Pairs { parent: 0, pairs: vec![(1, 11)] },
+            square(12),
+            Rec::Perspective(PerspectiveRec { style: 0, art: 13, corners, plain: true }),
+        ]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(14, IDENTITY).unwrap();
+        assert!(matches!(items.as_slice(), [Item::ClipGroup { .. }, Item::Text(_)]), "{items:?}");
+        assert_eq!(builder.notes.get(PATHLESS_TEXT), Some(&1), "{:?}", builder.notes);
     }
 
     /// A mask that holds text is not drawn, so nothing is said about where its text went.

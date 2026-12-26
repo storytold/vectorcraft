@@ -1818,6 +1818,19 @@ mod tests {
     }
 
     #[test]
+    fn a_version_8_perspective_envelope_ends_after_the_room_for_more_nodes() {
+        let mut bytes = crate::synth::perspective(5, 6, &[[0.0, 0.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]], [0, 1, 2, 3]);
+        // The first number says how many nodes there is room for: two more than the four.
+        bytes[1] += 2;
+        bytes.extend_from_slice(&[0x5A; 2 * 27]);
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "PerspectiveEnvelope"), Ok(Rec::Perspective(read)) if read.plain && read.corners.is_some()));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
     fn a_perspective_envelope_with_a_bent_side_is_not_plain() {
         let mut bytes = crate::synth::perspective(5, 6, &[[0.0, 0.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]], [0, 1, 2, 3]);
         // The last eight bytes are the outgoing handle of the last node. It moves 20 pt to the right.
