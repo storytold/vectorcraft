@@ -988,6 +988,11 @@ fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
         let content = format!("/Span << /ActualText (one) >> BDC {} EMC", modes.map(show).join(" "));
         assert_eq!(type_looks(&with_states("", &content)), want, "{content}");
     }
+    // So it does when the strokes are at a size that rounds another way than that of the fill.
+    let show = |mode: u8, size: &str| format!("{mode} Tr /F1 {size} Tf 1 0 0 1 20 80 Tm (AB) Tj");
+    let (fill, stroke) = (show(0, "48.0049"), show(1, "48.0051"));
+    let content = format!("/Span << /ActualText (one) >> BDC BT {fill} {stroke} ET 100 20 m 150 20 l S BT {stroke} 0 Tr ET EMC");
+    assert_eq!(type_looks(&with_states("", &content)), [look((true, true))], "{content}");
 }
 
 /// A stroke over the second glyph of a span's one line, after a change of blend mode, has no text of

@@ -953,6 +953,23 @@ fn kept_pdf_with(content: &str, resources: &str) -> Vec<u8> {
     custom_pdf(content, font.as_bytes(), resources, &[descriptor, stream("", &crate::tests::live_text::uninstalled_serif())])
 }
 
+/// Strokes over the glyphs of a span, apart from their fills, draw the replacement text again: in a
+/// font kept with the document they are type too when they draw all of it, and outlines otherwise.
+#[test]
+fn a_stroke_apart_from_its_fill_draws_the_text_again_in_a_kept_font() {
+    let open = |strokes: &str| {
+        let content = format!("/Span << /ActualText (ab) >> BDC 0 Tr (ab) Tj /M gs 1 Tr 1 0 0 1 20 700 Tm {strokes} Tj EMC");
+        import_with_report(&kept_pdf_with(&content, "/ExtGState << /M << /BM /Multiply >> >>"), &ImportOptions::default()).unwrap()
+    };
+    let whole = open("(ab)");
+    assert_eq!(lines(&whole), ["ab", "ab"], "{:?}", whole.warnings);
+    assert_no_outline(&whole);
+
+    let part = open("(a)");
+    assert_eq!(lines(&part), ["ab"], "{:?}", part.warnings);
+    assert!(path_ink(&part).is_some(), "the stroke over `a` is an outline");
+}
+
 /// A see-through stroke over the later glyphs of a span is type with their characters alone, each
 /// where the file puts it, as those of the filled type below are: the kerning between them is kept.
 #[test]

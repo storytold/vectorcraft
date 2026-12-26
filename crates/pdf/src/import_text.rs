@@ -73,7 +73,7 @@ impl Placement {
     /// Is a glyph placed with `other` drawn where this one is, the same size, width, slant and
     /// direction (a stroke the reader draws over a glyph it filled has the very same placement;
     /// the tolerances only allow for rounding)?
-    fn same_as(&self, other: &Placement) -> bool {
+    pub fn same_as(&self, other: &Placement) -> bool {
         (self.origin - other.origin).hypot() < self.size * 1e-3
             && (self.size - other.size).abs() <= self.size * 1e-3
             && (self.h_scale - other.h_scale).abs() < 0.05
@@ -371,7 +371,9 @@ pub(crate) struct TextLine {
     /// The last strokes over those glyphs that aren't at the line's opacity
     /// ([`note_stroke`](Self::note_stroke)).
     strokes_over: Vec<GlyphInk>,
-    /// The box round each of those strokes, all of them, with the character of its glyph
+    /// Those noted before them, some as boxes round more than one.
+    strokes_before: Vec<GlyphInk>,
+    /// The box round each of all those strokes, with the character of its glyph
     /// ([`Filled::character`]).
     stroke_inks: Vec<(usize, Rect)>,
     /// Whether there were any, also over a glyph that shows nothing.
@@ -1046,6 +1048,7 @@ impl TextLine {
             pens: vec![],
             spans: 0,
             strokes_over: vec![],
+            strokes_before: vec![],
             stroke_inks: vec![],
             strokes_noted: false,
             laid_over: None,
@@ -1991,8 +1994,9 @@ impl TextLine {
         finished.collect()
     }
 
-    /// The most strokes noted ([`note_stroke`](Self::note_stroke)): those of the last glyphs, which are
-    /// next to the ones drawn next, for bounded work for each glyph.
+    /// The most strokes noted one by one ([`note_stroke`](Self::note_stroke)), for bounded work for
+    /// each glyph: those of the last glyphs, which are next to the ones drawn next. As many are kept of
+    /// those before them, where one more goes into a box with the one that it makes the least larger.
     const MAX_STROKES_OVER: usize = 64;
 
     /// Note a stroke at `opacity` over the glyph of an ActualText span on the line that was stroked last
@@ -2009,7 +2013,17 @@ impl TextLine {
             self.stroke_inks.push((glyph.character, ink.bounds()));
         }
         if self.strokes_over.len() >= Self::MAX_STROKES_OVER {
-            self.strokes_over.remove(0);
+            let ink = self.strokes_over.remove(0);
+            let first = ink.bounds();
+            let growth = |b: Rect| b.union(first).area() - b.area();
+            // The box of a glyph that paints nothing is empty, and may be at the page's origin.
+            if first.area() > 0.0 {
+                if self.strokes_before.len() < Self::MAX_STROKES_OVER {
+                    self.strokes_before.push(ink);
+                } else if let Some(near) = self.strokes_before.iter_mut().min_by(|a, b| growth(a.bounds()).total_cmp(&growth(b.bounds()))) {
+                    *near = GlyphInk::new(near.bounds().union(first), None);
+                }
+            }
         }
         self.strokes_over.push(ink);
     }
@@ -2027,7 +2041,7 @@ impl TextLine {
             let strokes = if none { vec![] } else { self.laid_strokes(pairs_left) };
             self.laid_over = Some(LaidOver { added, replaced, strokes });
         }
-        let strokes = self.strokes_over.iter().chain(self.laid_over.iter().flat_map(|laid| &laid.strokes));
+        let strokes = self.strokes_over.iter().chain(&self.strokes_before).chain(self.laid_over.iter().flat_map(|laid| &laid.strokes));
         let mut near = strokes.filter(|stroke| stroke.near(reach)).peekable();
         if near.peek().is_none() {
             return false;
@@ -3995,5 +4009,25 @@ mod tests {
         assert!(line.push_content(&look, at(21.0), 1.0, 5.0, TextContent::Actual("W")));
         line.note_span_glyph("W", "l");
         assert!(covers(&mut line, 0), "not told for another replacement");
+    }
+
+    /// A stroke with more strokes after it than are noted one by one is still over the glyphs drawn
+    /// where it paints, and one that paints nothing is over none, wherever its empty box is.
+    #[test]
+    fn a_stroke_with_many_after_it_still_covers_later_type() {
+        let at = |x: f64| Rect::new(x, 80.0, x + 10.0, 100.0);
+        let mut left = usize::MAX;
+        let mut line = TextLine::new(Placement { origin: Point::ORIGIN, dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 }, 1.0);
+        line.note_stroke(0.5, || Some(GlyphInk::new(Rect::ZERO, None)));
+        line.note_stroke(0.5, || Some(GlyphInk::new(at(500.0), None)));
+        line.note_stroke(0.5, || Some(GlyphInk::new(at(550.0), None)));
+        for strokes in [1, 2] {
+            for _ in 0..strokes * TextLine::MAX_STROKES_OVER {
+                line.note_stroke(0.5, || Some(GlyphInk::new(at(600.0), None)));
+            }
+            let covered = [0.0, 100.0, 505.0, 525.0, 555.0, 605.0].map(|x| line.covers(at(x), || GlyphInk::new(at(x), None), &mut left));
+            assert_eq!(covered, [false, false, true, false, true, true], "the gap between two strokes is clear");
+        }
+        assert_eq!((line.strokes_over.len(), line.strokes_before.len()), (TextLine::MAX_STROKES_OVER, TextLine::MAX_STROKES_OVER));
     }
 }
