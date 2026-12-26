@@ -128,6 +128,7 @@ pub(super) fn import(bytes: &[u8], o: &ImportOptions, path: Option<&str>, xrefs:
                 given: &|path, max| kept.keep(XrefKey::Given(path.to_owned()), max, read_given_xref(path, max)),
                 identity: &|reference| kept.identity(reference, path.as_deref()),
             };
+            kept.0.lock().unwrap_or_else(PoisonError::into_inner).start_import();
             let result = vectorcraft_cad::import_with(bytes, o, &xrefs);
             kept.0.lock().unwrap_or_else(PoisonError::into_inner).complete = true;
             result
@@ -153,12 +154,35 @@ struct XrefFiles {
     identities: HashMap<String, String>,
     /// Paths whose latest read returns the kept bytes.
     kept_paths: HashSet<String>,
+    /// Paths whose latest read found the file there with the bytes of the first import.
+    unchanged_paths: HashSet<String>,
+    /// The first identities that this import gave files of `unchanged_paths`, which still have them.
+    current_identities: HashSet<String>,
+    /// The first identities that this import gave kept files, marked as earlier ones.
+    earlier_identities: HashSet<String>,
     /// Whether the drawing itself is read from its first bytes ([`KeptXrefs::use_first_drawing`]).
     drawing_kept: bool,
     /// Whether the first import has finished.
     complete: bool,
     /// Whether a reference was drawn from here since [`KeptXrefs::take_used`].
     used: bool,
+}
+
+impl XrefFiles {
+    /// Another import of the drawing looks its files up again.
+    fn start_import(&mut self) {
+        self.current_identities.clear();
+        self.earlier_identities.clear();
+    }
+
+    /// A later import read `bytes` from the file at `path`.
+    fn note_read_again(&mut self, path: &str, bytes: &[u8]) {
+        if self.found.values().any(|(first_path, first)| first_path == path && first == bytes) {
+            self.unchanged_paths.insert(path.to_owned());
+        } else {
+            self.unchanged_paths.remove(path);
+        }
+    }
 }
 
 /// How an external reference names its file.
@@ -189,19 +213,29 @@ impl KeptXrefs {
     /// Uses the first identity for kept bytes, looking up the drawing itself for kept self-references
     /// unless its first bytes are read ([`Self::use_first_drawing`]). Keeps each path's first identity and
     /// falls back to it or to the path when a lookup fails. A first identity used for a later read never
-    /// equals a current one, because a new file can have the inode of a deleted one.
+    /// equals a current one, because a new file can have the inode of a deleted one. A reference that is
+    /// still the file it was equals a kept one that was the same file under another name: within one
+    /// import, both have the identity that the one looked up first got.
     fn identity(&self, path: &str, drawing: Option<&str>) -> String {
         let earlier = |first: Option<&String>, path: &str| first.map_or_else(|| path.to_owned(), |first| format!("first:{first}"));
-        let (path, first_drawing) = {
-            let files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let first = files.identities.get(path);
-            let same = drawing.filter(|drawing| first.is_some() && files.identities.get(*drawing) == first);
+        let (path, first_drawing, is_drawing) = {
+            let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = files.identities.get(path).cloned();
+            let same = drawing.filter(|drawing| first.is_some() && files.identities.get(*drawing) == first.as_ref());
             let kept = files.kept_paths.contains(path);
             match same {
-                Some(drawing) if files.drawing_kept && (kept || drawing == path) => return earlier(first, path),
-                Some(drawing) if kept => (drawing, None),
-                None if kept => return earlier(first, path),
-                _ => (path, first.filter(|_| files.drawing_kept && same.is_some()).cloned()),
+                Some(drawing) if files.drawing_kept && (kept || drawing == path) => return earlier(first.as_ref(), path),
+                Some(drawing) if kept => (drawing, None, true),
+                None if kept => {
+                    if let Some(first) = &first {
+                        if files.current_identities.contains(first) {
+                            return first.clone();
+                        }
+                        files.earlier_identities.insert(first.clone());
+                    }
+                    return earlier(first.as_ref(), path);
+                }
+                _ => (path, first.filter(|_| files.drawing_kept && same.is_some()), same.is_some()),
             }
         };
         let current = existing_file_identity(path).filter(|current| first_drawing.as_ref() != Some(current));
@@ -209,6 +243,11 @@ impl KeptXrefs {
         if let Some(identity) = current {
             if !files.complete {
                 files.identities.entry(path.to_owned()).or_insert_with(|| identity.clone());
+            } else if !is_drawing && files.unchanged_paths.contains(path) && files.identities.get(path) == Some(&identity) {
+                if files.earlier_identities.contains(&identity) {
+                    return earlier(Some(&identity), path);
+                }
+                files.current_identities.insert(identity.clone());
             }
             return identity;
         }
@@ -244,8 +283,11 @@ impl KeptXrefs {
         {
             files.found.insert(key, (path.clone(), bytes));
         }
-        if let XrefFile::Read { path, .. } = &file {
+        if let XrefFile::Read { path, bytes } = &file {
             files.kept_paths.remove(path);
+            if files.complete {
+                files.note_read_again(path, bytes);
+            }
         }
         file
     }

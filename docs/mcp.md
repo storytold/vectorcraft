@@ -4267,9 +4267,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   when the settings their inks went through changed. When one of them is gone by then, the document keeps the image
   or placed document it first read, with the same warning. Another file of the same name beside the document does
   not replace a file that is gone. A copy with the same bytes can be read from its new location. A linked file that
-  is gone when the policies are applied again also keeps what it was first read with: a warning says that linked
-  files couldn't be read again, `missingLinks` leaves the file out, and the warning about the inks comes only
-  when they would have other colors by then. A linked file that changed and is not updated keeps it too and
+  was read at first and is gone when the policies are applied again also keeps what it was first read with: a warning
+  says that linked files couldn't be read again, `missingLinks` leaves the file out, and the warning about the inks
+  comes only when they would have other colors by then. A linked file that was missing at first and still is stays in
+  `missingLinks`, without that warning. A linked file that changed and is not updated keeps it too and
   is in `modifiedLinks`. That is VectorCraft's own rule. It does not cover a CMYK image with transparency that a placed document links to: such an image keeps the colors it was
   first read in. The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is

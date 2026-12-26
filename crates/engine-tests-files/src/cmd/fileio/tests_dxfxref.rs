@@ -264,6 +264,39 @@ fn a_drawing_that_is_gone_skips_a_self_reference_through_a_hard_link() {
     }
 }
 
+/// A reference whose file is gone when the drawing is laid out again still skips a reference inside it to
+/// a hard link of that file. Another drawing in place of the link comes in.
+#[test]
+#[cfg(unix)]
+fn a_reference_that_is_gone_skips_a_reference_to_itself_through_a_hard_link() {
+    let nested = dxf(
+        &[(0, "BLOCK"), (2, "Inner"), (70, "4"), (10, "0"), (20, "0"), (3, "Inner"), (1, "link.dxf"), (0, "ENDBLK")],
+        &[(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "5"), (0, "INSERT"), (8, "0"), (2, "Inner"), (10, "0"), (20, "0")],
+    );
+    for (gone, replaced, count) in [(false, false, 1), (true, false, 1), (true, true, 2)] {
+        let case = format!("gone: {gone}, link replaced: {replaced}");
+        let dir = Folder::new("laid-out-again-nested-hard-link");
+        let reference = dir.write("nested.dxf", &nested);
+        let link = dir.file("link.dxf");
+        std::fs::hard_link(&reference, &link).unwrap();
+        let path = dir.write("host.dxf", &host("nested.dxf"));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let read = s.prepare_place(&json!({"path": path, "dxf": {"fit": true}})).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(&reference).unwrap();
+        }
+        if replaced {
+            std::fs::rename(dir.write("replacement.dxf", &plan()), &link).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        assert_eq!(symbols(&s).len(), count, "{case}: {r}");
+        let cycle = warnings(&r).iter().any(|w| w.contains("naming a drawing that holds them"));
+        assert_eq!(cycle, !replaced, "{case}: {r}");
+    }
+}
+
 #[test]
 fn a_missing_reference_warns_and_a_given_path_reads_it() {
     let dir = Folder::new("given");
