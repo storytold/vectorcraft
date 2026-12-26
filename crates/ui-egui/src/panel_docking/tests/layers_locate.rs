@@ -19,12 +19,19 @@ pub(super) fn all_named(h: &Harness, label: &str, role: Role) -> Vec<Rect> {
     h.nodes.iter().filter(|(_, n)| n.role() == role && n.label() == Some(label)).filter_map(|(_, n)| bounds(n)).collect()
 }
 
-/// The footer's Locate Object or Locate Layer button.
+/// The bounds of the one node of `role` named `label` in the last frame.
+#[track_caller]
+pub(super) fn one_named(h: &Harness, label: &str, role: Role) -> Rect {
+    let found = all_named(h, label, role);
+    assert_eq!(found.len(), 1, "one {role:?} is named {label:?}: {found:?}");
+    found[0]
+}
+
+/// The footer's Locate button, which is named Locate Object or Locate Layer.
 fn footer_locate(h: &Harness) -> Rect {
-    ["Locate Object", "Locate Layer"]
-        .into_iter()
-        .find_map(|label| all_named(h, label, Role::Button).pop())
-        .expect("the Layers panel's footer has a Locate button")
+    let found = ["Locate Object", "Locate Layer"].map(|label| all_named(h, label, Role::Button)).concat();
+    assert_eq!(found.len(), 1, "the Layers panel's footer has one Locate button: {found:?}");
+    found[0]
 }
 
 /// Whether the middle of the located row is between the Layers panel's tab and its footer.
@@ -63,8 +70,7 @@ fn pick_in_panel_menu(h: &mut Harness, item: &str) {
         .expect("the Layers group has a Panel Menu button");
     h.click(menu.center());
     h.frames(2);
-    let row = all_named(h, item, Role::MenuItem).pop().unwrap_or_else(|| panic!("the panel menu has {item}"));
-    h.click(row.center());
+    h.click(one_named(h, item, Role::MenuItem).center());
     h.frames(6);
 }
 

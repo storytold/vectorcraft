@@ -291,6 +291,40 @@ fn transparent_symbol_art_puts_a_cmyk_page_in_a_group() {
     }
 }
 
+/// A half-opaque instance, or a half-opaque group around one, isolates what blends in the symbol's
+/// art from the page no more than a half-opaque group around that art does.
+#[test]
+fn half_opaque_symbol_art_blends_with_a_cmyk_page() {
+    let art = |d: &mut Document, blend| {
+        let mut member = square(|n| n.blend = blend);
+        member.id = d.alloc_id();
+        Node::group(NodeId(0), vec![Arc::new(member)])
+    };
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut plain = magenta(ColorMode::Cmyk);
+        let mut around = art(&mut plain, blend);
+        around.opacity = 0.5;
+        add(&mut plain, around);
+        let plain = text(&plain);
+        assert_eq!(plain.contains("/S/Alpha"), blend == BlendMode::Multiply, "{blend:?}: the art in a group");
+        for grouped in [false, true] {
+            let mut d = magenta(ColorMode::Cmyk);
+            let art = art(&mut d, blend);
+            let mut n = symbol(&mut d, "Art", art);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.opacity = 0.5;
+            add(&mut d, n);
+            let t = text(&d);
+            for key in ["/S/Transparency", "/CS/DeviceCMYK", "/Itrue", "/S/Alpha", "/BM/Multiply"] {
+                assert_eq!(t.matches(key).count(), plain.matches(key).count(), "{blend:?}, grouped {grouped}: {key}");
+            }
+        }
+    }
+}
+
 #[test]
 fn transparent_inline_graphics_put_a_cmyk_page_in_a_group() {
     // The page's group next to the group of the 50% art, and the page's group with its constant mask.
@@ -513,15 +547,21 @@ fn unwritten_blending_keeps_a_translucent_group_open_to_symbol_blending() {
 }
 
 #[test]
-fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isolated() {
-    // The group at 50% opacity is written isolated, so the Multiply inside does not reach the paper.
-    let mut d = magenta(ColorMode::Cmyk);
-    let n = symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
-    let mut g = Node::group(NodeId(0), vec![Arc::new(n)]);
-    g.opacity = 0.5;
-    add(&mut d, g);
-    let t = text(&d);
-    assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
+fn blending_of_symbol_art_in_a_translucent_group_reaches_the_paper_unless_the_group_isolates_it() {
+    for isolate in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut n = symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
+        n.id = d.alloc_id();
+        let mut g = Node::group(NodeId(0), vec![Arc::new(n)]);
+        (g.opacity, g.isolate) = (0.5, isolate);
+        add(&mut d, g);
+        let t = text(&d);
+        assert!(t.contains("/CS/DeviceCMYK"), "isolate {isolate}: {t}");
+        // The page's group and the group at 50% opacity are both isolated, or both are drawn through
+        // an alpha mask in groups without `/I`.
+        assert_eq!(t.contains("/Itrue"), isolate, "isolate {isolate}: {t}");
+        assert_eq!(t.contains("/S/Alpha"), !isolate, "isolate {isolate}: {t}");
+    }
 }
 
 /// The page at `artboard` of `d`, exported alone.

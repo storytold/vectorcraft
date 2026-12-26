@@ -742,6 +742,14 @@ pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> Vector
     app
 }
 
+/// Starts a filter run in `app`, which has a window, that holds the documents as [`held_by_a_run`]'s does.
+pub(crate) fn hold_documents(app: &mut VectorcraftApp) {
+    vectorcraft_plugins::keep_modules(true);
+    app.session.allow_plugin_grants_from_requests();
+    app.services.plugin_workers = Some(Box::new(Fake::default()));
+    hold(app);
+}
+
 /// Starts a filter run in `app`, a [`web_app`], that calls commands, so it holds the documents while it waits for its
 /// worker, the first the app starts.
 fn hold(app: &mut VectorcraftApp) {
