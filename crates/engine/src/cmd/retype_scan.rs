@@ -17,8 +17,8 @@ use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::is_plain;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, RankedPieces, ranked_selection, ranking, script_param};
 use super::Piece;
+use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, RankedPieces, ranked_selection, ranking, script_param};
 
 const C: &str = "type.retypeScan";
 
