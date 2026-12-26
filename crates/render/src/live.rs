@@ -30,7 +30,7 @@ use vello_cpu::peniko;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
-use crate::node_checks::{HeldThreeD, drawn_through_art, has_three_d};
+use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d};
 use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
@@ -639,6 +639,7 @@ impl Renderer {
     pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
         let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
         let mut all = cache;
+        let mut other_definitions = None;
         let made = arts
             .iter()
             .map(|art| {
@@ -660,14 +661,23 @@ impl Renderer {
                         return made;
                     }
                 }
-                let made = crate::proof::generated_three_d(doc, f.opts, art, false);
+                let reads_definitions = HeldThreeD::of(art).reads_definitions();
+                let same_doc = std::ptr::eq(doc, f.doc);
+                let read = (reads_definitions && (same_doc || cache)).then(|| {
+                    let inputs = self.doc_inputs(f.doc);
+                    inputs.three_d(f.doc);
+                    inputs
+                });
+                let definitions = if !reads_definitions {
+                    None
+                } else if same_doc {
+                    read.as_ref().map(|inputs| inputs.three_d(f.doc))
+                } else {
+                    Some(&*other_definitions.get_or_insert_with(|| ThreeDDefinitions::of(doc)))
+                };
+                let made = crate::proof::generated_three_d(doc, f.opts, art, false, definitions);
                 if cache {
-                    let bytes = lru::node_bytes(&made);
-                    let read = HeldThreeD::of(art).reads_definitions().then(|| {
-                        let inputs = self.doc_inputs(f.doc);
-                        inputs.three_d(f.doc);
-                        inputs
-                    });
+                    let bytes = lru::node_bytes(art) + lru::node_bytes(&made);
                     all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);
                 }
                 made

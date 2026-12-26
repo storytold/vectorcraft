@@ -513,18 +513,19 @@ fn mixed_sources(
 
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
-    tint_node_paint(n, &Paint::solid(*color), &None, amount, None);
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false);
 }
 
 /// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
 /// source paints that brushed strokes keep mix towards: they become that paint itself, with its
-/// swatch, under a full stain.
-fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>) {
+/// swatch, under a full stain. With `own_ink`, a full stain also keeps the swatch on visible
+/// solid paints so they can be separated afterward.
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, own_ink: bool) {
     let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
         if let Paint::Solid { color: c, .. } = p {
-            let mixed = Paint::solid(c.lerp(&color, amount));
+            let mixed = if own_ink && amount >= 1.0 { stain.clone() } else { Paint::solid(c.lerp(&color, amount)) };
             *sources = mixed_sources(p, sources, stain, stain_sources, amount);
             *p = mixed;
         }
@@ -554,7 +555,7 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain);
+            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, own_ink);
         }
     }
 }
@@ -618,15 +619,19 @@ pub fn with_kept_paints(n: &Node) -> Node {
 }
 
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
-/// Repeater colors then replace visible paints, including gradients, as direct copies do.
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). A full stain
+/// keeps its swatch on visible solid paints when the instance still has its source stain for
+/// separation. Generated Repeater colors then replace visible paints, including gradients, as
+/// direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((_, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
-        let source_stain = inst.extras().plate_stain.as_deref().filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
-        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
+        let plate_stain = inst.extras().plate_stain.as_deref();
+        let own_ink = plate_stain == Some(&fill.paint);
+        let source_stain = plate_stain.filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), own_ink);
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {
         // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.

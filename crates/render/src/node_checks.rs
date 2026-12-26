@@ -309,9 +309,14 @@ pub(crate) struct ThreeDDefinitions {
 
 impl ThreeDDefinitions {
     pub(crate) fn of(doc: &Document) -> Self {
-        // The art of each symbol, and of each pattern's tile, with its name and whether it is a symbol's.
-        let symbols = doc.symbols.iter().map(|s| (true, s.name.as_str(), HeldThreeD::of(&s.art)));
-        let patterns = doc.patterns.iter().flat_map(|p| p.art.iter().map(move |a| (false, p.name.as_str(), HeldThreeD::of(a))));
+        // Drawing uses the first symbol or pattern of each name.
+        let (mut seen_symbols, mut seen_patterns) = (BTreeSet::new(), BTreeSet::new());
+        let symbols = doc.symbols.iter().filter(|s| seen_symbols.insert(s.name.as_str())).map(|s| (true, s.name.as_str(), HeldThreeD::of(&s.art)));
+        let patterns = doc
+            .patterns
+            .iter()
+            .filter(|p| seen_patterns.insert(p.name.as_str()))
+            .flat_map(|p| p.art.iter().map(move |a| (false, p.name.as_str(), HeldThreeD::of(a))));
         let arts: Vec<(bool, &str, HeldThreeD)> = symbols.chain(patterns).collect();
         // The places in `arts` of the art that shows each symbol, and of the art that paints with each pattern.
         let (mut shown_in, mut painted_in) = (HashMap::<&str, Vec<usize>>::new(), HashMap::<&str, Vec<usize>>::new());
@@ -498,10 +503,11 @@ mod tests {
             ("Bent", Node::new(NodeId(4), bent)),
             ("First", shows("Second")),
             ("Second", shows("Solid")),
-            ("Solid", solid),
+            ("Solid", solid.clone()),
             ("Painted", shows("Tiled")),
             ("Tiled", tiled),
             ("Plain", square(Paint::solid(Color::BLACK))),
+            ("Plain", solid),
             ("Around", Node::group(NodeId(3), vec![Arc::new(shows("Around")), Arc::new(shows("Plain"))])),
         ];
         for (name, art) in arts {

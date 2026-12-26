@@ -513,6 +513,25 @@ fn separations_preview_separates_3d_art_inside_other_live_art() {
     }
 }
 
+/// The flat art of a symbol that also holds a 3D object is on the plate of the spot ink that stains
+/// it.
+#[test]
+fn separations_preview_keeps_the_spot_ink_of_a_stained_symbol_with_3d_art() {
+    let mut d = spot_page();
+    let block = square(&mut d, spot("Red Ink"), Some("threeD.extrude"));
+    let mut flat = square(&mut d, process(1.0, 0.0, 0.0, 0.0), None);
+    flat.transform(Affine::translate((-25.0, -30.0)), vectorcraft_doc::Scaling::default());
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(flat)]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Block and Square".into(), art });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Block and Square".into(), xf: Affine::IDENTITY });
+    instance.appearance = Appearance::basic(spot("Blue Ink"), Paint::None, 0.0).into();
+
+    let doc = page_with(d, instance);
+    let at = 15 * 100 + 15;
+    assert_eq!(plate(&doc, "Blue Ink")[at], 0);
+    assert_eq!(plate(&doc, "Cyan")[at], 255);
+}
+
 /// Asserts that `doc` ([`spot_page`]), whose art uses Blue Ink alone, shows nothing on the Red Ink
 /// plate and is drawn on another, and that a renderer that drew one plate draws the next as a new
 /// renderer does.
@@ -624,6 +643,29 @@ fn separations_preview_blends_an_overprinting_gray_beside_3d_art() {
     // In the two squares, which are from (5, 5) to (35, 35).
     let at = 15 * 100 + 15;
     assert_eq!((plain[at], through_art[at]), (255, 255), "gray has no cyan, so screening it clears the plate");
+}
+
+/// The shadow of an overprinting gray fill shows on the plate of its own color, also when a 3D object
+/// is in the same art.
+#[test]
+fn separations_preview_keeps_a_fill_shadow_beside_3d_art() {
+    let mut d = spot_page();
+    let block = square(&mut d, spot("Red Ink"), Some("threeD.extrude"));
+    let mut gray = square(&mut d, Paint::solid(Color::Gray { k: 0.5 }), None);
+    gray.transform(Affine::translate((-25.0, -30.0)), vectorcraft_doc::Scaling::default());
+    let fill = gray.appearance.fill_mut().unwrap();
+    (fill.overprint, fill.blend) = (true, vectorcraft_color::BlendMode::Multiply);
+    fill.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"color": Color::cmyk(1.0, 0.0, 0.0, 0.0), "x": -12, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}),
+        visible: true,
+    });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(gray)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0}), visible: true });
+
+    let cyan = plate(&page_with(d, group), "Cyan");
+    // The shadow extends left of the gray square, whose left edge is at x = 5.
+    assert!(cyan[15 * 100 + 2] < 250);
 }
 
 /// Stores a scatter brush of `art` named "Marks" in `d` and returns the line from (20, `y`) to
