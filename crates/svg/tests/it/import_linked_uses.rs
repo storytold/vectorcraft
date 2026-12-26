@@ -493,14 +493,39 @@ fn a_hidden_layer_stays_beside_a_link_with_its_id() {
     assert_eq!(widths(&opened.doc), [8, 16]);
 }
 
-/// An effect made of a filter of another file has the filter's own id as its name.
+/// An effect made of a filter of another file has the filter's own id as its name, whatever label the filter
+/// has, and as much of a longer one as a name may have (255 characters).
 #[test]
 fn a_filter_of_another_file_keeps_its_name() {
-    let other = svg(r##"<filter id="Rough"><feTurbulence baseFrequency="0.05"/></filter><rect id="r" width="9" height="9" filter="url(#Rough)"/>"##);
-    let opened = open(&svg(r##"<use href="other.svg#r"/>"##), &[("other.svg", other)]);
-    let mut names = vec![];
-    opened.doc.walk(|n| names.extend(n.appearance.effects.iter().map(|e| e.params["name"].as_str().unwrap_or_default().to_string())));
-    assert_eq!(names, ["Rough"]);
+    let (long, longest) = ("R".repeat(300), "R".repeat(255));
+    for (id, label, name) in [("Rough", "", "Rough"), ("Rough", r#"data-name="""#, "Rough"), (&long, "", &longest)] {
+        let filter = format!(r#"<filter id="{id}" {label}><feTurbulence baseFrequency="0.05"/></filter>"#);
+        let other = svg(&format!(r##"{filter}<rect id="r" width="9" height="9" filter="url(#{id})"/>"##));
+        let opened = open(&svg(r##"<use href="other.svg#r"/>"##), &[("other.svg", other)]);
+        let mut names = vec![];
+        opened.doc.walk(|n| names.extend(n.appearance.effects.iter().map(|e| e.params["name"].as_str().unwrap_or_default().to_string())));
+        assert_eq!(names, [name], "{label}");
+    }
+}
+
+/// The files of art whose conditions fail aren't read, in the drawing or in another file, so they don't use
+/// up how many may be read.
+#[test]
+fn art_whose_conditions_fail_reads_no_files() {
+    let missing: String = (0..MAX_NESTED_SVG_READS).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
+    let rejected = format!(r##"<g id="g" requiredExtensions="unsupported">{missing}</g><use href="#g"/>"##);
+    let rect = svg(r#"<rect id="a" width="9" height="9"/>"#);
+    let sheet = svg(&format!(r##"<g id="art">{rejected}<use href="more.svg#a"/></g>"##));
+    let files = [("more.svg", rect), ("sheet.svg", sheet)];
+    for (text, asked) in [
+        (svg(&format!(r##"{rejected}<use href="more.svg#a"/>"##)), &["art/more.svg"][..]),
+        (svg(r##"<use href="sheet.svg#art"/>"##), &["art/sheet.svg", "art/more.svg"]),
+    ] {
+        let opened = open(&text, &files);
+        assert_eq!(opened.asked, asked);
+        assert_eq!(paints(&opened.doc).len(), 1, "{asked:?}");
+        assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+    }
 }
 
 /// The text in a pattern of another file takes its underline and language from its own file.

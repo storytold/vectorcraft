@@ -788,8 +788,8 @@ pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::L
 /// elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
-/// vector art. A file that can't be read imports as a placeholder that keeps the link (and a
-/// warning), so it can be relinked.
+/// vector art. An image file that can't be read imports as a placeholder that keeps the link (and a
+/// warning), so it can be relinked. A `<use>` whose file can't be read is left out, with a warning.
 #[derive(Clone, Copy, Default)]
 pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working

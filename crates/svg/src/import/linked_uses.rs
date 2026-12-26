@@ -30,6 +30,7 @@ use std::sync::Arc;
 use vectorcraft_doc::CharStyle;
 
 use super::budget::{Cost, is_part, is_svg_name, link_attribute, link_of, svg_name};
+use super::circles::is_span;
 use super::circles::outside::{is_outside, switch_child};
 use super::colors::Unread;
 use super::css::{Styles, XNode, parse_decls};
@@ -243,6 +244,16 @@ fn shown_children<'a, 'i: 'a>(n: XNode<'a, 'i>) -> impl DoubleEndedIterator<Item
     n.children().filter(move |c| Some(*c) == selected || container && svg_name(*c).is_some_and(reached_child))
 }
 
+/// Does usvg leave out element `n`, with all it holds, because its conditions (`requiredExtensions`) don't
+/// hold? A symbol, a resource and a span show whatever theirs are, and a `<tref>` may read a `<text>`.
+fn is_rejected(n: XNode) -> bool {
+    let checked = matches!(
+        svg_name(n),
+        Some("a" | "circle" | "ellipse" | "g" | "image" | "line" | "path" | "polygon" | "polyline" | "rect" | "svg" | "switch" | "use")
+    );
+    checked && !foreign_object::usvg_reads(n) && !is_span(n)
+}
+
 /// The elements that element `n` links to in its own SVG by `url(#id)`, each once, and the one it links to by
 /// `href`.
 fn local_links<'a, 'i: 'a>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>) -> Vec<XNode<'a, 'i>> {
@@ -272,7 +283,7 @@ fn reach_links<'a, 'i: 'a>(
     let mut todo = vec![start];
     while let Some(n) = todo.pop() {
         let Some(name) = svg_name(n) else { continue };
-        if !reached.insert(n.id()) {
+        if !reached.insert(n.id()) || is_rejected(n) {
             continue;
         }
         if name == "use"
@@ -304,7 +315,8 @@ fn without_rules<'t>(svg: &'t str, xml: &roxmltree::Document, room: &mut usize) 
     (!kept).then_some(Cow::Owned(text))
 }
 
-/// Where the ids in the `url(#id)`s of `value` are, one after the other.
+/// Where the ids in the `url(#id)`s of `value` are, one after the other. One in quotes goes up to the closing
+/// quote, a `)` in it included, as [`super::depth::urls`] reads it.
 fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
     let mut end = 0;
     value.match_indices('#').filter_map(move |(at, _)| {
@@ -312,13 +324,19 @@ fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
         if at < end {
             return None;
         }
-        let before = value.get(..at)?.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        let before = value.get(..at)?.trim_end();
+        let quote = before.chars().next_back().filter(|c| matches!(c, '"' | '\''));
+        let before = before.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
         let word = before.len().checked_sub(4).and_then(|from| before.get(from..))?;
         if !word.eq_ignore_ascii_case("url(") {
             return None;
         }
         let rest = value.get(at + 1..)?;
-        end = at + 1 + rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')')).unwrap_or(rest.len());
+        let length = match quote {
+            Some(quote) => rest.split_once(quote)?.0.trim_end().len(),
+            None => rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')')).unwrap_or(rest.len()),
+        };
+        end = at + 1 + length;
         Some(at + 1..end)
     })
 }
@@ -363,16 +381,20 @@ struct Element {
     parent: Option<usize>,
     /// Is this an unchosen branch of a `<switch>` with no `<foreignObject>` descendants?
     unshown_branch: bool,
+    /// Does usvg leave it out ([`is_rejected`]), with no `<foreignObject>` in it? It is copied without what it
+    /// holds and links to.
+    rejected: bool,
 }
 
 impl Element {
     /// Element `n` with its attributes, without what it holds. Event attributes and those of other
     /// applications are left out.
-    fn of(n: XNode, parent: Option<usize>, unshown_branch: bool) -> Self {
+    fn of(n: XNode, parent: Option<usize>, unshown_branch: bool, rejected: bool) -> Self {
         const SERIF: &str = "http://www.serif.com/";
         let id = n.attribute("id").filter(|id| !id.is_empty());
         let label = n.attribute("data-name").or_else(|| n.attribute((INKSCAPE, "label"))).or_else(|| n.attribute((SERIF, "id")));
-        let label = label.or_else(|| n.attribute("aria-label")).or(id);
+        // The name of a filter's effect is its id, as for a filter of the imported SVG.
+        let label = label.or_else(|| n.attribute("aria-label")).filter(|_| svg_name(n) != Some("filter")).or(id);
         let mut attributes: Vec<(String, String)> = n
             .attributes()
             .filter_map(|a| {
@@ -395,6 +417,7 @@ impl Element {
             parts: vec![],
             parent,
             unshown_branch,
+            rejected,
         }
     }
 
@@ -499,7 +522,8 @@ impl File {
         let mut places: HashMap<roxmltree::NodeId, usize> = HashMap::new();
         let mut switches = HashMap::new();
         let mut with_html = HashSet::new();
-        for n in xml.descendants().filter(|n| svg_name(*n) == Some("foreignObject")) {
+        // Not by `svg_name`, which gives only the elements usvg reads.
+        for n in xml.descendants().filter(|n| foreign_object::is_foreign(*n)) {
             for ancestor in n.ancestors() {
                 if !with_html.insert(ancestor.id()) {
                     break;
@@ -535,7 +559,8 @@ impl File {
                 switches.insert(n.id(), switch_child(n));
             }
             let unshown_branch = parent_id.and_then(|id| switches.get(&id)).is_some_and(|selected| *selected != Some(n));
-            let element = Element::of(n, at, unshown_branch);
+            let rejected = !with_html.contains(&n.id()) && is_rejected(n);
+            let element = Element::of(n, at, unshown_branch, rejected);
             bytes += element.bytes();
             prefixed_elements += usize::from(matches!(element.name.as_str(), "a" | "image" | "feImage"));
             if let Some(id) = &element.id {
@@ -723,7 +748,7 @@ impl<'o> Art<'o> {
 
     /// What the element at `place` shows of what it holds, and what it links to in its own file.
     fn near(&self, place: Place) -> Vec<Place> {
-        let Some((file, element)) = self.element(place) else { return vec![] };
+        let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected) else { return vec![] };
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
@@ -842,7 +867,7 @@ impl<'o> Art<'o> {
     /// The element in a file that the copied `<use>` at `place` links to by the file's name.
     fn follow(&mut self, place: Place) -> Option<Place> {
         let (_, element) = self.element(place)?;
-        let link = element.link().filter(|link| element.is_use() && is_outside(link))?.to_string();
+        let link = element.link().filter(|link| element.is_use() && !element.rejected && is_outside(link))?.to_string();
         self.find(&link, Some(place.0))
     }
 
@@ -1134,12 +1159,14 @@ mod tests {
         }
     }
 
-    /// An id ends at a space, a quote or a `)`, and a `url(#` in it starts no other id: the ids of any value
-    /// are no longer than the value together.
+    /// An id ends at a space, a quote or a `)`, or only at the closing quote when it is in quotes. A `url(#` in it
+    /// starts no other id: the ids of any value are no longer than the value together.
     #[test]
     fn ids_in_a_value_do_not_overlap() {
         let ids = |value: &str| url_ids(value).map(|id| value[id].to_string()).collect::<Vec<_>>();
         assert_eq!(ids("fill:url(#a);stroke:URL( '#b' ) #c"), ["a", "b"]);
+        assert_eq!(ids(r##"fill:url('#a)b');stroke:url( "#c d " )"##), ["a)b", "c d"]);
+        assert!(ids("url('#a)").is_empty(), "no closing quote");
         assert_eq!(ids("url(#url(#a) url(#b)"), ["url(#a", "b"]);
         let nested = "url(#".repeat(1_000);
         assert_eq!(ids(&nested), [&nested[5..]]);

@@ -2983,7 +2983,8 @@ A `<use>` in the drawing or in a definition the drawing uses shows the element i
 inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
 goes through at most four files. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
 the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
-none of that art comes in).
+none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+out and counted too.
 Each reason an `<image>` is left out gives one of the `warnings`: a damaged data URL or one of a type that isn't read, a
 TIFF with more pixels than may be decoded, an SVG image that can't be read or has no size, and a file linked from an
 embedded SVG image. A TIFF, and an image its orientation turns, is converted, and left out when its pixels can't be read
