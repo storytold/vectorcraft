@@ -584,30 +584,117 @@ fn a_transform_of_a_strokes_image_makes_no_room_for_its_brush() {
     }
 }
 
-/// An effect on one brushed stroke can move its copies anywhere, but the copies of another stroke are
-/// still named only on a page that shows one.
+/// The shadow of one brushed stroke can draw anywhere, so its type is named on a page without a copy,
+/// but the copies of another stroke, and those of a stroke that a Transform effect moves, are still
+/// named only on a page that shows one.
 #[test]
 fn an_effect_on_one_brushed_stroke_keeps_the_page_check_of_another() {
+    for (effect, params, named) in [("stylize.dropShadow", json!({}), true), ("distort.transform", json!({"moveH": 5}), false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "First", "Nonexistent Sans Probe");
+        scatter_of_type(&mut s, "Second", "Nonexistent Serif Probe");
+        let id = brushed_rectangle(&mut s, "First");
+        s.edit("Add a stroke with an effect", |d, _| {
+            let paint = &mut d.node_mut(id).unwrap().appearance;
+            let mut second = paint.stroke().unwrap().clone();
+            second.brush = Some("Second".into());
+            second.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true });
+            paint.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+            Ok(())
+        })
+        .unwrap();
+        // The page is inside the rectangle, away from the copies along its edges.
+        s.execute("artboard.setProps", &json!({"index": 0, "x": 135, "y": 85, "width": 10, "height": 10})).unwrap();
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), usize::from(named), "{effect}: {warnings:?}");
+        if let Some(warning) = warnings.first() {
+            assert!(warning.contains("Nonexistent Serif Probe") && !warning.contains("Nonexistent Sans Probe"), "{effect}: {warning}");
+        }
+    }
+}
+
+/// The type of a brush on a member of a group or layer is named on the page that shows a copy where the
+/// effect of the group or layer leaves the member, and not on the page where the member has it.
+#[test]
+fn an_effect_on_a_group_or_layer_names_the_type_of_a_members_brush_where_it_draws() {
+    // Both effects take the top edge of the rectangle, at 40, to the middle of the second page.
+    let effects = [("path.offsetPath", json!({"offset": 100}), -60), ("distort.transform", json!({"scaleH": 200, "scaleV": 200}), -10)];
+    for (effect, params, top) in effects {
+        for owner in ["group", "layer"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+            scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+            let member = brushed_rectangle(&mut s, "Words");
+            let id = match owner {
+                "group" => NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap()),
+                _ => s.doc().unwrap().doc.layers[0].id,
+            };
+            for (index, y) in [40, top].into_iter().enumerate() {
+                let board = json!({"index": index, "x": 100, "y": y - 20, "width": 80, "height": 40});
+                s.execute("artboard.setProps", &board).unwrap();
+            }
+            let mut named = || ["1", "2"].map(|range| preview_fallback(&mut s, json!({"artboards": "range", "range": range})).len());
+            assert_eq!(named(), [1, 0], "{owner} without an effect");
+            s.edit("Add an effect", |d, _| {
+                let effect = vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true };
+                d.node_mut(id).unwrap().appearance.effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let named = ["1", "2"].map(|range| preview_fallback(&mut s, json!({"artboards": "range", "range": range})).len());
+            assert_eq!(named, [0, 1], "{owner} with {effect}");
+        }
+    }
+}
+
+/// The shadow of a group that also has a geometry effect draws the brushes of the members again, so their
+/// type is named on a page that shows only the shadow.
+#[test]
+fn the_type_of_a_members_brush_is_named_on_a_page_with_only_the_shadow_of_its_group() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    scatter_of_type(&mut s, "First", "Nonexistent Sans Probe");
-    scatter_of_type(&mut s, "Second", "Nonexistent Serif Probe");
-    let id = brushed_rectangle(&mut s, "First");
-    s.edit("Add a stroke with an effect", |d, _| {
-        let paint = &mut d.node_mut(id).unwrap().appearance;
-        let mut second = paint.stroke().unwrap().clone();
-        second.brush = Some("Second".into());
-        let params = json!({"moveH": 5});
-        second.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-        paint.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+    scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+    let member = brushed_rectangle(&mut s, "Words");
+    let group = NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Add effects", |d, _| {
+        for (id, params) in [("path.offsetPath", json!({"offset": 10})), ("stylize.dropShadow", json!({"x": 400, "y": 0, "blur": 0}))] {
+            d.node_mut(group).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        }
         Ok(())
     })
     .unwrap();
-    // The page is inside the rectangle, away from the copies along its edges.
-    s.execute("artboard.setProps", &json!({"index": 0, "x": 135, "y": 85, "width": 10, "height": 10})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 500, "y": 10, "width": 80, "height": 40})).unwrap();
     let warnings = preview_fallback(&mut s, json!({}));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("Nonexistent Serif Probe") && !warnings[0].contains("Nonexistent Sans Probe"), "{}", warnings[0]);
+}
+
+/// The type of a brush whose first copy has room on a member of a group only after the effect of the
+/// group is named.
+#[test]
+fn the_type_of_a_members_brush_is_named_where_the_effect_of_its_group_makes_room_for_it() {
+    for (effect, params) in [("path.offsetPath", json!({"offset": 500})), ("distort.transform", json!({"scaleH": 1000, "scaleV": 1000}))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let member = brushed_rectangle(&mut s, "Words");
+        let group = NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Change the weight", |d, _| {
+            d.node_mut(member).unwrap().appearance.stroke_mut().unwrap().width = 200.0;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(preview_fallback(&mut s, json!({})), Vec::<String>::new(), "no room without {effect}");
+        s.edit("Add an effect", |d, _| {
+            let effect = vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true };
+            d.node_mut(group).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), 1, "{effect}: {warnings:?}");
+        assert!(warnings[0].contains("Nonexistent Sans Probe"), "{effect}: {}", warnings[0]);
+    }
 }
 
 #[test]
@@ -846,6 +933,33 @@ fn a_clip_groups_own_brush_names_no_type_outside_the_clip() {
     assert_eq!(preview_fallback(&mut s, json!({})), Vec::<String>::new(), "outside the clipping path");
 }
 
+/// An effect on the own stroke of a clip group moves the stroke and not the clipping path, so the type
+/// of its brush is named only while some of the copies stay inside that path. The page shows them all.
+#[test]
+fn a_clip_groups_own_brush_that_an_effect_moves_out_of_the_clip_names_no_type() {
+    for (distance, named) in [(20, 1), (400, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "x": 0, "y": 0, "width": 800, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let id = stroke_owner(&mut s, "clip group");
+        add_brushed_stroke(&mut s, id, "Words", 1.0);
+        s.edit("Move the stroke", |d, _| {
+            let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+            let params = json!({"moveH": distance});
+            stroke.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            Ok(())
+        })
+        .unwrap();
+        let clip = craft_geom::Rect::new(60.0, 50.0, 220.0, 130.0);
+        let copies = brush_copies(&s, id);
+        assert!(!copies.is_empty(), "moved by {distance}: the brush draws copies");
+        assert_eq!(copies.iter().any(|copy| copy.overlaps(clip)), named == 1, "moved by {distance}: {copies:?}");
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), named, "moved by {distance}: {warnings:?}");
+    }
+}
+
 /// The own stroke of a clip group whose clipping path is type with a stroke of its own names the type of
 /// its brush.
 #[test]
@@ -1020,6 +1134,47 @@ fn a_solid_names_no_type_of_the_brushes_in_it() {
                     assert!(warnings[0].contains("Nonexistent Sans Probe"), "{}", warnings[0]);
                 }
             }
+        }
+    }
+}
+
+/// A 3D effect builds the solid of type from its characters alone, also when the effect is on an object
+/// that shows the type. The type and the damaged image of an inline graphic are named only without it.
+#[test]
+fn a_solid_names_no_type_or_image_of_the_inline_graphics_in_it() {
+    let [live, ..] = print_jobs();
+    for kind in ["type", "group", "symbol", "blend", "repeat"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let label = type_in(&mut s, 0.0, 15.0, "Nonexistent Sans Probe");
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Graphic", "ids": [label, image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let text = plain_type(&mut s, "H", 60.0);
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Graphic"})).unwrap();
+        let made = match kind {
+            "group" => s.execute("object.group", &json!({"ids": [text.0]})),
+            "symbol" => s.execute("symbol.new", &json!({"name": "Type", "ids": [text.0]})),
+            "blend" => {
+                let key = s.execute("shape.rectangle", &json!({"x": 180, "y": 100, "width": 60, "height": 40})).unwrap()["id"].clone();
+                s.execute("object.blend.make", &json!({"ids": [text.0, key], "steps": 1}))
+            }
+            "repeat" => s.execute("object.repeat.grid", &json!({"ids": [text.0], "rows": 1, "cols": 2})),
+            _ => Ok(json!({"id": text.0})),
+        };
+        let id = NodeId(made.unwrap()["id"].as_u64().unwrap());
+        for (solid, named) in [(false, 1), (true, 0)] {
+            if solid {
+                s.edit("Add an effect", |d, _| {
+                    let effect = vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+                    d.node_mut(id).unwrap().appearance.effects.push(effect);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), named, "{kind}, solid: {solid}: {warnings:?}");
+            assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [named; 2], "{kind}, solid: {solid}");
         }
     }
 }
@@ -1239,6 +1394,38 @@ fn a_raster_effect_on_one_stroke_leaves_the_brush_of_another_alone() {
         })
         .unwrap();
         assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [notes; 2], "{brush}, blurred width: {width}");
+        s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    }
+}
+
+/// A stroke whose image from Rasterize a Transform effect moves is drawn beside the other strokes, so the
+/// paper white image that overprints in the brush of a plain stroke is left out of a PDF and not noted.
+/// In the brush of the rasterized stroke, the image is noted.
+#[test]
+fn a_moved_image_of_one_stroke_leaves_the_brush_of_a_plain_one_alone() {
+    let [live, ..] = print_jobs();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    paper_white_brushes(&mut s);
+    for (brush, rasterized, notes) in [("Overprints", false, 0), ("Overprints", true, 1), ("Knocks Out", false, 1)] {
+        let id = brushed_rectangle(&mut s, brush);
+        s.edit("Add a stroke and rasterize one", |d, _| {
+            let paint = &mut d.node_mut(id).unwrap().appearance;
+            paint.items.retain(|i| !i.is_fill());
+            let mut brushed = paint.stroke().unwrap().clone();
+            let mut other = vectorcraft_doc::StrokeLayer { brush: None, width: 2.0, ..brushed.clone() };
+            let moved = if rasterized { &mut brushed } else { &mut other };
+            moved.effects = vec![
+                vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({}), visible: true },
+                vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 9}), visible: true },
+            ];
+            paint.items = vec![vectorcraft_doc::AppearanceItem::Stroke(brushed), vectorcraft_doc::AppearanceItem::Stroke(other)];
+            Ok(())
+        })
+        .unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(vectorcraft_render::effects::placed_image_group(d.node(id).unwrap()).is_some(), "{brush}, rasterized: {rasterized}");
+        assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [notes; 2], "{brush}, rasterized: {rasterized}");
         s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
     }
 }

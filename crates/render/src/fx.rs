@@ -72,7 +72,7 @@ mod raster;
 mod renderer;
 mod work;
 
-pub use brush_reach::{each_brushed_stroke, solid_hides_brushes};
+pub use brush_reach::{BrushRoom, can_hold_brush, each_brushed_stroke, each_brushed_stroke_in_art, solid_hides_brushes, solid_keeps_brushes};
 pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;

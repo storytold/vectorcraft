@@ -55,7 +55,10 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
+pub use fx::{
+    BrushRoom, PluginEffectObjects, can_hold_brush, casts_alone, each_brushed_stroke, each_brushed_stroke_in_art, pinned_appearance_for_geometry_edit,
+    plugin_overlays, solid_hides_brushes, solid_keeps_brushes,
+};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};

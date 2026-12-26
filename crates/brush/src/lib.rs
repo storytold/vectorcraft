@@ -1194,6 +1194,16 @@ impl BrushLookup {
         Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke))
     }
 
+    /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
+    /// from random values. Those follow the coordinates of the path, so the copies along a path that
+    /// is moved are not the moved copies.
+    pub fn places_at_random(&self, doc: &Document, stroke: &StrokeLayer) -> bool {
+        let Some((brush, stroke)) = self.resolved_stroke(doc, stroke) else { return false };
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Scatter(scatter) = &brush.kind else { return false };
+        scatter.values().into_iter().zip(scatter.modes()).any(|((a, b), mode)| a != b && mode == Variation::Random)
+    }
+
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
     fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
