@@ -59,7 +59,7 @@ fn reached_child(name: &str) -> bool {
 }
 
 /// The inherited properties and their defaults for copied resources.
-const INHERITED: [(&str, &str); 37] = [
+const INHERITED: [(&str, &str); 38] = [
     ("clip-rule", "nonzero"),
     ("color", "black"),
     ("color-interpolation", "sRGB"),
@@ -92,6 +92,8 @@ const INHERITED: [(&str, &str); 37] = [
     ("stroke-opacity", "1"),
     ("stroke-width", "1"),
     ("text-anchor", "start"),
+    // The import reads it as one that is inherited.
+    ("text-decoration", "none"),
     ("text-rendering", "auto"),
     ("visibility", "visible"),
     ("white-space", "normal"),
@@ -100,7 +102,7 @@ const INHERITED: [(&str, &str); 37] = [
 ];
 
 fn is_inherited(name: &str) -> bool {
-    matches!(name, "font-family" | "font-size" | "xml:space") || INHERITED.iter().any(|(inherited, _)| *inherited == name)
+    matches!(name, "font-family" | "font-size" | "lang" | "xml:lang" | "xml:space") || INHERITED.iter().any(|(inherited, _)| *inherited == name)
 }
 
 /// What reading the SVG and the files its `<use>`s link to found, for the import of the text made of them.
@@ -169,8 +171,10 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
         return None;
     }
     let circular = own_circles(xml, &ids, &own)?;
-    for OwnLink { from, link, id, .. } in own {
-        if !circular.contains(&from.id().get_usize()) {
+    // By place in the text, which the `<use>`s that an entity repeats share.
+    let kept: HashSet<usize> = own.iter().filter(|o| circular.contains(&o.from.id().get_usize())).map(|o| o.link.range_value().start).collect();
+    for OwnLink { link, id, .. } in own {
+        if !kept.contains(&link.range_value().start) {
             edits.set_value(link, &format!("#{}", xml_escape(&id)));
         }
     }
@@ -670,13 +674,22 @@ impl<'o> Art<'o> {
         held.chain(file.linked(element).into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
     }
 
+    /// The name the element at `place` is written with.
+    fn written_name(&self, place: Place) -> &str {
+        match self.element(place) {
+            Some((file, element)) if file.taken.contains(&place.1) => &element.name,
+            _ => "defs",
+        }
+    }
+
     /// The elements that the one at `place` holds, when usvg reads them, and links to in the text written.
     fn leads_to(&self, place: Place) -> Vec<(Place, Way)> {
         let Some((file, element)) = self.element(place) else { return vec![] };
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
-            (child.namespace.is_none() && is_svg_name(&child.name)).then_some((*n, Way::Holds))
+            // One that isn't taken is written as a `<defs>`.
+            (!file.taken.contains(n) || child.namespace.is_none() && is_svg_name(&child.name)).then_some((*n, Way::Holds))
         });
         let linked: Vec<(usize, bool)> = if file.taken.contains(&place.1) {
             file.linked(element)
@@ -758,7 +771,7 @@ impl<'o> Art<'o> {
         let numbers: HashMap<Place, usize> = written.iter().enumerate().map(|(n, place)| (*place, n)).collect();
         let mut graph = Graph::new(written.len(), MAX_LINKS);
         for (from, place) in written.iter().enumerate() {
-            graph.name(from, self.element(*place).map_or("", |(_, element)| element.name.as_str()));
+            graph.name(from, self.written_name(*place));
             for (to, way) in self.leads_to(*place) {
                 if let Some(to) = numbers.get(&to) {
                     graph.lead(from, *to, way);
@@ -796,7 +809,7 @@ impl<'o> Art<'o> {
             // An absolute size ends the chain of relative sizes.
             resets.push(format!("font-size:{DEFAULT_FONT_SIZE}px"));
         }
-        let mut out = format!("<defs xmlns=\"{SVG_NS}\" xml:space=\"default\" style=\"{}\">", xml_escape(&resets.join(";")));
+        let mut out = format!("<defs xmlns=\"{SVG_NS}\" xml:space=\"default\" xml:lang=\"\" style=\"{}\">", xml_escape(&resets.join(";")));
         for file in 0..self.files.len() {
             self.write((file, 0), None, &mut out);
         }
@@ -880,8 +893,12 @@ impl<'o> Art<'o> {
         if let Some(to) = self.uses.get(&place) {
             return format!("#{}", self.id(*to)).into();
         }
-        if let Some(id) = element.local_link() {
-            return format!("#{}", self.id_in(place.0, id)).into();
+        if let Some(id) = link.strip_prefix('#') {
+            // An `<a>` links to a place in its own file.
+            return match element.name.as_str() {
+                "a" => format!("{}{link}", file.map_or("", |f| f.name.as_str())).into(),
+                _ => format!("#{}", self.id_in(place.0, id)).into(),
+            };
         }
         file.and_then(|file| file.image(element, link)).map_or(link.into(), Cow::Owned)
     }

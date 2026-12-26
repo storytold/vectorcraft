@@ -360,6 +360,67 @@ fn a_circle_through_a_marker_and_a_pattern_is_cut() {
     assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
 }
 
+/// An element that isn't drawn, but is around the art copied, is written around it: a circle through it is cut.
+#[test]
+fn a_circle_through_an_element_that_is_not_drawn_is_cut() {
+    let body = format!(r##"<g id="group">{}<defs><foreignObject><g id="first"><use href="two.svg#u"/></g></foreignObject></defs></g>"##, rect(8));
+    let files = [("one.svg", svg(&body)), ("two.svg", svg(r##"<use id="u" href="one.svg#group"/>"##)), ("other.svg", svg(&rect(24)))];
+    let opened = open(&svg(r##"<use href="one.svg#first"/><use href="other.svg#r"/>"##), &files);
+    assert_eq!(widths(&opened.doc), [24]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// An entity repeats a link that is in a circle at one place and not at the other. The two share one text, so
+/// both are left out.
+#[test]
+fn a_link_repeated_by_an_entity_is_left_out_everywhere() {
+    let body = format!(r##"<g id="a">{}&u;</g>&u;"##, rect(8));
+    let text = format!(r##"<!DOCTYPE svg [<!ENTITY u '<use href="own.svg#a" x="20"/>'>]>{}"##, svg(&body));
+    let opened = open(&text, &[("own.svg", text.clone())]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(left_out(&opened.warnings), ["2 use elements were left out: the art they link to in another file wasn't read"]);
+}
+
+/// A link of an `<a>` in another file doesn't name the art of the imported SVG with the same id.
+#[test]
+fn a_hidden_layer_stays_beside_a_link_with_its_id() {
+    let text = svg(&format!(r##"<g id="layer" display="none">{}</g><use href="icons.svg#a"/>"##, rect(8)));
+    let icons = svg(&format!(r##"<g id="a"><a href="#layer">{}</a></g>"##, rect(16)));
+    let opened = open(&text, &[("icons.svg", icons)]);
+    assert_eq!(widths(&opened.doc), [8, 16]);
+}
+
+/// An effect made of a filter of another file has the filter's own id as its name.
+#[test]
+fn a_filter_of_another_file_keeps_its_name() {
+    let other = svg(r##"<filter id="Rough"><feTurbulence baseFrequency="0.05"/></filter><rect id="r" width="9" height="9" filter="url(#Rough)"/>"##);
+    let opened = open(&svg(r##"<use href="other.svg#r"/>"##), &[("other.svg", other)]);
+    let mut names = vec![];
+    opened.doc.walk(|n| names.extend(n.appearance.effects.iter().map(|e| e.params["name"].as_str().unwrap_or_default().to_string())));
+    assert_eq!(names, ["Rough"]);
+}
+
+/// The text in a pattern of another file takes its underline and language from its own file.
+#[test]
+fn text_in_a_linked_pattern_keeps_its_language_and_decoration() {
+    let tile = r##"<pattern id="tile" patternUnits="userSpaceOnUse" width="100" height="80"><text y="20">Text</text></pattern>
+        <rect id="r" width="100" height="80" fill="url(#tile)"/>"##;
+    let root = |attributes: &str, body: &str| svg(body).replacen("<svg ", &format!("<svg {attributes} "), 1);
+    let turkish = r#"text-decoration="underline" xml:lang="tr""#;
+    for (attributes, expected) in [("", (false, None)), (r#"text-decoration="line-through" xml:lang="de""#, (true, Some("de".to_string())))] {
+        let opened = open(&root(turkish, r##"<use href="other.svg#r"/>"##), &[("other.svg", root(attributes, tile))]);
+        let mut styles = vec![];
+        for art in &opened.doc.patterns[0].art {
+            art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    styles.extend(t.runs.iter().map(|r| (r.style.underline, r.style.strikethrough, r.style.language.clone())));
+                }
+            });
+        }
+        assert_eq!(styles, [(false, expected.0, expected.1)], "{attributes}");
+    }
+}
+
 /// A link of an SVG to its own file is one to its own art, which is left out where it leads back to art
 /// around the `<use>`. Element names may have a namespace prefix.
 #[test]

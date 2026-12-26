@@ -79,7 +79,13 @@ pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&s
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let xml = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let mut xml = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            // A filter of another file is under an id made up for it, with its own as its label.
+            if super::made_up(&id)
+                && let Some(named) = n.attribute("data-name").and_then(|name| vectorcraft_effects::svg_filter::with_id(&xml, name))
+            {
+                xml = named;
+            }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             Some((id, Source { xml, primitives, order, styled, ..Default::default() }))
         })

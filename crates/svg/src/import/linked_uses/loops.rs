@@ -97,13 +97,9 @@ impl Graph {
         }
     }
 
-    /// The graph with the links to markers that are in a loop with a pattern, mask, clip path or filter. usvg
-    /// draws no marker inside itself, so other loops through markers end, but it converts one of those in each
-    /// marker again ([`circles`](super::super::circles)). `None` when there are no markers.
-    fn with_markers(&self) -> Option<Graph> {
-        if self.markers.is_empty() {
-            return None;
-        }
+    /// The graph with the links to markers that are in no loop and, when `in_loops`, those in a loop with a
+    /// pattern, mask, clip path or filter.
+    fn with_markers(&self, in_loops: bool) -> Graph {
         let mut all = self.clone();
         for (from, to) in &self.markers {
             all.link(*from, *to, None);
@@ -114,24 +110,40 @@ impl Graph {
         let mut kept = self.clone();
         for (from, to) in &self.markers {
             let number = loops.get(*from);
-            if number == loops.get(*to) && number.is_some_and(|number| with_resource.contains(number)) {
+            if number != loops.get(*to) || in_loops && number.is_some_and(|number| with_resource.contains(number)) {
                 kept.link(*from, *to, None);
             }
         }
-        Some(kept)
+        kept
     }
 
     /// The `<use>`s whose links to cut, searching from `starts` and then from the other elements: each leads
     /// back to an element the search came through. `None` when that takes more than `most` steps, or there are
     /// too many links.
+    ///
+    /// usvg draws no marker inside itself, so a loop through markers alone ends. One through a pattern, mask,
+    /// clip path or filter too is refused ([`circles`](super::super::circles)), so it is cut when it is still
+    /// there without the links that are cut anyway.
     pub(super) fn leading_back(&self, starts: &[usize], most: usize) -> Option<HashSet<usize>> {
         self.room?;
-        let with_markers = self.with_markers();
-        let whole = with_markers.as_ref().unwrap_or(self);
+        if self.markers.is_empty() {
+            return self.cut(starts, most);
+        }
+        let mut cut = self.with_markers(false).cut(starts, most)?;
+        let mut rest = self.clone();
+        for links in rest.to.iter_mut().chain(&mut rest.from) {
+            links.retain(|(_, by)| by.is_none_or(|by| !cut.contains(&by)));
+        }
+        cut.extend(rest.with_markers(true).cut(starts, most)?);
+        Some(cut)
+    }
+
+    /// [`Graph::leading_back`] without the links to markers.
+    fn cut(&self, starts: &[usize], most: usize) -> Option<HashSet<usize>> {
         // Elements that hold or take each other in a loop count as one.
-        let rings = whole.loops(false);
+        let rings = self.loops(false);
         let mut graph = Graph::new(rings.len(), 0);
-        for (from, links) in rings.iter().zip(&whole.to) {
+        for (from, links) in rings.iter().zip(&self.to) {
             for (to, by) in links {
                 if let Some(to) = rings.get(*to).filter(|to| *to != from || by.is_some()) {
                     graph.link(*from, *to, *by);
@@ -142,7 +154,7 @@ impl Graph {
         graph.search(starts.copied(), most)
     }
 
-    /// [`Graph::leading_back`] where every loop has a link that can be cut. An element of a loop is entered
+    /// [`Graph::cut`] where every loop has a link that can be cut. An element of a loop is entered
     /// after those of the loop that hold or take it, so each loop closes at a link that can be cut.
     fn search(&self, starts: impl Iterator<Item = usize>, most: usize) -> Option<HashSet<usize>> {
         let count = self.to.len();
@@ -323,6 +335,36 @@ mod tests {
             let cut: Vec<usize> = graph.leading_back(&[0], MAX_STEPS).unwrap().into_iter().collect();
             assert_eq!(cut, expected, "{name} {shown}");
         }
+    }
+
+    /// Shape 0 takes marker 1 and pattern 3, which hold the `<use>`s 2 and 4 of the shape. With the one in the
+    /// pattern cut, only the loop through the marker is left.
+    #[test]
+    fn a_loop_through_a_marker_beside_one_through_a_pattern_is_left() {
+        let mut graph = Graph::new(5, MAX_LINKS);
+        graph.name(3, "pattern");
+        graph.lead(0, 1, Way::Marker);
+        for (from, to) in [(1, 2), (0, 3), (3, 4)] {
+            graph.lead(from, to, Way::Holds);
+        }
+        graph.lead(2, 0, Way::Shows);
+        graph.lead(4, 0, Way::Shows);
+        assert_eq!(graph.leading_back(&[0], MAX_STEPS), Some(HashSet::from([4])));
+    }
+
+    /// Shape 5 takes marker 6, which holds the `<use>` 7 of element 3. That holds the `<use>` 4 of element 0,
+    /// which holds the `<use>` 1 of 3. The loop is entered at 3, where the marker leads.
+    #[test]
+    fn a_marker_leads_to_a_loop_it_is_not_in() {
+        let mut graph = Graph::new(8, MAX_LINKS);
+        graph.lead(5, 6, Way::Marker);
+        for (from, to) in [(0, 1), (3, 4), (6, 7)] {
+            graph.lead(from, to, Way::Holds);
+        }
+        for (from, to) in [(1, 3), (4, 0), (7, 3)] {
+            graph.lead(from, to, Way::Shows);
+        }
+        assert_eq!(graph.leading_back(&[5], MAX_STEPS), Some(HashSet::from([1])));
     }
 
     /// Each of 100 elements holds the next one, and all but the last two show the last one, which shows the
