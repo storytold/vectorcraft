@@ -70,9 +70,8 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
-      # the library test harnesses of vectorcraft-engine, the vectorcraft-engine-tests crates and
-      # vectorcraft-ui-egui one at a time and alone (xtask/src/rustc_lock.rs), and writes one
+      # The `build (<os>)` job builds every shard's tests with one cargo command, which starts a
+      # compile only while the memory it needs is free (xtask/src/rustc_lock.rs), and writes one
       # nextest archive per shard with that shard's test binaries (`cargo xtask ci archive`), then
       # runs the doctests from the same build (`cargo xtask ci doctests`). The test legs and the
       # cache save wait for that job, so steps that need a build of their own run elsewhere. Five
@@ -100,8 +99,8 @@ jobs:
       shard-members: |
         vectorcraft-ui-egui
         vectorcraft-ui-egui
-        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-paint vectorcraft-engine-tests-files vectorcraft-engine-tests-session
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-eps-read vectorcraft-render vectorcraft-three-d
+        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-session
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-eps-read vectorcraft-render vectorcraft-three-d vectorcraft-engine-tests-files
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build
