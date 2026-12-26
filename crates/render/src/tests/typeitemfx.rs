@@ -330,6 +330,30 @@ fn the_object_shadow_pass_omits_plain_paint_below_the_characters() {
     assert_eq!(red, 0, "ordinary paint is absent from the shadow pass");
 }
 
+/// A stroke of no weight that draws through a Rasterize on white is the lowest row of type: the shadow
+/// pass draws its shadow, and not that of the fill over it.
+#[test]
+fn the_shadow_pass_draws_the_shadow_of_a_lowest_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    let shadows = |fill_over: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut stroke = weightless_stroke("white");
+        stroke.effects_mut().push(shadow(20.0, 0.0));
+        let mut n = type_with(&mut d, TextKind::Point, Some(stroke), true);
+        if fill_over {
+            n.appearance.items.push(red_fill(vec![shadow(0.0, 80.0)]));
+            n.appearance.set_contents_at(2);
+        }
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let opts = RenderOptions { shadows_only: true, background: Some([0, 0, 0, 255]), ..Default::default() };
+        Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+    };
+    let (alone, under_fill) = with_fonts_unchanged(|| (shadows(false), shadows(true)));
+    assert!(blue(&alone) > 100, "the stroke's shadow paints: {} pixels", blue(&alone));
+    assert_eq!(white(&alone), 0, "its white image does not");
+    assert_eq!(worst(&under_fill, &alone), 0, "the fill over it adds no shadow");
+}
+
 /// The view holds the shadow and leaves the characters past its left edge.
 #[test]
 fn a_shadow_on_types_own_fill_is_drawn_when_only_it_is_in_view() {

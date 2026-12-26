@@ -24689,8 +24689,9 @@ an export at its resolution):
 
 The opacity of the type's paints stays as it is inside the characters. Type is drawn as Sharp draws it when it holds
 inline graphics or color glyphs (bitmap or COLR), when a visible fill or stroke of its own in the Appearance panel has a
-brush, a visible raster effect or a blend mode other than Normal, when it overprints while Overprint Preview is on, and
-on the canvas while it shows a substitution highlight.
+brush or a blend mode other than Normal, when one that draws has a visible raster effect (a stroke of no weight draws
+only through an effect that needs no painted input, such as Rasterize with a white background and Create Clipping Mask
+off), when it overprints while Overprint Preview is on, and on the canvas while it shows a substitution highlight.
 With Preferences › General › Anti-aliased Artwork off, the canvas draws all its art with hard edges, type included, and
 so does an export whose own Anti-aliasing option is None. SVG, PDF and EPS export draw the type unchanged. The native
 document such a file carries (an EPS VectorCraft wrote, or an SVG or PDF saved with Preserve Editing) keeps each frame's

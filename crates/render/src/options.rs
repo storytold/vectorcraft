@@ -253,7 +253,7 @@ pub struct RenderOptions {
     pub solid_dashes: bool,
     /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
     /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
-    /// stroke that paints), and the art does not. Off, everything draws.
+    /// stroke that draws), and the art does not. Off, everything draws.
     pub shadows_only: bool,
     /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
     /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
