@@ -14,7 +14,7 @@ use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
 
 pub(super) const NOT_WRAPPED_AGAIN: &str =
-    "Text Wrap: some type may not follow the new size of the type in the groups above it because wrapping it again would copy too many outlines.";
+    "Text Wrap: some type may not follow the new size of the type in the groups above it because wrapping it again would take too much work.";
 
 /// Share the copy budget for stored-art writeback and automatic layer reflow
 /// across all roots and passes of one edit. An edit that needs more is refused.
@@ -65,14 +65,18 @@ impl WrapRefreshBudget {
                 break;
             }
             let units = vectorcraft_doc::text::symbol_wrap_copy_units(&resolved, group);
-            let Some(left) = self.again.checked_sub(units) else {
-                self.skipped = true;
-                log::warn!("{NOT_WRAPPED_AGAIN}");
+            let Some(left) = self.again.checked_sub(units) else { break };
+            self.again = left;
+            let Some(next) = resolve(&resolved) else {
+                resized = false;
                 break;
             };
-            self.again = left;
-            let Some(next) = resolve(&resolved) else { break };
             (resolved, resized) = next;
+        }
+        // No room for the next pass, or no pass left.
+        if resized {
+            self.skipped = true;
+            log::warn!("{NOT_WRAPPED_AGAIN}");
         }
         Ok(Some(resolved))
     }
@@ -365,8 +369,8 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) {
 /// so the type below the group is wrapped and laid out again, until no such frame changes. Each pass
 /// settles at least one wrap group, so there are no more passes than wrap groups: in a damaged file
 /// where two objects have one id, a frame can change in every pass. Wrapping again is charged to
-/// `work`. When a pass does not fit in what is left, the type keeps the shapes it has and the result
-/// is false.
+/// `work`. When a pass does not fit in what is left, or a frame still changes in the last one, the type
+/// keeps the shapes it has and the result is false.
 pub(super) fn lay_out_wrapped(
     doc: &mut Document,
     mut changed: Vec<NodeId>,
@@ -386,9 +390,8 @@ pub(super) fn lay_out_wrapped(
         }
         let Some(before) = before.filter(|_| resized) else { return true };
         let left = passes.unwrap_or_else(|| doc.layers.iter().map(|layer| wrap_groups(layer)).sum());
-        let Some(left) = left.checked_sub(1) else { return true };
-        passes = Some(left);
-        let Some(next) = vectorcraft_doc::text::resolve_wrap_bounded(&before, doc, work) else {
+        passes = left.checked_sub(1);
+        let Some(next) = passes.and_then(|_| vectorcraft_doc::text::resolve_wrap_bounded(&before, doc, work)) else {
             log::warn!("{NOT_WRAPPED_AGAIN}");
             return false;
         };
@@ -698,6 +701,35 @@ mod tests {
             let mut work = room;
             assert_eq!(super::lay_out_wrapped(&mut doc, changed, &mut work, |_, t| super::refresh_bounds(t)), settled);
         }
+    }
+
+    /// In a damaged file with two type objects of one id in a wrap group, each pass gives the first the
+    /// shapes of the other in turn. The passes stop, and the type below may not follow the last frame.
+    #[test]
+    fn type_that_changes_in_every_pass_is_reported_as_not_wrapped_again() {
+        use std::sync::Arc;
+
+        let mut s = Session::new();
+        auto_size_type_in_a_wrap_group(&mut s);
+        let mut damaged = rectangle_moved_over_the_type(&s.doc().unwrap().doc);
+        let roots = damaged.layers[0].children().unwrap();
+        let group = roots.iter().find(|n| super::is_wrap_group(n)).unwrap().id;
+        let members = damaged.children_mut(Some(group)).unwrap();
+        // The copy stands clear of the rectangle, so its shapes give the type its first frame.
+        let mut copy = (*members[0]).clone();
+        assert!(matches!(copy.kind, NodeKind::Text(_)));
+        copy.transform(craft_geom::Affine::translate((1000.0, 0.0)), false);
+        members.insert(1, Arc::new(copy));
+
+        let art = Arc::new(vectorcraft_doc::Node::group(NodeId(0), damaged.layers[0].children().unwrap().clone()));
+        let mut budget = super::WrapRefreshBudget::new();
+        assert!(budget.resolve(&art, true).unwrap().is_some());
+        assert_eq!(budget.warning(), Some(super::NOT_WRAPPED_AGAIN));
+
+        let changed = vectorcraft_doc::text::resolve_wrap(None, &mut damaged);
+        let mut work = super::MAX_WRAP_WORK;
+        assert!(!super::lay_out_wrapped(&mut damaged, changed, &mut work, |_, t| super::refresh_bounds(t)));
+        assert!(work > 0, "the passes ran out, not the work");
     }
 
     /// Make with the object below the area type warns that no text wraps. After Bring to Front,
