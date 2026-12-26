@@ -976,9 +976,10 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, sou
 
 /// Is each measuring font of `fonts` that `active` names still bound to the frame `saved`?
 fn has_measuring_faces(saved: &TextObject, fonts: &[ThreadFont], active: &[FileFont]) -> bool {
-    fonts.iter().filter(|f| f.measure.is_some() && active.iter().any(|font| font.key == f.reference.key)).all(|f| {
-        saved.file_fonts.as_deref().and_then(|file_fonts| file_fonts.face(&f.reference.key)).is_some_and(|face| face.id() == f.face.id())
-    })
+    fonts
+        .iter()
+        .filter(|f| f.measure.is_some() && active.iter().any(|font| font.key == f.reference.key))
+        .all(|f| saved.file_fonts.as_deref().and_then(|file_fonts| file_fonts.face(&f.reference.key)).is_some_and(|face| face.id() == f.face.id()))
 }
 
 /// Compare frames apart from font bindings, run splits and cached measurements.
@@ -1017,9 +1018,9 @@ fn rebind_frame(
         let unchanged = original_text == Some(text.as_str());
         if unchanged {
             // Put back the unused references that [`drop_bindings_named_as`] removed.
-            let unused = active.iter().filter(|font| {
-                !uses_face(t, font) && fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style)
-            });
+            let unused = active
+                .iter()
+                .filter(|font| !uses_face(t, font) && fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
             kept.extend(unused.cloned());
         }
         if !kept.is_empty() {
