@@ -26,7 +26,9 @@
 //! - A style that sets a font family and no font style has a `textFont` in the font style its type
 //!   has from the styles under it. Setting `textFont` to another font drops the font version,
 //!   PostScript name and Variable Font settings the style had for its old one.
-//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do. A
+//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do,
+//!   except that a `SpotColor`, `GradientColor` or `PatternColor` reads without the `Spot`, `Gradient`
+//!   or `Pattern` it names, and assigning one throws an error that says it is not available yet. A
 //!   style that sets no color reads `undefined` and leaves the text's own, or the Normal style's
 //!   where `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor`
 //!   that gives the style another color also gives a style whose `strokeWeight` is not set, or is

@@ -751,6 +751,72 @@ fn inspect_document_reports_the_paint_of_type() {
     assert_eq!((t["fill"].as_str(), t["stroke"].as_str(), t["strokeWidth"].as_f64()), (Some("#0000ff"), Some("#00ff00"), Some(3.0)), "{t}");
 }
 
+/// A paint object that names a `pattern` goes to paint.setFill as it is, and is not read as a color.
+#[test]
+fn set_paint_takes_a_pattern() {
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].clone();
+    let r = call(&mut s, 4, "set_paint", json!({"fill": {"pattern": "Dots"}, "ids": [id]}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 5, "set_paint", json!({"fill": {"pattern": "Missing"}, "ids": [id]}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("no pattern `Missing`"), "{r}");
+}
+
+/// set_paint keeps all of its paints or none: a stroke the engine refuses takes the fill back, on the
+/// object and for new art. The paints it keeps are one undo step.
+#[test]
+fn set_paint_keeps_all_of_its_paints_or_none() {
+    let mut h = Headless::with_document();
+    let run = |h: &mut Headless, tool: &str, args: Value| crate::call_tool(h, tool, &args);
+    let r = run(&mut h, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert!(!r.is_error, "{r:?}");
+    let r = run(&mut h, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "fill": "#00ff00"}));
+    assert!(!r.is_error, "{r:?}");
+    let state = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), h.session.paint.clone(), h.session.fill_active, h.session.recent_colors.clone())
+    };
+    let before = state(&h);
+    for (args, why) in [
+        (json!({"fill": {"pattern": "Dots"}, "stroke": {"pattern": "Missing"}}), "no pattern `Missing`"),
+        (json!({"fill": "#ff0000", "stroke": {"swatch": "Missing"}, "strokeWidth": 3}), "Missing"),
+    ] {
+        let r = run(&mut h, "set_paint", args.clone());
+        assert!(r.is_error, "{args}: {r:?}");
+        let text: String = r.content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(text.contains(why) && !text.contains("batch step"), "{args}: {text}");
+        assert!(state(&h) == before, "{args}: no paint is kept");
+    }
+    let r = run(&mut h, "set_paint", json!({"fill": {"pattern": "Dots"}, "stroke": "#0000ff", "strokeWidth": 3}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(state(&h).1, before.1 + 1, "one undo step");
+    let r = run(&mut h, "set_paint", json!({"fill": "#ff0000", "stroke": "#00ffff"}));
+    assert!(!r.is_error, "{r:?}");
+    let recent: Vec<String> = h.session.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!(recent, ["#00ffff", "#ff0000"], "both colors are recent colors, the newest first");
+}
+
+/// add_text takes one color, which is what its schema names: a pattern goes to set_paint.
+#[test]
+fn add_text_names_only_the_colors_it_takes() {
+    let tools = tool_definitions();
+    let color = &tools.iter().find(|t| t["name"] == "add_text").unwrap()["inputSchema"]["properties"]["color"];
+    assert!(!color["description"].as_str().unwrap().contains("\"pattern\""), "{color}");
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    for color in [json!("#ff0000"), json!([1, 0, 0]), json!({"c": 0, "m": 100, "y": 100, "k": 0}), json!({"gray": 50})] {
+        let r = call(&mut s, 3, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": color}));
+        assert_eq!(r["isError"], false, "{color}: {r}");
+    }
+    let r = call(&mut s, 4, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": {"pattern": "Dots"}}));
+    assert_eq!(r["isError"], true, "{r}");
+}
+
 /// set_paint says how many objects it painted, and says so when it only set the paint for new art.
 #[test]
 fn set_paint_reports_how_many_objects_it_painted() {

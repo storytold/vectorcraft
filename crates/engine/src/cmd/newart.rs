@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set New Art Appearance",
             [],
             None,
-            "{fill?: {color?, none?, swatch?, tint?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
+            "{fill?: {color?, none?, swatch?, tint?, gradient?, pattern?, patternMatrix?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
             always,
             set_new_art
         ),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The most dash and gap lengths `appearance.setNewArt` takes.
 const MAX_DASHES: usize = 64;
 /// The settings a `fill` or `stroke` paint of `appearance.setNewArt` takes.
-const PAINT_KEYS: [&str; 6] = ["color", "none", "swatch", "tint", "gradient", "keepModel"];
+const PAINT_KEYS: [&str; 8] = ["color", "none", "swatch", "tint", "gradient", "pattern", "patternMatrix", "keepModel"];
 /// The largest dash, gap or dash offset `appearance.setNewArt` takes, in points.
 const MAX_DASH_LENGTH: f64 = 1_000_000.0;
 
@@ -132,6 +132,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
             return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
+        }
+        if super::paint::named_paint_count(v) > 1 {
+            return Err(bad(C, format!("{key}: give one of `swatch`, `gradient` and `pattern`")));
         }
         if v.get("swatch").is_some_and(|w| !w.is_string()) {
             return Err(bad(C, format!("{key}: `swatch` must be a swatch name")));

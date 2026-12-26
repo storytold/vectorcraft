@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_REPEATS;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
+use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeGradientMode};
 pub(crate) use vectorcraft_engine_art::unplaced;
 use vectorcraft_tools::params::color_json;
@@ -1719,9 +1720,16 @@ pub(crate) fn item_paint_bounds(n: &Node, index: Option<usize>, fill: bool) -> O
 
 /// `paint` as applied to a type run whose text space `xf` maps to the document: a vector given in
 /// document coordinates moves into text space, and an aspect without a vector places the gradient
-/// on the run's `bounds` (text space).
+/// on the run's `bounds` (text space). A pattern that `p` names with `pattern` is placed in document
+/// coordinates too, and moves into text space.
 pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect) -> Paint {
     let mut out = place_paint(paint, p, Some(bounds));
+    if let Paint::Pattern { xf: at, .. } = &mut out
+        && super::paint::names_pattern(p)
+        && let Some(inv) = invert(xf)
+    {
+        *at = inv * *at;
+    }
     if let (Paint::Gradient(src), Paint::Gradient(g)) = (paint, &mut out)
         && (src.geom.is_some() || src.freeform.is_some())
         && !applies_swatch(p)
@@ -1733,9 +1741,96 @@ pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect
     out
 }
 
-/// The inverse of `a`, if it has one.
+/// Maximum absolute difference per coefficient of a page placement.
+const PAGE_PLACEMENT_TOLERANCE: f64 = 1e-6;
+
+/// Whether storing `to` agrees with `stored` in text space and with `at` on the page, within rounding.
+pub(crate) fn same_placement(space: Affine, stored: Affine, to: Affine, at: Affine) -> bool {
+    let det = space.determinant();
+    if space == Affine::IDENTITY || !det.is_finite() || det == 0.0 {
+        return false;
+    }
+    let inverse = space.inverse();
+    let candidate = inverse * to;
+    let page = space * candidate;
+    nearly(inverse, to, candidate, stored)
+        && nearly(space, candidate, page, at)
+        && page.as_coeffs().into_iter().zip(at.as_coeffs()).all(|(a, b)| (a - b).abs() <= PAGE_PLACEMENT_TOLERANCE)
+}
+
+/// Whether `product` and `expected` differ by at most four machine epsilons times the sum of the
+/// magnitudes of the terms in each coefficient of `left * right`.
+fn nearly(left: Affine, right: Affine, product: Affine, expected: Affine) -> bool {
+    let [a, b, c, d, e, f] = left.as_coeffs();
+    let right = right.as_coeffs();
+    let product = product.as_coeffs();
+    let expected = expected.as_coeffs();
+    [0, 2, 4].into_iter().all(|i| {
+        let (x, y) = (right[i], right[i + 1]);
+        let (tx, ty) = if i == 4 { (e, f) } else { (0.0, 0.0) };
+        let close = |j: usize, scale: f64| scale.is_finite() && (product[j] - expected[j]).abs() <= (4.0 * f64::EPSILON) * scale;
+        close(i, (a * x).abs() + (c * y).abs() + tx.abs()) && close(i + 1, (b * x).abs() + (d * y).abs() + ty.abs())
+    })
+}
+
+/// Whether a paint's placement and lengths are finite.
+pub(super) fn paint_placement_finite(paint: &Paint) -> bool {
+    match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite() && p.spread.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    }
+}
+
+/// Whether the place `p` gives `paint` on the page stays finite in the text space `xf` maps from,
+/// and a pattern's matrix can be undone there and maps back to that place. True without a place.
+pub(crate) fn places_on_run(paint: &Paint, p: &Value, xf: Affine) -> bool {
+    let placed = match paint {
+        Paint::Pattern { .. } => super::paint::names_pattern(p),
+        Paint::Gradient(g) => (g.geom.is_some() || g.freeform.is_some()) && !applies_swatch(p),
+        _ => false,
+    };
+    if !placed {
+        return true;
+    }
+    if invert(xf).is_none() {
+        return false;
+    }
+    // An explicit placement does not depend on the run bounds.
+    let placed = place_run_paint(paint, p, xf, Rect::ZERO);
+    match (paint, &placed) {
+        (Paint::Pattern { xf: at, .. }, Paint::Pattern { xf: local, .. }) => {
+            let det = local.determinant();
+            det.is_finite()
+                && det != 0.0
+                && local.inverse().is_finite()
+                && (xf * *local)
+                    .as_coeffs()
+                    .into_iter()
+                    .zip(at.as_coeffs())
+                    .all(|(a, b)| (a - b).abs() <= PAGE_PLACEMENT_TOLERANCE.max(b.abs() * 1e-11))
+        }
+        _ => paint_placement_finite(&placed),
+    }
+}
+
+/// An error when the pattern `p` names with `pattern` cannot be placed on a type run whose text space
+/// `xf` maps to the document ([`places_on_run`]): type drawn flat, or a matrix out of range there.
+pub(crate) fn check_run_pattern(paint: &Paint, p: &Value, xf: Affine) -> Result<()> {
+    if matches!(paint, Paint::Pattern { .. }) && !places_on_run(paint, p, xf) {
+        return Err(bad("paint", "`patternMatrix` is out of range in the type's own space"));
+    }
+    Ok(())
+}
+
+/// The inverse of `a`, unless it flattens what it maps ([`flattens`]): also of a very small scale,
+/// such as that of type scaled down to a ten-millionth.
 fn invert(a: Affine) -> Option<Affine> {
-    (a.determinant().abs() > 1e-12).then(|| a.inverse())
+    (!flattens(a)).then(|| a.inverse()).filter(|inv| inv.is_finite())
 }
 
 /// What `paint.setGradientGeom` sets, in document coordinates (None: kept).

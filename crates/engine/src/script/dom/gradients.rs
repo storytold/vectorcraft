@@ -27,14 +27,14 @@
 //! - A stop's `color` takes a `SpotColor`, which links the stop to the spot at its tint, or a solid
 //!   color; an `RGBColor` in a CMYK document is stored as CMYK. `midPoint` is 13 to 87, and
 //!   `rampPoint` and `opacity` are 0 to 100; another value throws a `RangeError`. A midpoint past
-//!   that range, which a file can hold, moves into it when the gradient is changed.
-//! - The `gradient` of a `GradientColor` read from a path or a swatch names the gradient swatch it
-//!   was painted with, and is null when the document does not have it; one read from text or from
-//!   the default colors of a document is always null. Assigning a `GradientColor` whose
-//!   `gradient` is null throws; one that was never given a `gradient` stands for the default
-//!   gradient, from white to black. The angle, origin and other placement members of a
-//!   `GradientColor` are not read or written, and a path that draws the gradient already keeps it at
-//!   the angle and place it has.
+//!   that range, which a file can hold, moves into it when the gradient's type or stops change.
+//! - The `gradient` of a `GradientColor` read from an object, a swatch or the default colors names
+//!   the gradient swatch it was painted with, and is null when the document does not have it; one
+//!   read from a character or paragraph style always has a null `gradient`.
+//!   Assigning a `GradientColor` whose `gradient` is null throws; one that was never given a
+//!   `gradient` stands for the default gradient, from white to black. The angle, origin and other
+//!   placement members of a `GradientColor` are not read or written, and a path or text that draws
+//!   the gradient already keeps it at the angle and place it has.
 
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{insert_stop, move_stop, remove_stop};
@@ -91,15 +91,21 @@ pub(super) fn holds(h: &Host, doc: Doc, given: Option<&str>, now: &Paint) -> boo
 }
 
 /// Whether the paint `now` of an object is linked to the gradient swatch `given` and has its kind,
-/// stops and contour settings, or is the default gradient, linked to no swatch, when `given` is
-/// `None`. The angle and the place of the gradient on the object do not count.
+/// stops (stored or unplaced) and contour settings, or is the default gradient with no swatch
+/// when `given` is `None`. The angle and the place of the gradient on the object do not count.
 pub(super) fn draws(h: &Host, doc: Doc, given: Option<&str>, now: &Paint) -> bool {
     let Paint::Gradient(now) = now else { return false };
     if now.swatch.as_deref() != given {
         return false;
     }
     match given {
-        Some(name) => gradient_of(h, doc, name).is_some_and(|g| g.gradient == now.gradient && g.contour() == now.contour()),
+        Some(name) => with_doc(h, doc, |_, st| {
+            st.doc.swatch(name).is_some_and(|swatch| {
+                let Paint::Gradient(stored) = &swatch.paint else { return false };
+                let Paint::Gradient(g) = crate::cmd::gradient::unplaced(&swatch.paint) else { return false };
+                (g.gradient == now.gradient || stored.gradient == now.gradient) && g.contour() == now.contour()
+            })
+        }),
         None => now.gradient == default_gradient(h, doc),
     }
 }
