@@ -13,9 +13,11 @@ use vectorcraft_doc::TextObject;
 use super::build::{SlotFonts, frames_join_slots, place_frame_paint};
 use super::plan::{Made, StoryReads, blank_frame, make_slots};
 use super::slots::{
-    Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, private_use, words,
+    Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SYMBOLS_LEFT_OUT, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots,
+    private_use, words,
 };
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
+use crate::import::ate::area_length_fits;
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
 const MAX_NESTING: usize = 16;
@@ -34,6 +36,10 @@ const SYMBOL_TYPE_UNREAD: &str = "a symbol holds type that its text document doe
 
 /// Why a file whose symbols hold more type than an import makes isn't read from its layers.
 const SYMBOL_TYPE_TOO_LONG: &str = "it has too much text";
+
+/// Why a symbol whose type the file's large canvas scale takes out of the ranges a document has is
+/// left out, and why the file isn't read from its layers when they can't do without the symbol.
+const SYMBOL_TYPE_TOO_LARGE: &str = "a symbol's type is too large at its large canvas scale";
 
 /// Why a file isn't read from its layers when the placement walk hits a visit, placement, depth,
 /// or nesting limit, or when comparing the places with the page exceeds a comparison or search limit.
@@ -188,6 +194,35 @@ fn to_symbol(template: (f64, f64)) -> Affine {
     Affine::new([1.0, 0.0, 0.0, -1.0, c - template.0, c + template.1])
 }
 
+/// Where the type of the symbols goes.
+#[derive(Clone, Copy)]
+pub(super) struct SymbolSpace<'a> {
+    /// The text objects' own frames, in the symbols' space as the file writes them.
+    pub(super) frames: &'a Frames,
+    /// The center of the file's template box.
+    pub(super) template: Option<(f64, f64)>,
+    /// How many times its size in the file the symbols' art is ([`ai::Structure::symbol_scale`]).
+    pub(super) scale: f64,
+}
+
+/// Do the type's dimensions, spacing and bounds fit the document's ranges? The lengths clamped when
+/// the type is made are compared before that ([`Story::clamped_lengths_fit`](crate::import::ate::Story::clamped_lengths_fit)).
+fn within_ranges(node: &Node) -> bool {
+    let NodeKind::Text(t) = &node.kind else { return true };
+    let runs = t.runs.iter().all(|run| {
+        let mut kept = run.style.clone();
+        kept.keep_dimensions_in_range();
+        (kept.size, kept.leading, kept.baseline_shift) == (run.style.size, run.style.leading, run.style.baseline_shift)
+    });
+    let paras = std::iter::once(&t.para).chain(&t.paras).all(|para| {
+        let mut kept = para.clone();
+        kept.keep_spacing_in_range();
+        kept == *para
+    });
+    let reach = |r: Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
+    runs && paras && area_length_fits(t.area.first_baseline_min) && node.geometric_bounds().is_none_or(reach)
+}
+
 /// Does the art of any of `doc`'s symbols hold a text slot?
 pub(super) fn symbols_hold_type(doc: &Document) -> bool {
     doc.symbols.iter().any(|s| holds_slot(&s.art, 0))
@@ -229,21 +264,22 @@ pub(super) fn symbol_objects(doc: &Document) -> HashMap<NodeId, &Node> {
 
 /// What each text slot in `art` (a symbol's) takes: the type the text document `texts` makes of
 /// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
-/// and nothing for a blank story of point type. `frames` has the text objects' own frames, in the
-/// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
+/// and nothing for a blank story of point type. The type is made at the art's scale (`space`), as
+/// the layers' type is at theirs, and `bind` sets it in the fonts the file's PDF part
 /// carries for it. The slots come with what they take. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
 /// decoded and any frame path or type is made. An error when the text document doesn't make one of
-/// the stories, when a story flows through more than one frame, or when the slots would take more
-/// than `budget`.
+/// the stories, when a story flows through more than one frame, when the slots would take more
+/// than `budget`, or when the scale takes type out of the ranges a document has ([`within_ranges`]).
 fn symbol_content(
     art: &Arc<Node>,
     read: &mut StoryReads<'_>,
-    frames: &Frames,
-    template: (f64, f64),
+    space: SymbolSpace<'_>,
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
 ) -> Result<(Vec<Content>, Vec<SlotInfo>), &'static str> {
+    let SymbolSpace { frames, template, scale } = space;
+    let template = template.ok_or(SYMBOL_TYPE_UNREAD)?;
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
     if infos.iter().any(|i| i.look.is_some() || i.story.is_none() || i.frame > 0) {
@@ -260,16 +296,21 @@ fn symbol_content(
     if stories.iter().any(Option::is_none) {
         return Err(SYMBOL_TYPE_UNREAD);
     }
-    for info in &mut infos {
-        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
+    let own = Affine::scale(scale);
+    let to = own * to_symbol(template);
+    if scale != 1.0 && infos.iter().zip(stories.iter().flatten()).any(|(info, story)| !story.clamped_lengths_fit(info.frame, to)) {
+        return Err(SYMBOL_TYPE_TOO_LARGE);
     }
-    let to = to_symbol(template);
+    for info in &mut infos {
+        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(|p| PathData::from_bezpath(&(own * p.clone())));
+    }
     let made = make_slots(&infos, &stories, Some(template), to, &mut read.notes, bind);
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
         let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to, &mut read.notes)).flatten());
         match made {
+            Some((node, _)) if scale != 1.0 && !within_ranges(&node) => return Err(SYMBOL_TYPE_TOO_LARGE),
             Some((node, region)) => content.push(Content::Made(node, region, true)),
             None if story.blank_point(info.frame) => content.push(Content::Empty),
             None => return Err(SYMBOL_TYPE_UNREAD),
@@ -292,40 +333,321 @@ fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
     content.iter().zip(infos).filter_map(region).collect()
 }
 
-/// Gives the total story sizes and frame path elements the symbols' slots take, as
-/// [`fill_symbol_type`] counts them. Gives `None` when any slot's type isn't made or the total
-/// exceeds [`MAX_TEXT`].
-pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames: &Frames, template: Option<(f64, f64)>) -> Option<usize> {
-    let mut budget = MAX_TEXT;
-    for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
-        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false).ok()?;
+/// The symbols that `art` uses, in instances, inline graphics and effects, its opacity masks included.
+fn references(art: &Node) -> HashSet<String> {
+    let mut names: HashSet<String> = vectorcraft_doc::art_symbol_references(art, true).into_iter().map(str::to_owned).collect();
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| names.extend(vectorcraft_effects::graphic_symbols(n)));
+    names
+}
+
+/// Symbols used by artwork outside the layers and the Symbols panel, and the definitions whose art
+/// uses each symbol. The art of a variant is complete in itself, so it doesn't use its base symbol by
+/// being one.
+struct SymbolUsers {
+    artwork: HashSet<String>,
+    definitions: HashMap<String, Vec<String>>,
+}
+
+impl SymbolUsers {
+    fn of(doc: &Document) -> Self {
+        let brushes = vectorcraft_brush::library(doc);
+        let artwork = doc
+            .graph_designs
+            .iter()
+            .map(|g| &*g.art)
+            .chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)))
+            .chain(brushes.iter().flat_map(|b| b.art()))
+            .flat_map(references)
+            .chain(doc.graphic_styles.iter().flat_map(|g| vectorcraft_effects::appearance_graphic_symbols(&g.appearance)))
+            .collect();
+        let mut definitions: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, used) in doc.symbols.iter().map(|s| (&s.name, references(&s.art))) {
+            for used in used {
+                definitions.entry(used).or_default().push(name.clone());
+            }
+        }
+        Self { artwork, definitions }
     }
-    Some(MAX_TEXT - budget)
+}
+
+/// What the unread kind of a symbol's instance is called, as the reader names it.
+const SYMBOLS: &str = "symbols";
+
+/// The layers without the instances of the symbols left out, and what those instances were.
+type LayersLeft = (Vec<Arc<Node>>, LeftOut);
+
+/// The instances on the layers whose symbols are left out.
+#[derive(Default)]
+pub(super) struct LeftOut {
+    /// The symbols left out.
+    symbols: HashSet<String>,
+    /// Why the first of them is.
+    reason: &'static str,
+    /// The top-level objects that show one of their instances, for the page's art to replace.
+    unread: Vec<NodeId>,
+    /// Was an instance that does not show taken out?
+    hidden: bool,
+}
+
+impl LeftOut {
+    /// Adds the objects to those the reader left unread (`unread`, `hidden_unread`,
+    /// [`ai::Structure`]). Returns an error when art set aside for envelopes, styled type, or blends
+    /// uses a symbol being left out (`aside`, [`ai::WarpedType::symbols_aside`]).
+    pub(super) fn mark(
+        self,
+        unread: &mut Vec<(NodeId, Vec<String>)>,
+        hidden_unread: &mut BTreeSet<String>,
+        aside: &HashSet<String>,
+    ) -> Result<(), &'static str> {
+        if !aside.is_disjoint(&self.symbols) {
+            return Err(self.reason);
+        }
+        if self.hidden {
+            hidden_unread.insert(SYMBOLS.into());
+        }
+        let at: HashMap<NodeId, usize> = unread.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        for object in self.unread {
+            match at.get(&object) {
+                Some(i) => unread.get_mut(*i).into_iter().for_each(|(_, kinds)| add_symbols(kinds)),
+                None => unread.push((object, vec![SYMBOLS.into()])),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ai::WarpedType {
+    /// The symbols used by art waiting for type ([`Self::waiting_art`]), drawn art kept for live
+    /// envelopes (`drawn`), and the key objects of blends waiting for type (`keys`). The flag
+    /// `compared` indicates whether the layers have a page for comparison. At the data's scale
+    /// (`scale` is 1), the set is empty because all symbols stay in the document.
+    pub(crate) fn symbols_aside(&self, scale: f64, compared: bool, drawn: &[(NodeId, Node)], keys: Vec<&Node>) -> HashSet<String> {
+        if scale == 1.0 {
+            return HashSet::new();
+        }
+        drawn.iter().map(|(_, art)| art).chain(keys).chain(self.waiting_art(compared)).flat_map(references).collect()
+    }
+}
+
+/// Names [`SYMBOLS`] among the unread `kinds` of an object, once.
+fn add_symbols(kinds: &mut Vec<String>) {
+    if !kinds.iter().any(|k| k == SYMBOLS) {
+        kinds.push(SYMBOLS.into());
+    }
+}
+
+/// Takes the instances of the symbols left out off the layers ([`SymbolText::leave_out`]).
+struct Leaving {
+    /// The box of each of the symbols' art in its space, without the type that isn't made.
+    boxes: HashMap<String, Option<Rect>>,
+    out: LeftOut,
+}
+
+/// Visibility, opacity, and shape use along the path to the current node.
+#[derive(Clone, Copy)]
+struct LeavingState {
+    /// Whether all nodes on the path are visible.
+    visible: bool,
+    /// Whether any node on the path has zero opacity.
+    transparent: bool,
+    /// Whether the enclosing container knocks out overlapping art.
+    knockout: bool,
+    /// Whether a non-layer node on the path has text wrap.
+    wraps: bool,
+    /// Whether a zero-opacity node knocks out art or an enclosing appearance uses the shape.
+    shape_used: bool,
+}
+
+impl Leaving {
+    /// `n` without the instances in it, `None` when it is one and leaves the layers. `top` is the
+    /// top-level object it is in. Hidden instances are removed. Visible instances with text wrap
+    /// on themselves or an enclosing non-layer object require the whole page. At zero opacity,
+    /// knockout or an enclosing appearance can still use the shape and require the whole page.
+    /// Other zero-opacity instances are removed. Instances that show leave a box for the page's
+    /// art to replace. Returns an error when an instance needs the whole page or has no usable box
+    /// to leave, or when other artwork uses one of the symbols.
+    fn node(&mut self, n: &Arc<Node>, top: Option<NodeId>, mut state: LeavingState) -> Result<Option<Arc<Node>>, &'static str> {
+        let layer = n.is_layer();
+        state.visible &= n.visible;
+        let transparent = n.opacity <= 0.0;
+        state.transparent |= transparent;
+        state.wraps |= !layer && n.extras().wrap.is_some();
+        state.shape_used |= transparent && state.knockout && !n.knockout_shape;
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+            && let Some(art) = self.boxes.get(symbol).copied()
+        {
+            if state.visible && (state.wraps || (state.transparent && state.shape_used)) {
+                return Err(self.out.reason);
+            }
+            if !state.visible || state.transparent {
+                self.out.hidden = true;
+                return Ok(None);
+            }
+            return self.instance(n, art.map(|b| xf.transform_rect_bbox(b)), top).map(Some);
+        }
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
+            return if references(n).is_disjoint(&self.out.symbols) { Ok(Some(Arc::clone(n))) } else { Err(self.out.reason) };
+        };
+        self.look(n)?;
+        let top = if layer { None } else { top.or(Some(n.id)) };
+        state.knockout = n.knocks_out(state.knockout);
+        state.shape_used |= !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
+        let mut kept = Vec::with_capacity(children.len());
+        for child in children {
+            kept.extend(self.node(child, top, state)?);
+        }
+        if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
+            return Ok(Some(Arc::clone(n)));
+        }
+        let mut changed = Node::clone(n);
+        if let Some(children) = changed.children_mut() {
+            *children = kept;
+        }
+        Ok(Some(Arc::new(changed)))
+    }
+
+    /// Leaves the box of a showing instance and marks its top-level object for replacement.
+    /// The box must have finite, positive area so the page's art can match the object.
+    fn instance(&mut self, n: &Node, drawn: Option<Rect>, top: Option<NodeId>) -> Result<Arc<Node>, &'static str> {
+        self.look(n)?;
+        let b = drawn.filter(|b| b.area().is_finite() && b.area() > 0.0).ok_or(self.out.reason)?;
+        // The instances in one object come one after another.
+        let object = top.unwrap_or(n.id);
+        if self.out.unread.last() != Some(&object) {
+            self.out.unread.push(object);
+        }
+        let mut stand_in = Node::clone(n);
+        let path = craft_geom::shapes::rectangle(b);
+        stand_in.kind = NodeKind::Path { path, rule: craft_geom::FillRule::NonZero, live: None, clipping: false, guide: false };
+        Ok(Arc::new(stand_in))
+    }
+
+    /// An error when the effects or the opacity mask of `n` itself use one of the symbols.
+    fn look(&self, n: &Node) -> Result<(), &'static str> {
+        let symbols = &self.out.symbols;
+        let used = vectorcraft_effects::graphic_symbols(n).iter().any(|s| symbols.contains(s))
+            || n.extras().mask.as_ref().is_some_and(|m| !references(&m.art).is_disjoint(symbols));
+        if used { Err(self.out.reason) } else { Ok(()) }
+    }
+}
+
+/// Tracks the text budget spent reading symbols, including definitions left out on a scaled canvas.
+struct SymbolText {
+    remaining: usize,
+    omitted: HashSet<String>,
+    /// Why the first symbol left out is.
+    reason: &'static str,
+    users: Option<SymbolUsers>,
+}
+
+impl SymbolText {
+    fn new() -> Self {
+        Self { remaining: MAX_TEXT, omitted: HashSet::new(), reason: "", users: None }
+    }
+
+    /// `doc`'s layers without the instances of the symbols left out, and what those instances were.
+    /// `None` when no symbol is left out. An error when the layers use one of the symbols where only
+    /// the whole page can stand in for it ([`Leaving::node`]).
+    fn leave_out(&self, doc: &Document) -> Result<Option<LayersLeft>, &'static str> {
+        if self.omitted.is_empty() {
+            return Ok(None);
+        }
+        let measured = doc.symbol_boxes();
+        let left = doc.symbols.iter().filter(|s| self.omitted.contains(&s.name));
+        let boxes = left.map(|s| (s.name.clone(), s.art.visual_bounds_with(&measured))).collect();
+        let out = LeftOut { symbols: self.omitted.clone(), reason: self.reason, ..Default::default() };
+        let mut leaving = Leaving { boxes, out };
+        let mut layers = Vec::with_capacity(doc.layers.len());
+        let state = LeavingState { visible: true, transparent: false, knockout: doc.page_knockout, wraps: false, shape_used: false };
+        for layer in &doc.layers {
+            layers.extend(leaving.node(layer, None, state)?);
+        }
+        Ok(Some((layers, leaving.out)))
+    }
+
+    /// Records the budget `remaining` after reading symbol `name` and returns its content.
+    /// Returns `None` when the symbol and the definitions that use it are left out. Their charges
+    /// stay spent. Returns an error when artwork outside the layers uses one of them or the scale is 1.
+    fn keep<T>(
+        &mut self,
+        doc: &Document,
+        space: SymbolSpace<'_>,
+        name: &str,
+        remaining: usize,
+        result: Result<T, &'static str>,
+    ) -> Result<Option<T>, &'static str> {
+        if let Err(reason) = result
+            && space.scale == 1.0
+        {
+            return Err(reason);
+        }
+        self.remaining = remaining;
+        match result {
+            Ok(content) => Ok(Some(content)),
+            Err(reason) => {
+                if self.omitted.is_empty() {
+                    self.reason = reason;
+                }
+                let users = self.users.get_or_insert_with(|| SymbolUsers::of(doc));
+                let mut pending = vec![name];
+                while let Some(name) = pending.pop() {
+                    if users.artwork.contains(name) {
+                        return Err(reason);
+                    }
+                    if self.omitted.insert(name.to_owned()) {
+                        pending.extend(users.definitions.get(name).into_iter().flatten().map(String::as_str));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Gives the total story sizes and frame path elements charged when reading symbols, including
+/// those left out, as [`fill_symbol_type`] counts them. Gives `None` if an error prevents reading
+/// the file from its layers, or if the layers show an instance of a symbol left out, which only the
+/// page draws.
+pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, space: SymbolSpace<'_>) -> Option<usize> {
+    let mut text = SymbolText::new();
+    for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
+        if text.omitted.contains(&symbol.name) {
+            continue;
+        }
+        let mut remaining = text.remaining;
+        let result = symbol_content(&symbol.art, read, space, &mut remaining, &mut |_| false);
+        let _ = text.keep(doc, space, &symbol.name, remaining, result).ok()?;
+    }
+    let shown = text.leave_out(doc).ok()?.is_some_and(|(_, left)| !left.unread.is_empty());
+    (!shown).then_some(MAX_TEXT - text.remaining)
 }
 
 /// Fills the text slots in the art of `doc`'s symbols with the type that the text document makes of
-/// their stories, taken from `read` (see [`symbol_content`]), with the text objects' own `frames`
-/// and the center `template` of the file's template box, set in the fonts `fonts` has for it. Gives
-/// the regions of the type in each symbol's space, by the symbol's name (none unless `place`: they
-/// are for comparing with the page's type), the total story sizes and frame path elements its slots
-/// take, the text objects made, and what each slot became. An error when a symbol holds type that
-/// isn't made, or when the slots take more than [`MAX_TEXT`] in all: the file then isn't
-/// read from its layers.
+/// their stories, taken from `read` and placed by `space` (see [`symbol_content`]), set in the fonts
+/// `fonts` has for it. Gives the regions of the type in each symbol's space, by the symbol's name
+/// (none unless `place`: they are for comparing with the page's type), the total story sizes and
+/// frame path elements charged when reading symbols, including those left out, the text objects
+/// made, what each slot became, and the instances left out. On a scaled canvas, a symbol whose type
+/// can't be made and the definitions that use it are left out with their instances on the layers
+/// ([`SymbolText`]). Returns an error when recovering the omitted instances requires the
+/// whole page.
 fn fill_symbol_type(
     doc: &mut Document,
     read: &mut StoryReads<'_>,
-    (frames, template): (&Frames, Option<(f64, f64)>),
+    space: SymbolSpace<'_>,
     names: &HashMap<NodeId, String>,
     place: bool,
     fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
-) -> Result<(Regions, usize, MadeText, FilledSlots), String> {
+) -> Result<(Regions, usize, MadeText, FilledSlots, LeftOut), String> {
     let (mut regions, mut made, mut filled) = (HashMap::new(), vec![], HashMap::new());
-    let mut budget = MAX_TEXT;
+    let mut text = SymbolText::new();
     for i in 0..doc.symbols.len() {
-        let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
-        let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
+        let Some(symbol) = doc.symbols.get(i).filter(|s| !text.omitted.contains(&s.name) && holds_slot(&s.art, 0)) else { continue };
+        let art = symbol.art.clone();
+        let mut remaining = text.remaining;
+        let result = symbol_content(&art, read, space, &mut remaining, &mut |t| fonts.bind(t, &mut doc.images));
+        let Some((mut content, infos)) = text.keep(doc, space, &symbol.name, remaining, result)? else { continue };
         let boxes = if place { type_regions(&content, &infos) } else { vec![] };
         // The art takes the layers' place while its text objects' frames are painted. A symbol
         // whose type clips its group is left out when it is read.
@@ -345,7 +667,35 @@ fn fill_symbol_type(
             s.art = art;
         }
     }
-    Ok((regions, MAX_TEXT - budget, made, filled))
+    let mut left_out = LeftOut::default();
+    if let Some((layers, left)) = text.leave_out(doc)? {
+        (doc.layers, left_out) = (layers, left);
+        remove_unread_symbols(doc, &text.omitted, notes);
+        regions.retain(|name, _| !text.omitted.contains(name));
+        let kept = symbol_objects(doc);
+        made.retain(|(_, _, id)| kept.contains_key(id));
+        filled.retain(|_, f| f.objects.is_empty() || f.objects.iter().any(|id| kept.contains_key(id)));
+    }
+    Ok((regions, MAX_TEXT - text.remaining, made, filled, left_out))
+}
+
+/// Removes the unread definitions and their symbol properties. The variants of a removed symbol
+/// become ordinary symbols, their art as it is.
+fn remove_unread_symbols(doc: &mut Document, omitted: &HashSet<String>, notes: &mut Vec<String>) {
+    let variants = doc.variant_bases();
+    doc.symbols.retain(|s| !omitted.contains(&s.name));
+    for (name, base) in variants {
+        if omitted.contains(&base) {
+            doc.set_symbol_variant(&name, None);
+        }
+    }
+    for name in omitted {
+        doc.set_symbol_registration(name, vectorcraft_doc::SymbolRegistration::CENTER);
+        doc.clear_symbol_export_type(name);
+        doc.set_symbol_nine_slice(name, None);
+        doc.set_symbol_variant(name, None);
+    }
+    notes.push(SYMBOLS_LEFT_OUT.into());
 }
 
 /// The page's text objects, each with the strokes around it.
@@ -393,6 +743,8 @@ pub(super) struct SymbolType {
     pub(super) made: MadeText,
     /// What each text slot of the symbols' art became.
     pub(super) filled: FilledSlots,
+    /// The instances on the layers whose symbols are left out.
+    pub(super) left_out: LeftOut,
 }
 
 /// Fills the type of `doc`'s symbols ([`fill_symbol_type`]).
@@ -402,7 +754,7 @@ pub(super) struct SymbolType {
 pub(super) fn take_symbol_type(
     doc: &mut Document,
     read: &mut StoryReads<'_>,
-    frames: (&Frames, Option<(f64, f64)>),
+    space: SymbolSpace<'_>,
     names: &HashMap<NodeId, String>,
     [(shown, filter_shown), (hidden, filter_hidden)]: [(&mut TextObjects, bool); 2],
     fonts: &mut SlotFonts<'_>,
@@ -412,9 +764,9 @@ pub(super) fn take_symbol_type(
         return Ok(SymbolType::default());
     }
     let place = !shown.is_empty() || !hidden.is_empty();
-    let (regions, size, made, filled) = fill_symbol_type(doc, read, frames, names, place, fonts, notes)?;
+    let (regions, size, made, filled, left_out) = fill_symbol_type(doc, read, space, names, place, fonts, notes)?;
     let (instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
-    Ok(SymbolType { size, instances, removed, made, filled })
+    Ok(SymbolType { size, instances, removed, made, filled, left_out })
 }
 
 /// Places symbol type and filters the selected page lists when there is page type to compare.
@@ -1039,7 +1391,7 @@ fn covered_area(mut rects: Vec<Rect>, checks: &mut Checks) -> Result<f64, &'stat
 #[cfg(test)]
 mod tests {
     use craft_geom::shapes;
-    use vectorcraft_doc::{Appearance, Symbol};
+    use vectorcraft_doc::{Appearance, Knockout, Symbol};
 
     use super::*;
 
@@ -1074,6 +1426,287 @@ mod tests {
         let mut t = vectorcraft_doc::TextObject::point(r.origin(), text, Default::default());
         (t.xf, t.kind) = (Affine::IDENTITY, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) });
         Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))))
+    }
+
+    /// Type past a document's largest size, leading, baseline shift, indent, paragraph spacing, tab stop
+    /// or first baseline minimum isn't within the ranges.
+    #[test]
+    fn type_with_one_length_past_its_limit_is_out_of_the_ranges() {
+        use vectorcraft_doc::{MAX_COORD, TabAlign, TabStop};
+        type Change = fn(&mut TextObject);
+        let within = |change: Change| {
+            let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
+            t.paras = vec![t.para.clone()];
+            change(&mut t);
+            within_ranges(&Node::new(NodeId(1), NodeKind::Text(Box::new(t))))
+        };
+        let tab = |position: f64| TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+        assert!(within(|_| {}));
+        let past: [(&str, Change); 7] = [
+            ("size", |t| t.runs[0].style.size = 2.0 * MAX_COORD),
+            ("leading", |t| t.runs[0].style.leading = Some(2.0 * MAX_COORD)),
+            ("baseline shift", |t| t.runs[0].style.baseline_shift = -2.0 * MAX_COORD),
+            ("indent", |t| t.para.left_indent = 2.0 * MAX_COORD),
+            ("space before", |t| t.para.space_before = 2.0 * MAX_COORD),
+            ("space after", |t| t.paras[0].space_after = 2.0 * MAX_COORD),
+            ("first baseline", |t| t.area.first_baseline_min = 10_001.0),
+        ];
+        for (what, change) in past {
+            assert!(!within(change), "{what}");
+        }
+        for (position, fits) in [(TabStop::MAX_POSITION, true), (TabStop::MAX_POSITION + 1.0, false)] {
+            let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
+            t.para.tabs = vec![tab(position)];
+            assert_eq!(within_ranges(&Node::new(NodeId(1), NodeKind::Text(Box::new(t)))), fits, "tab stop {position}");
+        }
+    }
+
+    /// What [`SymbolText::keep`] gives when the type of `doc`'s symbol Base can't be made on a canvas
+    /// ten times as large as the data.
+    fn fail_base(doc: &Document, text: &mut SymbolText) -> Result<Option<()>, &'static str> {
+        let frames = Frames::new();
+        let space = SymbolSpace { frames: &frames, template: None, scale: 10.0 };
+        text.keep(doc, space, "Base", MAX_TEXT, Err(SYMBOL_TYPE_TOO_LARGE))
+    }
+
+    /// A showing instance leaves a box and marks its top-level object for replacement. A hidden
+    /// instance is removed. An opacity mask, pattern, drawn envelope, or blend key object that uses
+    /// an omitted symbol requires the whole page.
+    #[test]
+    fn the_layers_lose_the_instances_of_a_symbol_left_out() {
+        let mut doc = Document::new(200.0, 100.0);
+        let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+        let plain = page_object(&mut doc, Rect::new(100.0, 0.0, 110.0, 10.0)).remove(0);
+        let top = instance(&mut doc, "Base", Affine::translate((20.0, 30.0)));
+        let mut unseen = instance(&mut doc, "Base", Affine::IDENTITY);
+        Arc::make_mut(&mut unseen).visible = false;
+        let grouped = [instance(&mut doc, "Base", Affine::IDENTITY), instance(&mut doc, "Base", Affine::translate((50.0, 0.0)))];
+        let group = Arc::new(Node::group(doc.alloc_id(), std::iter::once(plain.clone()).chain(grouped).collect()));
+        let (top_id, group_id) = (top.id, group.id);
+        *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![top.clone(), unseen, group];
+
+        let mut text = SymbolText::new();
+        assert_eq!(fail_base(&doc, &mut text), Ok(None));
+        let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+        let objects = layers[0].children().unwrap();
+        assert_eq!(objects.iter().map(|n| n.id).collect::<Vec<_>>(), [top_id, group_id]);
+        assert_eq!(objects[0].geometric_bounds(), Some(Rect::new(20.0, 30.0, 30.0, 40.0)));
+        let members: Vec<_> = objects[1].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().x0).collect();
+        assert_eq!(members, [100.0, 0.0, 50.0]);
+        assert_eq!(references(&layers[0]), HashSet::new());
+        let (mut unread, mut hidden_unread) = (vec![(group_id, vec!["placed files".to_string()])], BTreeSet::new());
+        left.mark(&mut unread, &mut hidden_unread, &HashSet::new()).unwrap();
+        let symbols = || SYMBOLS.to_string();
+        assert_eq!(unread, [(group_id, vec!["placed files".to_string(), symbols()]), (top_id, vec![symbols()])]);
+        assert_eq!(hidden_unread, BTreeSet::from([symbols()]));
+
+        let drawn = [(group_id, Node::clone(&top))];
+        let warped = ai::WarpedType::default();
+        assert_eq!(warped.symbols_aside(1.0, false, &drawn, vec![&*top]), HashSet::new());
+        for aside in [warped.symbols_aside(10.0, false, &drawn, vec![]), warped.symbols_aside(10.0, false, &[], vec![&*top])] {
+            let (_, left) = text.leave_out(&doc).unwrap().unwrap();
+            assert_eq!(left.mark(&mut vec![], &mut BTreeSet::new(), &aside), Err(SYMBOL_TYPE_TOO_LARGE));
+        }
+        let mut masked = doc.clone();
+        let mut object = Node::clone(&plain);
+        object.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&top), true)));
+        *Arc::make_mut(&mut masked.layers[0]).children_mut().unwrap() = vec![Arc::new(object)];
+        assert_eq!(text.leave_out(&masked).err(), Some(SYMBOL_TYPE_TOO_LARGE));
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![top]));
+        assert_eq!(fail_base(&doc, &mut SymbolText::new()), Err(SYMBOL_TYPE_TOO_LARGE));
+    }
+
+    /// Transparent instances outside knockout leave the layers without page replacements.
+    #[test]
+    fn transparent_instances_leave_the_layers_without_page_replacements() {
+        for grouped in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+            let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+            let plain = page_object(&mut doc, Rect::new(100.0, 0.0, 110.0, 10.0)).remove(0);
+            let object = if grouped {
+                let mut group = Node::group(doc.alloc_id(), vec![placed, plain.clone()]);
+                group.opacity = 0.0;
+                Arc::new(group)
+            } else {
+                Arc::make_mut(&mut placed).opacity = 0.0;
+                placed
+            };
+            *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![object];
+
+            let mut text = SymbolText::new();
+            assert_eq!(fail_base(&doc, &mut text), Ok(None));
+            let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+            assert!(left.unread.is_empty(), "grouped: {grouped}");
+            assert!(left.hidden, "grouped: {grouped}");
+            let objects = layers[0].children().unwrap();
+            if grouped {
+                assert_eq!(objects.len(), 1);
+                let members = objects[0].children().unwrap();
+                assert_eq!(members.len(), 1);
+                assert!(Arc::ptr_eq(&members[0], &plain));
+            } else {
+                assert!(objects.is_empty());
+            }
+        }
+    }
+
+    /// Text wrap on a visible instance or its group requires the whole page at any opacity.
+    #[test]
+    fn text_wrap_requires_the_whole_page_for_visible_instances() {
+        let cases = [
+            ("opaque instance wrap", 1.0, None, 1.0, true),
+            ("transparent instance wrap", 1.0, None, 0.0, true),
+            ("opaque group wrap", 1.0, Some((1.0, true)), 0.0, false),
+            ("transparent group wrap", 1.0, Some((0.0, true)), 1.0, false),
+            ("instance wrap in transparent group", 1.0, Some((0.0, false)), 1.0, true),
+            ("instance wrap in transparent layer", 0.0, None, 1.0, true),
+            ("group wrap in transparent layer", 0.0, Some((1.0, true)), 1.0, false),
+        ];
+        let visibility = [(true, true, true), (true, true, false), (true, false, true), (false, true, true)];
+        for (case, layer_opacity, group, instance_opacity, instance_wrap) in cases {
+            for (layer_visible, group_visible, instance_visible) in visibility {
+                if group.is_none() && !group_visible {
+                    continue;
+                }
+                let mut doc = Document::new(200.0, 100.0);
+                let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+                doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+                let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+                let placed_node = Arc::make_mut(&mut placed);
+                placed_node.opacity = instance_opacity;
+                placed_node.visible = instance_visible;
+                placed_node.extras_mut().wrap = instance_wrap.then(Default::default);
+                let object = if let Some((opacity, wraps)) = group {
+                    let mut node = Node::group(doc.alloc_id(), vec![placed]);
+                    node.opacity = opacity;
+                    node.visible = group_visible;
+                    node.extras_mut().wrap = wraps.then(Default::default);
+                    Arc::new(node)
+                } else {
+                    placed
+                };
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                layer.opacity = layer_opacity;
+                layer.visible = layer_visible;
+                *layer.children_mut().unwrap() = vec![object];
+
+                let mut text = SymbolText::new();
+                assert_eq!(fail_base(&doc, &mut text), Ok(None));
+                let result = text.leave_out(&doc);
+                if layer_visible && group_visible && instance_visible {
+                    assert_eq!(result.err(), Some(SYMBOL_TYPE_TOO_LARGE), "{case}");
+                    continue;
+                }
+                let (layers, left) = result.unwrap().unwrap();
+                assert!(left.hidden, "{case}");
+                assert!(left.unread.is_empty(), "{case}");
+                let objects = layers[0].children().unwrap();
+                let members = if group.is_some() { objects[0].children().unwrap() } else { objects };
+                assert!(members.is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// Knockout and live effects can use the shape of a visible transparent instance.
+    #[test]
+    fn transparent_instances_used_by_knockout_or_effects_require_the_whole_page_when_visible() {
+        let cases = [
+            ("shape-based knockout", Knockout::On, false, false, true),
+            ("opacity-based knockout", Knockout::On, true, false, false),
+            ("live effect", Knockout::Off, false, true, true),
+        ];
+        for (case, knockout, knockout_shape, effect, uses_shape) in cases {
+            let mut doc = Document::new(200.0, 100.0);
+            let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+            let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+            let placed_node = Arc::make_mut(&mut placed);
+            placed_node.opacity = 0.0;
+            placed_node.knockout_shape = knockout_shape;
+            let plain = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            let mut group = Node::group(doc.alloc_id(), vec![plain.clone(), placed]);
+            group.knockout = knockout;
+            if effect {
+                group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+            }
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            *layer.children_mut().unwrap() = vec![Arc::new(group)];
+
+            let mut text = SymbolText::new();
+            assert_eq!(fail_base(&doc, &mut text), Ok(None));
+            for visible in [true, false] {
+                let objects = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                let members = Arc::make_mut(&mut objects[0]).children_mut().unwrap();
+                Arc::make_mut(&mut members[1]).visible = visible;
+                let result = text.leave_out(&doc);
+                if visible && uses_shape {
+                    assert_eq!(result.err(), Some(SYMBOL_TYPE_TOO_LARGE), "{case}");
+                    continue;
+                }
+                let (layers, left) = result.unwrap().unwrap();
+                assert!(left.hidden, "{case}");
+                assert!(left.unread.is_empty(), "{case}");
+                let members = layers[0].children().unwrap()[0].children().unwrap();
+                assert_eq!(members.len(), 1, "{case}");
+                assert!(Arc::ptr_eq(&members[0], &plain), "{case}");
+            }
+        }
+    }
+
+    /// The page's art is found by the box, so a group can't be replaced without the box of each of its
+    /// instances.
+    #[test]
+    fn a_visible_instance_without_a_box_requires_the_whole_page_even_in_a_group() {
+        let mut doc = Document::new(200.0, 100.0);
+        let base = Arc::new(Node::group(doc.alloc_id(), vec![]));
+        doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+        let placed = instance(&mut doc, "Base", Affine::IDENTITY);
+        let plain = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+        let group = Arc::new(Node::group(doc.alloc_id(), vec![plain, placed]));
+        *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![group];
+
+        let mut text = SymbolText::new();
+        assert_eq!(fail_base(&doc, &mut text), Ok(None));
+        assert_eq!(text.leave_out(&doc).err(), Some(SYMBOL_TYPE_TOO_LARGE));
+    }
+
+    /// A variant whose own art doesn't show its base symbol stays, as an ordinary symbol, when the base
+    /// is left out, also when the layers place it. A placed symbol whose art shows the base is left out
+    /// with it.
+    #[test]
+    fn a_variant_outlives_a_base_symbol_that_is_left_out() {
+        let mut doc = Document::new(200.0, 100.0);
+        let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+        let own = page_object(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0)).remove(0);
+        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base.clone() });
+        doc.symbols.push(Symbol { dynamic: true, name: "Variant".into(), art: own });
+        doc.set_symbol_variant("Variant", Some(&vectorcraft_doc::SymbolVariant { of: "Base".into(), swaps: vec![] }));
+        let placed = instance(&mut doc, "Variant", Affine::IDENTITY);
+        let placed_id = placed.id;
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(placed);
+
+        let mut shown = doc.clone();
+        let nested = instance(&mut shown, "Base", Affine::IDENTITY);
+        shown.symbols[1].art = nested;
+        let mut text = SymbolText::new();
+        assert_eq!(fail_base(&shown, &mut text), Ok(None));
+        assert_eq!(text.omitted, HashSet::from(["Base".to_string(), "Variant".to_string()]));
+        let (_, left) = text.leave_out(&shown).unwrap().unwrap();
+        assert_eq!(left.unread, [placed_id]);
+
+        let mut text = SymbolText::new();
+        assert_eq!(fail_base(&doc, &mut text), Ok(None));
+        let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&layers[0], &doc.layers[0]) && left.unread.is_empty() && !left.hidden);
+        let mut notes = vec![];
+        remove_unread_symbols(&mut doc, &text.omitted, &mut notes);
+        assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Variant"]);
+        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base });
+        assert_eq!(doc.symbol_variant("Variant"), None);
+        assert_eq!(notes, [SYMBOLS_LEFT_OUT]);
     }
 
     /// Texts next to each other on a line are compared one by one when no region has them all, each

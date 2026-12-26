@@ -835,7 +835,7 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
@@ -848,7 +848,7 @@ fn use_styles(
         let transform = trim.and_then(|t| t.transform);
         for style in &mut styles {
             if let Some(k) = scale {
-                super::build::scale_style(style, k);
+                super::build::scale_style(style, k, own_size);
                 style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {

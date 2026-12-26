@@ -796,6 +796,8 @@ pub struct GraphicStyles {
     /// The named inks the kept styles and patterns paint with.
     pub swatches: Vec<Swatch>,
     pub canvas_scale: f64,
+    /// [`Structure::symbols_own_size`].
+    pub own_size: bool,
     pub warning: Option<String>,
 }
 
@@ -906,7 +908,7 @@ pub fn graphic_styles(
         .chain(pattern_names_read(&shown.patterns, &renamed))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
+    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, warning }
 }
 
 /// Does the style-list section contain something other than white space?
@@ -1939,7 +1941,7 @@ impl<'a> Reader<'a> {
             // A Large Canvas copy's styles are at its art's scale ([`Self::ensure_space`]).
             if let Some(s) = self.large_canvas.filter(|s| *s != 1.0) {
                 appearance.scale_strokes(s);
-                appearance.scale_effects(s, vectorcraft_effects::scale_effect);
+                appearance.scale_effects(s, crate::import::data_effect_scaling(self.symbols_own_size));
             }
             appearance.keep_strokes_in_range();
             let id = u32::try_from(styles.len() + 1).unwrap_or(u32::MAX);
@@ -2050,9 +2052,9 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
-        // A large canvas scale given after the first layer: the symbols' instances are already made.
-        if self.scales_symbol_type() {
-            return Err("its large canvas scale comes after symbols that hold type".to_string().into());
+        // A large canvas scale given after the first layer: the layers are made at another scale.
+        if self.scales_symbol_type_alone(to_doc) {
+            return Err("its large canvas scale comes after layers, and its symbols hold type".to_string().into());
         }
         self.order_symbols();
         self.unclip_deep_linked_type()?;
@@ -2076,8 +2078,9 @@ impl<'a> Reader<'a> {
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
-        // in data VectorCraft wrote.
-        if let Some(s) = self.symbol_scale() {
+        // in data VectorCraft wrote. The importer makes the type in them at the same scale.
+        let symbol_scale = self.symbol_scale();
+        if let Some(s) = symbol_scale {
             crate::import::scale_symbols(&mut doc, s);
             crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
@@ -2340,6 +2343,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_scale: symbol_scale.unwrap_or(1.0),
             symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,

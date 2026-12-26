@@ -1063,7 +1063,7 @@ impl<'a> Reader<'a> {
                 let k = space.determinant().abs().sqrt();
                 if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
                     appearance.scale_strokes(k);
-                    appearance.scale_effects(k, vectorcraft_effects::scale_effect);
+                    appearance.scale_effects(k, crate::import::data_effect_scaling(self.symbols_own_size));
                 }
                 appearance.keep_strokes_in_range();
                 appearance
