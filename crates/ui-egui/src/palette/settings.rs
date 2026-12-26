@@ -369,6 +369,7 @@ const PANELS: &[(&str, &[&str])] = &[
             "Horizontal Offset",
             "Vertical Offset",
             "Height Strength",
+            "Trace Strokes as Single Lines",
         ],
     ),
 ];
@@ -712,6 +713,7 @@ const DIALOGS: &[Dialog] = &[
             "Export PDFs As:",
             "Export Preset:",
             "Start at:",
+            "More Options",
         ],
     ),
     dialog("document.exportForOffice", &["Resolution:", "Artboard:", "Transparent Background"]),
@@ -1410,11 +1412,14 @@ fn has_own_dialog(command: &str) -> bool {
 }
 
 /// The command that opens the window of a setting found in the result `target`, whose own command is `command`: a tool's
-/// result chooses the tool, so its settings open the tool's options instead ([`TOOL_OPTIONS`]).
-fn opening(target: &str, command: &CommandRef) -> CommandRef {
+/// result chooses the tool, so its settings open the tool's options instead ([`TOOL_OPTIONS`]). A setting of a panel
+/// that not every page shows opens its page ([`setting_command`]); `english` is the setting's name.
+///
+/// [`setting_command`]: crate::prefs_dialog::moved::setting_command
+fn opening(target: &str, english: &str, command: &CommandRef) -> CommandRef {
     match target.strip_prefix("tool:") {
         Some(tool) => CommandRef::with_params("tool.options", serde_json::json!({ "tool": tool })),
-        None => command.clone(),
+        None => crate::prefs_dialog::moved::setting_command(target, english).unwrap_or_else(|| command.clone()),
     }
 }
 
@@ -1539,7 +1544,7 @@ impl<'a> Settings<'a> {
                     (entry.english, entry.shown)
                 };
                 // Sharing the window's command lets recents resolve to the window's own entry.
-                let command = opening(entry.target, opens.command());
+                let command = opening(entry.target, plain(&entry.name.0), opens.command());
                 let words = preference_names(&entry.id, self.lang);
                 let mut result = HelpEntry::new(command, shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
                 if let Some(words) = words {
