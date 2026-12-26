@@ -980,7 +980,9 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_hidden_paint() {
 /// for its effects when they do not.
 #[test]
 fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
-    for (copies, fit, refused) in [(199, true, "hidden fills and strokes"), (1000, false, "a geometry effect on the compound shape")] {
+    // The shape and each copy hold the area, the fill and the brushed stroke, about 4,000 anchors each: 149
+    // copies stay within the 2 million anchors of the budget, and the hidden fill's fourth path passes it.
+    for (copies, fit, refused) in [(149, true, "hidden fills and strokes"), (1000, false, "a geometry effect on the compound shape")] {
         let (mut s, shape, [a, _], _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
