@@ -1,9 +1,9 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OVERPRINT_UNREAD,
-    OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
+    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -19,8 +19,9 @@ use super::{
     mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::{in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
+use vectorcraft_doc::TextObject;
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
@@ -48,8 +49,8 @@ const MAX_HELD: usize = 4096;
 /// the stroke before it goes over.
 const MAX_REPLAY_WORK: usize = 1 << 20;
 
-/// The most objects that the masks in a mask's own art hold for the mask to be copied for each element
-/// of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
+/// The most objects that the masks in a mask's own art hold for the mask to be copied, such as for each
+/// element of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
 /// hostile file it can be read as many more objects than were made, a multiple at every level.
 const MAX_MASKS_IN_MASK: usize = 4096;
 
@@ -59,8 +60,13 @@ const MAX_MASKS_IN_MASK: usize = 4096;
 const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
 
 /// The most points ([`points_of`]) that the copies of soft masks made in one import hold together
-/// ([`Builder::fresh_mask`]). Beyond them objects are drawn through the art read, not a copy of it.
+/// ([`Builder::fresh_mask`]). Beyond them objects are drawn through the art read, not a copy of it. The
+/// copies made to mask objects that overlap one by one ([`Builder::flush_split`]) have as many of their own.
 const MAX_MASK_COPY_POINTS: usize = 1 << 20;
+
+/// How many points take the memory of about one object, for the points that mask art used by several
+/// objects does not share with its copies ([`MaskCopy::unshared`]).
+const POINTS_PER_OBJECT: usize = 16;
 
 /// The most corners of opaque polygons read in one import to tell whether they hide art
 /// ([`Builder::shows_below`]): beyond them they hide none.
@@ -156,6 +162,8 @@ impl<'p> Builder<'p> {
             objects_left: max_objects(),
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
             mask_points_left: MAX_MASK_COPY_POINTS,
+            split_objects_left: max_objects() / 4,
+            split_points_left: MAX_MASK_COPY_POINTS,
             cover_corners_left: MAX_COVER_CORNERS,
             below_frames_left: MAX_BELOW_FRAMES,
             open_groups: Default::default(),
@@ -215,15 +223,35 @@ impl<'p> Builder<'p> {
 
     /// `m` with fresh ids for its art: a mask read once can mask several objects. Without enough left of
     /// [`MAX_MASK_COPY_POINTS`], `m` with the art read, which draws the same. Its objects count as those
-    /// of a copy do.
+    /// of a copy do: the finished document gives each of them an id of its own
+    /// ([`vectorcraft_doc::Document::fix_next_id`]), which copies the object and its
+    /// [`MaskCopy::unshared`] points. Those count as objects too.
     fn fresh_mask(&mut self, m: OpacityMask) -> OpacityMask {
-        let copy = *self.mask_copies.entry(m.art.id).or_insert_with(|| MaskCopy::of(&m.art));
+        let copy = self.mask_copy(&m);
         let Some(left) = self.mask_points_left.checked_sub(copy.points) else {
-            self.objects_left = self.objects_left.saturating_sub(copy.objects);
+            self.objects_left = self.objects_left.saturating_sub(copy.objects_of_shared());
             return m;
         };
         self.mask_points_left = left;
         self.copied_mask(m)
+    }
+
+    /// How many of the import's objects so many uses of a mask take ([`Self::fresh_mask`]), one copied as
+    /// `copy`: those there are points left for are copies.
+    fn objects_of_uses(&self, copy: MaskCopy, uses: usize) -> usize {
+        let copies = self.mask_points_left.checked_div(copy.points).map_or(uses, |room| room.min(uses));
+        let shared = copy.objects_of_shared().saturating_mul(uses - copies);
+        copy.objects.saturating_mul(copies).saturating_add(shared)
+    }
+
+    /// What a copy of `m` holds, counted once for its art.
+    fn mask_copy(&mut self, m: &OpacityMask) -> MaskCopy {
+        if let Some(copy) = self.mask_copies.get(&m.art.id) {
+            return *copy;
+        }
+        let copy = MaskCopy::of(&m.art, &self.mask_copies);
+        self.mask_copies.insert(m.art.id, copy);
+        copy
     }
 
     pub(super) fn warn(&mut self, w: &str) {
@@ -434,11 +462,11 @@ impl<'p> Builder<'p> {
             self.masked.measure(boxes);
             let text = self.of_text(&n);
             if self.reach(&n).is_some_and(|r| self.masked.meets(r, text)) {
-                if self.has_mask_room(copy) {
+                if self.has_split_room(copy.objects.saturating_add(1), copy.points) {
                     let art = &self.masked.art;
                     let at = art.len() - art.iter().rev().take_while(|n| self.of_text(n).may_be_with(text)).count();
                     let along = self.masked.art.split_off(at);
-                    self.flush_masked();
+                    self.flush_split();
                     self.masked.art = along;
                 } else {
                     self.warn(MASK_SHARED);
@@ -479,32 +507,47 @@ impl<'p> Builder<'p> {
         !(self.open_groups.in_knockout() || self.written_here || in_cell || self.in_type3_glyph())
     }
 
-    /// Is there room for the run of masked objects that ends and the one that starts to have a mask each,
-    /// a `copy`? Half of the import's objects stay for the art the file still draws.
-    fn has_mask_room(&self, copy: MaskCopy) -> bool {
-        copy.objects.saturating_mul(2) <= self.objects_left.saturating_sub(max_objects() / 2)
-            && copy.points.saturating_mul(2) <= self.mask_points_left
+    /// Is there room for so many more objects and points that are made only to mask objects that overlap
+    /// one by one? They have limits of their own, so they take nothing from the art the file still draws.
+    fn has_split_room(&self, objects: usize, points: usize) -> bool {
+        objects <= self.split_objects_left && points <= self.split_points_left
+    }
+
+    /// Does the soft mask of the graphics state apply to a fill and a stroke of one path one after the
+    /// other, so that it shows? Gives the objects and points it takes to keep the stroke apart: the stroke,
+    /// and for a mask that is not one opacity a copy of it and a group ([`Self::flush_split`]). Straight in
+    /// a knockout group the stroke replaces the fill either way, a type 3 glyph is one object, and the
+    /// stroke can join the fill under an opaque mask or one that is only black and white.
+    fn stroke_split(&self) -> Option<(usize, usize)> {
+        if self.open_groups.draws_elements() || self.in_type3_glyph() {
+            return None;
+        }
+        match self.mask.as_deref()? {
+            MaskSpec::Opacity(a) => (*a < 0.999).then_some((1, 0)),
+            MaskSpec::Mask(_) => self.gray_mask().map(|copy| (copy.objects.saturating_add(2), copy.points)),
+        }
     }
 
     /// Does a stroke drawn over the fill of its own path by an operator of its own stay an object of its
-    /// own, as the soft mask of the graphics state applies to the two one after the other? Straight in a
-    /// knockout group it replaces the fill either way, and a type 3 glyph is one object. One under a mask
-    /// that hides or shows all of it can join the fill, and so can one the import has no room to mask alone.
+    /// own, as the soft mask of the graphics state applies to the two one after the other
+    /// ([`Self::stroke_split`])? One the import has no room to mask alone joins the fill.
     pub(super) fn masks_stroke_apart(&self) -> bool {
-        if self.open_groups.draws_elements() || self.in_type3_glyph() {
-            return false;
-        }
-        match self.mask.as_deref() {
-            Some(MaskSpec::Opacity(a)) => *a < 0.999,
-            Some(MaskSpec::Mask(_)) => self.gray_mask().is_some_and(|copy| self.has_mask_room(copy)),
-            None => false,
+        self.stroke_split().is_some_and(|(objects, points)| self.has_split_room(objects, points))
+    }
+
+    /// The object of a stroke kept apart from its fill ([`Self::masks_stroke_apart`]), pushed next, counts
+    /// with the copies made to mask objects one by one and not with the art of the file.
+    pub(super) fn count_split_stroke(&mut self) {
+        if let Some(left) = self.split_objects_left.checked_sub(1) {
+            self.split_objects_left = left;
+            self.objects_left = self.objects_left.saturating_add(1);
         }
     }
 
-    /// A stroke joined the fill of its path: warns when only the import's objects kept it from a mask of
-    /// its own ([`Self::masks_stroke_apart`]).
+    /// A stroke joined the fill of its path: warns when only the limits of the import kept it from a mask
+    /// of its own ([`Self::masks_stroke_apart`]).
     pub(super) fn warn_shared_mask(&mut self) {
-        if self.gray_mask().is_some() && !self.open_groups.draws_elements() {
+        if self.stroke_split().is_some() {
             self.warn(MASK_SHARED);
         }
     }
@@ -515,7 +558,7 @@ impl<'p> Builder<'p> {
             && !is_black_and_white(&m.art)
         {
             self.gray_masks.insert(m.art.id);
-            self.mask_copies.insert(m.art.id, MaskCopy::of(&m.art));
+            self.mask_copy(m);
         }
     }
 
@@ -571,6 +614,21 @@ impl<'p> Builder<'p> {
         } else {
             self.type3_run = Some(super::state::Type3Run { nodes, group });
         }
+    }
+
+    /// [`Self::flush_masked`] where only an overlap ends the run ([`Self::push_masked`]): the copy of the
+    /// mask counts against the limits of such copies ([`Self::has_split_room`]), and so does the group that
+    /// the run may need.
+    fn flush_split(&mut self) {
+        self.split_objects_left = self.split_objects_left.saturating_sub(1);
+        self.swap_split_limits();
+        self.flush_masked();
+        self.swap_split_limits();
+    }
+
+    fn swap_split_limits(&mut self) {
+        std::mem::swap(&mut self.objects_left, &mut self.split_objects_left);
+        std::mem::swap(&mut self.mask_points_left, &mut self.split_points_left);
     }
 
     /// The art drawn through the graphics state's soft mask since the last run of it ended
@@ -1033,9 +1091,11 @@ impl<'p> Builder<'p> {
                 continue;
             }
             // Each element takes a copy of the mask, whose objects count as the import's do, and so
-            // do those of the masks in its art ([`Self::reid`] takes them all off).
+            // do those of the masks in its art ([`Self::reid`] takes them all off). A mask with too many
+            // of those is never copied ([`MaskCopy::of`]).
             let room = mask.is_none_or(|m| {
-                in_masks_of(&m.art).is_some_and(|(nested, _)| m.art.count().saturating_add(nested).saturating_mul(art.len()) <= self.objects_left)
+                let copy = self.mask_copy(m);
+                copy.points != usize::MAX && self.objects_of_uses(copy, art.len()) <= self.objects_left
             });
             if !room {
                 out.push(n);
@@ -1643,7 +1703,7 @@ impl<'p> Builder<'p> {
                 _ => self.text.as_mut().map(|line| (line, &mut self.text_glyphs)),
             };
             if let Some((line, glyphs)) = target
-                && line.stroke_filled_at(index, h.stroke, h.overprint)
+                && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -1658,6 +1718,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let textless = line.textless;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = can_outline && line.mapped();
@@ -1667,6 +1728,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let strokes = line.split_strokes();
         if let Some((mut t, opacity, mut facts)) = line.finish() {
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
@@ -1693,18 +1755,33 @@ impl<'p> Builder<'p> {
                     .and_then(|g| g.text.object)
                     .filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object) && g.text.knockout != TextKnockout::Off));
                 facts.fill_stroke = !glyphs.is_empty() && glyphs.iter().all(|g| g.text.fill_stroke);
-                let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
-                n.opacity = opacity;
-                self.lines.insert(n.id, facts);
-                self.push_node(n);
+                self.push_line(t, opacity, facts, strokes);
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
+        } else if can_outline && textless {
+            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
+            self.push_node(n);
+        }
+    }
+
+    /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
+    /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
+    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: Vec<TextLine>) {
+        let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
+        let over = strokes.into_iter().filter_map(TextLine::finish).map(|(t, opacity, told)| {
+            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, ..told };
+            (t, opacity, facts)
+        });
+        for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
+            let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
+            n.opacity = opacity;
+            self.lines.insert(n.id, facts);
             self.push_node(n);
         }
     }
@@ -3016,46 +3093,67 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
 }
 
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
-/// objects in it. The pixels of an image are shared by its copies.
-fn points_of(n: &Node) -> usize {
+/// objects in it, and how many of them a copy of `n` does not share with it ([`MaskCopy::unshared`]). The
+/// pixels of an image are shared by its copies.
+fn points_of(n: &Node) -> (usize, usize) {
     let stops = |p: &Paint| if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 };
-    let own = match &n.kind {
-        NodeKind::Path { path, .. } => path.anchor_count(),
-        NodeKind::Mesh(m) => m.points.len(),
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len() + stops(&r.style.fill) + stops(&r.style.stroke)).sum(),
-        _ => 0,
+    let (own, unshared) = match &n.kind {
+        // The copies of a path share its anchors, in chunks of 256, until one of them changes.
+        NodeKind::Path { path, .. } => {
+            let anchors = path.anchor_count();
+            (anchors, path.subpaths.len().saturating_add(anchors / 256))
+        }
+        NodeKind::Mesh(m) => (m.points.len(), m.points.len()),
+        NodeKind::Text(t) => {
+            let held: usize = t.runs.iter().map(|r| r.text.len() + stops(&r.style.fill) + stops(&r.style.stroke)).sum();
+            (held, held)
+        }
+        _ => (0, 0),
     };
     let painted = n.appearance.items.iter().map(|i| stops(i.paint())).sum::<usize>();
-    own.saturating_add(painted).saturating_add(n.extras().colorize.as_deref().map_or(0, stops))
-}
-
-/// How many objects the masks in the art `art` of a mask hold, with the masks in theirs, and how many
-/// points ([`points_of`]) `art` and all of them hold. `None`: more objects than [`MAX_MASKS_IN_MASK`],
-/// where counting stops.
-fn in_masks_of(art: &Node) -> Option<(usize, usize)> {
-    let (mut masks, mut points) = (0usize, 0usize);
-    // Each object still to be looked at, and whether it is of a mask in `art`.
-    let mut left = vec![(art, false)];
-    while let Some((n, inside)) = left.pop() {
-        let mask = n.extras().mask.as_deref().map(|m| &*m.art);
-        let children = n.children().map_or(&[][..], Vec::as_slice);
-        masks = masks.saturating_add(usize::from(mask.is_some())).saturating_add(if inside { children.len() } else { 0 });
-        if masks > MAX_MASKS_IN_MASK {
-            return None;
-        }
-        points = points.saturating_add(points_of(n));
-        left.extend(mask.map(|m| (m, true)));
-        left.extend(children.iter().map(|c| (&**c, inside)));
-    }
-    Some((masks, points))
+    let colorized = n.extras().colorize.as_deref().map_or(0, stops);
+    (own.saturating_add(painted).saturating_add(colorized), unshared.saturating_add(colorized))
 }
 
 impl MaskCopy {
-    /// What a copy of the mask art `art` holds. One with more objects in the masks in it than are counted
-    /// ([`in_masks_of`]) has more points than there is ever room for.
-    fn of(art: &Node) -> Self {
-        let (nested, points) = in_masks_of(art).unwrap_or((MAX_MASKS_IN_MASK, usize::MAX));
-        Self { objects: art.count().saturating_add(nested), points }
+    /// What a copy of the mask art `art` holds. A mask in it that several objects use is among `counted`,
+    /// so it is not looked through again for each of them. Art with more than [`MAX_MASKS_IN_MASK`] objects
+    /// in the masks in it gets `usize::MAX` points: there is never room to copy it.
+    fn of(art: &Node, counted: &HashMap<NodeId, MaskCopy>) -> Self {
+        let mut copy = Self { objects: 0, points: 0, unshared: 0 };
+        let mut in_masks = 0usize;
+        // Each object still to be looked at, and whether it is of a mask in `art`.
+        let mut left = vec![(art, false)];
+        while let Some((n, inside)) = left.pop() {
+            let (points, unshared) = points_of(n);
+            copy.add(Self { objects: 1, points, unshared });
+            in_masks = in_masks.saturating_add(usize::from(inside));
+            if let Some(m) = n.extras().mask.as_deref() {
+                match counted.get(&m.art.id) {
+                    Some(known) => {
+                        copy.add(*known);
+                        in_masks = in_masks.saturating_add(known.objects);
+                    }
+                    None => left.push((&*m.art, true)),
+                }
+            }
+            left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
+        }
+        if in_masks > MAX_MASKS_IN_MASK {
+            copy.points = usize::MAX;
+        }
+        copy
+    }
+
+    /// How many objects a use of the art without a copy counts as ([`Builder::fresh_mask`]).
+    fn objects_of_shared(self) -> usize {
+        self.objects.saturating_add(self.unshared / POINTS_PER_OBJECT)
+    }
+
+    fn add(&mut self, other: Self) {
+        self.objects = self.objects.saturating_add(other.objects);
+        self.points = self.points.saturating_add(other.points);
+        self.unshared = self.unshared.saturating_add(other.unshared);
     }
 }
 
@@ -3381,8 +3479,9 @@ mod tests {
     }
 
     /// Each copy of a soft mask takes its points off those left, whatever ends the run of objects drawn
-    /// through it. Without enough for the run that ends and the one that starts, objects that overlap share
-    /// a mask. Without enough for one, a run is drawn through the art read, not a copy of it.
+    /// through it. The runs that only an overlap ends have points of their own. Without enough of those,
+    /// objects that overlap share a mask. Without enough of the others, a run is drawn through the art read,
+    /// not a copy of it.
     #[test]
     fn the_copies_of_a_soft_mask_stay_within_the_points_left() {
         let square = |b: &mut Builder<'_>, gray: f32| {
@@ -3390,18 +3489,20 @@ mod tests {
             ap.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(gray, gray, gray)))));
             Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1)), ap)
         };
-        // Three squares, over each other or with a run of its own each, with room for `copies` copies of
-        // the mask, less `short` points: how many masks there are, how many of them are copies, how many
-        // points are left past whole copies, and whether the import warns.
-        let drawn = |copies: usize, short: usize, ends: bool| {
+        // Three squares, over each other or with a run of its own each (`ends`), with room for so many whole
+        // copies of the mask, less so many points, for the runs that an overlap ends (`split`) and for the
+        // others (`own`): how many masks there are, how many of them are copies, how many whole copies there
+        // is still room for of each kind, and whether the import warns.
+        let drawn = |split: (usize, usize), own: (usize, usize), ends: bool| {
             with_builder(usize::MAX, usize::MAX, |b| {
                 let art = square(b, 0.5);
-                let (read, points) = (art.id, points_of(&art));
+                let (read, (points, _)) = (art.id, points_of(&art));
                 assert_eq!(points, art.path_data().map_or(0, PathData::anchor_count));
                 let spec = MaskSpec::Mask(OpacityMask::new(art, true));
                 b.note_gray(&spec);
                 b.mask = Some(Arc::new(spec));
-                b.mask_points_left = copies * points - short;
+                b.split_points_left = split.0 * points - split.1;
+                b.mask_points_left = own.0 * points - own.1;
                 for _ in 0..3 {
                     let n = square(b, 0.0);
                     b.push_masked(n);
@@ -3412,15 +3513,66 @@ mod tests {
                 b.flush_masked();
                 let ids: Vec<NodeId> = b.stack[0].children.iter().filter_map(|n| Some(n.extras().mask.as_ref()?.art.id)).collect();
                 let copied = ids.iter().filter(|id| **id != read).count();
-                (ids.len(), copied, b.mask_points_left / points, b.warnings.iter().any(|w| w == MASK_SHARED))
+                let left = (b.split_points_left / points, b.mask_points_left / points);
+                (ids.len(), copied, left, b.warnings.iter().any(|w| w == MASK_SHARED))
             })
         };
-        assert_eq!(drawn(3, 0, false), (3, 3, 0, false));
-        assert_eq!(drawn(3, 1, false), (2, 2, 0, true));
-        assert_eq!(drawn(2, 1, false), (1, 1, 0, true));
-        assert_eq!(drawn(3, 0, true), (3, 3, 0, false));
-        assert_eq!(drawn(3, 1, true), (3, 2, 0, false));
-        assert_eq!(drawn(1, 1, true), (3, 0, 0, false));
+        assert_eq!(drawn((2, 0), (1, 0), false), (3, 3, (0, 0), false));
+        assert_eq!(drawn((2, 1), (1, 0), false), (2, 2, (0, 0), true));
+        assert_eq!(drawn((1, 1), (1, 0), false), (1, 1, (0, 0), true));
+        assert_eq!(drawn((2, 0), (1, 1), false), (3, 2, (0, 0), false));
+        assert_eq!(drawn((2, 0), (3, 0), true), (3, 3, (2, 0), false));
+        assert_eq!(drawn((2, 0), (3, 1), true), (3, 2, (2, 0), false));
+        assert_eq!(drawn((2, 0), (1, 1), true), (3, 0, (2, 0), false));
+    }
+
+    /// The art of a mask with no room left for a copy counts as all the objects it is copied as when the
+    /// document gives each an id of its own, those of the masks in it included, and as more for what such a
+    /// copy does not share.
+    #[test]
+    fn mask_art_used_without_a_copy_counts_as_what_it_becomes() {
+        // How many of the import's objects a use of the mask art that `art` makes takes.
+        let taken = |art: &dyn Fn(&mut Builder<'_>) -> Node| {
+            with_builder(100_000, usize::MAX, |b| {
+                let art = art(b);
+                let id = art.id;
+                b.mask_points_left = 0;
+                let used = b.fresh_mask(OpacityMask::new(art, true));
+                assert_eq!(used.art.id, id, "not a copy");
+                100_000 - b.objects_left
+            })
+        };
+        let square =
+            |b: &mut Builder<'_>| Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+        let text = |b: &mut Builder<'_>, letters: usize| {
+            let line = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, &"a".repeat(letters), Default::default());
+            Node::new(b.id(), NodeKind::Text(Box::new(line)))
+        };
+        assert_eq!(taken(&square), 1);
+        assert_eq!(taken(&|b| text(b, 10 * POINTS_PER_OBJECT)), 1 + 10);
+        // More objects in the mask of the art than are counted for a copy.
+        let nested = 2 * MAX_MASKS_IN_MASK;
+        let holds_mask = |b: &mut Builder<'_>| {
+            let inner: Vec<_> = (0..nested).map(|_| Arc::new(Node::group(b.id(), vec![]))).collect();
+            let mut art = Node::group(b.id(), vec![]);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(b.id(), inner), true)));
+            art
+        };
+        assert_eq!(taken(&holds_mask), 2 + nested);
+        // Two objects of the art use one mask art, of an object and ten objects' worth of type.
+        let shares_mask = |b: &mut Builder<'_>| {
+            b.mask_points_left = 0;
+            let read = OpacityMask::new(text(b, 10 * POINTS_PER_OBJECT), true);
+            let masked = |b: &mut Builder<'_>| {
+                let mut n = Node::group(b.id(), vec![]);
+                n.extras_mut().mask = Some(Box::new(b.fresh_mask(read.clone())));
+                Arc::new(n)
+            };
+            let children = vec![masked(b), masked(b)];
+            b.objects_left = 100_000;
+            Node::group(b.id(), children)
+        };
+        assert_eq!(taken(&shares_mask), 1 + 2 * (1 + 1 + 10));
     }
 
     /// The points of what a copy of a soft mask holds: the masks in its art count, and so do stops of gradients
@@ -3435,8 +3587,24 @@ mod tests {
             masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::path(b.id(), path, Appearance::default()), true)));
             let text = Node::new(b.id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "abc", Default::default()))));
             let art = Node::group(b.id(), vec![Arc::new(masked), Arc::new(text)]);
-            let copy = MaskCopy::of(&art);
+            let copy = MaskCopy::of(&art, &HashMap::new());
             assert_eq!((copy.objects, copy.points), (4, 2 * anchors + 2 + 3));
+            // The two subpaths and the three letters.
+            assert_eq!(copy.unshared, 2 + 3);
+            // Two objects share a mask counted before, which holds just as many objects as a copy may.
+            let mut counted = HashMap::new();
+            let read = Arc::new(Node::group(b.id(), vec![]));
+            counted.insert(read.id, MaskCopy { objects: MAX_MASKS_IN_MASK, points: 1, unshared: 0 });
+            let masked = |id: NodeId| {
+                let mut n = Node::group(id, vec![]);
+                n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::clone(&read), ..OpacityMask::new(Node::group(id, vec![]), true) }));
+                Arc::new(n)
+            };
+            let once = MaskCopy::of(&masked(b.id()), &counted);
+            assert_eq!((once.objects, once.points), (1 + MAX_MASKS_IN_MASK, 1));
+            let children = vec![masked(b.id()), masked(b.id())];
+            let twice = MaskCopy::of(&Node::group(b.id(), children), &counted);
+            assert_eq!((twice.objects, twice.points), (3 + 2 * MAX_MASKS_IN_MASK, usize::MAX));
         });
     }
 
@@ -3616,6 +3784,34 @@ mod tests {
         assert_eq!(elements(3, 7), (1, 7), "no room for the second");
         assert_eq!(elements(MAX_MASKS_IN_MASK, 10_000), (2, 10_000 - 2 * (1 + MAX_MASKS_IN_MASK)));
         assert_eq!(elements(MAX_MASKS_IN_MASK + 1, 10_000), (1, 10_000), "too many in the mask's mask");
+    }
+
+    /// The elements that take the art read of a mask, for want of points for a copy, count it as more
+    /// objects than a copy has. The group keeps its one mask when those are too many.
+    #[test]
+    fn the_uses_of_a_mask_without_a_copy_count_before_a_group_is_taken_apart() {
+        // A mask of type as long as ten objects, for two elements, with room for `copies` copies.
+        let elements = |copies: usize, objects: usize| {
+            with_builder(objects, usize::MAX, |b| {
+                let letters = 10 * POINTS_PER_OBJECT;
+                let line = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, &"a".repeat(letters), Default::default());
+                let art = Node::new(b.id(), NodeKind::Text(Box::new(line)));
+                b.mask_points_left = copies * letters;
+                let children = [0.5, 0.25].map(|opacity| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+                    n.opacity = opacity;
+                    Arc::new(n)
+                });
+                let mut group = Node::group(b.id(), children.to_vec());
+                group.knockout = Knockout::On;
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                (b.knockout_elements(vec![Arc::new(group)], 0).len(), b.objects_left)
+            })
+        };
+        assert_eq!(elements(2, 2), (2, 0), "two copies");
+        assert_eq!(elements(1, 1 + 11), (2, 0), "a copy and the art read");
+        assert_eq!(elements(1, 1 + 10), (1, 11), "no room for the art read");
+        assert_eq!(elements(0, 2 * 11 - 1), (1, 21), "no room for the second use");
     }
 
     /// A clip group of a triangle round rectangles, each with an opacity and a blend mode of `art`.

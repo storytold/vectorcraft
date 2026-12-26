@@ -8,7 +8,7 @@
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`]. A trimmed body that
 //!   exceeds the union limit retries with its lobes.
 
-use std::cell::{LazyCell, OnceCell, RefCell};
+use std::cell::{LazyCell, RefCell};
 
 use crate::image_quad::max_stretch;
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
@@ -133,20 +133,19 @@ pub fn trimmed_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: FillRule
         if !probe_bounds(untrimmed).overlaps(probe.bounding_box()) || !segment_meets_outline(untrimmed, probe) {
             return None;
         }
-        let mut cuts = vec![0.0, 1.0];
-        cuts.extend(bp.segments().flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
-        cuts.sort_unstable_by(f64::total_cmp);
-        let spans: Vec<_> = cuts.windows(2).map(|t| (probe.subsegment(t[0]..t[1]), (t[0] + t[1]) / 2.0, OnceCell::new())).collect();
+        let (parts, mut touches) = probe_on_side(probe, bp, rule, inside);
+        // A nearby fill edge counts only where the stroke's side starts.
+        touches.extend([probe.p0, probe.p1].into_iter().filter(|&p| {
+            fill_edges(bp).any(|edge| edge.nearest(p, 1e-9).distance_sq <= PROBE_TOL * PROBE_TOL)
+                && (0..8_i32).any(|k| {
+                    let off = Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4) * (2.0 * PROBE_TOL);
+                    fill_contains(bp, rule, p + off) == inside
+                })
+        }));
         outline.hit(|path| {
             let bounds = probe_bounds(path);
-            spans.iter().any(|(span, mid, on_side)| {
-                bounds.overlaps(span.bounding_box())
-                    && *on_side.get_or_init(|| {
-                        let p = probe.eval(*mid);
-                        fill_contains(bp, rule, p) == inside || stroke_contains(bp, 0.0, PROBE_TOL, p)
-                    })
-                    && segment_meets_outline(path, *span)
-            })
+            parts.iter().any(|part| bounds.overlaps(part.bounding_box()) && segment_meets_outline(path, *part))
+                || touches.iter().any(|p| bounds.contains(*p) && paints_near(path, *p, PROBE_TOL))
         })
     })
 }
@@ -256,9 +255,11 @@ impl Windings {
 }
 
 /// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order. A part
-/// along an edge of the fill that this side starts at counts too. The points are those between the ends of
-/// `probe` that are in none of the parts, where it only touches the side, such as at a corner of the fill.
-/// The edges of the fill are gone through up to three times.
+/// within [`PROBE_TOL`] of an edge of the fill that this side starts at counts too, as far as that edge runs
+/// beside it. A strip of the side that lies between `probe` and the lines [`PROBE_TOL`] from it does not count,
+/// since nothing painted there can be seen. The points are those between the ends of `probe` that are in none of
+/// the parts, where it only touches the side, such as at a corner of the fill.
+/// The winding calculation scans the fill edges up to three times.
 pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> (Vec<Line>, Vec<Point>) {
     #[cfg(test)]
     PROBE_SPLITS.with(|splits| splits.set(splits.get() + 1));
@@ -296,20 +297,42 @@ pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside:
     // Edges that cross the probe at one point can differ there by rounding.
     let rounding = (1e-9 + 1e-12 * (probe.p0.to_vec2().hypot() + probe.p1.to_vec2().hypot())) / len;
     cuts.dedup_by(|t, before| *t - *before <= rounding);
-    let mut spans: Vec<(f64, f64)> = Vec::new();
-    for t in cuts.windows(2) {
-        let mid = 0.5 * (t[0] + t[1]);
-        if !on_side(windings.at(mid)) && !beside.iter().any(|along| on_side(along.at(mid))) {
-            continue;
-        }
-        match spans.last_mut() {
-            Some(last) if last.1 == t[0] => last.1 = t[1],
-            _ => spans.push((t[0], t[1])),
-        }
+    // A probe no longer than that still runs from one end to the other.
+    if cuts.len() == 1 {
+        cuts.push(1.0);
     }
     // A corner of the side reaches a line beside the probe this near, unless it is almost along the probe.
     let around = 1e3 * PROBE_TOL / len;
     let near = LazyCell::new(|| beside.each_ref().map(|along| along.stretches(rounding, on_side)));
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for t in cuts.windows(2) {
+        let (start, end) = (t[0], t[1]);
+        let mid = 0.5 * (start + end);
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        if on_side(windings.at(mid)) {
+            parts.push((start, end));
+        } else {
+            // An edge beside the probe can start and end between two cuts, so only what is along it counts.
+            for stretches in near.iter() {
+                let first = stretches.partition_point(|stretch| stretch.1 <= start);
+                for stretch in stretches[first..].iter().take_while(|stretch| stretch.0 < end) {
+                    let part = (stretch.0.max(start), stretch.1.min(end));
+                    // Short stretches near interior cuts can come from crossings or touches.
+                    let apart = (start <= 0.0 || part.0 - start > around) && (end >= 1.0 || end - part.1 > around);
+                    if apart || part.1 - part.0 > around || (part.0..=part.1).contains(&mid) {
+                        parts.push(part);
+                    }
+                }
+            }
+            parts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        for part in parts {
+            match spans.last_mut() {
+                Some(last) if part.0 <= last.1 => last.1 = last.1.max(part.1),
+                _ => spans.push(part),
+            }
+        }
+    }
     let touches = |t: f64| {
         let next = spans.partition_point(|span| span.1 < t);
         spans.get(next).is_none_or(|span| t < span.0)
@@ -618,13 +641,16 @@ pub(crate) fn corner_outline_hit_segment(
         }
         // Between these cuts the probe stays in or out of each outline and on one side of the path.
         // It is nearest to the canvas's round join where it is nearest to the corner.
-        let crossings =
-            |path: &BezPath| -> Vec<f64> { path.segments().flat_map(|s| s.intersect_line(probe)).map(|x| x.line_t.clamp(0.0, 1.0)).collect() };
+        let crossings = |s: PathSeg| s.intersect_line(probe).into_iter().map(|x| x.line_t.clamp(0.0, 1.0));
         let [first, second] = corner.points().map(|at| probe.nearest(at, 1e-9).t);
         let mut cuts = vec![0.0, 1.0, first, second];
-        cuts.extend(crossings(&outline.written));
-        cuts.extend(outline.drawn.as_ref().map(|(body, _)| crossings(body)).unwrap_or_default());
-        cuts.extend(side.map(|(path, ..)| crossings(path)).unwrap_or_default());
+        cuts.extend(outline.written.segments().flat_map(crossings));
+        if let Some((body, _)) = &outline.drawn {
+            cuts.extend(body.segments().flat_map(crossings));
+        }
+        if let Some((path, ..)) = side {
+            cuts.extend(fill_edges(path).flat_map(crossings));
+        }
         cuts.sort_unstable_by(f64::total_cmp);
         cuts.windows(2).filter(|t| t[1] - t[0] > 1e-9).any(|t| {
             let mid = 0.5 * (t[0] + t[1]);
