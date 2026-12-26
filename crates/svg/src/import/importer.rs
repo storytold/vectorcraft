@@ -549,16 +549,8 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        // Art made only to be compared with the symbol's doesn't count toward what the objects' filters may hold.
-        let held = self.symbols.contains_key(sym).then(|| {
-            let held = self.files.held_by_objects();
-            self.files.set_held_by_objects(0);
-            held
-        });
-        let mut kids = self.shared_children(inner, Affine::IDENTITY);
-        if let Some(held) = held {
-            self.files.set_held_by_objects(held);
-        }
+        let comparing = self.symbols.contains_key(sym);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY, comparing);
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
@@ -828,10 +820,14 @@ impl Importer {
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
-    /// too, so it isn't made for the mask.
-    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+    /// too, so it isn't made for the mask. Art made only to be compared with a symbol's (`comparing`)
+    /// doesn't count toward what the objects' filters may hold; the art of a new symbol or pattern does,
+    /// also while other art is compared.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, comparing: bool) -> Vec<Arc<Node>> {
         let in_mask = std::mem::take(&mut self.in_mask);
+        let previous_comparison = self.files.replace_comparison_budget(comparing.then_some(0));
         let children = self.children(g, acc);
+        self.files.replace_comparison_budget(previous_comparison);
         self.in_mask = in_mask;
         children
     }
@@ -1152,7 +1148,7 @@ impl Importer {
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
-        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()), false);
         self.uneven.leave(outer);
         if content.is_empty() {
             self.patterns.insert(key, None);

@@ -1773,6 +1773,47 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
 }
 
+/// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count
+/// toward the 64 MB that the files in the objects' effects may take: those past it have no filter.
+#[test]
+fn definitions_created_during_symbol_comparisons_share_the_filter_file_limit() {
+    let dir = folder("filterdefinitions");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let patterns: String = (0..most + 2)
+        .map(|i| {
+            format!(
+                r##"<pattern id="p{i}" width="50" height="50" patternUnits="userSpaceOnUse">
+                <rect width="50" height="50" filter="url(#f)"/></pattern>"##
+            )
+        })
+        .collect();
+    let uses: String = (0..most + 2).map(|i| format!(r##"<use href="#tile" fill="url(#p{i})"/>"##)).collect();
+    // Only the last use gives the tile's rect a mask. Its art introduces another symbol during the comparison.
+    let body = format!(
+        r##"<defs>
+        <filter id="f"><feImage href="img/a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>
+        <symbol id="tile" overflow="visible" mask="inherit"><rect width="50" height="50" mask="inherit"/></symbol>
+        <symbol id="nested" overflow="visible"><rect width="50" height="50" filter="url(#f)"/></symbol>
+        <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="50" height="50"><use href="#nested"/></mask>
+        {patterns}</defs>
+        <use href="#tile" fill="red"/>{uses}<use href="#tile" fill="red" mask="url(#m)"/>"##
+    );
+    let (d, w) = open_in(&dir, &body);
+    let count_filters = |root: &Node| {
+        let mut filters = 0;
+        root.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        filters
+    };
+    assert_eq!(d.patterns.len(), most + 2);
+    assert_eq!(d.patterns.iter().flat_map(|p| &p.art).map(|n| count_filters(n)).sum::<usize>(), most);
+    let nested = d.symbols.iter().find(|s| s.name == "nested").expect("the mask introduces a symbol");
+    assert_eq!(count_filters(&nested.art), 0);
+    assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+}
+
 /// A file that a filter links to and can't hold (it can't be read, isn't a raster image, or is too large)
 /// is left out with one warning. A filter that nothing uses gives none, and one whose file an image of
 /// the SVG shows gives the one of a filter that can't be kept.

@@ -157,6 +157,10 @@ pub(in crate::import) struct Files {
     held_by_filters: AtomicUsize,
     /// The bytes of them that the effects of the objects made so far hold, each object's its own.
     held_by_objects: AtomicUsize,
+    /// Is the art being made only for a comparison ([`Files::replace_comparison_budget`])?
+    comparing_objects: AtomicBool,
+    /// The bytes of them that the effects of that art hold so far.
+    held_by_comparison: AtomicUsize,
     /// The largest count of `<use>`s that link to art outside each SVG.
     outside: Mutex<HashMap<Holder, usize>>,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
@@ -1187,7 +1191,7 @@ impl Files {
     /// Does an object whose effects hold `length` bytes of the data URLs of files fit in what the
     /// objects may hold together ([`MAX_FILTER_FILES`])? They count for each object. Noted when not.
     pub(in crate::import) fn fits_object(&self, length: usize) -> bool {
-        self.fits(&self.held_by_objects, length)
+        self.fits(self.object_budget(), length)
     }
 
     /// Does any filter that is used hold a file it links to?
@@ -1197,12 +1201,25 @@ impl Files {
 
     /// The bytes that the objects' effects hold so far ([`Files::fits_object`]).
     pub(in crate::import) fn held_by_objects(&self) -> usize {
-        self.held_by_objects.load(Ordering::Relaxed)
+        self.object_budget().load(Ordering::Relaxed)
     }
 
     /// Changes [`Files::held_by_objects`] back to `held`.
     pub(in crate::import) fn set_held_by_objects(&self, held: usize) {
-        self.held_by_objects.store(held, Ordering::Relaxed);
+        self.object_budget().store(held, Ordering::Relaxed);
+    }
+
+    /// Counts what objects hold in a count of its own from here on, starting at `comparison`, for art made
+    /// only to be compared; with `None`, in the count of the document's art. Gives what to pass to go back.
+    pub(in crate::import) fn replace_comparison_budget(&self, comparison: Option<usize>) -> Option<usize> {
+        let previous = self.comparing_objects.swap(comparison.is_some(), Ordering::Relaxed);
+        let held = self.held_by_comparison.swap(comparison.unwrap_or_default(), Ordering::Relaxed);
+        previous.then_some(held)
+    }
+
+    /// The count that [`Files::replace_comparison_budget`] chose.
+    fn object_budget(&self) -> &AtomicUsize {
+        if self.comparing_objects.load(Ordering::Relaxed) { &self.held_by_comparison } else { &self.held_by_objects }
     }
 
     /// Adds `length` to `held` when that stays within [`MAX_FILTER_FILES`]; otherwise notes that files
