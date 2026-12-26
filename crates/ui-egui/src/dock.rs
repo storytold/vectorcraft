@@ -2216,7 +2216,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 33] = [
+        let changes: [(&str, Change); _] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
