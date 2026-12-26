@@ -958,6 +958,44 @@ fn color_settings_come_back_in_the_next_session() {
     assert_eq!(saved, chosen, "the file is left alone");
 }
 
+/// A script reads the Color Settings but cannot change them: they are the app's, kept in its file,
+/// and undoing or rolling back the run would leave them changed.
+#[test]
+fn a_script_reads_the_color_settings_but_does_not_change_them() {
+    let _g = restored_settings();
+    let dir = vectorcraft_testkit::TempDir::new("color-settings-script");
+    let file = dir.join("Color Settings.json");
+    let mut s = session();
+    s.attach_color_settings(file.clone());
+    let before = cms::working_settings();
+    let change = json!({"command": "edit.colorSettings", "params": {"bpc": !before.bpc}});
+    let square = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    let files = json!({"command": "action.batch", "params": {"commands": [square, change]}});
+    let actions = json!([{"set": "Set", "name": "Step", "steps": [square, change]}, {"set": "Set", "name": "Files", "steps": [files]}]);
+    let source = format!(
+        "vc.log(vc.run('edit.colorSettings', {{}}).bpc);\
+         function t(f) {{ try {{ f(); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} }}\
+         t(function () {{ vc.run('edit.colorSettings', {}); }});\
+         t(function () {{ app.doScript('Step', 'Set'); }});\
+         t(function () {{ app.doScript('Files', 'Set'); }});",
+        change["params"]
+    );
+    let art = s.doc().unwrap().doc.clone();
+    let r = exec(&mut s, "script.run", json!({"source": source, "name": "t.js", "actions": actions}));
+    let expected = json!([
+        before.bpc,
+        "a script cannot run `edit.colorSettings`",
+        "step 2 of “Step” runs `edit.colorSettings`, which a script cannot run",
+        "step 1.2 of “Files” runs `edit.colorSettings`, which a script cannot run"
+    ]);
+    assert_eq!(r["log"], expected);
+    assert_eq!(s.doc().unwrap().doc.layers, art.layers, "no step of the action ran");
+    assert_eq!(cms::working_settings(), before);
+    assert!(!file.exists(), "nothing was saved");
+    exec(&mut s, "edit.colorSettings", json!({"bpc": !before.bpc}));
+    assert!(file.exists() && cms::working_settings().bpc != before.bpc, "a person's change is saved");
+}
+
 /// #6335: saved Color Settings that can't be used (a profile that is gone, a damaged or oversized
 /// file) leave the defaults and the file as it is; the next change writes over it.
 #[test]
