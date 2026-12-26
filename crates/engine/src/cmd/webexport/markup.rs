@@ -22,6 +22,11 @@ const OPTIONAL_END: &str = "p li dt dd option optgroup rt rp td th tr tbody thea
 const ENDS_P: &str = "address article aside blockquote center dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 \
                       h3 h4 h5 h6 header hgroup hr li listing main menu nav ol p plaintext pre search section summary table ul xmp";
 
+/// The MathML elements, which stay MathML in a text element of a declared MathML namespace.
+const MATH_ELEMENTS: &str = "annotation annotation-xml maction menclose merror mfenced mfrac mglyph mi mmultiscripts mn mo mover mpadded \
+                             mphantom mprescripts mroot mrow ms mspace msqrt mstyle msub msubsup msup mtable mtd mtext mtr munder \
+                             munderover none semantics";
+
 /// The SVG elements whose names have uppercase letters, which a browser reads in any case.
 const SVG_ELEMENTS: &str = "altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix \
                             feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow \
@@ -151,8 +156,32 @@ fn comment(html: &str) -> Option<(&str, &str)> {
 
 /// Where the end tag of the element `name`, which holds text only, starts in `html` (in lowercase).
 fn end_of_text(html: &str, name: &str) -> Option<usize> {
-    let ends = |rest: &str| rest.strip_prefix(name).is_some_and(|rest| rest.starts_with(|c: char| space(c) || matches!(c, '/' | '>')));
-    html.match_indices("</").map(|(i, _)| i).find(|i| ends(&html[i + 2..]))
+    html.match_indices("</").map(|(i, _)| i).find(|i| is_end_tag(&html[*i..], name))
+}
+
+/// [`end_of_text`] as XML has it: a CDATA section, a comment or an instruction holds no end tag.
+fn end_past_sections(html: &str, name: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += html[at..].find('<')?;
+        let rest = &html[at..];
+        if is_end_tag(rest, name) {
+            return Some(at);
+        }
+        at += section_len(rest).unwrap_or(1);
+    }
+}
+
+/// The length of the CDATA section (in lowercase), the comment or the instruction that well-formed markup starts with.
+fn section_len(xml: &str) -> Option<usize> {
+    let (start, end) = [("<![cdata[", "]]>"), ("<!--", "-->"), ("<?", "?>")].into_iter().find(|(start, _)| xml.starts_with(start))?;
+    Some(start.len() + xml[start.len()..].find(end)? + end.len())
+}
+
+/// Whether `html` (in lowercase) starts with an end tag of the element `name`.
+fn is_end_tag(html: &str, name: &str) -> bool {
+    let after = html.strip_prefix("</").and_then(|tag| tag.strip_prefix(name));
+    after.is_some_and(|rest| rest.starts_with(|c: char| space(c) || matches!(c, '/' | '>')))
 }
 
 /// The name of the tag `html` starts with, after its `<` or `</`; empty when no tag starts there.
@@ -306,6 +335,8 @@ impl Space {
 struct Open {
     name: String,
     space: Space,
+    /// The markup declares `space`, on this element or on one around it.
+    declared: bool,
     /// An SVG or MathML element whose content is HTML.
     holds_html: bool,
     /// How many of [`Writer::prefixes`] stand outside of it.
@@ -315,8 +346,9 @@ struct Open {
 /// How tags close elements.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    /// As in XML, a slash closes any element, and an element of [`VOID`] may have a matching end tag after optional white
-    /// space. An element of [`VOID`] that holds text, such as `<br>x</br>`, is read as HTML. What XML does not allow is an error.
+    /// As in XML, a slash closes any element, and an element of [`VOID`] may have a matching end tag after white space,
+    /// comments and instructions. An element of [`VOID`] that holds text, such as `<br>x</br>`, is read as HTML. What XML
+    /// does not allow is an error.
     KeepSlash,
     /// As in HTML, where a slash closes no element that has an end tag. Every end tag is there.
     ExplicitEnds,
@@ -551,17 +583,30 @@ impl<'a> Writer<'a> {
         }
         self.out.push_str(blank);
         self.out.push('>');
-        self.open.push(Open { name: name.clone(), space, holds_html: holds_html(names, &name, &tag), prefixes });
+        let declared = tag.value("xmlns").is_some() || (space == around && self.open.last().is_some_and(|open| open.declared));
+        self.open.push(Open { name: name.clone(), space, declared, holds_html: holds_html(names, &name, &tag), prefixes });
         if html { self.held_text(&name, &tag) } else { Ok(()) }
     }
 
-    /// Skip a matching end tag for `name` and any white space immediately before it.
+    /// Skip a matching end tag for `name` when only white space, comments and instructions stand before it. The comments
+    /// and the instructions are written after the element.
     fn skip_end(&mut self, name: &str) {
         let html = self.html;
-        if let Some(end) = html[self.at..].trim_start_matches(space).strip_prefix("</")
+        let mut rest = html[self.at..].trim_start_matches(space);
+        let mut kept = String::new();
+        // A CDATA section is text.
+        while !rest.starts_with("<![")
+            && let Some(len) = section_len(rest)
+        {
+            let (part, after) = rest.split_at(len);
+            kept.push_str(part);
+            rest = after.trim_start_matches(space);
+        }
+        if let Some(end) = rest.strip_prefix("</")
             && tag_name(end).eq_ignore_ascii_case(name)
             && let Some(tag) = attributes(&end[name.len()..])
         {
+            self.out.push_str(&kept);
             self.go_to(tag.rest);
         }
     }
@@ -570,6 +615,15 @@ impl<'a> Writer<'a> {
     fn space(&self, name: &str, tag: &Attributes<'_>) -> Space {
         if let Some(uri) = tag.value("xmlns") {
             return Space::of(uri);
+        }
+        // XML reads the names in a declared namespace as names of it. HTML in SVG and MathML is still told by its place, and
+        // an `annotation-xml` that holds HTML says so.
+        let stays_math = |open: &Open| open.space == Space::Math && open.declared && open.name != "annotation-xml" && one_of(MATH_ELEMENTS, name);
+        if self.pass == Pass::KeepSlash
+            && let Some(open) = self.open.last()
+            && (open.space == Space::Other || stays_math(open))
+        {
+            return open.space;
         }
         match (name.to_ascii_lowercase().as_str(), self.open.last()) {
             ("svg", _) => Space::Svg,
@@ -654,7 +708,8 @@ impl<'a> Writer<'a> {
         if !raw && !matches!(name, "textarea" | "title") {
             return Ok(());
         }
-        let len = match end_of_text(&self.lower[self.at..], name) {
+        let end = if self.pass == Pass::KeepSlash { end_past_sections } else { end_of_text };
+        let len = match end(&self.lower[self.at..], name) {
             Some(len) => len,
             None if self.pass == Pass::AddEnds => self.html.len() - self.at,
             None => return Err(NOT_CLOSED),
@@ -852,6 +907,13 @@ mod tests {
             "<div xmlns:o=\"urn:o\"><o:p o:x=\"1\">a</o:p></div>",
             "<s:svg xmlns:s=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><s:foreignObject/></s:svg>",
             "<Note xmlns=\"urn:n\"><To By=\"a\">b</To></Note>",
+            // Names in a declared namespace stay in it.
+            "<Note xmlns=\"urn:n\"><svg/><math>a</math></Note>",
+            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>a<mspace width=\"1em\"/></mtext></math>",
+            // An end tag in a CDATA section is text.
+            "<textarea><![CDATA[</textarea>]]></textarea>",
+            "<title>a<![CDATA[</title>]]><![CDATA[b]]></title>",
+            "<style>/*<![CDATA[*/ a { content: \"</style>\" } /*]]>*/</style>",
         ] {
             assert_eq!(xhtml(html).as_deref(), Ok(html));
             read(html);
@@ -865,6 +927,18 @@ mod tests {
             ("a<br></br>b", "a<br />b"),
             ("a<br></br><!--> b -->", "a<br /><!--> b -->"),
             ("a<br> </br>b", "a<br />b"),
+            ("a<br><!--note--></br>b", "a<br /><!--note-->b"),
+            ("a<br> <!--> c --> <?p q?></BR>b", "a<br /><!--> c --><?p q?>b"),
+            ("<a id = \"b\"/><style><!-- <![CDATA[ --></style>", "<a id=\"b\"/><style><!-- <![CDATA[ --></style>"),
+            (
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><annotation-xml encoding=\"text/html\"><mrow/></annotation-xml></math>",
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><annotation-xml encoding=\"text/html\">\
+                 <mrow xmlns=\"http://www.w3.org/1999/xhtml\"/></annotation-xml></math>",
+            ),
+            (
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext><b>a</b></mtext></math>",
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext><b xmlns=\"http://www.w3.org/1999/xhtml\">a</b></mtext></math>",
+            ),
             ("<IMG src=\"x\"></IMG >c", "<img src=\"x\" />c"),
             ("<DIV class=\"a\"/><P>x</P>", "<div class=\"a\"/><p>x</p>"),
             ("<a id = \"b\"/><b>c</b >", "<a id=\"b\"/><b>c</b>"),
