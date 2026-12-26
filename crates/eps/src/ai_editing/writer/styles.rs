@@ -884,8 +884,9 @@ impl Writer<'_> {
     }
 
     /// Convert to Shape's, a Path effect's or a Pathfinder effect's entries ([`Self::effect_filter`])
-    /// and its filter's name. A Pathfinder effect is written with its `Command` number, the settings
-    /// the reader takes as the default Pathfinder Options, and Soft Mix's Mixing Rate as `Mix`.
+    /// and its filter's name. A Pathfinder effect is written with its `Command` number, its Pathfinder
+    /// Options and Soft Mix's Mixing Rate as `Mix`. `ExtractUnpainted` is on for the operations that
+    /// don't use it.
     fn path_entries(id: &str, p: &Value, d: &mut Entries) -> Option<&'static str> {
         Some(match id {
             "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => {
@@ -921,12 +922,13 @@ impl Writer<'_> {
             "path.outlineObject" => "Adobe Outline Type",   // brand-ok: the filter's name in the files
             "path.outlineStroke" => "Adobe Outline Stroke", // brand-ok: the filter's name in the files
             id if vectorcraft_effects::takes_pathfinder_options(id) => {
+                let options = vectorcraft_effects::PathfinderEffectOptions::from_params(p);
                 d.int("Command", crate::import::pathfinder_command(id)?);
                 d.bool("ConvertCustom", true);
-                d.bool("ExtractUnpainted", true);
+                d.bool("ExtractUnpainted", options.remove_unpainted || !crate::import::pathfinder_removes_unpainted(id));
                 d.real("Mix", if id == "pathfinder.softMix" { num(p, "mixingRate")? / 100.0 } else { 0.5 });
-                d.real("Precision", 10.0);
-                d.bool("RemovePoints", false);
+                d.real("Precision", crate::import::pathfinder_precision(options.precision));
+                d.bool("RemovePoints", options.remove_redundant_points);
                 d.real("TrapAspect", 1.0);
                 d.bool("TrapConvertCustom", false);
                 d.real("TrapMaxTint", 1.0);
@@ -1847,37 +1849,14 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Does `n`, or a shown object in it, have a stroke that paints and no fill that does? A hidden
-/// member takes no part in a Pathfinder effect.
-fn holds_stroke_only_art(n: &Node) -> bool {
-    if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| c.visible && holds_stroke_only_art(c));
-    }
-    let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
-    paints(false) && !paints(true)
-}
-
-/// Does a visible Divide or Outline effect on group `n` take in art drawn by its strokes alone
-/// ([`holds_stroke_only_art`]), which an app may leave out when it draws the effect again? The edges
-/// that an Outline before one of them leaves are drawn by their strokes alone. Trim, Merge and Crop
-/// remove any strokes, so they lose none.
-fn may_lose_strokes(n: &Node) -> bool {
-    let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
-    let visible = || n.appearance.effects.iter().filter(|e| e.visible);
-    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroke_only_art(n))
-}
-
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
 /// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no fills or
 /// strokes of its own, with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
-/// keeps its own fill rule, which the reader takes from the object and not from the style. A group
-/// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
-/// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
-/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
-/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
-/// has them. `parsed` holds the texts already parsed.
+/// keeps its own fill rule, which the reader takes from the object and not from the style. Type takes
+/// any style without Pathfinder effects that has a fill, a stroke or an effect, with its characters
+/// where the style has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
@@ -1894,7 +1873,6 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         || (!image && !(read.simple || read.stacked && paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
-        || (group && may_lose_strokes(n))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
@@ -2026,17 +2004,19 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's map `version` is left out: the file holds the warp's settings, and the reader
 /// gives every warp it reads the newest map, so a warp saved before the version existed is written
 /// with its settings as before. A Pathfinder effect's Pathfinder Options are the ones it draws with,
-/// the defaults where it holds none, and its precision is text of 9 decimals, which [`near`] compares
-/// exactly: precisions a few thousandths of a point apart are different settings, and one scaled and
-/// scaled back is the same.
+/// the defaults where it holds none, and no Divide and Outline Will Remove Unpainted Artwork for an
+/// operation that doesn't use it. Its precision is the text of the number written for it, which
+/// [`near`] compares exactly: precisions a few thousandths of a point apart are different settings,
+/// and one scaled and scaled back is the same.
 fn normalized_params(e: &Effect) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
-        let options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
+        let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
+        options.remove_unpainted &= crate::import::pathfinder_removes_unpainted(&e.id);
         if let (Value::Object(m), Value::Object(options)) = (&mut p, options.to_params()) {
             m.extend(options);
         }
-        p["precision"] = Value::String(format!("{:.9}", options.precision));
+        p["precision"] = Value::String(format!("{:.4}", crate::import::pathfinder_precision(options.precision)));
     }
     if e.id.starts_with("warp.")
         && let Value::Object(m) = &mut p

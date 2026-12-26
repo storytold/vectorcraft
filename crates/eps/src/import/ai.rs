@@ -85,7 +85,7 @@ pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number};
 
 #[cfg(test)]
 pub(super) mod tests;

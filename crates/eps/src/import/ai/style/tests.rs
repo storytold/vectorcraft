@@ -686,7 +686,7 @@ fn an_effect_not_read_here_keeps_the_drawn_look() {
 }
 
 /// The dictionary of an Effect › Pathfinder filter with `Command` `command` and `Mix` `mix`, and
-/// the other options at the values the effect reads.
+/// the others at the values that most files hold.
 fn pathfinder_keys(command: &str, mix: &str) -> String {
     format!(
         "0 /Bool (RemovePoints) ,\n{mix} /Real (Mix) ,\n1 /Bool (ConvertCustom) ,\n{command} /Int (Command) ,\n1 /Real (TrapMaxTint) ,\n\
@@ -748,7 +748,46 @@ fn each_pathfinder_command_is_read_as_its_effect() {
         let st = group_style(&[pathfinder(&pathfinder_keys(&command.to_string(), "0.5"))]);
         assert!(st.plain && st.simple && st.pathfinder, "{command}: {st:?}");
         let [e] = st.effects.as_slice() else { panic!("{command}: {st:?}") };
-        assert_eq!((e.id.as_str(), &e.params, e.visible), (id, &json!({}), true), "{command}");
+        // `ExtractUnpainted` is on.
+        let params = if matches!(command, 5 | 6) { json!({"removeUnpainted": true}) } else { json!({}) };
+        assert_eq!((e.id.as_str(), &e.params, e.visible), (id, &params, true), "{command}");
+    }
+}
+
+#[test]
+fn pathfinder_options_are_read_with_the_effect() {
+    // GUARDS: a group whose effect had an option at another value came in as its drawn look.
+    let with = |command: &str, entries: &[(&str, &str)]| {
+        entries.iter().fold(pathfinder_keys(command, "0.5"), |keys, (from, to)| keys.replace(&format!("{from} ,\n"), &format!("{to} ,\n")))
+    };
+    let (precision, points, unpainted) = ("10 /Real (Precision)", "0 /Bool (RemovePoints)", "1 /Bool (ExtractUnpainted)");
+    let cases = [
+        // Precision is in micrometers, and the effect's is in points.
+        (with("0", &[(precision, "5 /Real (Precision)")]), json!({"precision": 0.014173})),
+        (with("0", &[(precision, "352.7778 /Real (Precision)")]), json!({"precision": 1.0})),
+        // The ends of the effect's range, 0.001 to 10 pt.
+        (with("1", &[(precision, "0.3528 /Real (Precision)")]), json!({"precision": 0.001})),
+        (with("1", &[(precision, "3527.7778 /Real (Precision)")]), json!({"precision": 10.0})),
+        (with("8", &[(points, "1 /Bool (RemovePoints)")]), json!({"removeRedundantPoints": true})),
+        (with("5", &[]), json!({"removeUnpainted": true})),
+        (with("5", &[(unpainted, "0 /Bool (ExtractUnpainted)")]), json!({})),
+        (with("6", &[(unpainted, "0 /Bool (ExtractUnpainted)")]), json!({})),
+        // Trim doesn't use it.
+        (with("7", &[(unpainted, "0 /Bool (ExtractUnpainted)")]), json!({})),
+        (
+            with("5", &[(precision, "705.5556 /Real (Precision)"), (points, "1 /Bool (RemovePoints)")]),
+            json!({"precision": 2.0, "removeRedundantPoints": true, "removeUnpainted": true}),
+        ),
+        (
+            with("11", &[(precision, "705.5556 /Real (Precision)"), (points, "1 /Bool (RemovePoints)")]),
+            json!({"mixingRate": 50.0, "precision": 2.0, "removeRedundantPoints": true}),
+        ),
+    ];
+    for (keys, params) in cases {
+        let st = group_style(&[pathfinder(&keys)]);
+        assert!(st.plain && st.simple && st.pathfinder, "{keys}: {st:?}");
+        let [e] = st.effects.as_slice() else { panic!("{keys}: {st:?}") };
+        assert_eq!(e.params, params, "{keys}");
     }
 }
 
@@ -869,20 +908,33 @@ fn pathfinder_settings_this_does_not_read_keep_the_drawn_look() {
         ("missing option", add.replace("0.25 /Real (TrapThickness) ,\n", "")),
         ("missing Mix", add.replace("0.5 /Real (Mix) ,\n", "")),
         ("option of the wrong type", add.replace("10 /Real (Precision)", "10 /Int (Precision)")),
-        ("other Precision", add.replace("10 /Real (Precision)", "5 /Real (Precision)")),
+        ("missing Precision", add.replace("10 /Real (Precision) ,\n", "")),
+        ("missing RemovePoints", add.replace("0 /Bool (RemovePoints) ,\n", "")),
+        ("missing ExtractUnpainted", add.replace("1 /Bool (ExtractUnpainted) ,\n", "")),
+        ("no Precision", add.replace("10 /Real (Precision)", "0 /Real (Precision)")),
+        ("negative Precision", add.replace("10 /Real (Precision)", "-5 /Real (Precision)")),
+        // Under 0.001 pt, and over 10 pt.
+        ("small Precision", add.replace("10 /Real (Precision)", "0.35 /Real (Precision)")),
+        ("large Precision", add.replace("10 /Real (Precision)", "3528 /Real (Precision)")),
         ("huge Precision", add.replace("10 /Real (Precision)", "1e999 /Real (Precision)")),
-        ("Remove Redundant Points", add.replace("0 /Bool (RemovePoints)", "1 /Bool (RemovePoints)")),
-        ("unpainted art kept", add.replace("1 /Bool (ExtractUnpainted)", "0 /Bool (ExtractUnpainted)")),
+        ("Precision without a number", add.replace("10 /Real (Precision)", "(ten) /Real (Precision)")),
+        ("RemovePoints of 2", add.replace("0 /Bool (RemovePoints)", "2 /Bool (RemovePoints)")),
+        ("RemovePoints without a number", add.replace("0 /Bool (RemovePoints)", "(on) /Bool (RemovePoints)")),
+        ("RemovePoints as an int", add.replace("0 /Bool (RemovePoints)", "0 /Int (RemovePoints)")),
+        ("ExtractUnpainted of 2", add.replace("1 /Bool (ExtractUnpainted)", "2 /Bool (ExtractUnpainted)")),
+        ("ExtractUnpainted without a number", add.replace("1 /Bool (ExtractUnpainted)", "(on) /Bool (ExtractUnpainted)")),
+        ("ExtractUnpainted as an int", add.replace("1 /Bool (ExtractUnpainted)", "1 /Int (ExtractUnpainted)")),
+        ("ConvertCustom off", add.replace("1 /Bool (ConvertCustom)", "0 /Bool (ConvertCustom)")),
         ("other trap tint", add.replace("0.4 /Real (TrapTint)", "0.25 /Real (TrapTint)")),
+        ("other trap thickness", add.replace("0.25 /Real (TrapThickness)", "1 /Real (TrapThickness)")),
         ("Mix on Add", add.replace("0.5 /Real (Mix)", "0.3 /Real (Mix)")),
         ("Mix on Intersect", pathfinder_keys("1", "0.3")),
         ("Mix on Hard Mix", pathfinder_keys("10", "0.3")),
         ("Mix as a bool", add.replace("0.5 /Real (Mix)", "1 /Bool (Mix)")),
         ("Soft Mix with Mix as an int", pathfinder_keys("11", "0.5").replace("0.5 /Real (Mix)", "1 /Int (Mix)")),
         ("Soft Mix without Mix", pathfinder_keys("11", "0.5").replace("0.5 /Real (Mix) ,\n", "")),
-        ("Soft Mix with other Precision", pathfinder_keys("11", "0.3").replace("10 /Real (Precision)", "5 /Real (Precision)")),
-        ("Intersect with other Precision", pathfinder_keys("1", "0.5").replace("10 /Real (Precision)", "5 /Real (Precision)")),
-        ("Divide keeping unpainted art", pathfinder_keys("5", "0.5").replace("1 /Bool (ExtractUnpainted)", "0 /Bool (ExtractUnpainted)")),
+        ("Soft Mix with a large Precision", pathfinder_keys("11", "0.3").replace("10 /Real (Precision)", "3528 /Real (Precision)")),
+        ("Intersect with a large Precision", pathfinder_keys("1", "0.5").replace("10 /Real (Precision)", "3528 /Real (Precision)")),
         ("Command twice, Intersect then Add", add.replace("0 /Int (Command)", "1 /Int (Command) ,\n0 /Int (Command)")),
     ];
     for (case, keys) in cases {

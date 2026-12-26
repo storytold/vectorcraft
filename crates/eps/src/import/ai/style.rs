@@ -62,10 +62,10 @@
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
-use vectorcraft_effects::is_pathfinder;
+use vectorcraft_effects::{PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
 use super::lex::{Lexer, Tok};
@@ -166,25 +166,49 @@ pub(crate) fn pathfinder_command(id: &str) -> Option<i64> {
 }
 
 /// The keys of an Effect › Pathfinder filter's dictionary besides `Command` and `DisplayString`,
-/// each with the kind and the one value read: its Pathfinder Options, Soft Mix's mix and the Trap
-/// settings. Every operation needs each of them at this value, even where the operation doesn't use
-/// it, except that Soft Mix reads a `Mix` from 0.01 to 1 as its Mixing Rate (VectorCraft's own
-/// reader rule, learned from saved files: the rate is `Mix` times 100, within the effect's 1 to 100;
-/// a saved `Mix` outside that range keeps the drawn look).
-const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
-    ("ConvertCustom", Kind::Bool, 1.0),
-    ("ExtractUnpainted", Kind::Bool, 1.0),
-    ("Mix", Kind::Real, 0.5),
-    ("Precision", Kind::Real, 10.0),
-    ("RemovePoints", Kind::Bool, 0.0),
-    ("TrapAspect", Kind::Real, 1.0),
-    ("TrapConvertCustom", Kind::Bool, 0.0),
-    ("TrapMaxTint", Kind::Real, 1.0),
-    ("TrapReverse", Kind::Bool, 0.0),
-    ("TrapThickness", Kind::Real, 0.25),
-    ("TrapTint", Kind::Real, 0.4),
-    ("TrapTintTolerance", Kind::Real, 0.05),
+/// each with its kind and, but for the three Pathfinder Options, the one value read: Soft Mix's mix
+/// and the Trap settings. Every operation needs each of them at this value, even where the operation
+/// doesn't use it, except that Soft Mix reads a `Mix` from 0.01 to 1 as its Mixing Rate
+/// (VectorCraft's own reader rule, learned from saved files: the rate is `Mix` times 100, within the
+/// effect's 1 to 100; a saved `Mix` outside that range keeps the drawn look). The options are read
+/// by [`pathfinder_options`].
+const PATHFINDER_OPTIONS: [(&str, Kind, Option<f64>); 12] = [
+    ("ConvertCustom", Kind::Bool, Some(1.0)),
+    ("ExtractUnpainted", Kind::Bool, None),
+    ("Mix", Kind::Real, Some(0.5)),
+    ("Precision", Kind::Real, None),
+    ("RemovePoints", Kind::Bool, None),
+    ("TrapAspect", Kind::Real, Some(1.0)),
+    ("TrapConvertCustom", Kind::Bool, Some(0.0)),
+    ("TrapMaxTint", Kind::Real, Some(1.0)),
+    ("TrapReverse", Kind::Bool, Some(0.0)),
+    ("TrapThickness", Kind::Real, Some(0.25)),
+    ("TrapTint", Kind::Real, Some(0.4)),
+    ("TrapTintTolerance", Kind::Real, Some(0.05)),
 ];
+
+/// The `Precision` that stands for the default precision of a Pathfinder effect.
+const DEFAULT_PRECISION: f64 = 10.0;
+
+/// The micrometers in a point: the unit of `Precision`.
+const MICROMETERS: f64 = 25_400.0 / 72.0;
+
+/// `points` with at most 6 decimals: what the 4 decimals of a written `Precision` keep of a precision.
+fn precision_points(points: f64) -> f64 {
+    (points * 1e6).round() / 1e6
+}
+
+/// The `Precision` of a Pathfinder effect with a precision of `points`: its micrometers, or
+/// [`DEFAULT_PRECISION`] for the default precision.
+pub(crate) fn pathfinder_precision(points: f64) -> f64 {
+    let points = precision_points(points);
+    if points == PathfinderEffectOptions::default().precision { DEFAULT_PRECISION } else { points * MICROMETERS }
+}
+
+/// Does Effect › Pathfinder effect `id` use Divide and Outline Will Remove Unpainted Artwork?
+pub(crate) fn pathfinder_removes_unpainted(id: &str) -> bool {
+    matches!(id, "pathfinder.divide" | "pathfinder.outline")
+}
 
 /// A plain style's paint, as the object comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1685,8 +1709,9 @@ fn descriptor(f: &Filter, data: &Result<Vec<u8>, ()>) -> Option<Vec<(adapter::Ke
 
 /// The Effect › Pathfinder effect of [`PATHFINDER_COMMANDS`] that an integer `Command` names, when
 /// every key of [`PATHFINDER_OPTIONS`] is there with its kind and value (Soft Mix's `Mix` from 0.01
-/// to 1, as its Mixing Rate in percent) and the only other key is the `DisplayString` text, each
-/// written once. `None` for anything else, which keeps the drawn look.
+/// to 1, as its Mixing Rate in percent, and the Pathfinder Options as [`pathfinder_options`] reads
+/// them) and the only other key is the `DisplayString` text, each written once. `None` for anything
+/// else, which keeps the drawn look.
 fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     let known = f
         .kinds
@@ -1709,20 +1734,40 @@ fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     let command = f.params.get("Command").copied().filter(|c| c.is_finite() && c.fract() == 0.0 && *c >= 0.0)?;
     let id = *PATHFINDER_COMMANDS.get(usize::try_from(command as i64).ok()?)?;
     let soft_mix = id == "pathfinder.softMix";
-    let options = PATHFINDER_OPTIONS
-        .iter()
-        .all(|(key, kind, value)| f.kinds.get(*key) == Some(kind) && ((soft_mix && *key == "Mix") || f.params.get(*key) == Some(value)));
-    if !options {
+    let fixed = PATHFINDER_OPTIONS.iter().all(|(key, kind, value)| {
+        f.kinds.get(*key) == Some(kind) && (value.is_none() || (soft_mix && *key == "Mix") || f.params.get(*key).copied() == *value)
+    });
+    if !fixed {
         return None;
     }
-    let params = if soft_mix {
+    let mut params = pathfinder_options(f, id)?;
+    if soft_mix {
         let mix = f.params.get("Mix").copied().filter(|m| (0.01..=1.0).contains(m))?;
         // Rounded to six decimals: a `Mix` of 0.3 is a rate of 30.
-        json!({"mixingRate": (mix * 100.0 * 1e6).round() / 1e6})
-    } else {
-        json!({})
-    };
-    Some(Effect { id: id.into(), params, visible: f.visible })
+        params.insert("mixingRate".into(), json!((mix * 100.0 * 1e6).round() / 1e6));
+    }
+    Some(Effect { id: id.into(), params: Value::Object(params), visible: f.visible })
+}
+
+/// The Pathfinder Options in the dictionary of filter `f`, as the parameters of effect `id` that
+/// differ from its defaults: `Precision` in micrometers, within the effect's range in points,
+/// `RemovePoints` as Remove Redundant Points, and `ExtractUnpainted` as Divide and Outline Will
+/// Remove Unpainted Artwork, which the other operations are read without, as they don't use it.
+/// `None` when one of them has another value.
+fn pathfinder_options(f: &Filter, id: &str) -> Option<Map<String, Value>> {
+    let mut params = Map::new();
+    let precision = f.params.get("Precision").copied()?;
+    if precision != DEFAULT_PRECISION {
+        let points = Some(precision_points(precision / MICROMETERS)).filter(|p| PATHFINDER_EFFECT_PRECISION.contains(p))?;
+        params.insert("precision".into(), json!(points));
+    }
+    if switch(f, "RemovePoints", Kind::Bool).ok()?? {
+        params.insert("removeRedundantPoints".into(), json!(true));
+    }
+    if switch(f, "ExtractUnpainted", Kind::Bool).ok()?? && pathfinder_removes_unpainted(id) {
+        params.insert("removeUnpainted".into(), json!(true));
+    }
+    Some(params)
 }
 
 /// The fill or stroke basic filter `f` paints, `Ok(None)` when it paints nothing, `Err` when it

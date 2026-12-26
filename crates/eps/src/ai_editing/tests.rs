@@ -15793,84 +15793,148 @@ fn a_pathfinder_effect_that_draws_nothing_is_read_back() {
     same_styles(&read_back(&doc), &doc);
 }
 
-/// A Pathfinder effect that holds the default Pathfinder Options, as one applied from the Effect menu
-/// does, is read back live. The group of one with other options, whose settings the reader doesn't
-/// read, of one with a Mixing Rate under 1%, and of Trap is written as its drawn look.
+/// A Pathfinder effect with a Mixing Rate under 1% and a Trap, which the reader doesn't read, are
+/// written as their drawn look.
 #[test]
-fn a_pathfinder_effect_is_live_only_with_options_the_reader_reads() {
+fn a_pathfinder_effect_the_reader_does_not_read_is_written_as_its_drawn_look() {
     use serde_json::json;
-    let cases = [
-        ("pathfinder.divide", json!({"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false}), true),
-        ("pathfinder.softMix", json!({"mixingRate": 25.0, "precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false}), true),
-        // The default precision after a scale to 300% and back.
-        ("pathfinder.divide", json!({"precision": 0.009999999999999998}), true),
-        ("pathfinder.divide", json!({"precision": 0.012}), false),
-        ("pathfinder.divide", json!({"precision": 1.0}), false),
-        ("pathfinder.divide", json!({"removeRedundantPoints": true}), false),
-        ("pathfinder.divide", json!({"removeUnpainted": true}), false),
-        ("pathfinder.softMix", json!({"mixingRate": 0.5}), false),
-        ("pathfinder.trap", json!({}), false),
-    ];
-    for (id, params, live) in cases {
-        let effect = fx(id, params.clone());
-        let (n, _, p) = read_one(|doc| squares_with(doc, 0.0, vec![effect.clone()]));
-        assert_eq!(p.contains("(Adobe Pathfinder)"), live, "{id} {params}: {p}");
-        let ids: Vec<_> = n.appearance.effects.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, if live { vec![id] } else { vec![] }, "{id} {params}");
+    for (id, params) in [("pathfinder.softMix", json!({"mixingRate": 0.5})), ("pathfinder.trap", json!({}))] {
+        let (n, _, p) = read_one(|doc| squares_with(doc, 0.0, vec![fx(id, params.clone())]));
+        assert!(!p.contains("(Adobe Pathfinder)"), "{id} {params}: {p}");
+        assert!(n.appearance.effects.is_empty(), "{id} {params}: {:?}", n.appearance.effects);
     }
 }
 
-/// A group with Divide or Outline that has a member drawn by its stroke alone is written as its drawn
-/// look; members in nested groups count. With the member hidden or filled, or with another operation,
-/// Trim, Merge and Crop included, the effect stays live, and the reopened group keeps the member's
-/// stroke.
+/// Precision is written in micrometers, 10 for the default, Remove Redundant Points as
+/// `RemovePoints`, and Divide and Outline Will Remove Unpainted Artwork as the `ExtractUnpainted` of
+/// those two, on for every other operation. Each is read back with the live effect.
 #[test]
-fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_look() {
-    for (id, filled, nested, hidden, live) in [
-        ("pathfinder.divide", false, false, false, false),
-        ("pathfinder.divide", false, true, false, false),
-        ("pathfinder.divide", true, false, false, true),
-        ("pathfinder.divide", false, false, true, true),
-        ("pathfinder.divide", false, true, true, true),
-        ("pathfinder.outline", false, false, false, false),
-        ("pathfinder.outline", false, true, false, false),
-        ("pathfinder.outline", true, false, false, true),
-        ("pathfinder.outline", false, false, true, true),
-        ("pathfinder.outline", false, true, true, true),
-        ("pathfinder.trim", false, false, false, true),
-        ("pathfinder.trim", true, false, false, true),
-        ("pathfinder.trim", true, true, false, true),
-        ("pathfinder.trim", true, false, true, true),
-        ("pathfinder.merge", true, false, false, true),
-        ("pathfinder.merge", true, false, true, true),
-        ("pathfinder.crop", true, false, false, true),
-        ("pathfinder.crop", true, false, true, true),
-        ("pathfinder.intersect", false, false, false, true),
-        ("pathfinder.intersect", true, false, false, true),
+fn a_pathfinder_effect_is_read_back_with_its_options() {
+    use serde_json::json;
+    let defaults = json!({"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false});
+    // Each row: the effect, its parameters, the `Precision`, `RemovePoints` and `ExtractUnpainted`
+    // written, and the parameters read back.
+    let cases = [
+        ("pathfinder.divide", json!({}), ["10", "0", "0"], json!({})),
+        ("pathfinder.divide", defaults.clone(), ["10", "0", "0"], json!({})),
+        ("pathfinder.add", defaults, ["10", "0", "1"], json!({})),
+        // The default precision after a scale to 300% and back.
+        ("pathfinder.divide", json!({"precision": 0.009999999999999998}), ["10", "0", "0"], json!({})),
+        ("pathfinder.divide", json!({"precision": 0.012}), ["4.2333", "0", "0"], json!({"precision": 0.012})),
+        ("pathfinder.trim", json!({"precision": 0.001}), ["0.3528", "0", "1"], json!({"precision": 0.001})),
+        // 10 micrometers are about 0.028346 pt, and stand for the default.
+        ("pathfinder.trim", json!({"precision": 0.028346}), ["9.9998", "0", "1"], json!({"precision": 0.028346})),
+        ("pathfinder.intersect", json!({"precision": 1.0}), ["352.7778", "0", "1"], json!({"precision": 1.0})),
+        ("pathfinder.crop", json!({"precision": 10.0}), ["3527.7778", "0", "1"], json!({"precision": 10.0})),
+        ("pathfinder.merge", json!({"removeRedundantPoints": true}), ["10", "1", "1"], json!({"removeRedundantPoints": true})),
+        ("pathfinder.divide", json!({"removeUnpainted": true}), ["10", "0", "1"], json!({"removeUnpainted": true})),
+        ("pathfinder.outline", json!({"removeUnpainted": true}), ["10", "0", "1"], json!({"removeUnpainted": true})),
+        ("pathfinder.outline", json!({"removeUnpainted": false}), ["10", "0", "0"], json!({})),
+        // Subtract doesn't use it.
+        ("pathfinder.subtract", json!({"removeUnpainted": true}), ["10", "0", "1"], json!({})),
+        (
+            "pathfinder.softMix",
+            json!({"mixingRate": 25.0, "precision": 2.0, "removeRedundantPoints": true}),
+            ["705.5556", "1", "1"],
+            json!({"mixingRate": 25.0, "precision": 2.0, "removeRedundantPoints": true}),
+        ),
+    ];
+    for (id, params, [precision, points, unpainted], read) in cases {
+        let what = format!("{id} {params}");
+        let (n, warnings, p) = read_one(|doc| squares_with(doc, 0.0, vec![fx(id, params.clone())]));
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        for (value, entry) in [(precision, "/Real (Precision)"), (points, "/Bool (RemovePoints)"), (unpainted, "/Bool (ExtractUnpainted)")] {
+            assert!(p.contains(&format!("\n{value} {entry} ,")), "{what}, {value} {entry}: {p}");
+        }
+        let effects: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), &e.params)).collect();
+        assert_eq!(effects, [(id, &read)], "{what}");
+        assert_eq!(n.children().map(Vec::len), Some(2), "{what}");
+    }
+}
+
+/// The dictionary of an Add with the default options.
+#[test]
+fn a_default_add_is_written_with_the_default_pathfinder_dictionary() {
+    let (_, _, p) = read_one(|doc| squares_with(doc, 0.0, vec![fx("pathfinder.add", serde_json::json!({}))]));
+    let dictionary = "\n0 /Int (Command) ,\n1 /Bool (ConvertCustom) ,\n1 /Bool (ExtractUnpainted) ,\n0.5 /Real (Mix) ,\n\
+        10 /Real (Precision) ,\n0 /Bool (RemovePoints) ,\n1 /Real (TrapAspect) ,\n0 /Bool (TrapConvertCustom) ,\n\
+        1 /Real (TrapMaxTint) ,\n0 /Bool (TrapReverse) ,\n0.25 /Real (TrapThickness) ,\n0.4 /Real (TrapTint) ,\n\
+        0.05 /Real (TrapTintTolerance) ,\n";
+    assert!(p.contains(dictionary), "{p}");
+}
+
+/// The pieces that the Pathfinder effects of group `g` leave.
+fn pieces_of(g: &Node) -> Vec<Arc<Node>> {
+    vectorcraft_effects::pathfinder_children(None, g, None).unwrap()
+}
+
+/// Checks that pieces `back` have the paint and the bounds of pieces `made`.
+fn same_pieces(what: &str, made: &[Arc<Node>], back: &[Arc<Node>]) {
+    assert_eq!(back.len(), made.len(), "{what}: {back:?}");
+    for (a, b) in made.iter().zip(back) {
+        assert!(writer::same_appearance(&a.appearance, &b.appearance), "{what}: {b:?}, want {a:?}");
+        let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+        assert!(
+            [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max) < 0.05,
+            "{what}: {b:?}, want {a:?}"
+        );
+    }
+}
+
+/// A Pathfinder effect stays live on a group with a member drawn by its stroke alone, also in a group
+/// in the group, and draws the same pieces when the file is read back. With Divide and Outline Will
+/// Remove Unpainted Artwork, the two leave out the pieces of that member, here and in the file.
+#[test]
+fn a_pathfinder_effect_on_a_member_drawn_by_its_stroke_is_read_back() {
+    for (id, filled, nested, hidden) in [
+        ("pathfinder.divide", false, false, false),
+        ("pathfinder.divide", false, true, false),
+        ("pathfinder.divide", true, false, false),
+        ("pathfinder.divide", false, false, true),
+        ("pathfinder.divide", false, true, true),
+        ("pathfinder.outline", false, false, false),
+        ("pathfinder.outline", false, true, false),
+        ("pathfinder.outline", true, false, false),
+        ("pathfinder.outline", false, false, true),
+        ("pathfinder.outline", false, true, true),
+        ("pathfinder.trim", false, false, false),
+        ("pathfinder.trim", true, false, false),
+        ("pathfinder.trim", true, true, false),
+        ("pathfinder.trim", true, false, true),
+        ("pathfinder.merge", true, false, false),
+        ("pathfinder.merge", true, false, true),
+        ("pathfinder.crop", true, false, false),
+        ("pathfinder.crop", true, false, true),
+        ("pathfinder.intersect", false, false, false),
+        ("pathfinder.intersect", true, false, false),
     ] {
-        let what = format!("{id}, filled {filled}, nested {nested}, hidden {hidden}");
-        let (n, _, p) = read_one(|doc| {
-            let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
-            let fill = if filled { black_fill() } else { Paint::None };
-            let look = Appearance::basic(fill, solid(Color::BLACK), 2.0);
-            let mut b = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(30.0, 20.0, 70.0, 60.0)), look);
-            if nested {
-                b = group(doc, vec![b], false);
-            }
-            b.visible = !hidden;
-            let mut g = group(doc, vec![a, b], false);
-            g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
-            g
-        });
-        assert_eq!(p.contains("(Adobe Pathfinder)"), live, "{what}: {p}");
-        assert_eq!(n.appearance.effects.len(), usize::from(live), "{what}");
-        if live {
+        let counts = [false, true].map(|remove| {
+            let what = format!("{id}, filled {filled}, nested {nested}, hidden {hidden}, remove {remove}");
+            let mut made = None;
+            let (n, _, p) = read_one(|doc| {
+                let mut g = stroked_with(doc, filled, vec![fx(id, serde_json::json!({"removeUnpainted": remove}))]);
+                let mut b = g.children_mut().unwrap().pop().unwrap();
+                if nested {
+                    b = Arc::new(group(doc, vec![Arc::unwrap_or_clone(b)], false));
+                }
+                Arc::make_mut(&mut b).visible = !hidden;
+                g.children_mut().unwrap().push(b);
+                made = Some(g.clone());
+                g
+            });
+            assert!(p.contains("(Adobe Pathfinder)"), "{what}: {p}");
+            assert_eq!(n.appearance.effects.len(), 1, "{what}");
             let shown: Vec<_> = n.children().unwrap().iter().map(|c| c.visible).collect();
             assert_eq!(shown, [true, !hidden], "{what}");
             let mut strokes = 0;
             n.walk(&mut |c| strokes += usize::from(!c.appearance.stroke_paint().is_none()));
             assert!(hidden || strokes == 1, "{what}: the member's stroke stays in the group, not {strokes}");
-        }
+            let made = pieces_of(&made.unwrap());
+            same_pieces(&what, &made, &pieces_of(&n));
+            made.len()
+        });
+        let removes = matches!(id, "pathfinder.divide" | "pathfinder.outline") && !filled && !hidden;
+        assert_eq!(counts[1] < counts[0], removes, "{id}, filled {filled}, nested {nested}, hidden {hidden}: {counts:?} pieces");
     }
 }
 
@@ -15878,7 +15942,6 @@ fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_lo
 /// the same fills in the same boxes, and no strokes.
 #[test]
 fn a_trim_a_merge_and_a_crop_of_stroked_members_draw_the_same_when_read_back() {
-    let faces = |g: &Node| vectorcraft_effects::pathfinder_children(None, g, None).unwrap();
     // The front red square hides the back one inside the black square, so Crop leaves one shape.
     for (id, count) in [("pathfinder.trim", 3), ("pathfinder.merge", 2), ("pathfinder.crop", 1)] {
         let mut made = None;
@@ -15895,43 +15958,43 @@ fn a_trim_a_merge_and_a_crop_of_stroked_members_draw_the_same_when_read_back() {
             g
         });
         assert!(p.contains("(Adobe Pathfinder)"), "{id}: {p}");
-        let (made, back) = (faces(&made.unwrap()), faces(&back));
-        assert_eq!((made.len(), back.len()), (count, count), "{id}: {back:?}");
-        for (a, b) in made.iter().zip(&back) {
+        let (made, back) = (pieces_of(&made.unwrap()), pieces_of(&back));
+        assert_eq!(made.len(), count, "{id}: {made:?}");
+        same_pieces(id, &made, &back);
+        for b in &back {
             assert!(b.appearance.stroke_paint().is_none(), "{id}: {b:?}");
-            assert!(writer::same_appearance(&a.appearance, &b.appearance), "{id}: {b:?}, want {a:?}");
-            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
-            assert!(
-                [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max) < 0.05,
-                "{id}: {b:?}, want {a:?}"
-            );
         }
     }
 }
 
-/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide or an
-/// Outline after it is written as its drawn look. With Outline last or hidden, or with another
-/// operation after it, the effects stay live.
+/// Two Pathfinder effects on a group are read back live, also a Divide or an Outline after an Outline,
+/// which leaves edges with a stroke and no fill, and draw the same pieces.
 #[test]
-fn a_pathfinder_effect_that_may_lose_the_edges_of_an_outline_is_written_as_its_drawn_look() {
-    for (first, shown, second, live) in [
-        ("pathfinder.outline", true, "pathfinder.divide", false),
-        ("pathfinder.outline", true, "pathfinder.outline", false),
-        ("pathfinder.outline", true, "pathfinder.trim", true),
-        ("pathfinder.outline", true, "pathfinder.merge", true),
-        ("pathfinder.outline", true, "pathfinder.crop", true),
-        ("pathfinder.outline", false, "pathfinder.divide", true),
-        ("pathfinder.outline", false, "pathfinder.trim", true),
-        ("pathfinder.outline", true, "pathfinder.add", true),
-        ("pathfinder.divide", true, "pathfinder.outline", true),
+fn two_pathfinder_effects_on_a_group_are_read_back() {
+    for (first, shown, second) in [
+        ("pathfinder.outline", true, "pathfinder.divide"),
+        ("pathfinder.outline", true, "pathfinder.outline"),
+        ("pathfinder.outline", true, "pathfinder.trim"),
+        ("pathfinder.outline", true, "pathfinder.merge"),
+        ("pathfinder.outline", true, "pathfinder.crop"),
+        ("pathfinder.outline", false, "pathfinder.divide"),
+        ("pathfinder.outline", false, "pathfinder.trim"),
+        ("pathfinder.outline", true, "pathfinder.add"),
+        ("pathfinder.divide", true, "pathfinder.outline"),
     ] {
+        let what = format!("{first} shown {shown}, {second}");
         let mut effects = vec![fx(first, serde_json::json!({})), fx(second, serde_json::json!({}))];
         effects[0].visible = shown;
-        let mut doc = Document::new(200.0, 100.0);
-        let g = squares_with(&mut doc, 0.0, effects);
-        put(&mut doc, g);
-        let p = String::from_utf8_lossy(&export_ai_editing(&doc, &opts()).unwrap().program).into_owned();
-        assert_eq!(p.matches("(Adobe Pathfinder)").count(), if live { 2 } else { 0 }, "{first} shown {shown}, {second}: {p}");
+        let mut made = None;
+        let (n, _, p) = read_one(|doc| {
+            let g = squares_with(doc, 0.0, effects.clone());
+            made = Some(g.clone());
+            g
+        });
+        assert_eq!(p.matches("(Adobe Pathfinder)").count(), 2, "{what}: {p}");
+        let read: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+        assert_eq!(read, [(first, shown), (second, true)], "{what}");
+        same_pieces(&what, &pieces_of(&made.unwrap()), &pieces_of(&n));
     }
 }
 
@@ -15969,21 +16032,29 @@ fn hidden_named<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>, name: &str) 
 }
 
 /// The other effects of a group whose Pathfinder effect is written applied are read back live on the
-/// group of its pieces: a shadow, a glow or a feather, for an operation that may lose a member's
-/// stroke and for one with another Precision.
+/// group of its pieces: a shadow, a glow or a feather, for an operation on type and for one that the
+/// reader doesn't read.
 #[test]
 fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
     use serde_json::json;
+    fn make(doc: &mut Document, typed: bool, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+        if !typed {
+            return stroked_with(doc, true, effects);
+        }
+        let label = ann(doc);
+        with_member(doc, label, effects)
+    }
     let operations = [
-        ("pathfinder.divide", json!({}), false),
-        ("pathfinder.outline", json!({}), false),
-        ("pathfinder.trim", json!({"precision": 1.0}), true),
-        ("pathfinder.merge", json!({"precision": 1.0}), true),
-        ("pathfinder.crop", json!({"precision": 1.0}), true),
-        ("pathfinder.add", json!({"precision": 1.0}), true),
-        ("pathfinder.divide", json!({"precision": 1.0}), true),
+        ("pathfinder.divide", json!({}), true),
+        ("pathfinder.outline", json!({}), true),
+        ("pathfinder.trim", json!({}), true),
+        ("pathfinder.merge", json!({}), true),
+        ("pathfinder.crop", json!({}), true),
+        ("pathfinder.add", json!({}), true),
+        // Under the Mixing Rate the reader reads.
+        ("pathfinder.softMix", json!({"mixingRate": 0.5}), false),
         // Written with its traps beside the members.
-        ("pathfinder.trap", json!({}), true),
+        ("pathfinder.trap", json!({}), false),
     ];
     let others = [
         drop_shadow(),
@@ -15991,14 +16062,14 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
         fx("stylize.outerGlow", json!({})),
         fx("stylize.feather", json!({"radius": 7.0})),
     ];
-    for (id, params, filled) in operations {
-        let (plain, _, _) = read_one(|doc| stroked_with(doc, filled, vec![fx(id, params.clone())]));
+    for (id, params, typed) in operations {
+        let (plain, _, _) = read_one(|doc| make(doc, typed, vec![fx(id, params.clone())]));
         assert!(plain.appearance.effects.is_empty(), "{id} {params}");
         let pieces = plain.children().unwrap().len();
         assert!(pieces > 0, "{id} {params}");
         for other in &others {
             let what = format!("{id} {params}, {}", other.id);
-            let (n, warnings, p) = read_one(|doc| stroked_with(doc, filled, vec![fx(id, params.clone()), other.clone()]));
+            let (n, warnings, p) = read_one(|doc| make(doc, typed, vec![fx(id, params.clone()), other.clone()]));
             assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
             assert!(!p.contains("(Adobe Pathfinder)"), "{what}: {p}");
             assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {p}");
@@ -16064,7 +16135,7 @@ fn the_shadow_of_an_applied_pathfinder_group_stays_live_with_any_members() {
             n
         }),
     ];
-    for (id, params) in [("pathfinder.trim", json!({"precision": 1.0})), ("pathfinder.add", json!({"precision": 1.0}))] {
+    for (id, params) in [("pathfinder.trim", json!({})), ("pathfinder.add", json!({"precision": 1.0}))] {
         for (kind, make) in members {
             let what = format!("{id}, {kind}");
             let read = |effects: Vec<vectorcraft_doc::Effect>| {
@@ -16236,18 +16307,21 @@ fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
 /// group in the group, and with a shadow on the group.
 #[test]
 fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
-    use serde_json::json;
-    let params = json!({"precision": 1.0});
+    // Type among the members keeps the effect from being written live.
+    let typed = |doc: &mut Document, effects: &[vectorcraft_doc::Effect]| {
+        let label = ann(doc);
+        with_member(doc, label, effects.to_vec())
+    };
     for id in ["pathfinder.trim", "pathfinder.merge", "pathfinder.add"] {
         for shadow in [false, true] {
-            let mut effects = vec![fx(id, params.clone())];
+            let mut effects = vec![fx(id, serde_json::json!({}))];
             effects.extend(shadow.then(drop_shadow));
-            let (plain, _, _) = read_one(|doc| stroked_with(doc, true, effects.clone()));
+            let (plain, _, _) = read_one(|doc| typed(doc, &effects));
             let pieces = plain.children().unwrap().len();
             for (below, nested) in [(true, false), (false, false), (false, true)] {
-                let what = format!("{id} {params}, shadow {shadow}, below {below}, nested {nested}");
+                let what = format!("{id}, shadow {shadow}, below {below}, nested {nested}");
                 let (n, warnings, _) = read_one(|doc| {
-                    let g = stroked_with(doc, true, effects.clone());
+                    let g = typed(doc, &effects);
                     if !nested {
                         return with_hidden(doc, g, "Unseen", below);
                     }
@@ -16392,7 +16466,7 @@ fn an_applied_pathfinder_group_with_a_variable_keeps_its_binding() {
     use vectorcraft_doc::{Variable, VariableKind};
     for member in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
-        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({"precision": 1.0})), drop_shadow()]);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.softMix", serde_json::json!({"mixingRate": 0.5})), drop_shadow()]);
         let g = with_hidden(&mut doc, g, "Unseen", false);
         let id = if member { g.children().unwrap().last().unwrap().id } else { g.id };
         put(&mut doc, g);
