@@ -8,6 +8,7 @@ pub mod arrowheads;
 mod artboardalign;
 mod assets;
 pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
+pub mod actionstudio;
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -390,6 +391,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(bookmarks::specs());
+        v.extend(actionstudio::specs());
         v.extend(patch::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
@@ -1064,7 +1066,7 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::pathfinder_effect_options;
+pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;
@@ -1134,6 +1136,8 @@ pub use brushsym::{brush_targets, drawn_brush};
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).
 pub use brushsym::current_symbol;
+/// Whether anything Delete Symbol would change places a symbol, for the question it asks.
+pub use brushsym::symbol_in_use;
 
 /// Whether a symbol instance has changes of its own (Reset Symbol Instance undoes them), and the
 /// symbol that the nested symbol instance selected with Direct Selection shows (the Symbols panel

@@ -526,6 +526,8 @@ fn distribute_ruby(
             let mut base = copy_to_measure(f);
             base.runs = Vec::new();
             base.paras = Vec::new();
+            // The share it takes isn't the text its file laid out: it is composed.
+            base.source_lines = None;
             let probe = |runs: Vec<TextRun>| {
                 let mut probe = copy_to_measure(&base);
                 let styles = slice_paras(paras, first_para, &runs);
