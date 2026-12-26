@@ -2459,6 +2459,26 @@ fn a_hyphen_from_another_face_is_set_at_the_size_of_the_type() {
     assert!((hyphen.adv - other.advance(hyphen.gid) * scale).abs() < 1e-9, "{}", hyphen.adv);
 }
 
+/// Vertical type: a hyphen after an upright letter takes a cell of its own, and no cell when no font
+/// has a hyphen to draw.
+#[test]
+fn an_upright_hyphen_no_font_has_takes_no_cell() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = crate::test_fonts::limited_font("Nohyphen Sans", "NohyphenSans-Regular", "A").expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let other = db.face("Source Sans 3", "Regular").unwrap();
+    let mut glyph = synthetic_glyphs(&[(0, 1, 10.0, 'A')]).remove(0);
+    glyph.face = db.face("Nohyphen Sans", "Regular").unwrap();
+    (glyph.vertical_roman, glyph.upright) = (true, true);
+    let none = hyphen_glyph(&glyph);
+    assert_eq!((none.gid, none.adv), (0, 0.0));
+    let gid = other.glyph_for('-');
+    glyph.hyphen = Some((Arc::clone(&other), gid));
+    let drawn = hyphen_glyph(&glyph);
+    assert_eq!(drawn.gid, gid);
+    assert!(drawn.adv > other.advance(gid), "the hyphen's cell is longer than the hyphen is wide: {}", drawn.adv);
+}
+
 #[test]
 fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     use crate::composer::CustomSpacing;

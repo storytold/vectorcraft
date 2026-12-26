@@ -531,6 +531,22 @@ mod no_hyphen_tests {
         assert_eq!(ends(&on), ends(&off));
         assert!(!on.glyphs.iter().any(|g| g.len == 0), "automatic hyphenation draws no hyphen");
     }
+
+    /// A fallback font that has U+2010 and no `-` gives the hyphen too.
+    #[test]
+    fn a_fallback_font_with_only_u2010_gives_the_hyphen() {
+        let (own, other) = ("Lonely Sans", "Dash Sans");
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(own, "LonelySans-Regular", "a").expect("the test font builds")), 1);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(other, "DashSans-Regular", "\u{2010}").expect("the test font builds")), 1);
+        db.set_system_fallback(false);
+        db.write_faces().retain(|f| f.family == own || f.family == other);
+        let face = db.face(own, "Regular").expect("the font is loaded");
+        let (hyphen, gid) = crate::shape::find_hyphen(&db, &face).expect("the other font has a hyphen");
+        assert_eq!(hyphen.family, other);
+        assert_ne!(gid, 0);
+        assert_eq!(gid, hyphen.glyph_for('\u{2010}'));
+    }
 }
 
 #[cfg(all(test, feature = "bundled-fonts"))]
