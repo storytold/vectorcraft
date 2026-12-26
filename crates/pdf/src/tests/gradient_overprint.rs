@@ -848,10 +848,7 @@ fn overprinting_gradients_that_knock_out_warn_once() {
     let hue = Gradient { method: GradientMethod::HueClockwise, ..ramp(CYAN, YELLOW) };
     let contour = Gradient { kind: GradientKind::Contour, ..ramp(CYAN, TINT) };
     let mut grays = ramp(Color::gray(1.0), Color::gray(0.25));
-    grays.stops.splice(
-        1..1,
-        [GradientStop::new(0.5, Color::gray(0.75)), GradientStop::new(0.5, CYAN), GradientStop::new(0.5, Color::gray(0.5))],
-    );
+    grays.stops.splice(1..1, [GradientStop::new(0.5, Color::gray(0.75)), GradientStop::new(0.5, CYAN), GradientStop::new(0.5, Color::gray(0.5))]);
     for (case, mode, gradient) in [
         ("RGB", ColorMode::Rgb, ramp(red, Color::WHITE)),
         ("RGB whites", ColorMode::Rgb, ramp(Color::WHITE, Color::WHITE)),

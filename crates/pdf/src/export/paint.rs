@@ -1514,9 +1514,7 @@ fn image_inks(colors: impl IntoIterator<Item = Color>) -> Vec<u8> {
 fn process_ink_color(color: Color) -> Option<Color> {
     match color {
         Color::Gray { k } => Some(Color::cmyk(0.0, 0.0, 0.0, k)),
-        Color::Rgb { .. } | Color::Lab { .. } if vectorcraft_doc::overprint::is_white(&Paint::solid(color)) => {
-            Some(Color::cmyk(0.0, 0.0, 0.0, 0.0))
-        }
+        Color::Rgb { .. } | Color::Lab { .. } if vectorcraft_doc::overprint::is_white(&Paint::solid(color)) => Some(Color::cmyk(0.0, 0.0, 0.0, 0.0)),
         _ => None,
     }
 }
