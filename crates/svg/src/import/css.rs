@@ -22,19 +22,19 @@ pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 /// `font` and `marker` shorthands become their longhands, as usvg reads them for the rest of the
 /// drawing (#1557).
 pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
-    let s = strip_comments(s);
+    let s = strip_comments_in_declarations(s);
     split_decls(&s)
         .into_iter()
         .filter_map(|d| {
             let (k, v) = d.split_once(':')?;
-            let v = v.trim();
+            let k = k.trim();
+            let v = trim_value(k, v);
             let stem = v.len().checked_sub("important".len()).and_then(|i| v.get(..i).zip(v.get(i..)));
             let flagged = stem.filter(|(_, kw)| kw.eq_ignore_ascii_case("important"));
-            let (v, important) = match flagged.map(|(h, _)| h.trim_end()).and_then(|v| v.strip_suffix('!')) {
-                Some(v) => (v.trim_end(), true),
+            let (v, important) = match flagged.map(|(h, _)| trim_value(k, h)).and_then(|v| v.strip_suffix('!')) {
+                Some(v) => (trim_value(k, v), true),
                 None => (v, false),
             };
-            let k = k.trim();
             // The names of custom properties are case-sensitive.
             let k = if k.starts_with("--") { k.to_string() } else { k.to_ascii_lowercase() };
             Some((k, v.to_string(), important))
@@ -50,10 +50,17 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
         .collect()
 }
 
+/// `value` of property `name` without the spaces around it. Only those of CSS
+/// (<https://www.w3.org/TR/css-syntax-3/#whitespace>) are left out of a `white-space` and of a custom property, which
+/// can give it one: a no-break space is part of the value, which `white-space` then doesn't have.
+pub(super) fn trim_value<'a>(name: &str, value: &'a str) -> &'a str {
+    if name.eq_ignore_ascii_case("white-space") || name.starts_with("--") { value.trim_ascii() } else { value.trim() }
+}
+
 /// Is `value` one that `white-space` has? A declaration with another one counts as not written, so it doesn't
 /// override the ones before it (<https://www.w3.org/TR/css-syntax-3/#error-handling>).
 pub(super) fn is_white_space(value: &str) -> bool {
-    let value = value.trim().to_ascii_lowercase();
+    let value = value.trim_ascii().to_ascii_lowercase();
     let alone = ["normal", "pre", "pre-wrap", "pre-line", "initial", "inherit", "unset", "revert", "revert-layer"];
     if alone.contains(&value.as_str()) {
         return true;
@@ -444,13 +451,35 @@ pub(super) fn top_level_commas(list: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// `css` without its `/* … */` comments (those inside quoted strings stay).
+/// The style sheet or selector `css` without its `/* … */` comments (those inside quoted strings stay).
+/// A comment keeps the words of a declaration on its two sides apart, with a space
+/// (<https://www.w3.org/TR/css-syntax-3/#serialization>); in a selector, a space would be a combinator.
 pub(super) fn strip_comments(css: &str) -> String {
+    without_comments(css, false)
+}
+
+/// [`strip_comments`] for `css` that is declarations or a value: a `style` attribute, say.
+pub(super) fn strip_comments_in_declarations(css: &str) -> String {
+    without_comments(css, true)
+}
+
+/// [`strip_comments`]; `declarations`: `css` is all declarations, not only what its braces hold.
+fn without_comments(css: &str, declarations: bool) -> String {
+    let mut in_block = declarations;
     let mut text = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
     let mut quote = None;
     let mut escaped = false;
+    // A comment came right before.
+    let mut apart = false;
     while let Some(c) = chars.next() {
+        let is_comment = quote.is_none() && c == '/' && chars.peek() == Some(&'*');
+        if !is_comment && std::mem::take(&mut apart) {
+            let joins = variables::is_name(c) || matches!(c, '.' | '%' | '(');
+            if in_block && joins && text.ends_with(variables::is_name) {
+                text.push(' ');
+            }
+        }
         if let Some(q) = quote {
             text.push(c);
             if escaped {
@@ -463,7 +492,7 @@ pub(super) fn strip_comments(css: &str) -> String {
         } else if c == '\'' || c == '"' {
             quote = Some(c);
             text.push(c);
-        } else if c == '/' && chars.peek() == Some(&'*') {
+        } else if is_comment {
             chars.next();
             let mut prev_star = false;
             for c in chars.by_ref() {
@@ -472,7 +501,13 @@ pub(super) fn strip_comments(css: &str) -> String {
                 }
                 prev_star = c == '*';
             }
+            apart = true;
         } else {
+            match c {
+                '{' => in_block = true,
+                '}' => in_block = declarations,
+                _ => {}
+            }
             text.push(c);
         }
     }
@@ -726,7 +761,7 @@ impl Styles {
 
     /// A property specified on this element (rules and `style` beat the presentation attribute).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
-        self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+        self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| trim_value(name, v).to_string()))
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

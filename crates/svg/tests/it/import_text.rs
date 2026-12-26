@@ -1832,6 +1832,37 @@ fn white_space_takes_the_values_of_its_longhands() {
     assert_eq!(["preserve preserve", "pre nowrap", "wrap preserve wrap"].map(read), ["a b"; 3], "these aren't values");
 }
 
+/// A comment doesn't join the words beside it, and a no-break space is part of the value, in a `style` attribute, in a
+/// rule and in a variable.
+#[test]
+fn white_space_is_read_with_its_comments_and_no_break_spaces() {
+    for (value, shown) in [
+        ("pre/**/-wrap", "a b"),
+        ("pre/* one *//* two */-wrap", "a b"),
+        ("preserve\u{a0}", "a b"),
+        ("preserve\u{a0}!important", "a b"),
+        ("preserve ", "a  b"),
+        ("pre-wrap/* note */", "a  b"),
+        ("preserve/**/nowrap", "a  b"),
+    ] {
+        for (place, svg) in [
+            ("style", format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>")),
+            ("rule", format!("<style>text {{ white-space:normal;white-space:{value} }}</style><text y=\"10\">a  b</text>")),
+            ("variable", format!("<text y=\"10\" style=\"--ws:{value};white-space:var(--ws)\">a  b</text>")),
+        ] {
+            assert_eq!(texts(&open(&svg))[0].plain_text(), shown, "{place}: {value:?}");
+        }
+    }
+    // A comment in a selector is no descendant combinator.
+    let d = open("<style>.a/**/.b { white-space:pre }</style><text y=\"10\" class=\"a b\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a  b");
+    let d = open("<style>g/**/text { white-space:pre }</style><g><text y=\"10\">a  b</text></g>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+    // Braces in a value end no `style` attribute.
+    let d = open("<text y=\"10\" style=\"--c:{};white-space:normal;white-space:pre/**/-wrap\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+}
+
 /// A value from a variable overrides an `!important` one where its declaration did, and no other.
 #[test]
 fn a_white_space_from_a_variable_stays_important() {

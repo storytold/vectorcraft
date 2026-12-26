@@ -20,7 +20,7 @@ use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{self, Styles, XNode, parse_decls, strip_comments};
+use super::css::{self, Styles, XNode, parse_decls, strip_comments, strip_comments_in_declarations};
 use super::variables::content;
 use super::{Edits, SVG_NS, budget, href};
 
@@ -310,7 +310,7 @@ fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
 /// The declaration of a color in `text`: its property ([`COLORS`]), value and importance.
 fn declaration(text: &str) -> Option<(String, String, bool)> {
     let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
-    let is_color = if text.contains("/*") { name(&strip_comments(text)) } else { name(text) };
+    let is_color = if text.contains("/*") { name(&strip_comments_in_declarations(text)) } else { name(text) };
     parse_decls(text).into_iter().next().filter(|_| is_color)
 }
 
