@@ -2224,6 +2224,15 @@ fn hidden_svgs_in_a_hidden_svg_are_hidden_themselves() {
     }
 }
 
+/// Hidden `<svg>`s written with nothing between them are hidden side by side, not in one another.
+#[test]
+fn hidden_svgs_side_by_side_stay_apart() {
+    let hidden = r#"<svg display="none"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#;
+    let group = ["  Group - (hidden)", "    Path", "    Path"];
+    let expected = [&["Layer Layer 1"][..], &group, &group, &["  Path"]].concat();
+    assert_eq!(outline(&import(&beside_art(&hidden.repeat(2))).unwrap()), expected);
+}
+
 /// A hidden object alone in a hidden group, `<svg>` or `<switch>` stays hidden by itself: showing the group
 /// doesn't show it. A shown one is the hidden object itself.
 #[test]
@@ -2255,23 +2264,111 @@ fn art_hidden_with_important_imports_hidden() {
     }
 }
 
+/// Hidden art imports hidden where a rule with `display:none!important` matches it by a selector that only
+/// usvg reads (`:first-child`).
+#[test]
+fn hidden_art_that_a_first_child_rule_hides_too_imports_hidden() {
+    let sheet = "<style>g:first-child{display:none!important}</style>";
+    let body = format!(r#"{sheet}<g><g display="none"><rect width="9" height="9"/></g><circle cx="50" cy="50" r="5"/></g>"#);
+    let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+    assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected);
+}
+
+/// The opacities of the objects of `d`, each group before what it holds.
+fn opacities(d: &Document) -> Vec<f32> {
+    let mut opacities = vec![];
+    d.walk(|n| opacities.push(n.opacity));
+    opacities
+}
+
 /// What a hidden nested `<svg>` or `<switch>` takes from its parent by `inherit` is what it takes when it is
-/// shown.
+/// shown, also when the `inherit` is `!important`.
 #[test]
 fn hidden_nested_art_inherits_from_its_parent() {
     for tag in ["svg", "switch"] {
-        let opacities = |more: &str| {
-            let art = format!(r#"<{tag} opacity="inherit" {more}><rect width="9" height="9"/></{tag}>"#);
-            let body = beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#));
-            let mut opacities = vec![];
-            import(&body).unwrap().walk(|n| opacities.push(n.opacity));
-            opacities
-        };
-        // The layer, the group and its two objects, and the art beside them.
-        let expected = [1.0, 0.5, 1.0, 0.5, 1.0];
-        assert_eq!(opacities(""), expected, "{tag}");
-        assert_eq!(opacities(r#"display="none""#), expected, "{tag}");
+        for inherit in [r#"opacity="inherit""#, r#"style="opacity:inherit!important""#] {
+            for hidden in ["", r#"display="none""#] {
+                let art = format!(r#"<{tag} {inherit} {hidden}><rect width="9" height="9"/></{tag}>"#);
+                let d = import(&beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#))).unwrap();
+                // The layer, the group and its two objects, and the art beside them.
+                assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0], "{art}");
+            }
+        }
     }
+}
+
+/// Art in a hidden nested `<svg>` keeps the opacity it sets over an `inherit` of its own.
+#[test]
+fn art_in_a_hidden_nested_svg_sets_its_own_opacity() {
+    for hidden in ["", r#"display="none""#] {
+        let group = r#"<g opacity="inherit" style="opacity:1"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></g>"#;
+        let art = format!(r#"<svg style="opacity:inherit!important" {hidden}>{group}</svg>"#);
+        let d = import(&beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#))).unwrap();
+        // The layer, the group and its path, the `<svg>` with its two paths, and the art beside them.
+        assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0, 1.0, 1.0], "{art}");
+    }
+}
+
+/// A rule that only usvg reads (`:first-child`) wins over the `inherit` of a hidden nested `<svg>` as it does
+/// over that of a shown one.
+#[test]
+fn a_first_child_rule_wins_over_what_a_hidden_nested_svg_inherits() {
+    for value in ["0.25", "0.25!important"] {
+        for hidden in ["", r#"display="none""#] {
+            let art = format!(r#"<g opacity="0.5"><svg opacity="inherit" {hidden}><rect width="9" height="9"/></svg><path d="M50 50H60V60Z"/></g>"#);
+            let d = import(&beside_art(&format!("<style>g>svg:first-child{{opacity:{value}}}</style>{art}"))).unwrap();
+            assert_eq!(opacities(&d), [1.0, 0.5, 0.25, 1.0, 1.0], "{value}: {art}");
+        }
+    }
+}
+
+/// The values that hidden nested `<svg>`s take from their parents by `inherit` are written up to 1 MiB in
+/// all. An `<svg>` past that is left out with a warning.
+#[test]
+fn hidden_svgs_that_inherit_too_much_are_left_out_with_a_warning() {
+    let opacity = format!("0.5{}", "0".repeat(1997));
+    let hidden = r#"<svg display="none" opacity="inherit"><rect width="9" height="9"/></svg>"#.repeat(600);
+    let (d, w) = vectorcraft_svg::import_with_report(&beside_art(&format!(r#"<g opacity="{opacity}">{hidden}</g>"#))).unwrap();
+    assert_eq!(w, ["hidden art was left out: the styles it inherits are too long"]);
+    // 2,000 bytes for each.
+    assert_eq!(outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count(), (1 << 20) / 2000);
+}
+
+/// A hidden nested `<svg>` takes the clip path, mask, filter and overflow of its parent by `inherit` as a
+/// shown one does: from an attribute, a `style` or a rule, `!important` or not.
+#[test]
+fn a_hidden_nested_svg_inherits_the_look_of_its_parent() {
+    let defs = r##"<clipPath id="c"><rect width="90" height="90"/></clipPath><mask id="m"><rect width="90" height="90" fill="#fff"/></mask><filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"##;
+    // Each with the value it has in a `<g>` that sets none.
+    let links = [("clip-path", "url(#c)", "none"), ("mask", "url(#m)", "none"), ("filter", "url(#f)", "none")];
+    for (name, value, initial) in links.into_iter().chain([("overflow", "hidden", "visible")]) {
+        let looks = |sheet: &str, own: &str| {
+            let art = format!(r#"<svg x="5" width="40" height="40" {own}><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#);
+            let body = format!(r#"<style>{sheet}</style><defs>{defs}</defs><g {name}="{value}"><path d="M50 50H60V60Z"/>{art}</g>"#);
+            let mut looks = vec![];
+            import(&beside_art(&body)).unwrap().walk(|n| looks.push((n.kind_label(), n.extras().mask.is_some(), n.appearance.effects.len())));
+            looks
+        };
+        let without = looks("", &format!(r#"{name}="{initial}""#));
+        for (sheet, own) in [
+            (String::new(), format!(r#"{name}="inherit""#)),
+            (String::new(), format!(r#"style="{name}:inherit!important""#)),
+            (format!("g>svg{{{name}:inherit!important}}"), String::new()),
+        ] {
+            let shown = looks(&sheet, &own);
+            assert_ne!(shown, without, "{name}: {sheet} {own}");
+            assert_eq!(looks(&sheet, &format!(r#"{own} display="none""#)), shown, "{name}: {sheet} {own}");
+        }
+    }
+}
+
+/// A warning about a hidden text without an id doesn't name it by the id that import makes up for it.
+#[test]
+fn a_warning_about_hidden_text_names_no_made_up_id() {
+    let text = r##"<text display="none" x="10" y="45" font-size="36" fill="#fc0" stroke="#000" stroke-width="8" paint-order="stroke">A<tspan stroke-width="2">b</tspan></text>"##;
+    let (_, mut warnings) = vectorcraft_svg::import_with_report(&beside_art(text)).unwrap();
+    warnings.retain(|w| w.starts_with("paint-order"));
+    assert_eq!(warnings, ["paint-order on a text ignored: its characters' strokes differ"]);
 }
 
 /// A hidden `<svg>` of another namespace is no art: a `<switch>` passes it over.
@@ -2358,6 +2455,7 @@ fn hidden_svgs_that_are_not_imported_stay_out() {
         ("definitions", beside_art(&format!(r#"<defs>{hidden}</defs><symbol id="s">{hidden}</symbol><clipPath id="c">{hidden}</clipPath>"#))),
         ("a template", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href="#s"/>"##))),
         ("an entity", entity(&hidden.replace('"', "'"), "&u;&u;")),
+        ("a switch in an entity", entity("<switch display='none'><rect width='9' height='9'/></switch>", "&u;&u;")),
         ("an entity in a nested svg", entity("<g display='none'><rect width='9' height='9'/></g>", "<svg>&u;&u;</svg>")),
     ] {
         assert_eq!(outline(&import(&svg).unwrap()), ["Layer Layer 1", "  Path"], "{what}");

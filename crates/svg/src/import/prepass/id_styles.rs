@@ -118,13 +118,16 @@ pub(super) fn preserve_within(
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
         // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
-        // So does the `display` that shows an undisplayed object.
+        // So do the `display` that shows an undisplayed object and the properties in `replaced`.
         let writes = |what: &str| edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(what));
         let (is_marked, is_shown) = (writes(UNCLIPPED), writes(SHOWN));
-        let is_kept = |declaration: &simplecss::Declaration<'_>| match declaration.name {
-            "clip-path" => !is_marked,
-            "display" => !is_shown,
-            _ => true,
+        let is_kept = |declaration: &simplecss::Declaration<'_>| {
+            let is_written = match declaration.name {
+                "clip-path" => is_marked,
+                "display" => is_shown,
+                _ => false,
+            };
+            !is_written && !edits.replaced.contains(&(node.id(), declaration.name))
         };
         let style = node.attribute("style").unwrap_or_default();
         for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(node))) {

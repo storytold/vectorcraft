@@ -74,6 +74,9 @@ pub(crate) struct Edits {
     /// Declarations added to elements' `style`s, by element: (where they go, whether the element
     /// has a `style` attribute, the declarations, XML-escaped).
     styles: HashMap<roxmltree::NodeId, (usize, bool, String)>,
+    /// The properties whose declaration in `styles` takes the place of all others for the element
+    /// ([`id_styles::preserve_within`] leaves those out).
+    replaced: HashSet<(roxmltree::NodeId, &'static str)>,
     /// Where [`Edits::once`] has put a text, and what for.
     placed: HashSet<(usize, String)>,
     /// The bytes of the texts [`Edits::once`] left out.
@@ -604,6 +607,9 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     if showing.too_deep {
         found.warnings.push("hidden art was left out: it is nested too deeply".into());
     }
+    if showing.too_long {
+        found.warnings.push("hidden art was left out: the styles it inherits are too long".into());
+    }
     if showing.unstyled {
         found.warnings.push("hidden art was left out: the style sheet can't be kept when it is shown".into());
     }
@@ -619,6 +625,12 @@ struct Showing<'a> {
     css: &'a css::Styles,
     /// For each rule, does it set `display` with `!important`?
     important: Vec<bool>,
+    /// Does a rule do so whose selector the cascade doesn't support, and which may match any element?
+    unread_important: bool,
+    /// Those of [`INHERITED`] that no rule sets whose selector the cascade doesn't support.
+    inherited: Vec<&'static str>,
+    /// The bytes left for the values that [`Showing::values_inherited`] finds ([`MAX_INHERITED`]).
+    inherited_room: usize,
     has_sheet: bool,
     /// Can the rules go in the elements' `style` attributes? Found out once something needs it.
     can_move_rules: Option<bool>,
@@ -627,6 +639,8 @@ struct Showing<'a> {
     wraps: Vec<Wrap>,
     /// Was something left out that would nest too deeply?
     too_deep: bool,
+    /// Was something left out as what it inherits is past [`MAX_INHERITED`]?
+    too_long: bool,
     /// Was something left out as the rules can't move?
     unstyled: bool,
 }
@@ -635,8 +649,23 @@ impl<'a> Showing<'a> {
     fn new(svg: &'a str, xml: &roxmltree::Document, css: &'a css::Styles) -> Self {
         let has_text = |n: XNode| n.children().filter(XNode::is_text).any(|t| t.text().is_some_and(|t| !t.trim().is_empty()));
         let has_sheet = xml.descendants().any(|n| n.tag_name().name() == "style" && has_text(n));
-        let (important, _) = css.of_rules(sets_display_important);
-        Self { svg, css, important, has_sheet, can_move_rules: None, drawing: None, wraps: vec![], too_deep: false, unstyled: false }
+        let (important, unread) = css.of_rules(sets_display_important);
+        let is_read = |name: &&str| !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
+        Self {
+            svg,
+            css,
+            important,
+            unread_important: unread.contains(&true),
+            inherited: INHERITED.iter().copied().filter(is_read).collect(),
+            inherited_room: MAX_INHERITED,
+            has_sheet,
+            can_move_rules: None,
+            drawing: None,
+            wraps: vec![],
+            too_deep: false,
+            too_long: false,
+            unstyled: false,
+        }
     }
 
     fn can_move_rules(&mut self, xml: &roxmltree::Document) -> bool {
@@ -654,14 +683,15 @@ impl<'a> Showing<'a> {
             self.unstyled = true;
             return false;
         }
+        let is_important = is_important || self.unread_important && self.can_move_rules(n.document());
         found.moves_rules |= is_important;
         edits.style(self.svg, n, if is_important { "display:inline!important" } else { SHOWN });
         true
     }
 
-    /// Shows the nested `<svg>` or `<switch>` `n` in a hidden `<g>` ([`Wrap`]), as usvg drops its id. The
-    /// part of `room` left for those in it, or `None` where it is left out. The rules move, as the `<g>`
-    /// would change what they match.
+    /// Shows the nested `<svg>` or `<switch>` `n` in a hidden `<g>` ([`Wrap`]), as usvg keeps no id for a
+    /// `<switch>`, nor for a nested `<svg>` that doesn't clip. The part of `room` left for those in it, or
+    /// `None` where it is left out. The rules move, as the `<g>` would change what they match.
     fn wrap(&mut self, n: XNode, room: usize, edits: &mut Edits, found: &mut Found) -> Option<usize> {
         if !self.drawing.get_or_insert_with(|| drawing_holders(n.document())).contains(&n.id()) {
             return None;
@@ -674,11 +704,15 @@ impl<'a> Showing<'a> {
             self.unstyled = true;
             return None;
         }
+        let Some(values) = self.values_inherited(n) else {
+            self.too_long = true;
+            return None;
+        };
         let wrap = Wrap::of(self.svg, n, edits)?;
         if !self.show(n, edits, found) {
             return None;
         }
-        self.inherit(n, edits);
+        self.inherit(n, values, edits, found);
         found.moves_rules |= self.has_sheet;
         found.hidden.insert(wrap.id.clone());
         found.hidden_wraps.insert(wrap.id.clone());
@@ -686,20 +720,48 @@ impl<'a> Showing<'a> {
         Some(inner)
     }
 
-    /// Sets the properties that element `n` inherits from its parent only by `inherit` to their values, which
-    /// the `<g>` around it doesn't have.
-    fn inherit(&self, n: XNode, edits: &mut Edits) {
-        for name in ["clip-path", "filter", "mask", "opacity", "overflow"] {
-            if self.css.own(n, name).as_deref() != Some("inherit") {
+    /// The values of the [`INHERITED`] properties that element `n` takes from its parent by `inherit`. `None`,
+    /// with no room left, when they are too long.
+    fn values_inherited(&mut self, n: XNode) -> Option<Vec<(&'static str, String)>> {
+        let is_inherit = |value: &Option<String>| value.as_deref() == Some("inherit");
+        let mut values = vec![];
+        for name in &self.inherited {
+            if !is_inherit(&self.css.own(n, name)) {
                 continue;
             }
-            let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| self.css.own(a, name));
-            if let Some(value) = set.find(|value| value.as_deref() != Some("inherit")).flatten() {
-                edits.style(self.svg, n, &crate::xml_escape(&format!("{name}:{value}")));
+            if self.inherited_room == 0 {
+                return None;
             }
+            let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| self.css.own(a, name));
+            if let Some(value) = set.find(|value| !is_inherit(value)).flatten() {
+                let left = self.inherited_room.checked_sub(value.len());
+                self.inherited_room = left.unwrap_or_default();
+                left?;
+                values.push((*name, value));
+            }
+        }
+        Some(values)
+    }
+
+    /// Sets the properties of element `n` to `values` ([`Showing::values_inherited`]), which the `<g>` around
+    /// it doesn't have. An `inherit` in its `style` that is `!important` has to be left out for them, as
+    /// [`id_styles::preserve_matches`] does. They aren't `!important` themselves: usvg passes that on to what
+    /// inherits them.
+    fn inherit(&self, n: XNode, values: Vec<(&'static str, String)>, edits: &mut Edits, found: &mut Found) {
+        for (name, value) in values {
+            found.moves_rules |= css::style(n).is_some_and(|s| css::parse_decls(s).iter().any(|(k, _, important)| *important && k == name));
+            edits.replaced.insert((n.id(), name));
+            edits.style(self.svg, n, &crate::xml_escape(&format!("{name}:{value}")));
         }
     }
 }
+
+/// The properties that an element takes from its parent only by `inherit`, and that an `<svg>` or a `<switch>`
+/// is drawn with.
+const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
+
+/// The most bytes of values written for the [`INHERITED`] properties of all elements (the file is untrusted).
+const MAX_INHERITED: usize = 1 << 20;
 
 /// The declaration that shows an undisplayed element.
 const SHOWN: &str = "display:inline";

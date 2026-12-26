@@ -545,7 +545,7 @@ pub(super) fn prepare<'s>(
     let mut slot_of = HashMap::new();
     let mut inst = Instances::default();
     for (t, style_t) in xml.descendants().filter(is_text).zip(style_xml.descendants().filter(is_text)) {
-        let label = t.attribute("id").filter(|id| !made_up(id)).map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"));
+        let label = text_label(t);
         // CSS Masking Module Level 1 §6.1 (https://www.w3.org/TR/css-masking-1/#ClipPathElement):
         // text is clip path content only as a child of the `<clipPath>`.
         let clip_child = in_clip_path(t);
@@ -599,6 +599,11 @@ pub(super) fn prepare<'s>(
     }
     out.push_str(svg.get(copied..).unwrap_or(""));
     (Cow::Owned(out), slots)
+}
+
+/// What warnings call text element `t`: by its id, unless that is made up.
+fn text_label(t: XNode) -> String {
+    t.attribute("id").filter(|id| !made_up(id)).map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"))
 }
 
 /// Is `n` a child of a `<clipPath>`?
@@ -782,7 +787,7 @@ fn use_slot(
     if let Some(slot) = inst.memo.get(&key) {
         return slot.unwrap_or(shared);
     }
-    let label = style_t.attribute("id").map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"));
+    let label = text_label(style_t);
     let work = if inst.work < MAX_INSTANCE_WORK {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
