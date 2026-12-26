@@ -358,6 +358,9 @@ pub(crate) struct TextLine {
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
     /// ([`stroke_filled`](Self::stroke_filled)), those of an ActualText span among them.
     filled: Vec<Filled>,
+    /// The strokes over those of ActualText spans that show something: the index of the glyph, and of
+    /// the stroke's outline among those kept for the line ([`note_span_stroke`](Self::note_span_stroke)).
+    span_strokes: Vec<(usize, usize)>,
     /// The glyphs of ActualText spans, and the others from the first of those on, in drawing order.
     pens: Vec<SpanPen>,
     /// How many of those spans were placed since the line started ([`start_span`](Self::start_span)).
@@ -499,8 +502,9 @@ struct Slot {
 /// A glyph filled without a stroke: its font and placement, and where its text is in the line's
 /// runs (the run's index, the text's byte offset in it and its length). A glyph of an ActualText
 /// span has `actual`: `Some(true)` for a glyph whose run holds a part of the replacement text,
-/// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both), and which `glyph` of
-/// the font it is.
+/// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both), which `glyph` of the
+/// font it is, and as `part` the index among the line's filled glyphs of the one with the part, if there
+/// is one.
 #[derive(Clone, Copy, Debug)]
 struct Filled {
     font: u128,
@@ -510,6 +514,7 @@ struct Filled {
     len: usize,
     actual: Option<bool>,
     glyph: SpanGlyphId,
+    part: Option<usize>,
 }
 
 impl Filled {
@@ -638,9 +643,9 @@ fn may_stroke(
 }
 
 /// The glyphs a stroke could still go over on lines of type finished before their stroke pass
-/// could end: lines beyond the most a fill pass keeps for its stroke pass. The device isn't told
-/// where an operator starts, so a stroke pass over such a line can't be told from one over the
-/// glyphs kept: its first stroke, over a glyph finished so, may match one of them instead. The
+/// could end: lines beyond the most a fill pass keeps for its stroke pass. A stroke is matched to a
+/// glyph by its font, place and text, not by its operator, so the first stroke of a stroke pass over
+/// such a line, over a glyph finished so, may match one of the glyphs kept instead. The
 /// first [`MAX_LOST_FILLS`](Self::MAX_LOST_FILLS) are kept, those finished first: a stroke pass
 /// starts over its operator's first glyph, which is among them unless more glyphs than that were
 /// finished so before the operator, since the last stroke or anything else drawn (#8549). A
@@ -818,11 +823,11 @@ pub(crate) struct LineFacts {
     pub as_drawn: Option<Box<Spacing>>,
     /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
-    /// they overlap. `None`: it isn't told, or text knockout is off.
+    /// they overlap. `None`: they are of more than one, or text knockout is off.
     pub knockout_object: Option<usize>,
-    /// See-through type that is stroked only where the same operator fills it too (text rendering
-    /// modes 2 and 6).
-    pub fill_stroke: bool,
+    /// The numbers of the text-showing operators of its first and its last glyph, when all of its
+    /// operators fill and stroke (text rendering modes 2 and 6).
+    pub fill_stroke: Option<(usize, usize)>,
     /// How many characters the line has before each of the spaces read from its gaps, in order,
     /// without those spaces.
     pub read_spaces: Vec<usize>,
@@ -852,6 +857,11 @@ struct StrokeLayers {
 }
 
 impl LineStrokes {
+    /// The opacity of each line of strokes.
+    pub fn opacities(&self) -> Vec<f32> {
+        self.lines.iter().map(|(_, line)| line.opacity).collect()
+    }
+
     /// The strokes, finished ([`TextLine::finish`]), over the line that came in as `t` and told
     /// `facts`. Those over some of its characters alone are set where it draws them
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
@@ -1035,6 +1045,7 @@ impl TextLine {
             actual_starts: vec![],
             authored: vec![],
             filled: vec![],
+            span_strokes: vec![],
             pens: vec![],
             spans: 0,
             strokes_over: vec![],
@@ -1481,7 +1492,37 @@ impl TextLine {
             TextContent::Actual(_) | TextContent::Divided(_) => (0, 0, Some(true)),
             TextContent::Pen => (0, 0, Some(false)),
         };
-        self.filled.push(Filled { font: look.font, at, run, start, len, actual, glyph: SpanGlyphId::default() });
+        let part = match actual {
+            Some(true) => Some(self.filled.len()),
+            Some(false) => self.filled.last().and_then(|before| before.part),
+            None => None,
+        };
+        self.filled.push(Filled { font: look.font, at, run, start, len, actual, glyph: SpanGlyphId::default(), part });
+    }
+
+    /// Note that a stroke goes over the glyph of an ActualText span at `index` of
+    /// [`filled`](Self::filled), and has the outline at index `outline` of those kept for the line. Where
+    /// the text of another glyph draws this one, gives the outline of the stroke on that text, if it has
+    /// one yet.
+    pub fn note_span_stroke(&mut self, index: usize, outline: usize) -> Option<Option<usize>> {
+        self.span_strokes.push((index, outline));
+        self.part_stroke(index)
+    }
+
+    /// The strokes over glyphs of ActualText spans that have no part of the replacement text, in the
+    /// order drawn: the outline of each, and that of the stroke on the text that draws the glyph, if it
+    /// has one ([`note_span_stroke`](Self::note_span_stroke)).
+    pub fn strokes_by_type(&self) -> impl Iterator<Item = (usize, Option<usize>)> {
+        self.span_strokes.iter().filter_map(|&(index, outline)| Some((outline, self.part_stroke(index)?)))
+    }
+
+    /// The outline of the stroke on the text that draws the glyph at `index` of [`filled`](Self::filled),
+    /// if it has one. `None` for a glyph with text of its own, or that no text on the line draws.
+    fn part_stroke(&self, index: usize) -> Option<Option<usize>> {
+        let part = self.filled.get(index)?.part.filter(|part| *part != index)?;
+        // Strokes go over the glyphs in the order those were filled.
+        let stroke = self.span_strokes.binary_search_by_key(&part, |(index, _)| *index).ok();
+        Some(stroke.and_then(|at| self.span_strokes.get(at)).map(|(_, outline)| *outline))
     }
 
     /// The glyph of an ActualText span just added, filled without a stroke, is `glyph` of its font.
@@ -1967,9 +2008,14 @@ impl TextLine {
     /// or nothing: type drawn after the span is over it ([`covers`](Self::covers)). A stroke at the
     /// line's own opacity is on the characters.
     pub fn note_stroke(&mut self, opacity: f32, ink: impl FnOnce() -> Option<GlyphInk>) {
-        if same_opacity(opacity, self.opacity) {
-            return;
+        if !same_opacity(opacity, self.opacity) {
+            self.note_ink_over(ink);
         }
+    }
+
+    /// Note a stroke that comes in over the line at any opacity, as [`note_stroke`](Self::note_stroke)
+    /// does.
+    pub fn note_ink_over(&mut self, ink: impl FnOnce() -> Option<GlyphInk>) {
         (self.strokes_noted, self.laid_over) = (true, None);
         let Some(ink) = ink() else { return };
         if self.strokes_over.len() >= Self::MAX_STROKES_OVER {

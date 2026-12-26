@@ -60,6 +60,29 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
 
+/// Warning: type filled and stroked with text knockout off stayed type though the strokes of its glyphs
+/// overlap other glyphs ([`super::builder`]).
+pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
+     where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
+
+/// Warning: strokes that the replacement text of their glyphs can't show ([`super::builder`]) are over
+/// later letters that cover them in the file.
+pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement text has strokes that the text can't show: \
+     they come in as outlines over all of it, also over later letters that cover them in the file";
+
+/// Warning: a see-through glyph of text with replacement text is over one of its text object at the same
+/// place, which it replaces in the file, and the two could not go in one knockout group
+/// ([`super::builder`]).
+pub(super) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
+     they show the letters below them, which they replace in the file";
+
+/// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
+/// fills are over the fills of all of them, and strokes show through each other between type objects only
+/// ([`super::builder`]).
+pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
+     where its letters overlap, the strokes are over the fills of all of them, \
+     and they show through each other only where they are on different type objects";
+
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
@@ -306,18 +329,29 @@ pub const RESHAPED_TEXT_NOTE: &str =
 pub const CONFLICTING_GLYPHS_NOTE: &str =
     "text that uses a different glyph for a character than the rest of its font (such as an alternate letter) was kept as outlines";
 
+/// Warning: see-through, blended or masked type whose glyphs overlap and show through each other (text
+/// knockout off, or glyphs of two text objects, ISO 32000-1, 9.3.8) was kept as outlines: one type object
+/// draws its glyphs as one.
+pub const OVERLAPPING_GLYPHS_NOTE: &str = "text whose overlapping letters show through each other was kept as outlines";
+
+/// [`OVERLAPPING_GLYPHS_NOTE`] where the steps to tell whether the glyphs overlap ran out
+/// ([`super::overlap`]).
+pub(super) const UNTOLD_OVERLAPS_NOTE: &str = "text too complex to tell whether its overlapping letters show through each other was kept as outlines";
+
 /// The end of the warning that glyphs whose characters the file doesn't name were kept as
 /// outlines, after "text in" and the font's name.
 pub const UNNAMED_CHARACTERS_NOTE: &str = "whose characters the file doesn't name (U+FFFD) was kept as outlines";
 
 /// Is `note` one of the warnings that glyphs were kept as outlines ([`OUTLINED_TEXT_NOTE`],
 /// [`UNMATCHED_GLYPHS_NOTE`], [`RESHAPED_TEXT_NOTE`], [`CONFLICTING_GLYPHS_NOTE`],
-/// [`UNNAMED_CHARACTERS_NOTE`])?
+/// [`OVERLAPPING_GLYPHS_NOTE`], [`UNNAMED_CHARACTERS_NOTE`])?
 pub fn is_outlines_note(note: &str) -> bool {
     note == OUTLINED_TEXT_NOTE
         || note == UNMATCHED_GLYPHS_NOTE
         || note == RESHAPED_TEXT_NOTE
         || note == CONFLICTING_GLYPHS_NOTE
+        || note == OVERLAPPING_GLYPHS_NOTE
+        || note == UNTOLD_OVERLAPS_NOTE
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
@@ -562,19 +596,12 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        // The see-through text is matched to the paths drawn too, when what the walk found of it
-        // depends on the path after it: the interpreter leaves out some paths the walk counts, as of
-        // a shading it can't read.
-        let varies = scan.see_through_text_varies();
-        let count = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
-        let drawn = (tied || placed || varies).then(count).flatten();
-        let counted = (tied || placed) && drawn == Some(scan.paints.len());
+        let drawn = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let counted = (tied || placed) && drawn() == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
         }
-        // Without a count the page's see-through text is told as one, the same as before each path.
-        scan.match_see_through_text(drawn);
         if route {
             let mut seen = HashSet::new();
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();

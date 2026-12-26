@@ -5,11 +5,11 @@ use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
     LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
-    TextLine, TypeStroke,
+    TextLine, TextShow, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_reach::GlyphInk;
-use crate::import_scan::{ImageScope, TextKnockout, hash128};
+use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
@@ -98,7 +98,7 @@ pub(super) struct MaskCopy {
 pub(super) enum OfText {
     /// It is no line of type.
     No,
-    /// A line of type whose text object is not told from the others.
+    /// A line of type that is not of one text object with text knockout on.
     Untold,
     /// A line of type of the text object with this number.
     Object(usize),
@@ -286,16 +286,74 @@ pub(super) struct GlyphRun {
     pub(super) text: GlyphText,
 }
 
-/// What the page's walk tells of the text a glyph kept as an outline belongs to
+/// The text-showing operator (`Tj`, `TJ`, `'` or `"`) that shows a glyph kept as an outline
 /// ([`Builder::glyph_text`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct GlyphText {
-    pub(super) knockout: TextKnockout,
-    /// Glyphs that have the same number here are of one text object. `None`: it isn't told.
+    /// The operator's number, told from those of all other operators.
+    pub(super) operator: usize,
+    /// The number of its text object, whose glyphs are one element of the page. `None`: text
+    /// knockout is off.
     pub(super) object: Option<usize>,
-    /// The text is stroked only where it is filled too: a stroke over a glyph's outline is of the
-    /// operator that filled it.
+    /// Each outlined glyph is its own element, with its fill and stroke together. Text knockout is
+    /// off and its fill or stroke is see-through, blended, or under any soft mask.
+    pub(super) apart: bool,
+    /// Its fill or stroke composites with what is below it through opacity, blend mode, or a
+    /// partially transparent soft mask, regardless of text knockout. A constant zero mask draws nothing.
+    pub(super) see_through: bool,
+    /// Only the opacity of its stroke is see-through: it has no fill or an opaque one, and no blend
+    /// mode or partially transparent soft mask.
+    pub(super) stroke_alone: bool,
+    /// It both fills and strokes its glyphs.
     pub(super) fill_stroke: bool,
+    /// The glyph is of a span with replacement text.
+    pub(super) spanned: bool,
+    /// The glyph is of a span with replacement text, which drew another one of the same text object at its
+    /// place before: this one replaces that one (ISO 32000-1, 9.3.8).
+    pub(super) replaces: bool,
+}
+
+impl GlyphText {
+    /// Do glyphs of these operators composite where they overlap? At least one must be
+    /// see-through, and glyphs in the same text object with text knockout on form one element
+    /// (ISO 32000-1, 9.3.8).
+    pub(super) fn composites_with(self, other: Self) -> bool {
+        (self.see_through || other.see_through) && (self.object.is_none() || self.object != other.object)
+    }
+
+    /// Is a stroke of this operator over a `fill` of the same outline one element with it? It is when
+    /// one operator does both (ISO 32000-1, 11.7.4.4) and where their text object is one element.
+    fn strokes(self, fill: Self) -> bool {
+        self.operator == fill.operator || (self.object.is_some() && self.object == fill.object)
+    }
+}
+
+/// The text-showing operators that the interpreter is in ([`Builder::glyph_text`]).
+#[derive(Default)]
+pub(super) struct ShownText {
+    /// The open operators, each with its number and that of its text object. One is within another
+    /// where a glyph's own content, or the cell of the pattern that paints it, shows text.
+    pub(super) open: Vec<(TextShow, usize, usize)>,
+    /// How many operators began on the page.
+    pub(super) operators: usize,
+    /// How many text objects began or ended on the page.
+    pub(super) objects: usize,
+    /// The number of the text object that text drawn now is of.
+    pub(super) object: usize,
+}
+
+impl ShownText {
+    /// A text object begins or ends: text after that is of another one.
+    pub(super) fn next_object(&mut self) {
+        self.objects += 1;
+        self.object = self.objects;
+    }
+
+    /// A text-showing operator begins.
+    pub(super) fn begin(&mut self, show: TextShow) {
+        self.operators += 1;
+        self.open.push((show, self.operators, self.object));
+    }
 }
 
 impl GlyphRun {
@@ -347,10 +405,35 @@ pub(super) struct TextElement {
     id: usize,
     /// The glyphs, those next to each other that are drawn alike in one path.
     pub(super) runs: Vec<GlyphRun>,
+    /// The first path element of the last text object in the last path, where that path holds glyphs of
+    /// other text objects before it: nothing shows below any of them, so they are one path until a glyph
+    /// of that text object needs another ([`KeptGlyphs::part`]).
+    mixed: Option<usize>,
+    /// Its paths may have glyphs of several text objects.
+    multiple_objects: bool,
     /// The contours of the last glyph have a positive area.
     turns: bool,
     /// They are of a line of type: under a soft mask each path is masked on its own.
     pub(super) line: bool,
+    /// What filled the outline of this one's first glyph before it.
+    below: Option<Fill>,
+}
+
+impl TextElement {
+    /// The text object that all its glyphs are of, if they are of one with text knockout on.
+    pub(super) fn object(&self) -> Option<usize> {
+        let object = self.runs.first()?.text.object?;
+        (!self.multiple_objects && self.runs.iter().all(|r| r.text.object == Some(object))).then_some(object)
+    }
+}
+
+/// A glyph filled, kept as an outline.
+#[derive(Clone, Copy)]
+struct Fill {
+    /// The [`TextElement::id`] of its element. One merged into another ([`KeptGlyphs::merge_from`])
+    /// stands for it.
+    element: usize,
+    text: GlyphText,
 }
 
 /// The glyphs kept as outlines that are still to be written, so that the strokes of a
@@ -358,13 +441,16 @@ pub(super) struct TextElement {
 #[derive(Default)]
 pub(super) struct KeptGlyphs {
     pub(super) elements: Vec<TextElement>,
-    /// How many elements were started.
+    /// The warning for the last line of type kept as outlines.
+    pub(super) outline_note: Option<&'static str>,
+    /// The number the next element started has: at least two more than the last one's, so that a part of
+    /// that one has a number between the two.
     started: usize,
-    /// The [`TextElement::id`] of the element that last filled each outline ([`outline_key`]). One
-    /// merged into another ([`Self::merge_from`]) stands for it.
-    fills: HashMap<u128, usize>,
-    /// The index of the last element with a stroke.
-    stroked: usize,
+    /// The glyph that last filled each outline ([`outline_key`]).
+    fills: HashMap<u128, Fill>,
+    /// The index of the last element with a stroke, or that is a glyph of its own
+    /// ([`GlyphText::apart`]).
+    closed_at: usize,
     /// Type was drawn since the last glyph.
     closed: bool,
     /// How many paths the elements hold.
@@ -378,7 +464,9 @@ impl KeptGlyphs {
     /// `objects`, what is left of the import's objects, as each comes in as one. The outlines, and
     /// so the glyphs, are at most [`max_kept_length`] long, but for a first glyph longer than that.
     pub(super) fn has_room(&self, g: &GlyphRun, apart: bool, objects: usize) -> bool {
-        (!apart || self.paths < objects) && (self.length == 0 || self.length.saturating_add(g.path.elements().len()) <= max_kept_length())
+        let parted = usize::from(self.elements.last().is_some_and(|e| e.mixed.is_some()));
+        (!apart || self.paths.saturating_add(parted) < objects)
+            && (self.length == 0 || self.length.saturating_add(g.path.elements().len()) <= max_kept_length())
     }
 
     /// Does [`Self::join`] put `g` in the last path?
@@ -390,28 +478,58 @@ impl KeptGlyphs {
 
     /// Glyph `g` starts an element, of a `line` of type or not.
     pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
-        self.elements.push(TextElement { id: self.started, runs: vec![], turns: false, line });
-        self.started += 1;
+        self.elements.push(TextElement { id: self.started, runs: vec![], mixed: None, multiple_objects: false, turns: false, line, below: None });
+        self.started += 2;
         self.join(g, false);
+    }
+
+    /// The glyphs of the last text object in the last path of the element at `at` become an element of
+    /// their own after it, where that path holds others too. Gives the index of the element they are in.
+    fn part(&mut self, at: usize) -> usize {
+        let Some(e) = self.elements.get_mut(at) else { return at };
+        let (Some(from), Some(run)) = (e.mixed.take(), e.runs.last_mut()) else { return at };
+        let path = BezPath::from_vec(run.path.elements().get(from..).unwrap_or_default().to_vec());
+        run.path.truncate(from);
+        let (paint, stroke) = (run.paint.clone(), run.stroke.clone());
+        let own = GlyphRun { path, paint, opacity: run.opacity, stroke, ctm: run.ctm, overprint: run.overprint, text: run.text };
+        let part = TextElement { id: e.id + 1, runs: vec![own], mixed: None, multiple_objects: false, turns: e.turns, line: e.line, below: None };
+        self.started = self.started.max(part.id + 2);
+        self.paths += 1;
+        self.elements.insert(at + 1, part);
+        at + 1
     }
 
     /// Glyph `g` goes into the last element. When what is below it shows (`composites`), it doesn't
     /// share a path with a glyph whose contours turn the opposite way (another font's): the path
     /// would have a hole where they overlap.
     pub(super) fn join(&mut self, g: GlyphRun, composites: bool) {
-        let at = self.elements.len().saturating_sub(1);
         let shares = self.shares_path(&g, composites);
+        let mut at = self.elements.len().saturating_sub(1);
+        if !shares {
+            at = self.part(at);
+        }
         let Some(e) = self.elements.last_mut() else { return };
         self.closed = false;
         self.length = self.length.saturating_add(g.path.elements().len());
         if g.stroke.is_none() {
-            self.fills.insert(outline_key(&g.path), e.id);
-        } else {
-            self.stroked = at;
+            let below = self.fills.insert(outline_key(&g.path), Fill { element: e.id, text: g.text });
+            if e.runs.is_empty() {
+                e.below = below;
+            }
+        }
+        if g.stroke.is_some() || g.text.apart {
+            self.closed_at = at;
         }
         e.turns = kurbo::Shape::area(&g.path) > 0.0;
         match e.runs.last_mut() {
-            Some(r) if shares => r.path.extend(g.path.iter()),
+            Some(r) if shares => {
+                if r.text.object != g.text.object {
+                    e.mixed = Some(r.path.elements().len());
+                    e.multiple_objects = true;
+                }
+                r.text = GlyphText { spanned: r.text.spanned || g.text.spanned, replaces: r.text.replaces || g.text.replaces, ..g.text };
+                r.path.extend(g.path.iter());
+            }
             _ => {
                 self.paths += 1;
                 e.runs.push(g);
@@ -425,40 +543,71 @@ impl KeptGlyphs {
         self.closed = true;
     }
 
-    /// Is `g` drawn like the last glyph, with no type drawn between the two?
-    pub(super) fn continues(&self, g: &GlyphRun) -> bool {
-        !self.closed && self.last().is_some_and(|r| r.draws_as(g))
+    /// Is `g` drawn like the last glyph, with no type drawn between the two? When what is below it
+    /// shows (`composites`), it is of the same text object too: one over glyphs of another text object
+    /// shows them.
+    pub(super) fn continues(&self, g: &GlyphRun, composites: bool) -> bool {
+        !self.closed && self.last().is_some_and(|r| r.draws_as(g) && (!composites || r.text.object == g.text.object))
     }
 
     fn last(&self) -> Option<&GlyphRun> {
         self.elements.last()?.runs.last()
     }
 
-    /// Is `g` of the text object of the last glyph?
+    /// Is `g` of the text object of the last glyph, whose text is one element?
     pub(super) fn same_object(&self, g: &GlyphRun) -> bool {
         g.text.object.is_some() && self.last().is_some_and(|r| r.text.object == g.text.object)
     }
 
     /// The element whose fill of the same outline glyph `g` strokes, as the operator that filled it
-    /// or in the same text object. An operator draws no stroke between its fills, so it is none
-    /// before the last element with a stroke.
+    /// or in the same text object ([`GlyphText::strokes`]). An operator draws no stroke between its
+    /// fills, so it is none before the last element with a stroke, nor before a glyph that is an
+    /// element of its own.
     pub(super) fn filled(&self, g: &GlyphRun) -> Option<usize> {
-        if g.stroke.is_none() || !(g.text.fill_stroke || self.same_object(g)) {
-            return None;
-        }
-        let id = *self.fills.get(&outline_key(&g.path))?;
-        let at = self.elements.partition_point(|e| e.id <= id).checked_sub(1)?;
-        (at >= self.stroked).then_some(at)
+        let fill = self.fills.get(&outline_key(&g.path)).filter(|f| g.stroke.is_some() && g.text.strokes(f.text))?;
+        // A glyph that went to an element of its text object ([`Self::part`]) is in the one numbered next.
+        let after = self.elements.binary_search_by_key(&(fill.element + 1), |e| e.id).ok();
+        let own = after.filter(|&at| self.elements[at].runs.first().is_some_and(|r| r.text.object == fill.text.object));
+        let at = own.or_else(|| self.elements.partition_point(|e| e.id <= fill.element).checked_sub(1))?;
+        (at >= self.closed_at).then_some(at)
     }
 
-    /// The elements from the one at `at` on become one. An operator strokes its glyphs after it
-    /// filled them all, so those filled after the glyph a stroke goes over are of its operator too.
+    /// The element of the glyph that `g` strokes, as the operator that filled it, where each of the
+    /// operator's glyphs is an element of its own ([`GlyphText::apart`]).
+    pub(super) fn filled_apart(&self, g: &GlyphRun) -> Option<usize> {
+        if g.stroke.is_none() || !g.text.apart {
+            return None;
+        }
+        let fill = self.fills.get(&outline_key(&g.path)).filter(|f| f.text.operator == g.text.operator)?;
+        self.elements.binary_search_by_key(&fill.element, |e| e.id).ok()
+    }
+
+    /// Glyph `g`, a stroke, goes over the glyph that is the element at `at` ([`Self::filled_apart`]), in a
+    /// path of its own. The operator's next stroke of the same outline goes over the glyph it filled there
+    /// before that one.
+    pub(super) fn stroke_apart(&mut self, at: usize, g: GlyphRun) {
+        let Some(e) = self.elements.get_mut(at) else { return };
+        match e.below.filter(|f| f.text.operator == g.text.operator) {
+            Some(below) => self.fills.insert(outline_key(&g.path), below),
+            None => self.fills.remove(&outline_key(&g.path)),
+        };
+        self.length = self.length.saturating_add(g.path.elements().len());
+        self.closed_at = self.closed_at.max(at);
+        self.paths += 1;
+        e.runs.push(g);
+    }
+
+    /// The elements from the one at `at` on become one, less the glyphs of other text objects before
+    /// the last one in it. An operator strokes its glyphs after it filled them all, so those filled after
+    /// the glyph a stroke goes over are of its operator too.
     pub(super) fn merge_from(&mut self, at: usize) {
+        let at = self.part(at);
         let mut later = self.elements.split_off(at.saturating_add(1).min(self.elements.len()));
         if let Some(e) = self.elements.last_mut() {
             for l in &mut later {
                 e.runs.append(&mut l.runs);
-                e.turns = l.turns;
+                (e.turns, e.mixed) = (l.turns, l.mixed);
+                e.multiple_objects |= l.multiple_objects;
             }
         }
     }
@@ -641,6 +790,8 @@ pub(super) struct Builder<'p> {
     pub(super) shared_pages: bool,
     /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
     pub(super) fits_art: bool,
+    /// The text-showing operators read now.
+    pub(super) shown: ShownText,
     /// The glyphs kept as outlines since anything else was written ([`Builder::write_glyphs`]).
     pub(super) glyphs: KeptGlyphs,
     pub(super) type3_run: Option<Type3Run>,
@@ -762,8 +913,15 @@ pub(super) struct Builder<'p> {
     pub(super) cover_corners_left: usize,
     /// How many more open frames may be looked through ([`Builder::art_below`]).
     pub(super) below_frames_left: usize,
+    /// How many more steps may be taken to tell whether glyphs overlap ([`super::overlap`]).
+    pub(super) overlap_work_left: usize,
     /// How many more pairs of lines of glyphs may be compared ([`Builder::under_strokes`]).
     pub(super) line_pairs_left: usize,
+    /// Remaining work for measuring earlier art and comparing runs when a redraw replaces a glyph.
+    pub(super) replaced_looks_left: usize,
+    /// The text object of each outline or knockout group from a span with replacement text, and
+    /// whether it contains type or a glyph drawn for the first time at its position in that object.
+    pub(super) span_art: HashMap<NodeId, (usize, bool)>,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object
@@ -1086,6 +1244,19 @@ mod glyph_run_tests {
         GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, ctm: Affine::IDENTITY, overprint: false, text }
     }
 
+    /// [`glyph`] as the text-showing operator with this number shows it.
+    fn glyph_of(operator: usize, x: f64, stroke: Option<StrokeProps>) -> GlyphRun {
+        let mut g = glyph(x, stroke);
+        g.text.operator = operator;
+        g
+    }
+
+    /// Where each glyph of the elements starts, and whether it is a stroke.
+    fn starts(kept: &KeptGlyphs) -> Vec<Vec<(f64, bool)>> {
+        let start = |r: &GlyphRun| (kurbo::Shape::bounding_box(&r.path).x0, r.stroke.is_some());
+        kept.elements.iter().map(|e| e.runs.iter().map(start).collect()).collect()
+    }
+
     /// A line that its matrix makes wider across than down reaches as far as its widest part.
     #[test]
     fn a_stretched_stroke_overlaps_as_far_as_its_widest_part() {
@@ -1122,25 +1293,119 @@ mod glyph_run_tests {
     /// stroke goes over it once the operator's strokes are drawn.
     #[test]
     fn the_strokes_of_an_operator_join_all_the_lines_it_filled() {
-        let stroke = |x: f64| glyph(x, Some(StrokeProps::default()));
+        let stroke = |operator, x| glyph_of(operator, x, Some(StrokeProps::default()));
         let mut kept = KeptGlyphs::default();
-        for x in [0.0, 20.0, 40.0, 60.0] {
-            kept.start(glyph(x, None), true);
+        for (operator, x) in [(1, 0.0), (2, 20.0), (2, 40.0), (2, 60.0)] {
+            kept.start(glyph_of(operator, x, None), true);
         }
-        assert_eq!(kept.filled(&stroke(80.0)), None, "no glyph is filled there");
-        assert_eq!(kept.filled(&glyph(20.0, None)), None, "a fill goes over none");
-        assert_eq!(kept.filled(&stroke(20.0)), Some(1));
+        assert_eq!(kept.filled(&stroke(2, 80.0)), None, "no glyph is filled there");
+        assert_eq!(kept.filled(&glyph_of(2, 20.0, None)), None, "a fill goes over none");
+        assert_eq!(kept.filled(&stroke(2, 0.0)), None, "filled by the operator before it");
+        assert_eq!(kept.filled(&stroke(2, 20.0)), Some(1));
         kept.merge_from(1);
-        kept.join(stroke(20.0), true);
-        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "the lines after it are in its element");
-        assert_eq!(kept.filled(&stroke(0.0)), None, "filled before the operator");
-        kept.start(glyph(100.0, None), true);
-        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "not in the element started since");
-        assert_eq!(kept.filled(&stroke(100.0)), Some(2));
+        kept.join(stroke(2, 20.0), true);
+        assert_eq!(kept.filled(&stroke(2, 60.0)), Some(1), "the lines after it are in its element");
+        assert_eq!(kept.filled(&stroke(1, 0.0)), None, "before the last element with a stroke");
+        kept.start(glyph_of(3, 100.0, None), true);
+        assert_eq!(kept.filled(&stroke(2, 60.0)), Some(1), "not in the element started since");
+        assert_eq!(kept.filled(&stroke(3, 100.0)), Some(2));
         kept.elements.pop();
-        let runs: Vec<Vec<(f64, bool)>> =
-            kept.elements.iter().map(|e| e.runs.iter().map(|r| (kurbo::Shape::bounding_box(&r.path).x0, r.stroke.is_some())).collect()).collect();
-        assert_eq!(runs, [vec![(0.0, false)], vec![(20.0, false), (40.0, false), (60.0, false), (20.0, true)]]);
+        assert_eq!(starts(&kept), [vec![(0.0, false)], vec![(20.0, false), (40.0, false), (60.0, false), (20.0, true)]]);
+    }
+
+    /// Opaque glyphs of two text objects are one path. The next glyph of the second object that needs a
+    /// path of its own takes those of that object along, and the first object stays below both.
+    #[test]
+    fn opaque_glyphs_of_a_text_object_part_from_those_of_the_one_before() {
+        let opaque = |object, x| {
+            let mut g = glyph_of(object, x, None);
+            (g.opacity, g.text.object) = (1.0, Some(object));
+            g
+        };
+        let mut kept = KeptGlyphs::default();
+        kept.start(opaque(1, 0.0), false);
+        for (object, x) in [(1, 20.0), (2, 40.0), (2, 60.0)] {
+            assert!(kept.continues(&opaque(object, x), false), "{x}");
+            kept.join(opaque(object, x), false);
+        }
+        assert_eq!(starts(&kept), [vec![(0.0, false)]]);
+        assert!(!kept.has_room(&opaque(2, 70.0), true, 2) && kept.has_room(&opaque(2, 70.0), true, 3), "the first path is parted");
+        let mut over = opaque(2, 65.0);
+        over.opacity = 0.5;
+        assert!(kept.same_object(&over));
+        kept.join(over, true);
+        assert_eq!(starts(&kept), [vec![(0.0, false)], vec![(40.0, false), (65.0, false)]]);
+        assert_eq!(kept.paths, 3);
+        for (object, x) in [(1, 20.0), (2, 40.0)] {
+            let mut stroke = opaque(object, x);
+            stroke.stroke = Some(StrokeProps::default());
+            assert_eq!(kept.filled(&stroke), Some(object - 1), "{x}");
+        }
+        kept.start(glyph_of(3, 100.0, None), false);
+        assert_eq!(kept.filled(&glyph_of(3, 100.0, Some(StrokeProps::default()))), Some(2), "numbered after the part");
+    }
+
+    /// A stroke goes in one element with the fill of another operator in the text object they share, when
+    /// text knockout makes that object one element, but not past a glyph that is an element of its own.
+    #[test]
+    fn a_stroke_is_matched_to_a_fill_of_its_operator_or_of_its_text_object() {
+        let of = |operator, object, stroke| {
+            let mut g = glyph_of(operator, 0.0, stroke);
+            g.text = GlyphText { operator, object, ..GlyphText::default() };
+            g
+        };
+        let stroke = |operator, object| of(operator, object, Some(StrokeProps::default()));
+        let mut kept = KeptGlyphs::default();
+        kept.start(of(1, Some(7), None), true);
+        assert_eq!(kept.filled(&stroke(1, Some(7))), Some(0), "one operator");
+        assert_eq!(kept.filled(&stroke(2, Some(7))), Some(0), "one text object");
+        assert_eq!(kept.filled(&stroke(2, Some(8))), None, "another text object");
+        assert_eq!(kept.filled(&stroke(2, None)), None, "text knockout is off for the stroke");
+        let mut apart = glyph_of(3, 40.0, None);
+        apart.text.apart = true;
+        kept.start(apart, true);
+        assert_eq!(kept.filled(&stroke(4, Some(7))), None, "a glyph of its own is between the two");
+    }
+
+    /// Where each glyph is an element of its own, the strokes of an operator go over one glyph each, also
+    /// when it drew a glyph twice in one place, and none goes over a glyph of the operator before it.
+    #[test]
+    fn the_strokes_of_an_operator_go_over_a_glyph_each_with_text_knockout_off() {
+        let glyph_off = |operator, x, stroke| {
+            let mut g = glyph_of(operator, x, stroke);
+            g.text.apart = true;
+            g
+        };
+        let mut kept = KeptGlyphs::default();
+        for (operator, shown) in [(1, &[0.0, 20.0, 0.0][..]), (2, &[0.0, 20.0][..])] {
+            for &x in shown {
+                kept.start(glyph_off(operator, x, None), true);
+            }
+            for &x in shown {
+                let g = glyph_off(operator, x, Some(StrokeProps::default()));
+                let at = kept.filled_apart(&g).expect("a glyph filled there");
+                kept.stroke_apart(at, g);
+            }
+            let left = shown.iter().filter_map(|&x| kept.filled_apart(&glyph_off(operator, x, Some(StrokeProps::default()))));
+            assert_eq!(left.count(), 0, "each glyph has its stroke");
+        }
+        assert_eq!(starts(&kept), [0.0, 20.0, 0.0, 0.0, 20.0].map(|x| vec![(x, false), (x, true)]));
+        assert_eq!(kept.filled_apart(&glyph_off(2, 40.0, Some(StrokeProps::default()))), None, "no glyph is filled there");
+    }
+
+    #[test]
+    fn strokes_with_text_knockout_off_stay_apart_from_glyphs_that_another_operator_filled() {
+        let mut kept = KeptGlyphs::default();
+        kept.start(glyph_of(1, 0.0, None), true);
+        kept.join(glyph_of(1, 20.0, None), false);
+        assert_eq!(kept.elements.len(), 1);
+        assert_eq!(kept.elements[0].runs.len(), 1);
+
+        for x in [0.0, 20.0] {
+            let mut stroke = glyph_of(2, x, Some(StrokeProps::default()));
+            stroke.text.apart = true;
+            assert_eq!(kept.filled_apart(&stroke), None);
+        }
     }
 }
 

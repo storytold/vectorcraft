@@ -1,4 +1,4 @@
-use crate::import_scan::{ImageScope, Walked};
+use crate::import_scan::Walked;
 use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
@@ -10,8 +10,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, TextShow, clipped, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -220,6 +220,22 @@ impl<'a> Device<'a> for Builder<'_> {
         self.fill_overprint = (fill, mode);
     }
 
+    fn begin_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn end_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn begin_text_show(&mut self, show: TextShow) {
+        self.shown.begin(show);
+    }
+
+    fn end_text_show(&mut self) {
+        self.shown.open.pop();
+    }
+
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
         self.settle_strokes();
         self.flush_type3();
@@ -236,6 +252,7 @@ impl<'a> Device<'a> for Builder<'_> {
             _ => None,
         };
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+            self.actual.end_pass();
             return;
         }
         self.flush_text();
@@ -452,7 +469,7 @@ impl<'a> Device<'a> for Builder<'_> {
             GlyphDrawMode::Invisible => {
                 let typed = match glyph {
                     Glyph::Outline(o) => self.type_glyph(o, transform * glyph_transform, transform, None, None, false),
-                    Glyph::Type3(t3) => self.type_type3_glyph(t3, transform * glyph_transform, transform, None, None, false),
+                    Glyph::Type3(t3) => self.type_type3_glyph(t3, [transform, glyph_transform], None, None, false),
                 };
                 if !typed {
                     self.warn(INVISIBLE_TEXT_NOTE);
@@ -474,7 +491,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let mut path = o.outline();
                 path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text(opacity) });
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text() });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
@@ -483,16 +500,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let overprint = self.glyph_overprint(stroke.is_some());
                 // Draw the glyph's artwork below when empty ActualText suppresses live text.
-                if self.type_type3_glyph(t3, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
+                let transforms = [transform, glyph_transform];
+                if self.type_type3_glyph(t3, transforms, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 self.flush_text();
-                let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
-                let scope = Some(ImageScope::Type3(cache_key));
-                let art = self.nested(self.page, self.blend, scope, |b| {
-                    t3.interpret(b, transform, glyph_transform, paint);
-                });
-                if let Some(nodes) = art {
+                if let Some(nodes) = self.type3_art(t3, transforms, paint) {
                     self.push_type3_nodes(nodes);
                 }
             }
