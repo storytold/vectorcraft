@@ -22964,20 +22964,51 @@ fn a_large_canvas_keeps_the_brushes_and_brushed_paths() {
     }
 }
 
-/// A path with a Scatter brush on a large canvas is written as its brush's art with the warning it has on
-/// an ordinary canvas, not the one about art styles at the canvas's scale.
+/// A path with a Scatter brush, or an Art brush that scales its art proportionately, is written on a large
+/// canvas as its brush's art with the warning it has on an ordinary canvas, not the one about art styles at
+/// the canvas's scale. The art opens as large as it was drawn, and the brush stays in the panel.
 #[test]
-fn a_scatter_path_on_a_large_canvas_has_the_warning_of_an_ordinary_one() {
+fn a_path_drawn_as_brush_art_on_a_large_canvas_has_the_warning_of_an_ordinary_one() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    let mut lib = brush_library();
+    let proportional = ArtBrush { art: brush_art_node(), scale: ArtScale::Proportional, ..ArtBrush::default() };
+    lib.push(Brush { name: "Proportional".into(), kind: BrushKind::Art(proportional) });
+    for (large, brush) in [(false, "Spray"), (true, "Spray"), (false, "Proportional"), (true, "Proportional")] {
+        let what = format!("large canvas: {large}, {brush}");
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &lib);
+        brushed(&mut doc, brush, (20.0, 50.0), (280.0, 60.0), 1.0);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{what}, {:?}", out.warnings);
+        for lost in [writer::BRUSHES, writer::LARGE_CANVAS_STYLES] {
+            assert!(!out.warnings.iter().any(|w| w == lost), "{what}, {:?}", out.warnings);
+        }
+        let back = read_back(&doc);
+        let art = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{what}");
+        let (got, want) = (art.visual_bounds().unwrap(), brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]));
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+        assert!(off.into_iter().fold(0.0, f64::max) < 0.1, "{what}: {got:?} for {want:?}");
+        let names: Vec<String> = vectorcraft_brush::library(&back).into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Nib", "Spray", "Ribbon", "Plain ribbon", "Proportional"], "{what}");
+    }
+}
+
+/// A path whose weight at the canvas's scale has more decimals than are written, which would open its brush
+/// at another size, is written as its brush's art on a large canvas. On an ordinary one it keeps the brush.
+#[test]
+fn a_brushed_path_too_thin_for_the_written_decimals_is_drawn_on_a_large_canvas() {
     for large in [false, true] {
         let mut doc = Document::new(300.0, 200.0);
         vectorcraft_brush::store(&mut doc, &brush_library());
-        brushed(&mut doc, "Spray", (20.0, 50.0), (280.0, 60.0), 1.0);
+        brushed(&mut doc, "Plain ribbon", (20.0, 50.0), (280.0, 60.0), 0.0125);
         let doc = if large { on_large_canvas(doc) } else { doc };
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "large canvas: {large}, {:?}", out.warnings);
-        assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "large canvas: {large}, {:?}", out.warnings);
-        let names: Vec<String> = vectorcraft_brush::library(&read_back(&doc)).into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["Nib", "Spray", "Ribbon", "Plain ribbon"], "large canvas: {large}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), large, "large canvas: {large}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(n.kind, NodeKind::Group { .. }), large, "large canvas: {large}, {n:#?}");
     }
 }
 

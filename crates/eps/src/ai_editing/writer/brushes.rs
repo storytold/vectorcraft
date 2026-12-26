@@ -10,9 +10,9 @@
 //! the reader's own reading ([`crate::import::read_brush_object`]) before it is written: one the
 //! reader would read as another brush is left out.
 //!
-//! On a large canvas the brushes and their art are written at their own size. A stroke's weight
-//! multiplies its brush's size, and the layers' strokes are written at the canvas's scale, so a
-//! brushed stroke opens at its size, and one brush serves the layers and the art of symbols.
+//! On a large canvas the brushes and their art are written at their own size. The weight of a stroke
+//! that keeps its brush multiplies the brush's size, and the layers' strokes are written at the canvas's
+//! scale, so such a stroke opens at its size, and one brush serves the layers and the art of symbols.
 
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -378,6 +378,12 @@ fn plugin_object(plugin: &str, name: &str, params: &str) -> String {
     s
 }
 
+/// Does a brushed stroke of weight `width` open within a hundredth of its brush's size? The weight, which
+/// multiplies the size, is written with the decimals of [`ps::written`].
+fn weight_fits(width: f64) -> bool {
+    (ps::written(width) - width).abs() <= width.abs() * 0.01
+}
+
 impl Writer<'_> {
     /// Work out, once, which of the document's brushes are written: each one the reader reads back
     /// with its settings. Their art is written with the brushes ([`Self::brush_blocks`]).
@@ -537,12 +543,13 @@ impl Writer<'_> {
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
     /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live, and for a Calligraphic stroke that follows its width points.
+    /// isn't written live, for a Calligraphic stroke that follows its width points, and for a weight
+    /// too thin for the written decimals ([`weight_fits`]).
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
         let (plugin, kind) = self.live_brush(name).map(|b| (b.plugin, b.brush.kind.clone()))?;
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || !weight_fits(st.width) {
             return None;
         }
         let ops = self.color_ops(&st.paint, true);

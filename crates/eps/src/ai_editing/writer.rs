@@ -2584,7 +2584,7 @@ impl<'a> Writer<'a> {
     /// region the art is cut to has nothing left, so that none would show.
     fn brush_pieces(&mut self, b: &vectorcraft_brush::Brush, path: &PathData, st: &StrokeLayer) -> Option<Vec<Node>> {
         if !b.has_art() {
-            return Some(vectorcraft_brush::stroke_pieces(self.doc, b, &path.to_bezpath(), st));
+            return Some(self.pieces_at_document_size(path, st, |doc, bp, st| vectorcraft_brush::stroke_pieces(doc, b, bp, st)));
         }
         if self.clip.as_ref().is_some_and(|c| c.subpaths.iter().all(|sp| sp.anchors.is_empty())) {
             return None;
@@ -2598,7 +2598,7 @@ impl<'a> Writer<'a> {
         let anchors = self.copy_in_room(b.art(), whole)? > 0;
         let most = self.copies_worth_making(anchors);
         let mut left = most;
-        let art = vectorcraft_brush::stroke_pieces_within(self.doc, b, &path.to_bezpath(), st, &mut left);
+        let art = self.pieces_at_document_size(path, st, |doc, bp, st| vectorcraft_brush::stroke_pieces_within(doc, b, bp, st, &mut left));
         if anchors {
             self.made_anchors = self.made_anchors.saturating_add(most - left);
         }
@@ -2609,6 +2609,32 @@ impl<'a> Writer<'a> {
             self.leave_out(anchors);
         }
         Some(art)
+    }
+
+    /// The pieces `make` gives for the stroke `st` of `path`. In the layers of a large canvas, whose
+    /// paths and strokes are at the canvas's scale, they are made at the document's size and scaled to the
+    /// canvas after that: a brush's art isn't proportional to the path and the weight together (random
+    /// copies are seeded by the path's place, art scaled proportionately grows with both, and bristles
+    /// have a least thickness). Definitions and expanded pattern tiles hold paths at their own size.
+    fn pieces_at_document_size(
+        &self,
+        path: &PathData,
+        st: &StrokeLayer,
+        make: impl FnOnce(&Document, &craft_geom::BezPath, &StrokeLayer) -> Vec<Node>,
+    ) -> Vec<Node> {
+        let scale = self.mask_canvas_scale;
+        if scale == 1.0 || self.in_symbol || !self.defining.is_empty() || self.pattern_mask_art {
+            return make(self.doc, &path.to_bezpath(), st);
+        }
+        let look = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Default::default() };
+        let mut own = Node::path(NodeId(0), path.clone(), look);
+        crate::import::scale_object(&mut own, scale, true);
+        let (Some(path), Some(st)) = (own.path_data(), own.appearance.stroke()) else { return vec![] };
+        let mut pieces = make(self.doc, &path.to_bezpath(), st);
+        for piece in &mut pieces {
+            crate::import::scale_object(piece, 1.0 / scale, true);
+        }
+        pieces
     }
 
     /// A brushed stroke `st` of `path` as a group of its brush's art, of transparency `xy`. False
