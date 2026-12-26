@@ -378,6 +378,32 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
+/// An instance with rounded corners linked to a graphic style whose long name doesn't fit is written as
+/// its rounded art without the style, with the limit's warning.
+#[test]
+fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
+    // GUARDS: the instance was left out, though its art fits.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 4);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}));
+    let mut n = with_effects(instance(&mut doc, "Leaf", Affine::translate((50.0, 0.0))), &[rounded]);
+    let mut style = vectorcraft_doc::GraphicStyle::new("S".repeat(writer::SHORT_TEXT + 100), (*n.appearance).clone());
+    style.id = 40;
+    doc.graphic_styles.push(style);
+    n.extras_mut().graphic_style = Some(40);
+    put(&mut doc, n);
+    // The instances and the paths written, and whether the limit's warning is given.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let found = leaves(&out);
+        let live = found.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        (live, found.iter().filter(|n| n.path_data().is_some()).count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
+    assert_eq!(written(99), (0, 1, true));
+}
+
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
 /// a path of 500 anchors are all written.
 #[test]
@@ -1549,6 +1575,27 @@ fn a_live_blend_without_room_for_its_steps_is_written_as_its_keys() {
     }
 }
 
+/// A blend with a shadow draws its steps in its drawn look and in the blend itself: with room for the
+/// anchors of one of them it is written live without its shadow, with a warning.
+#[test]
+fn a_shadowed_blend_without_room_for_its_steps_twice_stays_live_without_its_shadow() {
+    let mut doc = Document::new(400.0, 100.0);
+    let keys = vec![key_square(&mut doc, 20.0, 20.0, 20.0, Color::BLACK), key_square(&mut doc, 220.0, 20.0, 20.0, Color::BLACK)];
+    let mut blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    blend.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, blend);
+    // Three steps of four anchors.
+    for (limit, shadows) in [(24, 1), (23, 0), (12, 0)] {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {limit}: {:#?}", back.layers[0]) };
+        assert!(matches!(n.kind, NodeKind::Blend { .. }), "room for {limit}: {:?}", n.kind);
+        assert_eq!(n.appearance.effects.len(), shadows, "room for {limit}");
+        let warned = |text: &str| out.warnings.iter().any(|w| w == text);
+        assert_eq!((warned(writer::EFFECTS), warned(writer::OBJECT_LIMIT)), (shadows == 0, false), "room for {limit}: {:?}", out.warnings);
+    }
+}
+
 /// Effects that make no copies need no room, however many anchors they reshape.
 #[test]
 fn art_that_effects_do_not_copy_needs_no_room() {
@@ -1987,4 +2034,49 @@ fn pieces_of_a_brush_of_type_without_room_are_not_made() {
     assert!(whole > 30 && !left_out, "{whole} pieces, left out: {left_out}");
     let (cut, left_out) = made(1);
     assert!((1..=2).contains(&cut) && left_out, "{cut} pieces, left out: {left_out}");
+}
+
+/// An instance with a live effect that is written without its style, because no style holds the effect
+/// or its opacity mask doesn't fit within the object limit, leaves the copy after it as much room as an
+/// instance of a symbol with a short name does.
+#[test]
+fn an_instance_written_without_its_style_leaves_the_room_of_its_symbols_name() {
+    // GUARDS: the length of the symbol's name stayed charged once the style was not written.
+    const LONG: usize = 50;
+    let make = |name: &str, effect: vectorcraft_doc::Effect| {
+        let mut doc = Document::new(400.0, 100.0);
+        let square = polygon(&mut doc, 4);
+        let art = group(&mut doc, vec![square], false);
+        add_symbol(&mut doc, name, art);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let mut n = with_effects(instance(&mut doc, name, Affine::translate((50.0, 0.0))), &[effect]);
+        let mask = (0..4).map(|_| polygon(&mut doc, 4)).collect();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(group(&mut doc, mask, false), false)));
+        put(&mut doc, n);
+        let after = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, after);
+        doc
+    };
+    let long = "L".repeat(writer::SHORT_TEXT + LONG);
+    for (effect, objects) in
+        [(fx("warp.arc", serde_json::json!({"bend": 30.0})), false), (fx("stylize.roundCorners", serde_json::json!({"radius": 3.0})), true)]
+    {
+        let docs = ["Short", &long].map(|name| make(name, effect.clone()));
+        let all = crate::import::objects_read(&export_ai_editing(&docs[0], &opts()).unwrap().program).unwrap();
+        // Whether the instance has a style, and whether the copy after it is written whole.
+        let written = |doc: &Document, max: usize, limit: usize| {
+            let out = with_copied_anchors(limit, || export_within(doc, &opts(), max).unwrap());
+            let styled = String::from_utf8_lossy(&out.program).contains("(Anon 1) XW");
+            (styled, anchors_written(&out).0.contains(&100))
+        };
+        let mut seen = 0;
+        for max in if objects { 1..all } else { all..all + 1 } {
+            let Some(least) = (100..100 + LONG).find(|&limit| written(&docs[0], max, limit) == (false, true)) else { continue };
+            // The symbol's name has room before the copy.
+            assert_eq!(written(&docs[1], max, least), (false, true), "{}, room for {max} objects and {least} anchors", effect.id);
+            seen += 1;
+        }
+        assert!(seen > 0, "{}: the copy fits where the instance has no style", effect.id);
+    }
 }

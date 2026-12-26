@@ -58,11 +58,13 @@ pub use envelope::DRAWN as ENVELOPE_DRAWN;
 pub use envelope::MAX_COPY_CHECKS;
 pub(crate) use envelope::MAX_DASH_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
+pub(crate) use envelope::{
+    ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, shown_bounds, without_clear_art,
+};
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
     outline as envelope_outline, upright as envelope_upright,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;

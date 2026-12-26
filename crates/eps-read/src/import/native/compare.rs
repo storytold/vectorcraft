@@ -33,7 +33,7 @@ pub(in crate::import) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
 /// branches that hold a hidden one are copied. On the heap: drawing the layers can read the files
 /// placed in them, which are drawn and compared in turn.
 #[inline(never)]
-fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
+pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
     fn hidden(n: &Arc<Node>, non_printing: bool) -> Option<Arc<Node>> {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
         if !on_page(n, non_printing) {

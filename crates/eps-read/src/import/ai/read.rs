@@ -265,8 +265,13 @@ pub struct Structure {
     /// clips the group ([`clip_by_type`]).
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
-    /// document's coordinates): the page draws Illustrator's rendering of those styles there.
+    /// document's coordinates): the page draws Illustrator's rendering of those styles there. Each is
+    /// cut to the clipping objects round the object, and one in a hidden layer isn't here.
     pub restyled: Vec<Rect>,
+    /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
+    /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
+    /// the same way, are left out as [`Self::restyled`] is.
+    pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
     /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
     /// image's pixels.
@@ -915,6 +920,10 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// An envelope's plugin `XP`, or that of a blend that wasn't made live, was just read, and the
+    /// style marker of the object it ended ([`Reader::style_marker`]) may follow. The id of its drawn
+    /// art, or of the last child of the innermost frame after a blend, and what ended.
+    plugin_ended: Option<(NodeId, types::PluginEnded)>,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
@@ -1145,8 +1154,10 @@ struct Reader<'a> {
     style_links: Vec<(NodeId, String)>,
     /// The swatches (`%AI5_BeginPalette`).
     palette: super::palette::Palette,
-    /// See [`Structure::restyled`].
-    restyled: Vec<Rect>,
+    /// See [`Structure::restyled`]: the whole boxes, by the objects' ids.
+    restyled: Vec<(NodeId, Rect)>,
+    /// See [`Structure::restyled_instances`].
+    restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
     placeholders: Vec<Rect>,
     /// See [`Structure::placed_elsewhere`].
@@ -1461,6 +1472,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            plugin_ended: None,
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
@@ -1551,6 +1563,7 @@ impl<'a> Reader<'a> {
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
+            restyled_instances: vec![],
             placeholders: vec![],
             placed_elsewhere: vec![],
             placed_pages: vec![],

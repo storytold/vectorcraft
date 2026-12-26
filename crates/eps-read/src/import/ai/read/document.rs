@@ -2,7 +2,7 @@ use super::super::brush;
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::appearance_from_art_style;
+use super::ops::{appearance_from_art_style, take_drawn_appearance};
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -27,7 +27,8 @@ fn ruler_unit(v: u8) -> Option<Unit> {
 
 /// Gives the drawn art each live envelope in the layers of `doc` took the place of the envelope's
 /// own properties (name, transparency, opacity mask…): some are written after the envelope's `XP`,
-/// and the art put back in the envelope's place has them too.
+/// and the art put back in the envelope's place has them too, but for the paint that art of one path
+/// keeps ([`take_drawn_appearance`]).
 fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     if drawn.is_empty() {
         return;
@@ -35,7 +36,8 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
     for (id, art) in drawn {
         let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
-        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+        take_drawn_appearance(art, envelope);
+        *art = Node { id: art.id, kind: art.kind.clone(), appearance: art.appearance.clone(), ..envelope.clone() };
     }
 }
 
@@ -1953,6 +1955,24 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
+    /// Link the objects of `links` in `doc`'s layers, symbols and patterns to their graphic styles
+    /// ([`link_styles`]). So are those that are not in the document: in the drawn art of the live
+    /// envelopes, which may take their place again, and in the contents of the envelopes of type.
+    fn link_art_to_styles(&mut self, doc: &mut Document, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+        link_styles(&mut doc.layers, links, styles, 0);
+        for symbol in &mut doc.symbols {
+            link_styles(std::slice::from_mut(&mut symbol.art), links, styles, 0);
+        }
+        for pattern in &mut doc.patterns {
+            link_styles(&mut pattern.art, links, styles, 0);
+        }
+        let drawn = self.envelopes_drawn.iter_mut().map(|(_, art)| art);
+        let contents = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
+        for n in drawn.chain(contents) {
+            link_styles_of(n, links, styles);
+        }
+    }
+
     /// An error that names everything in the data that isn't read, when there is any.
     fn check_supported(&mut self) -> Result<(), Unread> {
         if !self.unknown.is_empty() {
@@ -2213,11 +2233,8 @@ impl<'a> Reader<'a> {
         if styles_read {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
             if !links.is_empty() {
-                link_styles(&mut doc.layers, &links, &styles, 0);
-                for symbol in &mut doc.symbols {
-                    link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
-                }
-                for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
+                self.link_art_to_styles(&mut doc, &links, &styles);
+                for (_, pattern) in &mut graph_labels.patterns {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
                 link_look_styles(&mut self.masked_looks, &links, &styles);
@@ -2302,6 +2319,10 @@ impl<'a> Reader<'a> {
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
+        let looks = super::super::envelope::clipped_looks(&doc, &self.restyled);
+        for look in &mut self.warped_type {
+            look.left_out = look.left_out.and_then(|_| looks.get(&look.slot).copied());
+        }
         Ok(Structure {
             doc,
             to_doc,
@@ -2314,7 +2335,8 @@ impl<'a> Reader<'a> {
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
-            restyled: self.restyled,
+            restyled: self.restyled.iter().filter_map(|(id, _)| looks.get(id).copied()).collect(),
+            restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,
@@ -2354,6 +2376,14 @@ impl<'a> Reader<'a> {
             warnings,
         })
     }
+}
+
+/// [`link_styles`] for one object, `n`, that is not in the layers.
+fn link_styles_of(n: &mut Node, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+    let empty = Node::group(n.id, vec![]);
+    let mut one = Arc::new(std::mem::replace(n, empty));
+    link_styles(std::slice::from_mut(&mut one), links, styles, 0);
+    *n = Arc::unwrap_or_clone(one);
 }
 
 /// [`link_styles`] for what each of `looks`, the drawn looks kept for objects in opacity masks

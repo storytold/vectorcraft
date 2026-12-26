@@ -637,6 +637,23 @@ impl Writer<'_> {
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
     /// The art is as the definition holds it ([`Self::definition_xf`]).
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
+        self.instance_record(n, symbol, xf);
+        // An instance with isolation, knockout or knockout shape of its own is written as its art
+        // ([`Self::live_instance`]); these are the values of the others.
+        let xy = Xy { isolate: false, knockout: Knockout::Neutral, shape: false, ..xy };
+        self.block_start = self.body.len();
+        if xy == Xy::PLAIN {
+            self.line("9 () XW");
+        } else {
+            self.write_xy(xy);
+            self.line("0 0 Xd\n6 () XW");
+        }
+        self.block_end = self.body.len();
+    }
+
+    /// The record of instance `n` of `symbol`, placed by `xf` ([`Self::symbol_instance`]), and the
+    /// warning about its appearance changes, which its dictionary holds.
+    pub(super) fn instance_record(&mut self, n: &Node, symbol: &str, xf: Affine) {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
@@ -649,17 +666,6 @@ impl Writer<'_> {
             self.body.push(' ');
         }
         self.body.push_str("/RTransformMatrix\n;\n");
-        // An instance with isolation, knockout or knockout shape of its own is written as its art
-        // ([`Self::live_instance`]); these are the values of the others.
-        let xy = Xy { isolate: false, knockout: Knockout::Neutral, shape: false, ..xy };
-        self.block_start = self.body.len();
-        if xy == Xy::PLAIN {
-            self.line("9 () XW");
-        } else {
-            self.write_xy(xy);
-            self.line("0 0 Xd\n6 () XW");
-        }
-        self.block_end = self.body.len();
     }
 
     /// Write symbol `name`'s definition, once: `%AI14_BeginSymbol`, `(name)`, `0 A`, `0 Xw`, `0 Ae`,
@@ -760,6 +766,8 @@ impl Writer<'_> {
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            // Nor is any of it a member of a group being written around the instance.
+            self.group_level.take(),
             // The styles that hold its type's patterns place them in this art's space.
             std::mem::take(&mut self.texts.links),
         );
@@ -848,6 +856,7 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
+            self.group_level,
             self.texts.links,
         ) = saved;
         self.doc = page_doc;

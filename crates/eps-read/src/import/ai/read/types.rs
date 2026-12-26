@@ -355,6 +355,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::plugin_ended`] when it opened.
+    pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
     /// [`Reader::look_ended`] when it opened.
@@ -387,6 +389,30 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
+    /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
+    pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnEnvelope {
+    /// How many children the innermost frame had: its drawn art is the one child after them.
+    pub(super) siblings: usize,
+    /// Its contents hold type.
+    pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
+}
+
+/// What a plugin's `XP` just ended, for the style marker that may follow it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PluginEnded {
+    /// An envelope, the last child of the innermost frame, live or as its drawn art, with this many
+    /// of its text slots right before it.
+    Envelope(usize),
+    /// A blend that wasn't made live: what the file draws of it is the last child of the innermost
+    /// frame. Its own art (its key objects and spine) was taken out, or may still be there.
+    Blend { own_art_out: bool },
 }
 
 /// What VectorCraft's own entries in a group's dictionary say that it stands for.
@@ -588,6 +614,8 @@ pub(super) struct PendingEnvelope {
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
 }
 
 /// What a reader of a pattern's definition has of its head, `(name) llx lly urx ury`: the operands

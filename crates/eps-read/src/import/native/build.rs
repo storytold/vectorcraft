@@ -1,6 +1,6 @@
 use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
-    comparison_samples, non_printing_in, on_page, pixels_compared,
+    comparison_samples, non_printing_in, on_page, pixels_compared, without_undrawn,
 };
 use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type};
 use super::plan::{
@@ -381,6 +381,30 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
+/// The boxes of what `doc`'s symbol instances and groups `ids` show, instances measured by their
+/// symbols' art and cut to the clipping objects round them ([`ai::ClipBoxes`]). One that is hidden or at
+/// 0% opacity, itself or by a layer or group round it, and an id the document doesn't have add none, nor
+/// does a layer that the page doesn't draw, in a group too, or one on it ([`without_undrawn`];
+/// `non_printing` as in [`Frame`]), nor art at 0% opacity in a symbol where nothing moves what shows of it
+/// ([`ai::without_clear_art`]), so the other art there is compared.
+fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rect> {
+    if ids.is_empty() {
+        return vec![];
+    }
+    let drawn = without_undrawn(doc, non_printing);
+    let doc = drawn.as_deref().unwrap_or(doc);
+    let clear = ai::without_clear_art(doc);
+    let symbols = ai::SymbolArt::new(doc, clear.as_deref());
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut clips = ai::ClipBoxes::new(doc);
+    let shown = |id| {
+        let path = paths.get(id)?;
+        let n = doc.node_at(path).filter(|n| n.visible && n.opacity > 0.0)?;
+        clips.cut(path, ai::shown_bounds(n, Some(&symbols))?)
+    };
+    ids.iter().filter_map(shown).collect()
+}
+
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
 /// The other dimension must still match; unrelated page-size mismatches remain errors.
 fn capped_pdf_page(doc: &Document, visible: &Document, board: Rect, page: Rect, unit: f64) -> bool {
@@ -544,6 +568,7 @@ pub(super) fn build_weighing(
         slot_frames,
         type_clips,
         restyled,
+        restyled_instances,
         placeholders,
         placed_elsewhere,
         placed_pages,
@@ -852,10 +877,11 @@ pub(super) fn build_weighing(
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
-    // draw as the page, with the note that says so.
+    // draw as the page, with the note that says so. The art of an envelope without type takes its id
+    // too, which the XML ids and the assets name.
     let envelopes_drawn: Vec<(NodeId, Vec<Node>, &str)> = envelopes_drawn
         .into_iter()
-        .map(|(id, art)| (id, vec![art], ai::ENVELOPE_DRAWN))
+        .map(|(id, art)| (id, vec![Node { id, ..art }], ai::ENVELOPE_DRAWN))
         .chain(typed.into_iter().map(|(_, id, nodes)| (id, nodes, ai::ENVELOPE_TYPE_DRAWN)))
         .collect();
     if empty > 0 {
@@ -873,6 +899,7 @@ pub(super) fn build_weighing(
     match frame {
         Some(frame) => {
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
+            restyled.extend(instance_boxes(&doc, &restyled_instances, frame.non_printing));
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -4366,6 +4393,321 @@ mod candidate_tests {
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
     }
 
+    /// The boxes left out of the comparison for symbol instances read with their art style are those
+    /// of the art their symbols draw where they place it; an id the document lost has none.
+    #[test]
+    fn an_instances_box_is_its_symbols_art_placed() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let xf = Affine::translate((40.0, 30.0)) * Affine::scale(3.0);
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
+        let boxes = super::instance_boxes(&doc, &[NodeId(id.0 + 100), id], false);
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let b = boxes[0];
+        for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
+            assert!((side - want).abs() < 1e-6, "{b:?}");
+        }
+    }
+
+    /// The box left out of the comparison for a group that shows a symbol instance holds what the group
+    /// shows, not its hidden members, whether they are in the group or in a group in it.
+    #[test]
+    fn a_groups_box_leaves_out_its_hidden_members() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let xf = Affine::translate((40.0, 30.0));
+        let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        let [mut beside, mut nested] = [(); 2].map(|()| Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default()));
+        (beside.visible, nested.visible) = (false, false);
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone()), Arc::new(nested)]);
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(inner), Arc::new(beside)]);
+        let id = group.id;
+        let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        assert_eq!(super::instance_boxes(&doc, &[id], false), [alone]);
+    }
+
+    /// A member at 0% opacity adds nothing to the box left out for a group without a fill or stroke that
+    /// draws. With one, of the group or of a group round the member's own, the box holds the member too:
+    /// the paint is drawn along it.
+    #[test]
+    fn a_groups_box_holds_a_member_at_no_opacity_only_where_the_group_paints() {
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for (case, holds) in [("no paint", false), ("fill of no paint", false), ("fill", true), ("fill round the group", true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let xf = Affine::translate((40.0, 30.0));
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+            let mut faded = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+            faded.opacity = 0.0;
+            let mut inner = Node::group(doc.alloc_id(), vec![Arc::new(faded)]);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone())]);
+            let fill = |paint| vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))];
+            match case {
+                "fill of no paint" => inner.appearance.items = fill(vectorcraft_doc::color::Paint::None),
+                "fill" => inner.appearance.items = fill(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK)),
+                "fill round the group" => group.appearance.items = fill(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK)),
+                _ => {}
+            }
+            if let NodeKind::Group { children, .. } = &mut group.kind {
+                children.push(Arc::new(inner));
+            }
+            let id = group.id;
+            let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let want = if holds { alone.union(far) } else { alone };
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "{case}");
+        }
+    }
+
+    /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
+    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
+    /// hold, leave the box whole.
+    #[test]
+    fn an_instances_box_is_what_shows_of_it() {
+        let whole = Rect::new(20.0, 20.0, 60.0, 60.0);
+        for (case, want) in [
+            ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
+            ("clipped away", None),
+            ("clip with an effect", Some(whole)),
+            ("clip with a fill's effect", Some(whole)),
+            ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
+            ("clip of type on a path", Some(whole)),
+            ("clip of point type", Some(whole)),
+            ("hidden group", None),
+            ("hidden layer", None),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = |doc: &mut Document, r| Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Default::default()));
+            let art = square(&mut doc, whole);
+            doc.symbols.push(Symbol { name: "Box".into(), art, dynamic: false });
+            let id = doc.alloc_id();
+            let mut inner = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }));
+            // The first clip cuts the sides, the second one the top.
+            let clips = match case {
+                "clipped" => vec![Rect::new(30.0, 0.0, 50.0, 100.0), Rect::new(0.0, 25.0, 100.0, 100.0)],
+                "clipped away" => vec![Rect::new(70.0, 0.0, 90.0, 100.0)],
+                "hidden group" | "hidden layer" => vec![],
+                _ => vec![Rect::new(30.0, 0.0, 50.0, 100.0)],
+            };
+            for r in clips {
+                let mut clip = square(&mut doc, r);
+                let effect = || {
+                    let params = serde_json::json!({ "offset": 20.0 });
+                    vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true }
+                };
+                match case {
+                    "clip with an effect" => Arc::make_mut(&mut clip).appearance.effects.push(effect()),
+                    "clip with a fill's effect" => {
+                        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::None);
+                        fill.effects.push(effect());
+                        Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+                    }
+                    "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
+                    "clip of type on a path" | "clip of point type" => {
+                        let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
+                        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(30.0, 50.0), "Clip", Default::default());
+                        if case == "clip of type on a path" {
+                            t.kind = vectorcraft_doc::TextKind::OnPath { path: path.clone(), start: 0.0, end: None };
+                        }
+                        clip = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
+                    }
+                    _ => {}
+                }
+                inner = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip, inner], clip: true }));
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![inner]);
+            group.visible = case != "hidden group";
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            doc.node_mut(layer).unwrap().visible = case != "hidden layer";
+            assert_eq!(super::instance_boxes(&doc, &[id], false), want.into_iter().collect::<Vec<_>>(), "{case}");
+        }
+    }
+
+    /// Ids that left the document, as those of instances in a group replaced by the page's art do,
+    /// are looked up in one walk of it rather than in one each.
+    #[test]
+    fn instances_that_left_the_document_take_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let lost: Vec<NodeId> = (0..100).map(|_| doc.alloc_id()).collect();
+        // The lookup cache is built before the count starts.
+        assert!(doc.node(doc.layers[0].id).is_some());
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(super::instance_boxes(&doc, &lost, false).is_empty());
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1);
+    }
+
+    /// The box of an instance on a template layer, or on a layer whose Print option is off, isn't left
+    /// out of the comparison with a page that doesn't draw that layer, also from a group on a sublayer of
+    /// it. A page with the layers that don't print draws the second.
+    #[test]
+    fn an_instance_on_a_layer_the_page_does_not_draw_has_no_box() {
+        // GUARDS: the box hid a difference of other art there from the page check.
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let (id, inner) = (doc.alloc_id(), doc.alloc_id());
+        let instance = |id| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }));
+        let mut sublayer = Node::layer(doc.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+        sublayer.children_mut().unwrap().push(Arc::new(Node::group(doc.alloc_id(), vec![instance(inner)])));
+        let mut layer = Node::layer(doc.alloc_id(), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut().unwrap().extend([instance(id), Arc::new(sublayer)]);
+        for (is_template, prints, drawn) in [(false, true, [2, 2]), (false, false, [0, 2]), (true, true, [0, 0])] {
+            let mut layer = layer.clone();
+            if let NodeKind::Layer { template, printable, .. } = &mut layer.kind {
+                (*template, *printable) = (is_template, prints);
+            }
+            doc.layers = vec![Arc::new(layer)];
+            let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
+            assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+        }
+    }
+
+    /// An instance of a symbol whose art is a template layer draws nothing, so its box isn't left out.
+    #[test]
+    fn an_instance_of_a_template_layer_has_no_box() {
+        // GUARDS: the square that stands for a symbol without a box hid a difference near the instance.
+        for (is_template, boxes) in [(false, 1), (true, 0)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = Node::layer(doc.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            art.children_mut().unwrap().push(Arc::new(boxed));
+            if let NodeKind::Layer { template, .. } = &mut art.kind {
+                *template = is_template;
+            }
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let id = placed.id;
+            doc.insert(Some(doc.layers[0].id), 0, placed).unwrap();
+            assert_eq!(super::instance_boxes(&doc, &[id], false).len(), boxes, "template: {is_template}");
+        }
+    }
+
+    /// A clipping group round a symbol instance has the box of what its clipping path shows of the
+    /// instance. Where the symbol's art has an effect, it has the clipping path's box.
+    #[test]
+    fn a_clipped_instance_has_the_box_of_what_shows() {
+        // GUARDS: a clipping path over most of a page hid a difference of other art from the page check.
+        let (all, small) = (Rect::new(0.0, 0.0, 90.0, 90.0), Rect::new(80.0, 20.0, 100.0, 40.0));
+        for (effect, want) in [(false, small.intersect(all)), (true, all)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(small), Default::default());
+            if effect {
+                let params = serde_json::json!({"moveX": -50.0});
+                boxed.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            }
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(all), Default::default());
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(placed)]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "effect: {effect}");
+        }
+    }
+
+    /// The art of a symbol at 0% opacity adds nothing to the box of its instance, and an instance of a
+    /// symbol with only such art has none. Where an effect moves what the instance draws, it has the box
+    /// of all the art.
+    #[test]
+    fn an_instances_box_leaves_out_art_at_no_opacity() {
+        // GUARDS: a distant path at 0% opacity in the symbol hid a difference of the art between.
+        let (near, far) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(80.0, 80.0, 90.0, 90.0));
+        let both = near.union(far);
+        let cases = [([1.0, 1.0], false, Some(both)), ([1.0, 0.0], false, Some(near)), ([1.0, 0.0], true, Some(both)), ([0.0, 0.0], false, None)];
+        for (opacity, moved, want) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let members = [near, far].into_iter().zip(opacity).map(|(square, opacity)| {
+                let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(square), Default::default());
+                n.opacity = opacity;
+                // In a group of its own.
+                Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(n)]))
+            });
+            let members = members.collect();
+            let art = Node::group(doc.alloc_id(), members);
+            doc.symbols.push(Symbol { name: "Pair".into(), art: Arc::new(art), dynamic: false });
+            let mut placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+            if moved {
+                let params = serde_json::json!({"bend": 40.0});
+                placed.appearance.effects = vec![vectorcraft_doc::Effect { id: "warp.arc".into(), params, visible: true }];
+            }
+            let id = placed.id;
+            doc.insert(Some(doc.layers[0].id), 0, placed).unwrap();
+            let want: Vec<Rect> = want.into_iter().collect();
+            assert_eq!(super::instance_boxes(&doc, &[id], false), want, "opacity: {opacity:?}, moved: {moved}");
+        }
+    }
+
+    /// The box of a group holds nothing of a sublayer in it, or in a layer in it, that the page doesn't
+    /// draw: a template layer. The page can hold one that only has its Print option off.
+    #[test]
+    fn a_groups_box_leaves_out_a_template_sublayer() {
+        // GUARDS: a distant template sublayer hid a difference of the art between from the page check.
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        let layers = [(false, true, true), (false, false, true), (true, true, false)];
+        for ((is_template, prints, holds), deeper) in layers.into_iter().flat_map(|l| [(l, false), (l, true)]) {
+            let mut doc = Document::new(100.0, 100.0);
+            let near = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(near), Default::default());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let mut sublayer = Node::layer(doc.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+            let beside = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+            sublayer.children_mut().unwrap().push(Arc::new(beside));
+            if let NodeKind::Layer { template, printable, .. } = &mut sublayer.kind {
+                (*template, *printable) = (is_template, prints);
+            }
+            if deeper {
+                let mut round = Node::layer(doc.alloc_id(), "Round", vectorcraft_doc::LayerColor::Preset(0));
+                round.children_mut().unwrap().push(Arc::new(sublayer));
+                sublayer = round;
+            }
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(sublayer)]);
+            let id = group.id;
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+            let want = if holds { near.union(far) } else { near };
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "template: {is_template}, prints: {prints}, deeper: {deeper}");
+        }
+    }
+
+    /// The box of an instance that is hidden or at 0% opacity, itself or by a group or layer round it,
+    /// isn't left out of the comparison with the page.
+    #[test]
+    fn an_instance_that_does_not_show_has_no_box() {
+        // GUARDS: the box hid a difference of other art there from the page check.
+        for (case, drawn) in [("shown", 1), ("instance", 0), ("group", 0), ("layer", 0)] {
+            for (visible, opacity) in [(false, 1.0), (true, 0.0)] {
+                let mut doc = Document::new(100.0, 100.0);
+                let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+                doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+                let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+                let instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+                let group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+                let group = doc.insert(Some(layer), 0, group).unwrap();
+                let faded = match case {
+                    "instance" => Some(id),
+                    "group" => Some(group),
+                    "layer" => Some(layer),
+                    _ => None,
+                };
+                if let Some(n) = faded.and_then(|id| doc.node_mut(id)) {
+                    (n.visible, n.opacity) = (visible, opacity);
+                }
+                assert_eq!(super::instance_boxes(&doc, &[id], false).len(), drawn, "{case}, visible: {visible}, opacity: {opacity}");
+            }
+        }
+    }
+
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
     /// in an opacity mask's art, linked or not, and in a pattern's tile), and an instance in a
     /// symbol's art keeps its own scale and turn, moved with the art.
@@ -6381,7 +6723,10 @@ mod candidate_tests {
             assert_eq!(notes.iter().filter(|n| *n == ai::ENVELOPE_DRAWN).count(), 1, "{notes:?}");
             assert!(!notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
             assert_eq!(image_place(&doc), at);
-            assert!(doc.node(live).is_none() && doc.node(art).is_some(), "the drawn art is in the envelope's place, with the file at {at:?}");
+            // The drawn art, 50 points to the right of the live one, has the envelope's id.
+            let drawn = doc.node(live).and_then(Node::geometric_bounds).map(|b| b.center().x.round());
+            assert_eq!(drawn, Some(70.0), "the drawn art is in the envelope's place, with the file at {at:?}");
+            assert!(doc.node(art).is_none(), "the drawn art takes the envelope's id");
         }
     }
 

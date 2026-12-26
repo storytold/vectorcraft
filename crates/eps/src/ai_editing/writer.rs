@@ -81,7 +81,7 @@ pub(super) use paints::{
     MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name, written_name,
 };
 #[cfg(test)]
-pub(super) use styles::EARLIER_WARPS;
+pub(super) use styles::{EARLIER_WARPS, GROUP_STYLES_TRIED};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
 pub(super) use symbols::{outlined_stroke, redrawn};
@@ -506,11 +506,20 @@ pub(super) struct Writer<'a> {
     in_piece: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which an object of the
+    /// document's own tree, or its copy in a layer of its own ([`Self::layered`]), is being written
+    /// after its art style's drawn look ([`Self::styled_object`]).
+    own_level: Option<(u32, u32)>,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the members of a group
+    /// written with an art style are being written, in its drawn look and then in the group itself
+    /// ([`Self::styled_object`]), where a blend and an envelope may be written live
+    /// ([`Self::at_group`]).
+    group_level: Option<(u32, u32)>,
+    /// A member of that group, a gradient mesh, blend, envelope or symbol instance, isn't written
+    /// live: the group is written without the style.
+    member_lost: bool,
     /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
     graphed: bool,
-    /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
-    /// its art style's drawn look ([`Self::styled_object`]).
-    bound_type: Option<NodeId>,
     /// The object at the top level that is being written in a layer of its own ([`Self::layer`]):
     /// the layer has its visibility variables, and its copy in the layer the others
     /// ([`Self::bound_variables`]).
@@ -721,9 +730,8 @@ pub(super) struct Writer<'a> {
     threaded_frames: Option<HashMap<NodeId, usize>>,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
-    /// The visibility variables that the dictionary of the object of this id is written with: of an
-    /// object whose dictionary is on `%_` lines ([`Self::styled_object`]), or of a clipping path, for
-    /// its paint written apart ([`Self::clip_paint_part`]).
+    /// The visibility variables that the dictionary of the object of this id is written with: of a
+    /// clipping path, for its paint written apart ([`Self::clip_paint_part`]).
     lent_bound: Option<(NodeId, Vec<String>)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
@@ -776,8 +784,10 @@ impl<'a> Writer<'a> {
             images_fit: false,
             in_piece: false,
             typed: false,
+            own_level: None,
+            group_level: None,
+            member_lost: false,
             graphed: false,
-            bound_type: None,
             layered: None,
             sublayers_grouped: None,
             bound: vec![],
@@ -1637,6 +1647,7 @@ impl<'a> Writer<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } if self.live_instance_in_room(n, symbol, *xf) => self.symbol_instance(n, symbol, *xf, xy),
+            _ if self.live_or_lost(n, xy) => {}
             NodeKind::SymbolInstance { symbol, xf } => {
                 if !self.open_group("u") {
                     return;
@@ -1701,10 +1712,8 @@ impl<'a> Writer<'a> {
                 self.wrap_moved = moved;
                 self.end_group("U", xy);
             }
-            NodeKind::Envelope { .. } if self.envelope(n, xy) => {}
             NodeKind::Envelope { .. } => self.drawn_art(n, xy, Some(envelopes::ENVELOPES), true),
             NodeKind::Mesh(m) => self.drawn_art(n, xy, Some(self.mesh_drawn_why(m)), true),
-            NodeKind::Blend { .. } if self.blend(n, xy) => {}
             NodeKind::Blend { .. } => self.drawn_art(n, xy, Some(blends::BLENDS), true),
             NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 self.drawn_art(n, xy, Some(LIVE), true);
@@ -1760,17 +1769,51 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Is the object being written a member, at any depth in its groups, of a group being written with
+    /// an art style, in its drawn look or in the group itself ([`Self::group_level`])?
+    fn at_group(&self) -> bool {
+        self.group_level == Some((self.hidden, self.nest))
+    }
+
+    /// Blend or envelope `n` written live, or in a drawn look as its art, without a warning, as the
+    /// object is written after the look. A blend, envelope, gradient mesh or symbol instance that isn't
+    /// written live and is a member of a group being written with an art style writes nothing: the group
+    /// is written without the style ([`Self::member_lost`]). False, writing nothing, for any other
+    /// object, which is written as its kind is.
+    fn live_or_lost(&mut self, n: &Node, xy: Xy) -> bool {
+        match n.kind {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } if self.in_look => {
+                self.live_look(n, xy);
+                return true;
+            }
+            NodeKind::Blend { .. } if self.blend(n, xy) => return true,
+            NodeKind::Envelope { .. } if self.envelope(n, xy) => return true,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::SymbolInstance { .. } => {}
+            _ => return false,
+        }
+        let lost = self.at_group();
+        self.member_lost |= lost;
+        lost
+    }
+
+    /// Blend or envelope `n`, of transparency `xy`, as its art in a drawn look, with its gradients as
+    /// the live object after the look has them ([`Self::flat_gradients`]).
+    fn live_look(&mut self, n: &Node, xy: Xy) {
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
+        self.drawn_art(n, xy, None, false);
+        self.flat_gradients = flat;
+    }
+
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type, on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]) and on images with other effects than
-    /// a Warp alone ([`styles::live_effects_image`]): these are written without one there
-    /// ([`Self::with_style`]). `None` when it is written as its art.
+    /// graph, and without an art style anywhere in it but on objects that a graph's art has without
+    /// one ([`styles::plain_in_graphs`]), which are written so there ([`Self::with_style`]). `None`
+    /// when it is written as its art.
     /// They come with the definitions of its graph designs ([`Self::design_texts`]).
     fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::live_effects_image(orig);
-            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            styled.get(&n.id).is_some_and(|orig| !styles::plain_in_graphs(orig))
+                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {

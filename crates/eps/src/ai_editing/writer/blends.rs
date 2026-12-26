@@ -40,7 +40,7 @@ use crate::import::{
     BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -78,10 +78,10 @@ impl Writer<'_> {
     /// (the blend is then written as its steps).
     pub(super) fn live_blend(&mut self, n: &Node) -> Option<LiveBlend> {
         let NodeKind::Blend { children: keys, spec } = &n.kind else { return None };
-        // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
-        // clipping object aren't read as live blends. (No blend is drawn in a look: styled objects
-        // hold only paths, compound paths and groups of them.)
-        if !self.blends_live || self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        // Hidden lines (pattern tiles, opacity masks) but those of a group with an art style, symbols'
+        // definitions and art cut to a clipping object aren't read as live blends. (No blend is
+        // written live in a look, which holds its steps.)
+        if !self.blends_live || (self.hidden > 0 && !self.at_group()) || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
             return None;
         }
         // Baking changes its keys, or the art it sits in ([`unbaked_blends`]).
@@ -91,8 +91,8 @@ impl Writer<'_> {
         if !spec.ease.is_default() || spec.color_shift != 0.0 || !spec.starts.is_empty() || spec.rings || spec.stroke_edges {
             return None;
         }
-        let own = &n.appearance;
-        if !own.items.is_empty() || !own.effects.is_empty() || n.extras().mask.is_some() {
+        // Its effects don't change its steps: an art style holds them, or they are left out of both forms.
+        if !n.appearance.items.is_empty() || n.extras().mask.is_some() {
             return None;
         }
         // The reader shows every key object it reads.
@@ -323,6 +323,22 @@ impl Writer<'_> {
     pub(super) fn blend(&mut self, n: &Node, xy: Xy) -> bool {
         let budget = self.blend_budget;
         let Some(b) = self.live_blend(n) else { return false };
+        if !self.write_blend(&b, n) {
+            self.blend_budget = budget;
+            return false;
+        }
+        // The blend's dictionary goes after the record and before this block ([`Self::node`]).
+        self.state_block(xy);
+        true
+    }
+
+    /// Blend `n`, as `b` holds it, without the state block of its transparency ([`Self::blend`]).
+    /// False, writing nothing, when art in it would be left out at the object limit, or when the drawn
+    /// look written before it with an art style left no room for the copies in its steps.
+    pub(super) fn write_blend(&mut self, b: &LiveBlend, n: &Node) -> bool {
+        if self.copied == 0 && b.copies > self.copied_anchor_room() {
+            return false;
+        }
         let start = self.body.len();
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
         let assets = self.asset_order.len();
@@ -381,7 +397,7 @@ impl Writer<'_> {
             if !self.left_out_since(charges) {
                 self.warnings_back(warnings);
             }
-            (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
+            (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;
         }
         let mut typed = vec![];
@@ -396,8 +412,6 @@ impl Writer<'_> {
             self.body.push_str(&String::from_utf8_lossy(chunk));
             self.body.push('\n');
         }
-        // The blend's dictionary goes after the record and before this block ([`Self::node`]).
-        self.state_block(xy);
         true
     }
 }

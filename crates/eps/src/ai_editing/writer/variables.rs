@@ -372,9 +372,10 @@ impl Writer<'_> {
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
     /// variables, and the object in it the others ([`Self::bound_id`]). So is type in a group of its
     /// copies, each of which has the text variables, unless one of them is written as outlines
-    /// ([`Self::note_outlined_copy`]). Type written with an art style is bound on the `%_` lines that
-    /// hold it ([`Self::bound_type`]). An object at the top level is written as a copy in a layer of
-    /// its own: the layer has its visibility variables, and the copy the others ([`Self::layered`]).
+    /// ([`Self::note_outlined_copy`]). An object written with an art style, and a group's members with
+    /// it, are bound on the `%_` lines that hold it ([`Self::own_level`]), not in its drawn look. An
+    /// object at the top level is written as a copy in a layer of its own: the layer has its visibility
+    /// variables, and the copy the others ([`Self::layered`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool, graphed: bool) -> Vec<String> {
         let doc = self.doc;
@@ -386,7 +387,10 @@ impl Writer<'_> {
         let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
         let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
-        if !own && self.bound_type != Some(n.id) {
+        // An object with an art style is written as it was before baking, with members that baking may
+        // have taken out of `doc` (a Pathfinder effect's).
+        let styled = self.own_level == Some((self.hidden, self.nest));
+        if self.in_look || !(own || styled) {
             return vec![];
         }
         let image = |n: &Node| matches!(n.kind, NodeKind::Image(_));
