@@ -167,6 +167,9 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// Child indices of the appearance rows under the characters in temporary raster effect art.
+    /// The range starts after any painted type frame. Documents do not save it.
+    pub type_rows_below: std::ops::Range<usize>,
     /// The group holds the art of one inline graphic in a group of type's glyph outlines
     /// ([`Self::type_outlines`]): effects on the type measure its letters without it, its placed
     /// gradients follow its own paths, and Outline view draws it hollow. Documents do not save
@@ -404,6 +407,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    type_rows_below: 0..0,
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,

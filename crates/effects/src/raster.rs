@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::appearance::MAX_RASTERIZE;
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -530,6 +531,38 @@ fn opacity(p: &Value) -> f32 {
     (num(p, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32
 }
 
+/// The blend mode raster effect `e` paints with (`None`: not a raster effect, or one without).
+pub fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    raster_effects(std::slice::from_ref(e)).first().and_then(RasterFx::mode)
+}
+
+/// The raster effects of `n` and its painted fills and strokes below `row`.
+/// Guides and clipping paths that paint nothing have no raster effects.
+pub fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
+        return vec![];
+    }
+    let rows = n.appearance.items.iter().take(row).filter(|i| crate::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| raster_effects_of(e, n.id.0)).collect()
+}
+
+/// Whether all raster effects paint below their source, with no effect on a row at or above `over`.
+pub fn below_only_from(n: &Node, over: usize) -> bool {
+    let over = n.appearance.items.iter().skip(over).filter(|i| crate::draws_effects(n, i));
+    raster_fx_below(n, n.appearance.items.len()).iter().all(RasterFx::is_below) && over.flat_map(|i| raster_effects(i.effects())).next().is_none()
+}
+
+/// The index of the first appearance row with art below it, ignoring the painted type frame.
+pub fn over_art_without_frame(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let painted = items.iter().position(crate::draws).map_or(items.len(), |i| i + 1);
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
+        painted.min(n.appearance.contents_at())
+    } else {
+        painted
+    }
+}
+
 /// The visible raster effects of `effects`, in stack order, each following the Transform effects
 /// listed after it ([`followed`]). This is for lists whose Transform effects have been applied, and
 /// for asking which effects there are: one listed before a Transform effect with Random on is read as
@@ -594,6 +627,13 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
+/// Whether visible raster effects can create pixels without painted input.
+pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| {
+        e.paints_without_input() && (e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some())
+    })
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
@@ -605,7 +645,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
         }
-        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+        paints_without_input(effects)
     };
     let mut item_draws = |i: &AppearanceItem| {
         // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
@@ -1106,9 +1146,6 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
 }
 
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
-
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
 pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
     let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
@@ -1327,9 +1364,21 @@ fn hide(effects: &mut [Effect], at: &[usize]) {
 /// for fail an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None` when
 /// the geometry before those Transform effects is empty or a map is not a number.
 pub fn stage_maps(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry)) -> Option<Vec<Affine>> {
-    let (mut maps, _) = placed_art((&n.appearance.effects, moves_art(n)), at, geometry, n.id.0)?;
+    stage_maps_within(n, at, geometry, usize::MAX)
+}
+
+/// [`stage_maps`], or `None` when it would give more than `most` maps. No copy after the first one past
+/// `most` is made to find that out, and no map of the Transform effect that makes it.
+pub(crate) fn stage_maps_within(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), most: usize) -> Option<Vec<Affine>> {
+    let (mut maps, _) = placed_art((&n.appearance.effects, moves_art(n)), at, geometry, n.id.0, most)?;
     maps.reverse();
     maps.iter().all(|m| m.is_finite()).then_some(maps)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many maps [`placed_art`] made for copies.
+    pub(crate) static COPY_MAPS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The geometry a Transform effect that moves a Rasterize image takes, to measure its reference
@@ -1351,7 +1400,7 @@ impl StagedArt {
         let paints = |s: &ImageStep| matches!(s, ImageStep::Paint | ImageStep::Image);
         let inner = last_image_run(effects, moves_art, seed).filter(|run| run.tail.iter().all(paints));
         match inner {
-            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed).map(|(_, art)| art),
+            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, usize::MAX).map(|(_, art)| art),
             None => {
                 let (path, carry) = geometry(effects);
                 Some(StagedArt { path, places: vec![Affine::IDENTITY], carry })
@@ -1411,13 +1460,17 @@ impl StagedArt {
 
 /// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
-/// ([`within_image_limits`]).
+/// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]).
 fn placed_art(
     (effects, moves_art): (&[Effect], &[usize]),
     at: &[usize],
     geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
     seed: u64,
+    most: usize,
 ) -> Option<(Vec<Affine>, StagedArt)> {
+    if most == 0 {
+        return None;
+    }
     let mut stage = effects.to_vec();
     hide(&mut stage, at);
     let mut art = StagedArt::of((&stage, &within_image_limits(effects, moves_art, seed)), geometry, seed)?;
@@ -1437,7 +1490,15 @@ fn placed_art(
             maps.iter_mut().for_each(|x| *x = m * *x);
             art.transform(m);
         } else {
-            let made = art.copy(&p, b, (m, copies), seed);
+            // The fewest copies that pass `most`: the reach of the copies can still stop them before that.
+            let past = most / maps.len();
+            if copies >= past {
+                p["copies"] = json!(past);
+            }
+            let made = art.copy(&p, b, (m, copies.min(past)), seed);
+            if made >= past {
+                return None;
+            }
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 crate::note_incomplete_effect();
             }
@@ -1446,6 +1507,8 @@ fn placed_art(
             for _ in 0..made {
                 xf = m * xf;
                 maps.extend(placed.iter().map(|x| xf * *x));
+                #[cfg(test)]
+                COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
             }
         }
         b = art.bounds().unwrap_or(b);

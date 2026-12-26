@@ -84,6 +84,41 @@ fn separations_preview_converts_colr_palette_colors() {
 }
 
 #[test]
+fn separations_preview_keeps_colr_inks_with_a_raster_effect_on_the_types_own_fill() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let gold = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let fill = Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 };
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let id = node.id;
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    let draw = |d: &Document, plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+        Renderer::new().render(d, 160, 160, Affine::IDENTITY, &opts)
+    };
+    let plain = doc.clone();
+    let node = doc.node_mut(id).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
+    node.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+    node.appearance.set_contents_at(1);
+
+    let red = |[r, g, b, _]: [u8; 4]| r > g.saturating_add(40) && r > b.saturating_add(40);
+    assert!(ink(&draw(&plain, "Cyan"), red).is_none());
+    assert!(ink(&draw(&doc, "Cyan"), red).is_none(), "the red palette layer must separate on Cyan");
+    let gold = |[r, _, b, _]: [u8; 4]| r > b.saturating_add(30);
+    let live = ink(&draw(&plain, "Gold"), gold).expect("live type prints the spot foreground");
+    let outlined = ink(&draw(&doc, "Gold"), gold).expect("outlined type prints the spot foreground");
+    let edges = [live.0.abs_diff(outlined.0), live.1.abs_diff(outlined.1), live.2.abs_diff(outlined.2), live.3.abs_diff(outlined.3)];
+    assert!(edges.iter().copied().max().unwrap() <= 1, "the same spot foreground prints: {live:?} and {outlined:?}");
+}
+
+#[test]
 fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
     let _adding = crate::tests_fontchange::adding_fonts();
     vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());

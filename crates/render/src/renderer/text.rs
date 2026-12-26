@@ -20,7 +20,7 @@ impl Renderer {
         }
     }
 
-    pub(super) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
+    pub(crate) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
         self.draw_type_path(ctx, f, n);
         let t = &*f.doc.inline_resolved(t);
         // Type drawn as `fx_owner` (the node `draw_arc` is drawing, or type art that `fx_arts`
@@ -32,6 +32,15 @@ impl Renderer {
             (snap, _) => (Arc::new(text_geom_snapped(t, snap)), false),
         };
         self.draw_text_geom(ctx, f, n, t, &g, kept);
+    }
+
+    /// The highlights of `a` ([`draw_highlights`]), type drawn by its outlines where its glyphs are,
+    /// for the raster effects on its own fills and strokes.
+    pub(crate) fn draw_outlined_type_highlights(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        let NodeKind::Text(t) = &a.kind else { return };
+        let t = &*f.doc.inline_resolved(t);
+        let g = self.text_geom_of(a, t).0;
+        draw_highlights(ctx, f, t, &g);
     }
 
     /// Draw the inline graphics of type `t` (laid out in `g`): each symbol's art through the
@@ -319,22 +328,7 @@ impl Renderer {
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, below, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
-        if f.opts.highlight_substitutions {
-            for (on, path) in [
-                (f.opts.highlight_substituted_fonts, Some(&g.substituted_fonts)),
-                (f.doc.setup.highlight_substituted_glyphs, Some(&g.substituted_glyphs)),
-                // Measured only when shown: it lays the text out again.
-                (f.opts.highlight_alternate_glyphs, f.opts.highlight_alternate_glyphs.then(|| g.alternate_glyphs(t))),
-            ] {
-                let Some(path) = path else { continue };
-                if on && !path.elements().is_empty() {
-                    ctx.set_transform(xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
-                    ctx.set_paint(f.editor_paint(SUBSTITUTED));
-                    ctx.fill_path(path);
-                }
-            }
-        }
+        draw_highlights(ctx, f, t, g);
         let original_colours = separation_glyph_colours(f, n, t, g);
         let colours = original_colours.as_ref().unwrap_or(&g.colours);
         for (i, run) in t.runs.iter().enumerate() {
@@ -774,6 +768,28 @@ impl Renderer {
     }
 }
 
+/// Fill the glyphs of type `t` (laid out in `g`) that the frame highlights: those drawn in a
+/// substitute for a missing font or glyph, and alternate glyphs.
+fn draw_highlights(ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    if !f.opts.highlight_substitutions {
+        return;
+    }
+    for (on, path) in [
+        (f.opts.highlight_substituted_fonts, Some(&g.substituted_fonts)),
+        (f.doc.setup.highlight_substituted_glyphs, Some(&g.substituted_glyphs)),
+        // Measured only when shown: it lays the text out again.
+        (f.opts.highlight_alternate_glyphs, f.opts.highlight_alternate_glyphs.then(|| g.alternate_glyphs(t))),
+    ] {
+        let Some(path) = path else { continue };
+        if on && !path.elements().is_empty() {
+            ctx.set_transform(f.view * t.xf);
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            ctx.set_paint(f.editor_paint(SUBSTITUTED));
+            ctx.fill_path(path);
+        }
+    }
+}
+
 /// How much of a pixel (out of 255) type that covers `c` of it shows with anti-aliasing method
 /// `m`: `c` with Sharp; all of it from half coverage (127) up, else none, with None; `2c - 0.5`
 /// with Crisp; and `2c` with Strong; each kept between 0 and all.
@@ -957,18 +973,50 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
         return None;
     }
     let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
-    if original.runs.len() != t.runs.len() {
-        return None;
-    }
     let mut source = t.clone();
-    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
-        run.style.fill.clone_from(&raw.style.fill);
-        run.style.stroke.clone_from(&raw.style.stroke);
-    }
+    restore_run_paints(&mut source, original)?;
     let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
     if let Some(xf) = f.text_snap(t) {
         layout.snap_to_pixels(xf);
     }
     let colours = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect();
     Some(RunItems::new(colours))
+}
+
+fn restore_run_paints(placed: &mut TextObject, source: &TextObject) -> Option<()> {
+    if placed.runs.len() != source.runs.len() {
+        return None;
+    }
+    for (run, raw) in placed.runs.iter_mut().zip(&source.runs) {
+        run.style.fill.clone_from(&raw.style.fill);
+        run.style.stroke.clone_from(&raw.style.stroke);
+    }
+    Some(())
+}
+
+/// Restore the source inks on the type as it is placed, keeping its layout and row settings.
+pub(crate) fn type_with_source_paints(placed: &Node, source: &Node) -> Option<Node> {
+    let mut n = placed.clone();
+    let (NodeKind::Text(t), NodeKind::Text(raw)) = (&mut n.kind, &source.kind) else { return None };
+    restore_run_paints(t, raw)?;
+    let mut source = source.clone();
+    let relative = t.xf * raw.xf.inverse();
+    if raw.xf != t.xf && relative.is_finite() {
+        source.transform(relative, false);
+    }
+    restore_row_paints(&mut n.appearance.items, &source.appearance.items);
+    if let NodeKind::Text(raw) = &source.kind
+        && let (Some(frame), Some(raw_frame)) = (t.type_path_paint.as_deref_mut(), raw.type_path_paint.as_deref())
+    {
+        restore_row_paints(&mut frame.items, &raw_frame.items);
+    }
+    Some(n)
+}
+
+fn restore_row_paints(placed: &mut [AppearanceItem], source: &[AppearanceItem]) {
+    if placed.len() == source.len() && placed.iter().zip(source).all(|(a, b)| a.is_fill() == b.is_fill()) {
+        for (row, raw) in placed.iter_mut().zip(source) {
+            row.paint_mut().clone_from(raw.paint());
+        }
+    }
 }

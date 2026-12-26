@@ -1762,6 +1762,33 @@ fn stroked(fx: &[(&str, Value)]) -> Document {
     d
 }
 
+#[test]
+fn expanding_a_strokes_white_rasterize_preserves_row_transparency() {
+    for width in [0.0, 2.0] {
+        for opacity in [0.0, 0.5] {
+            let mut d = on_item(stroked(&[("rasterize", json!({"background": "white"}))]), &[]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            let st = n.appearance.stroke_mut().unwrap();
+            st.width = width;
+            st.opacity = opacity;
+            st.blend = vectorcraft_color::BlendMode::Multiply;
+            n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+
+            let canvas = draw(&d, 1.0, 40);
+            assert_eq!(pixel(&canvas, 20, 18), [255; 4], "the white background is opaque");
+            if width > 0.0 && opacity > 0.0 {
+                assert!(pixel(&canvas, 10, 18)[1] < pixel(&canvas, 20, 18)[1], "the stroke tints the image");
+            }
+            let source = d.node(id).unwrap().clone();
+            let mut stroke_art = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &StrokeLayer| None;
+            let expanded = vectorcraft_effects::expand_leaf(&mut d, &source, &mut stroke_art).unwrap();
+            *d.node_mut(id).unwrap() = expanded;
+            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}");
+        }
+    }
+}
+
 /// A Transform effect after a fill's or a stroke's own Rasterize effect turns or stretches the image
 /// that effect makes, its pixel grid included, and so does the object's own Transform effect, which
 /// comes after the effects of its fills and strokes: the canvas draws what the object without the
@@ -1786,6 +1813,54 @@ fn a_transform_after_a_fills_or_strokes_own_rasterize_moves_its_image() {
             assert_same_picture(&draw(&listed, 10.0, 400), &want, &format!("fill {fill}, its own {params}"));
             let object = on_item(art(&[white_raster()]), &[transform]);
             assert_same_picture(&draw(&object, 10.0, 400), &want, &format!("fill {fill}, the object's {params}"));
+        }
+    }
+}
+
+/// `d` with its first object in a group with the Transform effect `params`, and the id of that group.
+fn in_transform_group(mut d: Document, params: Value) -> (Document, vectorcraft_doc::NodeId) {
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let children = d.children_mut(Some(l)).unwrap();
+    let mut group = Node::group(id, vec![children.remove(0)]);
+    group.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    children.insert(0, Arc::new(group));
+    (d, id)
+}
+
+/// The image that a fill's, a stroke's or an object's own Rasterize effect makes turns with the Transform
+/// effect after it in a group with a geometry effect as it does outside the group, and then moves and
+/// turns with the group's Transform effect. Use Preview Bounds measures the image where it is drawn.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let groups = [
+        (json!({"moveH": 0}), Affine::IDENTITY),
+        (json!({"moveH": 5}), Affine::translate((5.0, 0.0))),
+        (json!({"rotate": 30, "reference": 0}), Affine::rotate(-30f64.to_radians())),
+    ];
+    let list = |params: Value| vec![white_raster(), ("distort.transform", params)];
+    let turn = list(json!({"rotate": 90}));
+    let cases = [
+        ("a fill", on_item(doc(triangle(), &turn, 72.0), &[]), (10.0, 10.0)),
+        ("a stroke", on_item(stroked(&turn), &[]), (12.0, 8.0)),
+        ("an object", doc(triangle(), &turn, 72.0), (10.0, 10.0)),
+        ("a stretched fill", on_item(doc(triangle(), &list(json!({"scaleH": 150})), 72.0), &[]), (5.0, 10.0)),
+    ];
+    for (name, d, corner) in cases {
+        let id = d.layers[0].children().unwrap()[0].id;
+        let alone = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        for (params, map) in &groups {
+            // The group turns about the top left corner of the turned path.
+            let map = Affine::translate(corner) * *map * Affine::translate((-corner.0, -corner.1));
+            let want = Renderer::new().render(&d, 400, 400, Affine::scale(10.0) * map, &opts);
+            let (grouped, id) = in_transform_group(d.clone(), params.clone());
+            assert_same_picture(&draw(&grouped, 10.0, 400), &want, &format!("{name}, {params}"));
+            if params.get("rotate").is_none() {
+                let b = crate::effects::preview::bounds_of(&grouped, &[id], true).unwrap();
+                let (b, want) = ([b.x0, b.y0, b.x1, b.y1], map.transform_rect_bbox(alone));
+                let off = b.iter().zip([want.x0, want.y0, want.x1, want.y1]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{name}, {params}: {b:?}, not {want:?}");
+            }
         }
     }
 }
@@ -2048,6 +2123,43 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
         *guide = false;
     }
     assert!(art(&path).is_some());
+}
+
+/// In a group with a Transform effect of its own, Use Preview Bounds measures a member's stroke as wide as
+/// it is in the image that the member's Transform effect makes smaller, as outside the group. A stroke
+/// beside it that is not rasterized counts at its full width.
+#[test]
+fn preview_bounds_shrink_a_group_members_stroke_with_its_image() {
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 0, "color": "#00ff00"}));
+    let mut beside = on_item(stroked(&[raster(), shrink()]), &[]);
+    let l = beside.layers[0].id;
+    let plain = stroked(&[]).layers[0].children().unwrap()[0].appearance.items[0].clone();
+    Arc::make_mut(&mut beside.children_mut(Some(l)).unwrap()[0]).appearance.items.push(plain);
+    // The group moves its member 5 pt to the right. The 2 pt stroke is 1 pt wide in the smaller image.
+    let small = Rect::new(19.5, 13.5, 30.5, 22.5);
+    let cases = [
+        ("the stroke's effects", on_item(stroked(&[raster(), shrink()]), &[]), small),
+        ("the object's Transform", on_item(stroked(&[raster()]), &[shrink()]), small),
+        ("the object's effects", stroked(&[raster(), shrink()]), small),
+        ("a later shadow", stroked(&[raster(), shrink(), shadow()]), small),
+        ("a plain stroke beside it", beside, Rect::new(14.0, 9.0, 36.0, 27.0)),
+    ];
+    for (what, member, want) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        d.alloc_id();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(first(&member))]);
+        let id = group.id;
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
+    }
 }
 
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
