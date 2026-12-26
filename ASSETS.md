@@ -33,6 +33,17 @@
 | `crates/text/patterns/hyph-da.tex` | Frank Jensen | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-da.tex | MIT (selected option) | Unmodified; full license in file |
 | `crates/text/patterns/hyph-fi-x-school.tex` | Teemu Likonen, Arthur Rosendahl | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-fi-x-school.tex | MIT | Unmodified; the file names the license, whose text is in `NOTICE` |
 
+## Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian hyphenation patterns
+
+| Asset | Author | Source | License | Notes |
+|---|---|---|---|---|
+| `crates/text/patterns/hyph-et.tex` | Enn Saar | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-et.tex | MIT (selected option) | Unmodified; full license in file |
+| `crates/text/patterns/hyph-lt.tex` | Vytas Statulevičius, Sigitas Tolušis, Yannis Haralambous | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-lt.tex | MIT | Unmodified; full license in file |
+| `crates/text/patterns/hyph-sk.tex` | Jana Chlebíková | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-sk.tex | MIT | Unmodified; the file names the license, whose text is in `NOTICE` |
+| `crates/text/patterns/hyph-sl.tex` | Matjaž Vrečko | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-sl.tex | MIT (selected option) | Unmodified; full license in file |
+| `crates/text/patterns/hyph-el-monoton.tex` | Dimitrios Filippou | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-el-monoton.tex | MIT (selected option) | Unmodified; the file names the license, whose text is in `NOTICE` |
+| `crates/text/patterns/hyph-uk.tex` | Maksym Polyakov | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-uk.tex | MIT (selected option) | Unmodified; the file names the license, whose text is in `NOTICE` |
+
 ## Printing-condition characterization data
 
 Fogra's terms (https://fogra.org/en/downloads/work-tools/characterisation-data): "Free use and redistribution of the Fogra characterisation data is permitted, including redistribution as part of commercial and non-commercial software, provided that the data are distributed unmodified and Fogra is identified as the source. The designation FOGRAxx may be used solely to identify the respective reference data. Such use does not imply certification, approval or endorsement by Fogra." VectorCraft computes its Coated CMYK (FOGRA51) and Uncoated CMYK (FOGRA52) working spaces from these files at run time; the files themselves are not changed.
