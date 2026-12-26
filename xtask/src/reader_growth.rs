@@ -3,15 +3,17 @@
 //! The engine's `reader_growth` test holds a table of files made of repeated parts, for each reader
 //! (`crates/engine/tests/reader_growth/cases.rs`). This command builds it in release mode and reads
 //! each file with a number of parts and with four times as many, raising the number until the
-//! larger file takes [`ENOUGH_MS`] after subtracting the time of a file of one part, or the next
-//! one would be larger than [`MOST_BYTES`]. Each read runs in a process of its own, which makes the
-//! file first and has [`SET_UP`] for that, and is stopped [`STOP`] after the read starts. The time
-//! of the two sizes that count is the best of [`RUNS`] reads; a smaller size on the way there is
-//! read once unless it fails. It is the time the process spent on the processor, so other programs
-//! on the machine change it little. A case fails when
+//! larger file takes at least [`ENOUGH_MS`] after subtracting the one-part time. The smaller file
+//! must also have at least a tenth of its time left after that subtraction. The case's part limit,
+//! the [`MOST_BYTES`] limit or a refusal also ends size increases. Each read runs in a process of
+//! its own, which makes the file first and has [`SET_UP`] for that, and is stopped [`STOP`] after
+//! the read starts. The time of the two sizes that count is the best of [`RUNS`] reads; a smaller
+//! size on the way there is read once unless it fails. It is the time the process spent on the
+//! processor, so other programs on the machine change it little. A case fails when
 //!
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
-//!   left out: in proportion is 4, a square 16;
+//!   left out: in proportion is 4, a square 16. The smaller file counts for at least a tenth of
+//!   its time;
 //! - a read is stopped, its file isn't made in time or its process ends without a result;
 //! - reads of the same file end differently: one is refused and another isn't, or for another reason;
 //! - the larger file's reader asks for more than [`MOST_GROWTH`] times the memory in all, counted
@@ -46,6 +48,8 @@ const MOST_GROWTH: f64 = 8.0;
 const FLOOR_MS: f64 = 100.0;
 /// The time that ends size increases after subtracting the time of a file of one part.
 const ENOUGH_MS: f64 = 1000.0;
+/// The divisor for the minimum share of the smaller file's time used to compare growth.
+const SMALL_TIME_DIVISOR: f64 = 10.0;
 /// The most characters of standard error to show when a process times out or ends without a result.
 const ERROR_CHARS: usize = 2000;
 /// The largest file that is read. One that would be larger isn't made ([`Pair::next_bytes`]).
@@ -86,8 +90,9 @@ struct Case {
 impl Case {
     /// Whether no larger pair is read after `pair`.
     fn ends_at(&self, pair: &Pair) -> bool {
-        let Pair { parts, once, large, .. } = pair;
-        large.ms - once.ms >= ENOUGH_MS || parts * 16 > self.most || pair.next_bytes() > MOST_BYTES || large.error.is_some()
+        let Pair { parts, once, small, large } = pair;
+        let enough_time = large.ms - once.ms >= ENOUGH_MS && small.ms - once.ms >= small.ms / SMALL_TIME_DIVISOR;
+        enough_time || parts * 16 > self.most || pair.next_bytes() > MOST_BYTES || large.error.is_some()
     }
 }
 
@@ -99,7 +104,7 @@ struct Read {
     bytes: u64,
     /// The most bytes held at once.
     peak: u64,
-    /// All the bytes asked for.
+    /// All the bytes asked for in successful requests.
     total: u64,
     /// Why the reader refused the file.
     error: Option<String>,
@@ -126,7 +131,7 @@ impl Pair {
     fn growth(&self) -> f64 {
         // The rest of the smaller file's time counts for a tenth of it at least: a time that is
         // all steady cost says nothing about growth.
-        let small = (self.small.ms - self.once.ms).max(self.small.ms / 10.0).max(f64::MIN_POSITIVE);
+        let small = (self.small.ms - self.once.ms).max(self.small.ms / SMALL_TIME_DIVISOR).max(f64::MIN_POSITIVE);
         (self.large.ms - self.once.ms).max(0.0) / small
     }
 
@@ -503,6 +508,13 @@ mod tests {
     fn a_second_of_steady_cost_does_not_end_the_sizes() {
         let e = check(&case(), &mut reader(|n| 1000.0 + n * n / 100.0, 3)).unwrap_err();
         assert!(e.contains("16000 bytes took 1256 ms and 64000 bytes 5096 ms, 16.0 times as long"), "{e}");
+    }
+
+    #[test]
+    fn the_smaller_files_steady_cost_does_not_end_the_sizes() {
+        // At 160 parts, only 64 ms of 2064 ms remain, so the tenth still hides the square.
+        let e = check(&case(), &mut reader(|n| 2000.0 + n * n / 400.0, 3)).unwrap_err();
+        assert!(e.contains("64000 bytes took 3024 ms and 256000 bytes 18384 ms, 16.0 times as long"), "{e}");
     }
 
     #[test]

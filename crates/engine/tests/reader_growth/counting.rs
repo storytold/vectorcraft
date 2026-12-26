@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The bytes in use, the most in use at once, and all that were ever asked for.
+/// The bytes in use, the most in use at once, and all that were asked for in successful requests.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -29,7 +29,7 @@ impl Counts {
         PEAK.load(Relaxed) - self.live
     }
 
-    /// All the bytes asked for since the start.
+    /// All the bytes asked for in successful requests since the start.
     pub fn total(&self) -> usize {
         TOTAL.load(Relaxed) - self.total
     }
@@ -37,23 +37,29 @@ impl Counts {
 
 struct Counting;
 
-fn grew(n: usize) {
-    PEAK.fetch_max(LIVE.fetch_add(n, Relaxed) + n, Relaxed);
-    TOTAL.fetch_add(n, Relaxed);
+fn counted(p: *mut u8, old: usize, new: usize) -> *mut u8 {
+    if !p.is_null() {
+        // Change the live count in one step, even when the block shrinks.
+        let change = new.wrapping_sub(old);
+        let live = LIVE.fetch_add(change, Relaxed).wrapping_add(change);
+        PEAK.fetch_max(live, Relaxed);
+        TOTAL.fetch_add(new, Relaxed);
+    }
+    p
 }
 
 // SAFETY: every call is forwarded to the system allocator unchanged, and counting neither
 // allocates nor panics.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size());
         // SAFETY: the caller keeps to `GlobalAlloc::alloc`'s contract, which is the system's.
-        unsafe { System.alloc(l) }
+        let block = unsafe { System.alloc(l) };
+        counted(block, 0, l.size())
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        grew(l.size());
         // SAFETY: the caller keeps to `GlobalAlloc::alloc_zeroed`'s contract, which is the system's.
-        unsafe { System.alloc_zeroed(l) }
+        let block = unsafe { System.alloc_zeroed(l) };
+        counted(block, 0, l.size())
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Relaxed);
@@ -61,11 +67,10 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        LIVE.fetch_sub(l.size(), Relaxed);
-        grew(new);
         // SAFETY: `p` came from the system allocator with the layout `l`, and the caller gives a
         // `new` size that `GlobalAlloc::realloc` allows.
-        unsafe { System.realloc(p, l, new) }
+        let block = unsafe { System.realloc(p, l, new) };
+        counted(block, l.size(), new)
     }
 }
 

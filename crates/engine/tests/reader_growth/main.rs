@@ -21,7 +21,7 @@ mod text_fixture;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cases::{CASES, Case, Output, Reader, SVG_FILTERS};
+use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
 use serde_json::json;
 
@@ -56,7 +56,7 @@ struct Read<T = Output> {
     ms: f64,
     /// The most bytes held at once, less those held before the read (the file's own among them).
     peak: usize,
-    /// All the bytes asked for.
+    /// All the bytes asked for in successful requests.
     total: usize,
 }
 
@@ -87,7 +87,7 @@ fn set_up() {
 fn row() {
     // test-lint: allow env-gate-unset cargo xtask reader-growth sets it for each read it starts
     let Ok(name) = std::env::var("VECTORCRAFT_READER_GROWTH_CASE") else {
-        let cases = CASES.iter().map(|c| json!({"name": c.name, "start": c.start, "most": c.most, "memory": c.memory, "limit": c.limit}));
+        let cases = cases::available().map(|c| json!({"name": c.name, "start": c.start, "most": c.most, "memory": c.memory, "limit": c.limit}));
         println!("reader-growth-row {}", cases.collect::<serde_json::Value>());
         return;
     };
@@ -95,7 +95,7 @@ fn row() {
     let parts = std::env::var("VECTORCRAFT_READER_GROWTH_PARTS").unwrap().parse().unwrap();
     // test-lint: allow env-gate-unset cargo xtask reader-growth sets it for each read it starts
     let most: usize = std::env::var("VECTORCRAFT_READER_GROWTH_MOST_BYTES").unwrap().parse().unwrap();
-    let case = CASES.iter().find(|c| c.name == name).unwrap();
+    let case = cases::available().find(|c| c.name == name).unwrap();
     set_up();
     let bytes = (case.file)(parts);
     let file_bytes = bytes.len();
@@ -143,7 +143,7 @@ fn problem(case: &Case) -> Option<String> {
 fn readers_allocate_in_proportion_to_the_file() {
     let _one = measuring();
     set_up();
-    let failed: Vec<String> = CASES.iter().filter_map(|c| problem(c).map(|why| format!("{}: {why}", c.name))).collect();
+    let failed: Vec<String> = cases::available().filter_map(|c| problem(c).map(|why| format!("{}: {why}", c.name))).collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 

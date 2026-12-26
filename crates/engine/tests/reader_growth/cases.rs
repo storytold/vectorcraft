@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_engine::{Session, cmd::fileio};
+use vectorcraft_engine::{Session, cmd::fileio, dwg};
 
 use crate::files;
 
@@ -136,7 +136,12 @@ const LONG: (usize, usize) = (50, 51_200);
 /// Rows of a picture.
 const ROWS: (usize, usize) = (64, 16_384);
 
-pub static CASES: &[Case] = &[
+/// The cases this build can make and read.
+pub fn available() -> impl Iterator<Item = &'static Case> {
+    CASES.iter().filter(|c| dwg::DECODES || !matches!(c.reader, Reader::Open(name) if name.ends_with(".dwg")))
+}
+
+static CASES: &[Case] = &[
     open("vectorcraft: paths", "a.vectorcraft", files::native_rects, SMALL, 40),
     open("vectorcraft: layers", "a.vectorcraft", files::native_layers, (50, 12_800), 40),
     open("vectorcraft: nested groups", "a.vectorcraft", files::native_nested_groups, (8, 8192), 40),
