@@ -2,6 +2,60 @@ use super::*;
 
 include!("../../tests/support/cmd/threads/tests.rs");
 
+/// Duplicate copies a thread as a thread when every frame of it is copied, as Paste does: the
+/// copies are linked in the same order, and typing in the first copy flows on into the second.
+/// A copy of one frame alone is in no thread. Undo takes the copied thread away again.
+#[test]
+fn duplicating_every_frame_of_a_thread_threads_the_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap();
+    assert_eq!(threads(&s), [[a, b]], "a copy of one frame is in no thread");
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let ids = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap()["ids"].clone();
+    let copies: Vec<u64> = ids.as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies.clone()]);
+    assert_eq!(first_line(&s, copies[1]), first_line(&s, b), "the second copy continues the paragraph as the second frame does");
+    let before = text(&s, copies[1]);
+    s.execute("text.editRange", &json!({"id": copies[0], "start": 0, "end": 0, "insert": "NEW WORDS HERE "})).unwrap();
+    assert_ne!(text(&s, copies[1]), before, "typing in the first copy flows on into the second");
+    assert_eq!(text(&s, b), before, "the original thread is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, b]]);
+}
+
+/// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.
+#[test]
+fn duplicating_an_artboard_threads_its_copied_frames() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let r = s.execute("artboard.duplicate", &json!({"index": 0})).unwrap();
+    let copies: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies]);
+}
+
+/// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a frame of one thread
+/// on each: the copied frames are a thread too.
+#[test]
+fn copying_two_artboards_threads_the_frames_that_run_between_them() {
+    for (command, params, key) in [
+        ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+        ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+    ] {
+        let (mut s, a, b) = setup();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 600, "height": 300})).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+        let r = s.execute(command, &params).unwrap();
+        let copies: Vec<u64> = r[key].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!(copies.len(), 2, "{command}");
+        assert_eq!(threads(&s), [vec![a, b], copies], "{command}");
+    }
+}
+
 /// A file that lists a frame more than once, in its own thread or in another, flows the story
 /// through each frame once: repeated places would copy its text again and again.
 #[test]
@@ -1991,4 +2045,21 @@ fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
     assert!(!super::super::maskedit::sync(&mut doc), "a settled thread must leave the stored mask art alone");
     assert!(doc.mask_edit.is_some());
     assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
+}
+
+/// A group listed twice is copied twice, and the thread inside each copy is a thread of its own.
+#[test]
+fn copying_a_threaded_group_listed_twice_threads_both_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute("object.transform", &json!({"ids": [group, group], "matrix": [1, 0, 0, 1, 0, 100], "copy": true})).unwrap();
+    let mut want = vec![vec![a, b]];
+    for id in r["ids"].as_array().unwrap() {
+        let copy = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        want.push(copy.children().unwrap().iter().map(|k| k.id.0).collect());
+    }
+    assert_eq!(want.len(), 3, "two copies");
+    assert_eq!(threads(&s), want);
 }

@@ -402,13 +402,7 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             .reduce(|a, b| a.union(b))
             .map(|r| side.map_or_else(|| beside_artboards(d, r), |side| side.offset(r)))
             .unwrap_or_default();
-        let (mut index, mut ids) = (vec![], vec![]);
-        for (i, art) in &arts {
-            let (at, copies) = copy_artboard(d, *i, dv, art, sc)?;
-            index.push(at);
-            ids.extend(copies);
-        }
-        Ok((index, ids))
+        copy_artboards(d, &arts, dv, sc)
     })?;
     Ok(json!({"index": index.first(), "indices": index, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
@@ -448,21 +442,35 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     Ok(json!({"copied": copied}))
 }
 
-/// Add a copy of artboard `i` moved by `dv`, with copies of its guides and of its `art` (each just
-/// above its original) moved along → (the copy's index, the art's copies). When `sc.patterns`, the
-/// pattern tiles of the art's copies move with them. Duplicate Artboards and Alt-drag.
-pub(crate) fn copy_artboard(d: &mut vectorcraft_doc::Document, i: usize, dv: Vec2, art: &[NodeId], sc: Scaling) -> Result<(usize, Vec<NodeId>)> {
-    let src = d.artboards.get(i).cloned().ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-    let index = push_artboard_copy(d, &src, src.rect + dv);
-    // Its guides come along.
-    if let Some(id) = d.artboards.get(index).map(|a| a.id) {
-        d.copy_artboard_guides(src.id, id, dv);
+/// Add a copy of each artboard of `arts` (its index, and its art) moved by `dv`, with copies of its
+/// guides and of its art (each just above its original) moved along → (the copies' indices, the
+/// art's copies). The art of all of them is copied together, so a thread or a connector that runs
+/// from one artboard to another runs between their copies. When `sc.patterns`, the pattern tiles of
+/// the art's copies move with them. Duplicate Artboards and Alt-drag.
+pub(crate) fn copy_artboards(
+    d: &mut vectorcraft_doc::Document,
+    arts: &[(usize, Vec<NodeId>)],
+    dv: Vec2,
+    sc: Scaling,
+) -> Result<(Vec<usize>, Vec<NodeId>)> {
+    let (mut index, mut all) = (vec![], vec![]);
+    // The artboard each object is copied from, and that artboard's copy.
+    let mut owners = std::collections::HashMap::new();
+    for (i, art) in arts {
+        let src = d.artboards.get(*i).cloned().ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+        let at = push_artboard_copy(d, &src, src.rect + dv);
+        if let Some(to) = d.artboards.get(at).map(|a| a.id) {
+            // Its guides come along.
+            d.copy_artboard_guides(src.id, to, dv);
+            owners.extend(art.iter().map(|id| (*id, (src.id, to))));
+        }
+        index.push(at);
+        all.extend(art.iter().copied());
     }
-    let to = d.artboards.get(index).map(|a| a.id);
-    let copies = super::edit::copy_above(d, art, |_, _, c| {
+    let copies = super::edit::copy_above(d, &all, |_, n, c| {
         // A copy of the artboard's screen print marks belongs to the copy.
-        if let Some(to) = to {
-            let _ = super::addons::retag_screen_marks(c, src.id, to);
+        if let Some((from, to)) = owners.get(&n.id) {
+            let _ = super::addons::retag_screen_marks(c, *from, *to);
         }
         c.transform(Affine::translate(dv), sc);
         super::object::keep_pixel_aligned(c, sc);
