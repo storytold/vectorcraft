@@ -407,12 +407,12 @@ fn a_placed_documents_bitmap_counts_its_contour_drawn_at_a_lower_resolution() {
     let reduced = |key: &str| {
         let d = doc_with(key, b"contour");
         placed_document::make_here_for(key);
-        let mut frame = || {
+        let frame = || {
             let mut r = Renderer::new();
             r.render(&d, 100, 100, Affine::IDENTITY, &opts);
             r.stats.contour_reduced > 0
         };
-        let first = with_contour_work_limit(1 << 10, &mut frame);
+        let first = with_contour_work_limit(1 << 10, frame);
         assert!(first, "{key}: sampling the gradient takes too much work");
         assert!(frame(), "{key}: the kept bitmap");
         assert_eq!(placed_document::scheduled(key), 1, "{key}: the bitmap is made once");

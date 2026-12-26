@@ -1336,8 +1336,9 @@ mod tests {
     #[test]
     fn blocks_and_the_outer_edge_agree_on_sharp_corners() {
         let field = sharp_field(&spiky(), 12.0, 8.0);
-        let (cut, whole): (Vec<_>, Vec<_>) = field.corners.iter().partition(|corner| corner.is_cut());
-        assert!(!cut.is_empty() && whole.len() > 5, "{} cut and {} whole corners", cut.len(), whole.len());
+        let cut = field.corners.iter().filter(|corner| corner.is_cut()).count();
+        let whole = field.corners.len() - cut;
+        assert!(cut > 0 && whole > 5, "{cut} cut and {whole} whole corners");
         let outer = field.outer_edge(8.0).expect("the shape grows");
         let to_cells = Affine::scale(2.0) * Affine::rotate(0.4);
         let to_path = to_cells.inverse();
