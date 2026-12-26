@@ -232,9 +232,8 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     })?;
     let before = effects.get(..t)?;
     let combines_letters = n.combines_letters();
-    let unused = |e: &Effect| {
-        (combines_letters && !e.goes_on_art()) || (matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::is_pathfinder(&e.id))
-    };
+    let unused =
+        |e: &Effect| (combines_letters && !e.goes_on_art()) || (matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::is_pathfinder(&e.id));
     let carried = crate::raster::carried_by_copies(before.iter().filter(|e| !unused(e)), rows);
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)
@@ -3826,11 +3825,8 @@ fn drop_clip_group_pathfinder(n: &mut Node) {
 /// with [`has_transform_art`] is always reshaped. The fills and strokes in the art whose own
 /// Transform effects reach their appearance become objects of their own ([`transform_items`]).
 pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    let own = !geometry_effects(n).is_empty()
-        || n.projection().is_some()
-        || has_item_geometry(n)
-        || has_instance_row_raster(n)
-        || n.combines_letters();
+    let own =
+        !geometry_effects(n).is_empty() || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters();
     if !has_transform_art(n) && (!own || !needs_outline(n)) {
         return None;
     }

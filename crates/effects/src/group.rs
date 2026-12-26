@@ -846,9 +846,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         drop_shaper_sources(shown.to_mut());
     }
     let combines_letters = n.combines_letters();
-    if combines_letters
-        && let Some(effects) = without_trailing_traps(&n.appearance.effects)
-    {
+    if combines_letters && let Some(effects) = without_trailing_traps(&n.appearance.effects) {
         shown.to_mut().appearance.effects = effects;
     }
     let n: &Node = &shown;

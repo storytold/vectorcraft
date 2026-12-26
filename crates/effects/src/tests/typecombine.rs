@@ -331,10 +331,7 @@ fn the_traps_of_type_are_not_among_its_letters() {
     t.runs[1].style.fill = Paint::solid(Color::cmyk(1.0, 0.6, 0.0, 0.0));
     let trapped = with_effects(
         plain.clone(),
-        &[
-            fx("pathfinder.trap", json!({"thickness": 1.0, "tintReduction": 100})),
-            Effect { visible: false, ..fx("pathfinder.add", json!({})) },
-        ],
+        &[fx("pathfinder.trap", json!({"thickness": 1.0, "tintReduction": 100})), Effect { visible: false, ..fx("pathfinder.add", json!({})) }],
     );
     let drawn = shapes(&reshape(None, &trapped, None).unwrap());
     assert!(drawn.len() > 2, "the letters and a trap: {drawn:?}");
