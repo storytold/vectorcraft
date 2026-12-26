@@ -2298,63 +2298,85 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. The strokes of a blend's steps count where they reach past those of its keys
-/// ([`crate::blend::steps_outset`]). Unpainted Repeater boundary subtrees are excluded.
+/// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
+/// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
+/// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
+/// are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, Some(false))
+    outset_of(nodes, symbols, Some(false), 0.0)
 }
 
 /// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
 /// Repeat's copies, a symbol's instances, or steps that follow a spine, or measured in a turned frame.
 /// The strokes in inline graphics then count by [`crate::SymbolBoxes::inline_reach`].
 pub(crate) fn max_outset_turned(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool) -> f64 {
-    outset_of(nodes, symbols, Some(turned))
+    outset_of(nodes, symbols, Some(turned), 0.0)
 }
 
 /// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics.
 pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, None)
+    outset_of(nodes, symbols, None, 0.0)
 }
 
 /// [`max_outset`], without the strokes in the inline graphics of the type in `nodes` when `turned` is
 /// `None`, and otherwise [`max_outset_turned`]. The Repeats and blends in `nodes` that turn their art
-/// turn the type in it too.
-fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>) -> f64 {
+/// turn the type in it too. The paint of the groups and layers that `nodes` are in reaches `outer`.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64) -> f64 {
     let mut o = 0.0f64;
     for c in nodes {
-        o = o.max(c.appearance.outset());
+        let own = c.appearance.outset();
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
-        if let NodeKind::Text(t) = &c.kind {
-            o = o.max(t.char_paint_outset());
-            if c.extras().perspective.is_none() {
-                o = o.max(t.type_path_outset());
-            }
-            if let (Some(s), Some(turned)) = (symbols, turned) {
-                o = o.max(if turned { s.inline_reach(t) } else { s.inline_outset(t) });
-            }
+        let art_turned = turned.map(|turned| turned || turns);
+        let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !c.clips();
+        if container && !c.is_compound_shape() {
+            // Its paint goes along the paths in it, as that of the containers around it does.
+            o = o.max(own).max(outset_of(art, symbols, art_turned, outer.max(own)));
+            continue;
         }
-        if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
-            && let Some(art) = s.art(symbol)
-        {
+        let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 });
+        let mut reach = own.max(inner).max(content_outset(c, symbols, turned));
+        if let NodeKind::Blend { children, .. } = &c.kind {
+            reach = reach.max(crate::blend::steps_outset(children, inner));
+        }
+        o = o.max(match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => reach,
+            _ => outer + reach,
+        });
+    }
+    o
+}
+
+/// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
+/// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
+fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>) -> f64 {
+    match (&n.kind, symbols) {
+        (NodeKind::Text(t), _) => {
+            let path = if n.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+            let inline = match (symbols, turned) {
+                (Some(s), Some(true)) => s.inline_reach(t),
+                (Some(s), Some(false)) => s.inline_outset(t),
+                _ => 0.0,
+            };
+            t.char_paint_outset().max(path).max(inline)
+        }
+        (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
+            let Some(art) = s.art(symbol) else { return 0.0 };
             let reach = if s.art_strokes() {
-                let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
-                let shown = s.shown_art(c, symbol, true).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                let (stretch, k) = (s.placed_stretch(symbol, *xf), n.art_stroke_scale());
+                let shown = s.shown_art(n, symbol, true).map_or(0.0, |shown| shown.placed_reach(stretch, k));
                 art.placed_reach(stretch, k).max(shown)
             } else {
                 0.0
             };
-            o = o.max(reach + s.scaled_brush_pad(c, symbol));
+            reach + s.scaled_brush_pad(n, symbol)
         }
-        let inner = outset_of(art, symbols, turned.map(|turned| turned || turns));
-        o = o.max(inner);
-        if let NodeKind::Blend { children, .. } = &c.kind {
-            o = o.max(crate::blend::steps_outset(children, inner));
-        }
+        _ => 0.0,
     }
-    o
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in

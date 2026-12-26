@@ -233,13 +233,14 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 /// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
 /// box, where `reach` measures how far an object reaches past the box of each object in a list, the
 /// farthest of them. The box of an instance is that of the art as the symbol has it, or of the art
-/// with the overrides when the instance scales its strokes, so the reach is measured past both. An
-/// instance's box leaves out the hidden members of the art, which can lie past everything that is
-/// drawn, so the reach is also measured without them, and the farthest counts: a hidden object's
-/// effects still give room, and a hidden object does not take in the reach of a visible one. The two
-/// copies that are compared lose the same members, so a clip group that only one of them draws stays
-/// in both. Overrides that change only opacities and blend modes change no box, so the art with them
-/// is then measured past its own box alone.
+/// with the overrides when the instance scales its strokes, so the reach is measured past both. The
+/// box also holds what the overrides paint farther ([`parts_widened_by_paint`]), so for art that they
+/// widen the reach leaves more room than needed. An instance's box leaves out the hidden members of
+/// the art, which can lie past everything that is drawn, so the reach is also measured without them,
+/// and the farthest counts: a hidden object's effects still give room, and a hidden object does not
+/// take in the reach of a visible one. The two copies that are compared lose the same members, so a
+/// clip group that only one of them draws stays in both. Overrides that change only opacities and
+/// blend modes change no box, so the art with them is then measured past its own box alone.
 pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
     let place = |mut art: Node| {
         art.transform(xf, false);
@@ -394,17 +395,6 @@ impl<'a> ContainerPaints<'a> {
     }
 }
 
-/// How far the paint of groups in `n`, its own included, reaches past the paint of the type in them.
-/// `None` when `n` shows no type.
-pub(crate) fn reach_round_type(n: &Node) -> Option<f64> {
-    if matches!(n.kind, NodeKind::Text(_)) {
-        return Some(0.0);
-    }
-    let own = if n.clips() { 0.0 } else { n.appearance.outset() };
-    let members = groups_children(n)?.iter().filter(|c| c.visible);
-    members.filter_map(|c| reach_round_type(c)).reduce(f64::max).map(|reach| own + reach)
-}
-
 /// The total reach of the container paint along a branch.
 fn container_reach<'a>(containers: impl Iterator<Item = ContainerPaint<'a>>) -> f64 {
     containers.filter(|(n, _)| !n.clips()).map(|(_, appearance)| appearance.outset()).sum()
@@ -439,16 +429,15 @@ fn wrapped_part<'a>(
 
 /// The objects of symbol art `art` that draw without the paint overrides of instance `inst` and paint
 /// farther past their shapes with them, with the overrides on them and their strokes at the weights in
-/// the art: an object without a stroke that an override strokes, for one. The groups of
-/// [`groups_shown_by_paint`] are left out. The parts include their painting containers, whose
-/// largest combined reach accompanies the list. `is_empty_clip` and `reserve` are as there.
-/// `None` when `reserve` gives `None`.
+/// the art: an object without a stroke that an override strokes, for one. The parts include their
+/// painting containers. The groups of [`groups_shown_by_paint`] are left out, unless a container
+/// paints around them. `is_empty_clip` and `reserve` are as there. `None` when `reserve` gives `None`.
 pub(crate) fn parts_widened_by_paint(
     art: &Node,
     inst: &Node,
     is_empty_clip: impl Fn(&[u32], &Node) -> bool,
     reserve: impl Fn(&Node) -> Option<()>,
-) -> Option<(Vec<Node>, f64)> {
+) -> Option<Vec<Node>> {
     let mut painted = ContainerPaints::new(&inst.extras().symbol_overrides);
     let mut parts: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
     for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
@@ -457,7 +446,6 @@ pub(crate) fn parts_widened_by_paint(
         }
     }
     let mut widened = Vec::new();
-    let mut reach = 0.0_f64;
     for (at, overrides) in parts {
         let Some((ancestors, source)) = visible_path(art, at) else { continue };
         if !overrides.iter().any(|o| part(source, &o.path[at.len()..]).is_some_and(|n| o.paints_farther(n))) {
@@ -468,11 +456,12 @@ pub(crate) fn parts_widened_by_paint(
             Some((at, clip)) => is_empty_clip(at, clip),
             None => groups_children(source).is_some() && !source.appearance.paints_members(),
         };
-        if shown_by_paint {
+        let containers = painted.on_path(&ancestors, at, &reserve)?;
+        let own = container_reach(containers.clone());
+        if shown_by_paint && own == 0.0 {
             continue;
         }
         reserve(source)?;
-        let containers = painted.on_path(&ancestors, at, &reserve)?;
         let mut n = source.clone();
         // An instance draws the root of its art even when that is hidden.
         n.visible = true;
@@ -482,11 +471,9 @@ pub(crate) fn parts_widened_by_paint(
             }
         }
         let n = crate::symbols::without_hidden_members(&n, true).unwrap_or(n);
-        let own = container_reach(containers.clone());
-        reach = reach.max(own);
         widened.push(if own > 0.0 { wrapped_part(n, containers, &reserve)? } else { n });
     }
-    Some((widened, reach))
+    Some(widened)
 }
 
 /// The farthest the characters of the type in symbol art can paint past their glyphs once an override
@@ -527,22 +514,17 @@ impl TypeReach {
 /// ([`crate::live::max_char_reach`]). `typed` is the reach of the type in the art. The paint of groups
 /// goes round the paint of their members, so their reaches add up. The third number is the weight of
 /// the widest brushed stroke that they paint, 0 without one. The last number is the reach of the
-/// containers that paint around overridden type and of the groups that the overrides paint.
+/// groups that the overrides paint, which adds to that of the groups in the art.
 pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f64, f64, f64, f64) {
-    let mut painted = ContainerPaints::new(&inst.extras().symbol_overrides);
     let (mut groups, mut objects, mut characters, mut brush) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut containers = 0.0_f64;
     for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
-        let Some((ancestors, source)) = visible_path(art, &o.path) else { continue };
+        let Some((_, source)) = visible_path(art, &o.path) else { continue };
         if matches!(source.kind, NodeKind::Text(_)) {
             let contour = [&o.fill, &o.stroke].into_iter().flatten().map(Paint::contour_outset).fold(0.0, f64::max);
             // A contour distance reaches √2 times as far along a diagonal.
             let contour = contour * std::f64::consts::SQRT_2 * typed.stretch;
             objects = objects.max(typed.outset + contour);
             characters = characters.max(typed.radius + contour);
-            if let Some(paint) = painted.on_path(&ancestors, &o.path, &|_| Some(())) {
-                containers = containers.max(container_reach(paint));
-            }
             continue;
         }
         let painted = o.painted(source);
@@ -556,7 +538,7 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
             objects = objects.max(own);
         }
     }
-    (groups + objects, characters, brush, groups + containers)
+    (groups + objects, characters, brush, groups)
 }
 
 /// The part of a paint that can change the box of an object painted with it.

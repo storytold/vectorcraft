@@ -125,7 +125,8 @@ pub(crate) struct ArtBox {
     /// direction ([`crate::live::max_char_reach`]). They stretch with the transform that places the
     /// art, where the other paint keeps its reach.
     pub(crate) char_reach: f64,
-    /// Container paint that reaches beyond character paint added by overrides, including in nested instances.
+    /// How far the paint of the groups and layers in the art, nested instances included, reaches past
+    /// the character paint in them ([`reach_round_type`]). It does not stretch.
     container_reach: f64,
     /// How far the letters of the area type and type on a path in the art can stand from the frames
     /// and paths that `geometric` measures them by ([`Node::letters_past_bounds`]).
@@ -174,9 +175,34 @@ impl ArtBox {
     }
 }
 
-/// How far a nested instance's containers paint past characters, including the art its overrides show.
-fn nested_container_reach(instance: &Node, art: ArtBox, shown: Option<ArtBox>) -> f64 {
-    art.container_reach.max(shown.map_or(0.0, |b| b.container_reach)) * instance.art_stroke_scale().max(1.0)
+/// How far the paint of the groups and layers in `n`, its own included, reaches past the character
+/// paint in it, where the paint of the containers that `n` is in reaches `outer`. `None` when `n`
+/// shows no type. The paint of a container goes along the type in its plain groups, so the widest of
+/// nested ones counts. It goes round the paint of a compound shape, a clip group or a live object, so
+/// their reach adds up, and it leaves out symbol instances ([`Node::visual_of_measured_members`]).
+fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> {
+    let farthest = |members: &[Arc<Node>], outer: f64| members.iter().filter_map(|c| reach_round_type(c, outer, symbols)).reduce(f64::max);
+    let inner = match &n.kind {
+        NodeKind::Text(_) => Some(0.0),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let boxes = [symbols.art(symbol), symbols.shown_art(n, symbol, true)];
+            let (characters, containers) =
+                boxes.iter().flatten().fold((0.0_f64, 0.0_f64), |(c, k), b| (c.max(b.char_reach), k.max(b.container_reach)));
+            return (characters > 0.0 || containers > 0.0).then_some(containers * n.art_stroke_scale().max(1.0));
+        }
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            let own = n.appearance.outset();
+            if !n.is_compound_shape() {
+                return farthest(children, outer.max(own));
+            }
+            farthest(children, own)
+        }
+        NodeKind::Repeat(r) => farthest(r.repeated(), 0.0),
+        // The strokes of the steps can reach past those of the keys, round what the keys hold.
+        NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| reach.max(crate::blend::steps_outset(children, reach))),
+        _ => n.children().and_then(|children| farthest(children, 0.0)),
+    };
+    inner.map(|reach| outer + reach)
 }
 
 /// How far paint reaches in all of a symbol's art, the objects the art does not draw included
@@ -1567,7 +1593,7 @@ impl<'a> SymbolBoxes<'a> {
         let axes = Affine::new([p, q, r, s, 0.0, 0.0]);
         let map = self.slice_map(name, linear);
         let art = self.symbol_art(name)?;
-        let widened = if strokes { self.parts_widened(art, inst, name)?.0 } else { Vec::new() };
+        let widened = if strokes { self.parts_widened(art, inst, name)? } else { Vec::new() };
         let mut placed = None;
         for n in self.groups_shown(art, inst, name)?.iter().chain(&widened) {
             placed = craft_geom::union_opt(placed, self.measure_rebuilt(n, map, linear, axes, strokes));
@@ -1630,21 +1656,13 @@ impl<'a> SymbolBoxes<'a> {
                     self.with_all_copy_work(|| self.in_art(|| self.with_frames(false, || art_box(&art, &art, self))))
                 };
                 let estimate = || Some(self.shown_art_estimate(inst, name, art, whole));
-                let widened = if strokes { self.parts_widened(art, inst, name) } else { Some((Vec::new(), 0.0)) };
+                let widened = if strokes { self.parts_widened(art, inst, name) } else { Some(Vec::new()) };
                 let shown = match widened {
                     // The groups alone are measured once for both.
-                    Some((parts, _)) if strokes && parts.is_empty() => self.shown_art(inst, name, false),
-                    Some((parts, container_reach)) => match self.groups_shown(art, inst, name) {
+                    Some(parts) if strokes && parts.is_empty() => self.shown_art(inst, name, false),
+                    Some(parts) => match self.groups_shown(art, inst, name) {
                         Some(groups) if groups.is_empty() && parts.is_empty() => None,
-                        Some(groups) => {
-                            let round_type = groups.iter().filter_map(crate::symbol_overrides::reach_round_type);
-                            let container_reach = round_type.fold(container_reach, f64::max);
-                            measure(groups.into_iter().chain(parts).collect()).map(|b| ArtBox {
-                                frame: whole.frame,
-                                container_reach: b.container_reach + container_reach,
-                                ..b
-                            })
-                        }
+                        Some(groups) => measure(groups.into_iter().chain(parts).collect()).map(|b| ArtBox { frame: whole.frame, ..b }),
                         None => estimate(),
                     },
                     None => estimate(),
@@ -1714,7 +1732,7 @@ impl<'a> SymbolBoxes<'a> {
     /// The objects in the art `art` of the symbol named `name` that the paint overrides of instance
     /// `inst` paint farther than the art does ([`crate::symbol_overrides::parts_widened_by_paint`]),
     /// charged to the measuring work. `None` when that runs out.
-    fn parts_widened(&self, art: &Node, inst: &Node, name: &str) -> Option<(Vec<Node>, f64)> {
+    fn parts_widened(&self, art: &Node, inst: &Node, name: &str) -> Option<Vec<Node>> {
         crate::symbol_overrides::parts_widened_by_paint(art, inst, |path, n| self.is_empty_clip(name, path, n), |n| self.charge_group(n))
     }
 
@@ -1738,10 +1756,9 @@ impl<'a> SymbolBoxes<'a> {
     /// that paint in the art and in the overrides of instance `inst` can reach.
     fn shown_art_estimate(&self, inst: &Node, name: &str, art: &Arc<Node>, whole: ArtBox) -> ArtBox {
         let all = self.whole_art_reach(name, art, whole.frame);
-        let (painted, characters, brush, container_reach) = crate::symbol_overrides::overridden_reach(art, inst, all.typed);
+        let (painted, characters, brush, groups) = crate::symbol_overrides::overridden_reach(art, inst, all.typed);
         // A group an override paints goes round the paint its members already have.
-        let (reach, char_reach) = (all.reach + painted, all.char_reach.max(characters));
-        let container_reach = all.container_reach.max(container_reach);
+        let (reach, char_reach, container_reach) = (all.reach + painted, all.char_reach.max(characters), all.container_reach + groups);
         let room = reach.max(char_reach + container_reach);
         ArtBox {
             geometric: whole.frame,
@@ -1767,19 +1784,10 @@ impl<'a> SymbolBoxes<'a> {
             let outset = crate::live::max_outset_turned(std::slice::from_ref(art), Some(self), true);
             // The paint of nested groups adds up in the visual box.
             let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
-            let mut container_reach = 0.0_f64;
-            art.walk(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                    && let Some(nested) = self.art(symbol)
-                {
-                    let shown = self.shown_art(n, symbol, true);
-                    container_reach = container_reach.max(nested_container_reach(n, nested, shown));
-                }
-            });
             WholeReach {
                 reach: outset.max(past),
                 char_reach: crate::live::max_char_reach(art, self),
-                container_reach,
+                container_reach: reach_round_type(art, 0.0, self).unwrap_or(0.0),
                 letters_past: letters_past(art, self),
                 letters_leave: leaves_frame(art, self),
                 brush: widest_brush(art, self),
@@ -3439,7 +3447,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
     let reach = crate::live::max_outset_turned(std::slice::from_ref(shown), Some(symbols), true);
     let char_reach = crate::live::max_char_reach(shown, symbols);
-    let mut container_reach = 0.0_f64;
+    let container_reach = reach_round_type(shown, 0.0, symbols).unwrap_or(0.0);
     let brush = widest_brush(shown, symbols);
     let mut effects = false;
     let mut sliced = false;
@@ -3483,9 +3491,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
                 sliced |= nested.sliced;
-                let shown = symbols.shown_art(n, symbol, true);
-                estimated |= nested.estimated || shown.is_some_and(|shown| shown.estimated);
-                container_reach = container_reach.max(nested_container_reach(n, nested, shown));
+                estimated |= nested.estimated || symbols.shown_art(n, symbol, true).is_some_and(|shown| shown.estimated);
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
                 has_transformed_placements |= !keeps_axes(linear) || nested.needs_transformed_geometry(linear);
@@ -6411,30 +6417,81 @@ mod tests {
         }
     }
 
-    /// The stroke that an override gives a group goes round the strokes of the characters in it, which
-    /// stretch with the instance.
+    /// The stroke of a group goes round the strokes of the characters in it, which stretch with the
+    /// instance: a stroke that an override gives a group with or without a fill, or that the art has,
+    /// with the type in the group itself or in a blend in it.
     #[test]
-    fn a_group_stroke_added_round_stroked_type_extends_past_the_character_strokes() {
+    fn a_group_stroke_round_stroked_type_extends_past_the_character_strokes() {
         let mut d = Document::new(200.0, 200.0);
         let black = Paint::solid(Color::BLACK);
         let style = crate::text::CharStyle { fill: black.clone(), stroke: black.clone(), stroke_width: 40.0, ..Default::default() };
         let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(50.0, 50.0), "Ab", style))));
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(text)]);
-        group.appearance = Appearance::basic(Paint::None, Paint::None, 30.0).into();
-        symbol(&mut d, "Type", vec![group]);
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(text.clone())], spec: Default::default() });
         let xf = Affine::scale_non_uniform(3.0, 2.0);
-        let mut n = instance(&mut d, "Type", xf);
-        n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], stroke: Some(black), ..Default::default() }];
-        let drawn = crate::symbol_overrides::dynamic_art(&d.symbols[0].art, &n);
-        let expected = d.place_symbol_art("Type", &drawn, xf).unwrap().visual_bounds().unwrap();
-        let spent = d.symbol_boxes();
-        spent.geometric_work.set(None);
-        for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
-            let b = n.visual_bounds_with(&boxes).unwrap();
-            assert!(holds(b, expected), "{b:?} holds {expected:?}");
+        for (what, member) in [("type", text), ("blend", blend)] {
+            for (fill, added) in [(Paint::None, true), (black.clone(), true), (Paint::None, false)] {
+                let filled = !fill.is_none();
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+                group.appearance = Appearance::basic(fill, if added { Paint::None } else { black.clone() }, 30.0).into();
+                let name = format!("{what}, filled: {filled}, added: {added}");
+                symbol(&mut d, &name, vec![group]);
+                let mut n = instance(&mut d, &name, xf);
+                if added {
+                    n.extras_mut().symbol_overrides =
+                        vec![crate::SymbolOverride { path: vec![0], stroke: Some(black.clone()), ..Default::default() }];
+                }
+                let drawn = crate::symbol_overrides::dynamic_art(&d.symbols.last().unwrap().art, &n);
+                let drawn = d.place_symbol_art(&name, &drawn, xf).unwrap();
+                let (geometry, expected) = (drawn.geometric_bounds().unwrap(), drawn.visual_bounds().unwrap());
+                let spent = d.symbol_boxes();
+                spent.geometric_work.set(None);
+                for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
+                    let b = n.visual_bounds_with(&boxes).unwrap();
+                    assert!(holds(b, expected), "{name}: {b:?} holds {expected:?}");
+                    let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes));
+                    assert!(holds(geometry.inflate(outset, outset), expected), "{name}: {outset} pt holds {expected:?}");
+                }
+            }
         }
     }
 
+    /// The stroke of a group goes round all that a compound shape in it paints, the stroke that an
+    /// override gives the compound shape included, also for a scaled instance and in the room that live
+    /// objects leave for it.
+    #[test]
+    fn a_group_stroke_goes_round_the_stroke_an_override_gives_a_compound_shape_in_it() {
+        let mut d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let member = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let mut shape = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = Appearance::basic(Paint::None, Paint::None, 40.0).into();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(shape)]);
+        group.appearance = Appearance::basic(Paint::None, black.clone(), 30.0).into();
+        symbol(&mut d, "Shape", vec![group]);
+        for xf in [Affine::IDENTITY, Affine::scale(2.0)] {
+            let mut n = instance(&mut d, "Shape", xf);
+            n.extras_mut().symbol_overrides =
+                vec![crate::SymbolOverride { path: vec![0, 0], stroke: Some(black.clone()), ..Default::default() }];
+            let drawn = crate::symbol_overrides::dynamic_art(&d.symbols[0].art, &n);
+            let drawn = d.place_symbol_art("Shape", &drawn, xf).unwrap();
+            let (geometry, expected) = (drawn.geometric_bounds().unwrap(), drawn.visual_bounds().unwrap());
+            assert!(holds(expected, geometry.inflate(35.0, 35.0)), "setup: both strokes count: {expected:?}");
+            let exact = n.visual_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
+            assert!(near(exact, expected), "{xf:?}: {exact:?} vs {expected:?}");
+            let spent = d.symbol_boxes();
+            spent.geometric_work.set(None);
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
+                let b = n.visual_bounds_with(&boxes).unwrap();
+                assert!(holds(b, expected), "{xf:?}: {b:?} holds {expected:?}");
+                let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes));
+                assert!(holds(geometry.inflate(outset, outset), expected), "{xf:?}: {outset} pt holds {expected:?}");
+            }
+        }
+    }
+
+    /// A stroke that an override gives type counts inside the stroke that the art gives its group, for
+    /// a nested instance and with a stretch, scaled strokes and 9-slice guides.
     #[test]
     fn a_group_stroke_extends_past_character_strokes_added_by_an_override() {
         let mut d = Document::new(200.0, 200.0);
@@ -6485,6 +6542,8 @@ mod tests {
         }
     }
 
+    /// Overrides that stroke a group and the type in it count together, whichever of two overrides of
+    /// the group applies last.
     #[test]
     fn stroke_overrides_on_a_group_and_its_type_widen_the_instance_together() {
         let mut d = Document::new(200.0, 200.0);
@@ -6518,6 +6577,8 @@ mod tests {
         }
     }
 
+    /// A Shaper group draws its visible faces alone, so strokes on its source shapes and on a hidden
+    /// face leave the box as it is.
     #[test]
     fn only_visible_faces_of_a_shaper_group_widen_with_stroke_overrides() {
         let mut d = Document::new(200.0, 200.0);
