@@ -748,6 +748,14 @@ pub(super) fn forget_closed(app: &mut VectorcraftApp) {
     }
 }
 
+/// Forgets the small pictures, which were uploaded to a graphics context that was replaced. The panel lists the ones in
+/// view again.
+pub(crate) fn context_replaced(app: &mut VectorcraftApp) {
+    let shelf = &mut app.artcraft_account.library;
+    shelf.small.clear();
+    shelf.state = LibraryState::new();
+}
+
 /// Once a frame: follows the account and goes on with a picture that is being placed.
 pub(super) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     app.artcraft_account.library.lead.injected |= !by_person(app);

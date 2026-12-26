@@ -41,8 +41,8 @@ use crate::{VectorcraftApp, prefs_dialog};
 mod library;
 
 pub(crate) use library::{
-    Reach, comes_by_automation as library_comes_by_automation, led_by, opened_by_person, panels_begin, panels_drawn, reach as library_reach, relays,
-    show as show_library,
+    Reach, comes_by_automation as library_comes_by_automation, context_replaced as library_context_replaced, led_by, opened_by_person, panels_begin,
+    panels_drawn, reach as library_reach, relays, show as show_library,
 };
 
 /// The least time between two readings of the balance that the person did not ask for.

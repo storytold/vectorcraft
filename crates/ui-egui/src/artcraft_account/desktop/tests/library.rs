@@ -466,6 +466,7 @@ fn folder_names_that_did_not_load_can_be_tried_again() {
 fn small_pictures_are_loaded_six_at_a_time() {
     let jobs = |lakes| {
         let mut rig = Rig::with_lakes(lakes);
+        rig.service.always(SMALL, Some((200, png(256, 154))));
         rig.service.shut(Some(SMALL));
         rig.open_library();
         rig.see("Lake 1");
@@ -479,6 +480,11 @@ fn small_pictures_are_loaded_six_at_a_time() {
     let small = |rig: &Rig| rig.service.asked.lock().unwrap().iter().filter(|(path, _)| path.starts_with(SMALL)).count();
     rig.service.shut(None);
     rig.until(|rig| small(rig) == 9);
+    rig.settle();
+
+    // They were uploaded to a graphics context that is replaced, so they are loaded again.
+    rig.app.adopt_context(&crate::testing::window_context());
+    rig.until(|rig| small(rig) > 9);
 }
 
 #[test]

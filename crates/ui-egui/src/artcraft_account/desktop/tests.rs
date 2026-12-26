@@ -76,7 +76,7 @@ struct Service {
     next: Mutex<VecDeque<(&'static str, Reply)>>,
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
-    /// What it answers for other paths, every time.
+    /// What it answers for other paths, every time. One that ends in `/` stands for every path under it.
     also: Mutex<HashMap<&'static str, Reply>>,
     /// Requests for the paths that start with this wait until it is open again.
     shut: Mutex<Option<&'static str>>,
@@ -136,7 +136,8 @@ impl Service {
             return next.remove(at).and_then(|(_, reply)| reply);
         }
         drop(next);
-        if let Some(reply) = self.also.lock().unwrap().get(path) {
+        let known = |at: &str| at == path || (at.ends_with('/') && path.starts_with(at));
+        if let Some((_, reply)) = self.also.lock().unwrap().iter().find(|(at, _)| known(at)) {
             return reply.clone();
         }
         match path {
