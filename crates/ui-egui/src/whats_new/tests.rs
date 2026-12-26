@@ -120,8 +120,17 @@ fn only_an_interface_never_saved_is_a_first_start() {
     let saved = serde_json::to_value(&first).expect("the state is written");
     let read: UiState = serde_json::from_value(saved).expect("the state is read");
     assert!(!read.first_start);
-    let old: UiState = serde_json::from_value(json!({})).expect("a state without the field is read");
-    assert!(!old.first_start);
+    for file in [json!({}), json!({"first_start": true})] {
+        let read: UiState = serde_json::from_value(file.clone()).expect("the state is read");
+        assert!(!read.first_start, "{file}");
+    }
+}
+
+#[test]
+fn a_setting_preferences_does_not_have_opens_nothing() {
+    let mut app = app();
+    assert!(show_me(&mut app, Shows::Setting("noSuchSetting")).is_err());
+    assert!(app.prefs.is_none());
 }
 
 #[test]

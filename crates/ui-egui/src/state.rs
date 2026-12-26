@@ -585,7 +585,7 @@ pub struct UiState {
     pub legacy_window: Option<LegacyWindow>,
     /// No interface state was saved before this start, so nothing in the app is news to the user
     /// ([`crate::whats_new::show`]). Never written, and false in a state read from a file.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip)]
     pub(crate) first_start: bool,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One

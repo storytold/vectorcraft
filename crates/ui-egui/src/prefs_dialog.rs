@@ -434,12 +434,14 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 }
 
 /// Opens the window at the setting `key`: its page, scrolled to its row, which is marked as a search result is.
-pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) {
-    let page = placement::place(key).map(|(page, _)| page.id);
-    open(app, page);
-    if let (Some(page), Some(w)) = (page, app.prefs.as_deref_mut()) {
-        w.state.pick_result(page, key);
+/// A key that no page shows opens nothing.
+pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
+    let (page, _) = placement::place(key).ok_or_else(|| format!("Preferences has no setting {key}"))?;
+    open(app, Some(page.id));
+    if let Some(w) = app.prefs.as_deref_mut() {
+        w.state.pick_result(page.id, key);
     }
+    Ok(())
 }
 
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.

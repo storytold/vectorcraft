@@ -173,10 +173,7 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
     match shows {
         Shows::Command(id) => app.run(id, json!({})),
         Shows::Panel(id) => panel_docking::reveal_tool_panel(app, id),
-        Shows::Setting(key) => {
-            prefs_dialog::open_at(app, key);
-            Ok(Value::Null)
-        }
+        Shows::Setting(key) => prefs_dialog::open_at(app, key).map(|()| Value::Null),
     }
 }
 

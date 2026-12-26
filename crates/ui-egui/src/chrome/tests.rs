@@ -486,8 +486,8 @@ fn hint_strings_leave_out_keys_that_stay_as_they_are() {
 }
 
 /// As the window narrows, the app bar gives up its right-hand controls one at a time, each before the one after it:
-/// Discord, What's New, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose
-/// process owns the Safe Mode switch.
+/// Discord, What's New, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever
+/// shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose process owns the Safe Mode switch.
 #[test]
 fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -497,6 +497,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     // In the order the bar gives them up; the search's name goes on with its chord.
     let controls = ["Discord", "What's New", "Search commands", "Choose a workspace"];
     let mut before: Option<Vec<bool>> = None;
+    let mut seen: Vec<Vec<bool>> = vec![];
     let mut search_widths = vec![];
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
         bar.room(egui::vec2(width, 600.0));
@@ -516,7 +517,12 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
         if let Some(search) = shown[2] {
             search_widths.push(search.rect.width());
         }
+        seen.push(on.clone());
         before = Some(on);
+    }
+    for (gone, control) in controls.iter().enumerate().take(3) {
+        let alone = seen.iter().any(|on| !on[gone] && on[gone + 1]);
+        assert!(alone, "{control} goes while {} still shows: {seen:?}", controls[gone + 1]);
     }
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
