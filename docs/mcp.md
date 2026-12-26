@@ -19685,7 +19685,14 @@ colorized with its swatch, multiplied over an image of the process colors, in on
 object is see-through. An object in one solid spot ink
 is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
 raster effect (including linear Gaussian Blur), a 3D effect, a color adjustment, a brush stroke, a color mask or a placed
-document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Opacity masks inside the
+document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Print separations make
+no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
+exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
+spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
+replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
+gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. The color
+in the symbol's own art decides instead for an instance in a live blend or in a Repeater that samples its colors, and
+once the symbols of such instances in the object hold more than 200,000 objects together. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 

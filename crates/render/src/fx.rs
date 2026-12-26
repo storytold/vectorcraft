@@ -91,12 +91,13 @@ pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
-    draws_in_bands, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
+    draws_in_bands, effects_in_source_colors, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks,
+    restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 #[cfg(test)]
-pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED};
+pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED, WHOLE_COLOR_READS};
 pub use raster::{
     band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,

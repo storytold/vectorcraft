@@ -37,7 +37,7 @@ use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
 use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
-use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
+use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::symbol_overrides::changed_parts;
@@ -303,6 +303,30 @@ pub(crate) fn opaque_tint_table(doc: &Document, paint: &Paint, proof: &ProofSetu
 pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -> Color {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?))) else { return color };
     plate_color(doc, &cms::active(), proof, visible, &color, None, None)
+}
+
+/// Whether Separations Preview shows spot plates alone, where art blends with the modes of spot
+/// inks, as print makes a spot plate. With a process plate visible the inks show as one picture,
+/// which keeps the modes of the art.
+pub(crate) fn shows_spot_plates_alone(opts: &RenderOptions) -> bool {
+    opts.proof.as_ref().and_then(|p| p.separations.as_deref()).is_some_and(spot_plates_alone)
+}
+
+/// [`shows_spot_plates_alone`] of the `visible` plates.
+fn spot_plates_alone(visible: &[String]) -> bool {
+    !visible.is_empty() && visible.iter().all(|plate| !PROCESS_PLATES.contains(&plate.as_str()))
+}
+
+/// Give `n` and its members, art made after the document was prepared, the blending modes that spot
+/// inks blend with ([`node_blends_on_spot_ink`]). The members of an object that an effect draws in
+/// their own colors keep theirs, as in [`prepare_node`].
+pub(crate) fn blend_generated_on_spot_plates(n: &mut Node) {
+    node_blends_on_spot_ink(n, &crate::fx::effects_in_source_colors);
+    if !crate::fx::draws_from_whole_color(&n.appearance.effects) {
+        for child in n.children_mut().into_iter().flatten() {
+            blend_generated_on_spot_plates(Arc::make_mut(child));
+        }
+    }
 }
 
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
@@ -774,7 +798,8 @@ impl PartialEq for Plates {
 
 /// What [`prepare`] does to the fills and strokes of each node: overprinting ones darken
 /// ([`darken_overprints`]), and with Separations Preview every color shows as the visible plates
-/// print it ([`plate_color`]).
+/// print it ([`plate_color`]), with the blending modes of spot inks where only those show
+/// ([`How::blend_on_spot_plates`]).
 struct How<'a> {
     doc: &'a Document,
     discard_white: &'a DiscardWhite,
@@ -783,6 +808,14 @@ struct How<'a> {
 }
 
 impl How<'_> {
+    /// With Separations Preview showing spot plates alone, give `n` the blending modes that spot
+    /// inks blend with ([`shows_spot_plates_alone`], [`node_blends_on_spot_ink`]).
+    fn blend_on_spot_plates(&self, n: &mut Arc<Node>) {
+        if self.plates.is_some_and(|(.., visible)| spot_plates_alone(visible)) {
+            node_blends_on_spot_ink(Arc::make_mut(n), &crate::fx::effects_in_source_colors);
+        }
+    }
+
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
@@ -809,6 +842,8 @@ impl How<'_> {
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
+        // First: an overprint whose mode becomes Normal darkens as any other.
+        self.blend_on_spot_plates(a);
         darken_overprints(a, self.discard_white, &self.doc.images);
         // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
         // source paint, before mapping it to visible plates.
@@ -961,6 +996,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     if how.plates.is_some() && crate::fx::draws_from_whole_color(&n.appearance.effects) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
+        how.blend_on_spot_plates(&mut source);
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
         return source;
     }
