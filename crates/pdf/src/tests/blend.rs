@@ -830,6 +830,218 @@ fn assert_drawn(d: &Document, x: u32, want: [u8; 3]) {
     }
 }
 
+/// The left half of a 20 × 20 document in blue.
+fn blue_half(d: &mut Document) -> Node {
+    let mut n = rect(Rect::new(0.0, 0.0, 10.0, 20.0), (0.0, 0.0, 200.0 / 255.0));
+    n.id = d.alloc_id();
+    n
+}
+
+/// A knockout clip group of `members` in a clipping path from 2 to 18 that is filled with red.
+fn filled_clip(d: &mut Document, members: Vec<Node>) -> Node {
+    let mut clip = rect(Rect::new(2.0, 2.0, 18.0, 18.0), (200.0 / 255.0, 0.0, 0.0));
+    clip.id = d.alloc_id();
+    clip.set_clipping_path(true);
+    let children = std::iter::once(clip).chain(members).map(std::sync::Arc::new).collect();
+    let mut group = Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::Group { children, clip: true });
+    group.knockout = vectorcraft_doc::Knockout::On;
+    group
+}
+
+/// The elements of a knockout clip group knock out the fill of its clipping path too: a translucent
+/// one and one that blends show the art below the group, and one with a partly transparent knockout
+/// shape leaves as much of the fill as its shape lets through.
+#[test]
+fn members_of_a_knockout_clip_group_knock_out_the_fill_of_its_clipping_path() {
+    type Member = fn(&mut Document) -> Node;
+    let translucent: Member = |d| Node { opacity: 0.5, ..blue_half(d) };
+    let half_shape: Member = |d| half_opaque_group(d, [0, 0, 200], 0.5);
+    let multiplied: Member = |d| {
+        let mut n = rect(Rect::new(0.0, 0.0, 10.0, 20.0), (0.4, 0.8, 1.0));
+        (n.id, n.blend) = (d.alloc_id(), BlendMode::Multiply);
+        n
+    };
+    // The member, the color it shows over the fill, and the knockout groups and the masks of the
+    // elements above in the file.
+    let cases = [
+        ("translucent", translucent, [128, 128, 228], 1, 0),
+        ("half shape", half_shape, [164, 64, 114], 0, 1),
+        ("multiplied", multiplied, BLUE, 1, 0),
+    ];
+    for (case, member, want, knockouts, masks) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let member = member(&mut d);
+        let group = filled_clip(&mut d, vec![member]);
+        add(&mut d, group);
+        let t = text(&d);
+        assert_eq!((t.matches("/Ktrue").count(), t.matches("/S/Luminosity").count()), (knockouts, masks), "{case}");
+        assert_drawn(&d, 5, want);
+    }
+}
+
+/// Around the translucent member the fill of the clipping path shows, and its stroke is drawn over
+/// both, outside the clip too.
+#[test]
+fn the_fill_and_stroke_of_a_clipping_path_show_around_a_member_that_knocks_out() {
+    let mut d = Document::new(20.0, 20.0);
+    let member = Node { opacity: 0.5, ..blue_half(&mut d) };
+    let mut group = filled_clip(&mut d, vec![member]);
+    let clip = std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+    clip.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)));
+    add(&mut d, group);
+    for (x, want) in [(0, [255; 3]), (1, [0; 3]), (2, [0; 3]), (6, [128, 128, 228]), (14, [200, 0, 0])] {
+        assert_drawn(&d, x, want);
+    }
+}
+
+/// The fill of the clipping path knocks out in an isolated group, at a group opacity, through an
+/// opacity mask, and in a neutral clip group in a knockout group, where the green below it shows.
+#[test]
+fn a_clipping_path_fill_is_knocked_out_whatever_the_group_is_in() {
+    type Change = fn(&mut Document, Node) -> Node;
+    let isolated: Change = |_, g| Node { isolate: true, ..g };
+    let faded: Change = |_, g| Node { opacity: 0.5, ..g };
+    let masked: Change = |_, mut g| {
+        let shown = rect(Rect::new(0.0, 0.0, 10.0, 20.0), (1.0, 1.0, 1.0));
+        g.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+        g
+    };
+    let nested: Change = |d, mut g| {
+        g.knockout = vectorcraft_doc::Knockout::Neutral;
+        let green = bytes_square(d, [0, 160, 0]);
+        let mut outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(green), std::sync::Arc::new(g)]);
+        outer.knockout = vectorcraft_doc::Knockout::On;
+        outer
+    };
+    let cases = [
+        ("isolated", isolated, [128, 128, 228], [200, 0, 0]),
+        ("faded", faded, [191, 191, 241], [228, 128, 128]),
+        ("masked", masked, [128, 128, 228], [255; 3]),
+        ("nested", nested, [0, 80, 100], [200, 0, 0]),
+    ];
+    for (case, change, on_member, on_fill) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let member = Node { opacity: 0.5, ..blue_half(&mut d) };
+        let group = filled_clip(&mut d, vec![member]);
+        let group = change(&mut d, group);
+        add(&mut d, group);
+        assert_eq!(text(&d).matches("/Ktrue").count(), 1, "{case}");
+        assert_drawn(&d, 5, on_member);
+        assert_drawn(&d, 14, on_fill);
+    }
+}
+
+/// The file reads back as a clip group whose fill is the lowest element of a knockout group.
+#[test]
+fn a_knocked_out_clipping_path_fill_reads_back_as_the_lowest_element() {
+    let mut d = Document::new(20.0, 20.0);
+    let member = Node { opacity: 0.5, ..blue_half(&mut d) };
+    let group = filled_clip(&mut d, vec![member]);
+    add(&mut d, group);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let (mut clips, mut opacities) = (0, vec![]);
+    back.walk(|n| {
+        clips += usize::from(n.clips());
+        if n.knockout == vectorcraft_doc::Knockout::On {
+            opacities.extend(n.children().unwrap().iter().filter(|c| !c.is_clipping_path()).map(|c| (c.opacity * 100.0).round()));
+        }
+    });
+    assert_eq!(opacities, [100.0, 50.0]);
+    assert!(clips > 0, "the clip group");
+}
+
+/// Without a knockout group, and under members that cover as much of the fill as they knock out, the
+/// fill is drawn below the members in no group of its own.
+#[test]
+fn a_clipping_path_fill_that_no_member_knocks_out_needs_no_knockout_group() {
+    type Change = fn(&mut Node);
+    let opaque: Change = |_| {};
+    let shaped: Change = |g| {
+        let member = std::sync::Arc::make_mut(&mut g.children_mut().unwrap()[1]);
+        (member.opacity, member.knockout_shape) = (0.5, true);
+    };
+    let plain: Change = |g| {
+        std::sync::Arc::make_mut(&mut g.children_mut().unwrap()[1]).opacity = 0.5;
+        g.knockout = vectorcraft_doc::Knockout::Off;
+    };
+    let cases = [("opaque", opaque, [0, 0, 200]), ("shaped", shaped, [100, 0, 100]), ("no knockout", plain, [100, 0, 100])];
+    for (case, change, want) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let member = blue_half(&mut d);
+        let mut group = filled_clip(&mut d, vec![member]);
+        change(&mut group);
+        add(&mut d, group);
+        let t = text(&d);
+        assert!(!t.contains("/Ktrue") && !t.contains("/S/Luminosity") && !t.contains("/S/Alpha"), "{case}: {t}");
+        assert_drawn(&d, 5, want);
+    }
+}
+
+/// An element with a brushed stroke of opaque art knocks out the fill in a PDF knockout group, also
+/// when only the stroke itself blends. A translucent brushed stroke lets the fill show, so the fill is
+/// written below the group then, with a warning.
+#[test]
+fn elements_with_brushed_strokes_knock_out_a_clipping_path_fill_when_they_paint_opaquely() {
+    type Change = fn(&mut Node, &mut vectorcraft_doc::StrokeLayer);
+    let faded: Change = |n, _| n.opacity = 0.5;
+    let multiplied: Change = |_, st| st.blend = BlendMode::Multiply;
+    let translucent: Change = |_, st| st.opacity = 0.5;
+    // The opacity of a blue element beside it, the color that one shows, and whether the fill is knocked
+    // out.
+    let cases = [
+        ("faded", faded, 0.5, [128, 128, 228], true),
+        ("multiplied", multiplied, 1.0, [0, 0, 200], true),
+        ("translucent", translucent, 0.5, [100, 0, 100], false),
+    ];
+    for (case, change, opacity, want, knocked_out) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let first = Node { opacity, ..blue_half(&mut d) };
+        let mut member = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+        member.id = d.alloc_id();
+        let mut st = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        st.brush = Some("3 pt. Round".into());
+        change(&mut member, &mut st);
+        member.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(st));
+        let group = filled_clip(&mut d, vec![first, member]);
+        add(&mut d, group);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_FILL), !knocked_out, "{case}: {:?}", r.warnings);
+        assert!(!knocked_out || text(&d).contains("/Ktrue"), "{case}");
+        let back = vectorcraft_testkit::raster::render_artboard(&import(&r.bytes).unwrap());
+        vectorcraft_testkit::raster::assert_rgb(&back, 5, 10, want, 4);
+    }
+}
+
+/// The pieces of a half transparent mesh-warped image knock out the fill of the clipping path they are
+/// in under their whole triangles.
+#[test]
+fn the_pieces_of_a_see_through_warped_image_knock_out_a_clipping_path_fill() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, 128])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut d = Document::new(20.0, 20.0);
+    d.images.insert("blue".into(), ImageBlob::new("image/png", png.into_inner()));
+    let xf = craft_geom::Affine::IDENTITY;
+    let im = ImageObject { key: "blue".into(), width: 20, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let warped = vectorcraft_doc::live::mesh_warp_image(&image, &im, &|p| p, 1, false, false);
+    let mut pieces: Vec<Node> = warped.children().unwrap().iter().map(|c| Node::clone(c)).collect();
+    assert_eq!(pieces.len(), 2);
+    for piece in &mut pieces {
+        piece.id = d.alloc_id();
+        for c in piece.children_mut().unwrap() {
+            std::sync::Arc::make_mut(c).id = d.alloc_id();
+        }
+    }
+    let group = filled_clip(&mut d, pieces);
+    add(&mut d, group);
+    // One point in each piece, away from the diagonal between them.
+    for x in [5, 15] {
+        assert_drawn(&d, x, [127, 127, 227]);
+    }
+}
+
 /// A live blend with three steps between a red square and a blue one at `opacity`. All five cover
 /// the middle of a 20 × 20 document.
 fn red_to_blue_blend(d: &mut Document, opacity: f32, knockout: vectorcraft_doc::Knockout) -> Node {

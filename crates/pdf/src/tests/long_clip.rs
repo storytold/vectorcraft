@@ -543,6 +543,50 @@ fn a_long_fill_that_shows_through_in_a_knockout_group_stays_whole() {
     assert_eq!(outlines.too_long(), 1, "{outlines:?}");
 }
 
+/// The long fill of a clipping path that a translucent object in its knockout clip group knocks out is
+/// drawn through soft masks, one of them of its parts, and in no PDF knockout group.
+#[test]
+fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
+    for opacity in [1.0, 0.5] {
+        let mut d = squares(300, 255, |clip, _| clip.appearance = fill(Paint::solid(Color::BLACK), |f| f.opacity = opacity).into());
+        let group = d.layers[0].children().unwrap()[0].id;
+        let member = Arc::new(Node { opacity: 0.5, ..tile() });
+        let group = d.node_mut(group).unwrap();
+        group.knockout = Knockout::On;
+        group.children_mut().unwrap()[1] = member;
+        let pdf = pdf(&d);
+        assert!(!pdf.replace(' ', "").contains("/Ktrue"), "{opacity}: soft masks");
+        let outlines = outlines(&pdf);
+        assert_eq!(outlines.too_long(), 0, "{opacity}: {outlines:?}");
+    }
+}
+
+/// So is a long stroke that blends in such a group: its path is short enough for one part, and the
+/// outline around its dashes is not.
+#[test]
+fn a_long_stroke_that_knocks_out_a_clipping_path_fill_is_drawn_in_pieces() {
+    let down = |i: u32| [0.0, 600.0].map(|y| Point::new(f64::from(i) * 12.0, y));
+    let line = PathData::single(SubPath::polyline(&(0..50).flat_map(down).collect::<Vec<_>>(), false));
+    let multiplied = |st: &mut StrokeLayer| {
+        st.blend = BlendMode::Multiply;
+        st.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
+    };
+    let mut d = painted(line, stroke(1.0, multiplied));
+    let layer = d.layers[0].id;
+    let member = d.layers[0].children().unwrap()[0].id;
+    let member = d.remove(member).unwrap();
+    let mut clip = tile();
+    clip.id = d.alloc_id();
+    clip.transform(Affine::scale(30.0), false);
+    clip.set_clipping_path(true);
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
+    group.knockout = Knockout::On;
+    d.insert(Some(layer), 0, group).unwrap();
+    let pdf = pdf(&d);
+    assert!(!pdf.replace(' ', "").contains("/Ktrue"), "soft masks");
+    assert!(outlines(&pdf).strokes.len() > 1, "{:?}", outlines(&pdf));
+}
+
 /// 400 lines down the document, joined into one when `joined`.
 fn lines(joined: bool) -> PathData {
     let ends = |i: u32| {
