@@ -1164,8 +1164,10 @@ fn at_amount_0_the_blank_is_flat() {
     let f = fold(&b[0], None, 0.0, TOL).expect("folds");
     for p in &f.panels {
         for (row, want) in p.pose.m.iter().zip(Pose::IDENTITY.m) {
+            // test-lint: allow all-unguarded row and want are [f64; 3]
             assert!(row.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{:?}", p.pose);
         }
+        // test-lint: allow all-unguarded the translation is [f64; 3]
         assert!(p.pose.t.iter().all(|v| v.abs() < 1e-9), "{:?}", p.pose);
     }
 }

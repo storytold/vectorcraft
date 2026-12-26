@@ -8,6 +8,7 @@ use craft::ui::dialog::{HostedUnsavedChangesDialog, PromptChoice};
 use craft::ui::shell::embed::CloseDecision;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+use vectorcraft_engine::font_install::Cancel;
 
 use super::background::{Files, Gate, app, controlled, failing, request, written};
 use crate::unsaved::WaitPrompt;
@@ -60,6 +61,11 @@ fn age(app: &mut VectorcraftApp) {
 
 fn prompt_open(app: &VectorcraftApp) -> bool {
     app.dialogs().unwrap().with(|h| h.is_open::<WaitPrompt>())
+}
+
+/// The first line of the open prompt.
+fn prompt_message(app: &VectorcraftApp) -> String {
+    app.dialogs().unwrap().with(|h| h.get_mut::<WaitPrompt>().expect("the prompt is open").0.shown_message(&app.host))
 }
 
 fn asks_to_save(app: &VectorcraftApp) -> bool {
@@ -259,6 +265,108 @@ fn the_window_closes_once_the_files_are_written() {
     assert!(matches!(app.close_decision(), CloseDecision::Close));
 }
 
+/// Quit also follows a font that is being installed. When that takes long the prompt shows, whose Cancel gives up the
+/// Quit and whose Quit Without Waiting quits before the font is installed.
+#[test]
+fn quit_follows_a_font_being_installed() {
+    for choice in [None, Some(PromptChoice::Cancel), Some(PromptChoice::Alternate)] {
+        let mut app = app(Gate::default()).0;
+        app.now_override = Some(0.0);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), move || {
+            let _ = released.recv();
+            Box::new(|_: &mut VectorcraftApp| {})
+        });
+        assert!(matches!(app.close_decision(), CloseDecision::Hold), "{choice:?}");
+        frame(&mut app);
+        assert!(!prompt_open(&app) && !app.quits(), "{choice:?}: not before the delay");
+        app.now_override = Some(2.0 * export_progress::DELAY);
+        frame(&mut app);
+        assert_eq!(prompt_message(&app), "A font is still being installed or removed.", "{choice:?}");
+        if let Some(choice) = choice {
+            press(&mut app, choice);
+        }
+        assert_eq!(app.quits(), choice == Some(PromptChoice::Alternate), "{choice:?}: before the font is installed");
+        release.send(()).unwrap();
+        background::wait_lookups(&mut app);
+        frame(&mut app);
+        frame(&mut app);
+        assert!(!prompt_open(&app), "{choice:?}");
+        assert_eq!(app.quits(), choice != Some(PromptChoice::Cancel), "{choice:?}: once the font is installed");
+    }
+}
+
+/// Quit Without Waiting does not apply the result of a font that was installed, which has no time limit.
+#[test]
+fn quit_without_waiting_drops_the_result_of_a_font() {
+    let mut app = app(Gate::default()).0;
+    let install = || -> background::Lookup { Box::new(|app: &mut VectorcraftApp| app.status("applied")) };
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), install);
+    background::wait_awaited_within(&mut app, std::time::Duration::from_secs(60));
+    assert!(app.background.idle(), "the font was installed");
+    background::poll(&mut app);
+    assert_ne!(app.ui.status, "applied");
+}
+
+/// Quit Without Waiting stops a change to the font store that has not begun, and waits for the end of one that has.
+#[test]
+fn quit_without_waiting_does_not_cut_a_font_write_short() {
+    for writes in [false, true] {
+        let mut app = app(Gate::default()).0;
+        let stop = Cancel::with_commit_notification(|| {});
+        assert!(!writes || stop.begin_commit());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (report, reported) = std::sync::mpsc::channel();
+        let flag = stop.clone();
+        background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), stop, move || {
+            let _ = released.recv();
+            report.send(flag.begin_commit()).unwrap();
+            Box::new(|_: &mut VectorcraftApp| {})
+        });
+        let goes_on = release.clone();
+        background::ON_WAIT.set(Some(Box::new(move || goes_on.send(()).unwrap())));
+        background::wait_awaited_within(&mut app, std::time::Duration::ZERO);
+        let waited = background::ON_WAIT.take().is_none();
+        assert_eq!((waited, app.background.idle()), (writes, writes), "the quit waits for the write only");
+        if writes {
+            assert_eq!(reported.try_recv(), Ok(true), "the write ended before the quit went on");
+        } else {
+            release.send(()).unwrap();
+            assert_eq!(reported.recv(), Ok(false), "the font store is not written");
+        }
+    }
+}
+
+/// The prompt of a Quit that follows a file and a font names the font once the file is written.
+#[test]
+fn the_quit_prompt_names_the_font_once_the_file_is_written() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), move || {
+        let _ = released.recv();
+        Box::new(|_: &mut VectorcraftApp| {})
+    });
+    assert!(matches!(app.close_decision(), CloseDecision::Hold));
+    app.now_override = Some(2.0 * export_progress::DELAY);
+    frame(&mut app);
+    // The document has its new file's name once the file is written.
+    let title = app.session.active().unwrap().title();
+    assert!(prompt_message(&app).contains(&title), "{title:?} in {}", prompt_message(&app));
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(!app.quits());
+    assert_eq!(prompt_message(&app), "A font is still being installed or removed.");
+    release.send(()).unwrap();
+    background::wait_lookups(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.quits() && !prompt_open(&app));
+}
+
 /// A window that lost its graphics device can't ask: its close follows the files, and a second request closes at once.
 #[test]
 fn a_window_without_graphics_closes_after_the_files_or_when_asked_again() {
@@ -384,6 +492,77 @@ fn a_control_clients_quit_replies_once_the_file_is_written() {
     assert!(waited.get(), "the request waited for the file");
     assert_eq!(r["result"], Value::Null, "{r}");
     assert_eq!((app.ui.status.as_str(), written(&files)), ("quit", vec![A.to_string()]));
+}
+
+/// A control client's close of another document does not take the place of a Quit whose Save answer is written, but
+/// whose document's export asks about replacing files.
+#[test]
+fn a_control_clients_close_keeps_a_quit_that_a_replace_question_holds() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ask_replace_files};
+    let (mut app, held, saving) = answered_save("app.quit");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let other = app.session.active().unwrap().uid;
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, saving, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    held.open();
+    app.ui.answering_control = true;
+    let r = app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert_eq!(r, json!({"pending": REPLACE_FILES}));
+    super::picks::answer_replace(&mut app, false);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(uids(&app), [other], "the Quit closed the saved document");
+    assert!(asks_to_save(&app), "and went on to the next one");
+}
+
+/// A control client that answers a replace question can close the document before the next frame.
+#[test]
+fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ReplaceFilesPrompt, ask_replace_files};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+    app.ui.answering_control = true;
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": REPLACE_FILES}));
+    assert!(uids(&app).contains(&doc));
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert!(!uids(&app).contains(&doc), "the question has its answer");
+}
+
+/// Quit does not go through before the message about an export that failed under its prompt has shown.
+#[test]
+fn a_message_behind_the_prompt_shows_before_the_app_quits() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let export = |app: &mut VectorcraftApp| {
+        crate::dialogs::confirm::tell(app, "Can't export", "disk full");
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    app.run("app.quit", json!({})).unwrap();
+    age(&mut app);
+    frame(&mut app);
+    assert!(prompt_open(&app));
+    // The save's result starts the queued export in the frame that dismisses the prompt.
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::Message>()));
+    assert_ne!(app.ui.status, "quit");
+    close_dialogs(&mut app);
+    frame(&mut app);
+    assert_eq!(app.ui.status, "quit");
 }
 
 /// Work that takes long shows the prompt. Cancel gives up the close while the save goes on.

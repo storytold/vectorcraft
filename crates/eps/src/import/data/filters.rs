@@ -248,7 +248,7 @@ fn dct(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, u8)> {
     cost.made = usize::try_from(pixels * 4).unwrap_or(usize::MAX);
     // `cmyk` gives the ink amounts of inverted samples: inverted back, they are the samples.
     if jpeg_components(jpeg) == Some(4)
-        && let Some(inks) = ImageBlob::new("image/jpeg", jpeg.to_vec()).cmyk()
+        && let Some(inks) = ImageBlob::new("image/jpeg", jpeg.to_vec()).try_cmyk().map_err(|_| PsError::Limit("decoded data is too large"))?
     {
         return Ok((inks.data.into_iter().map(|v| 255 - v).collect(), end, 4));
     }
@@ -600,5 +600,14 @@ mod tests {
         assert!(matches!(dct(&blank_cmyk_jpeg(w, h), &mut cost), Err(PsError::Limit(_))));
         let (data, _, channels) = dct(&blank_cmyk_jpeg(16, 8), &mut cost).expect("a small blank CMYK JPEG");
         assert_eq!((data.len(), channels), (16 * 8 * 4, 4));
+    }
+
+    /// Without the memory for its inks a CMYK JPEG is refused, not read as three channels.
+    #[test]
+    fn a_cmyk_jpeg_without_the_memory_for_its_inks_is_refused() {
+        let jpeg = blank_cmyk_jpeg(16, 8);
+        let read = |room| vectorcraft_doc::cmyk::with_image_room(room, || dct(&jpeg, &mut Cost::default())).map(|(_, _, channels)| channels);
+        assert!(matches!(read(16 * 8 * 4 - 1), Err(PsError::Limit(_))));
+        assert!(matches!(read(16 * 8 * 4), Ok(4)));
     }
 }

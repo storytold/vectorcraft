@@ -2,7 +2,9 @@
 //!
 //! Click adds a corner anchor; click-drag adds a smooth anchor with symmetric handles (Alt breaks
 //! them: the incoming handle stays where it was when Alt went down and only the outgoing one
-//! follows the pointer; Space held moves the anchor, handles and all); Shift constrains to 45°.
+//! follows the pointer; Cmd/Ctrl pressed during the drag keeps the incoming handle too, and only the
+//! length of the outgoing one follows the pointer, in line with it ([`PulledHandles`]); Space held
+//! moves the anchor, handles and all); Shift constrains to 45°.
 //! A press on the first anchor closes the path, the drag shaping the closing curve: the anchor's
 //! incoming handle mirrors the pointer (a click leaves it retracted and the anchor a corner, so the
 //! closing segment comes in straight). Its outgoing handle stays where it is on a corner, so the first segment keeps its
@@ -14,7 +16,7 @@
 //! Alt held over a handle end, an anchor or a segment of a selected path (the one being drawn too)
 //! works as the Anchor Point tool: dragging a handle moves it alone, clicking a smooth anchor makes
 //! it a corner, dragging an anchor pulls out new symmetric handles and dragging a segment reshapes
-//! it. Cmd held lends the selection tool used last for a drag (the engine's
+//! it. Cmd held at a press lends the selection tool used last for a drag (the engine's
 //! `Session::pointer`); the path being drawn goes on afterwards while it stays selected.
 //! Enter/Esc (or switching tools) ends the path. Clicking an end of an open path continues it
 //! (selecting it); while drawing, clicking an end of another open path joins the two into one
@@ -42,6 +44,7 @@ use crate::direct::{above, hit_handle_over, paint_order};
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -61,8 +64,8 @@ pub struct PenTool {
     handle_hover: Option<crate::guides::HandleHover>,
     /// The modifiers at the last hover: with Alt a press may go to the Anchor Point tool.
     hover_mods: Mods,
-    /// The incoming handle of the anchor being dragged out, as last previewed.
-    in_h: Point,
+    /// The handles of the anchor being placed, as the drag shapes them.
+    pulled: PulledHandles,
     /// The first anchor, as it was when a press on it began closing the path, and its outgoing
     /// handle as the closing drag last left it: Alt pressed mid-drag keeps the handle there.
     first: Option<(Anchor, Point)>,
@@ -107,6 +110,61 @@ struct Place {
     subpath: Option<usize>,
     closing: bool,
     moved: bool,
+}
+
+/// The handles of an anchor being placed, as the drag that pulls them out shapes them, for the Pen
+/// and the Smart Pen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PulledHandles {
+    /// The incoming handle, as last previewed.
+    pub(crate) incoming: Point,
+    /// While Cmd/Ctrl is held: whether the incoming handle was out when it went down, so that it
+    /// stays as it was.
+    keeps: Option<bool>,
+}
+
+impl PulledHandles {
+    /// The handles of an anchor just pressed at `at`: none yet.
+    pub(crate) fn at(at: Point) -> Self {
+        Self { incoming: at, keeps: None }
+    }
+
+    /// Move the handles with their anchor (Space held).
+    pub(crate) fn translate(&mut self, d: Vec2) {
+        self.incoming += d;
+    }
+
+    /// Cmd/Ctrl was let go: the next drag with it held keeps the incoming handle as it is then, also
+    /// when no drag came in between.
+    pub(crate) fn release_cmd(&mut self) {
+        self.keeps = None;
+    }
+
+    /// Shape the handles of the anchor at `anchor` with the pointer at `pos`, or at `turned` once
+    /// Shift has turned it to a 45° step → the outgoing handle.
+    ///
+    /// Without a modifier the two mirror each other. Alt keeps the incoming handle, and the outgoing
+    /// one follows the pointer. Cmd/Ctrl (without Alt) keeps the incoming handle as it was when the key
+    /// went down, and the outgoing one stays in line with it at the length the pointer gives along that
+    /// line, retracted while the pointer is on the incoming side. Shift has no effect on that length.
+    /// With no incoming handle out when the key went down, there is no line to keep: the two go on
+    /// mirroring each other until it is pressed again, also once Alt was held along with it.
+    pub(crate) fn drag(&mut self, anchor: Point, pos: Point, turned: Point, mods: Mods) -> Point {
+        if !mods.cmd {
+            self.release_cmd();
+        }
+        if mods.alt {
+            return turned;
+        }
+        let line = anchor - self.incoming;
+        let len = line.x.hypot(line.y);
+        if mods.cmd && *self.keeps.get_or_insert(len > 1e-9) {
+            let dir = line / len;
+            return anchor + dir * (pos - anchor).dot(dir).max(0.0);
+        }
+        self.incoming = anchor - (turned - anchor);
+        turned
+    }
 }
 
 /// The open path the pen is extending: the single selected open path, or the single open path of a
@@ -215,11 +273,11 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
 ///
 /// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
 /// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
-/// line that crosses it. Nor does art with an opacity below 100% or a blend mode other than Normal, which
-/// shows the end, except in a knockout group that holds the end too. A gradient with a stop or a point below
-/// 100% opacity never covers. A template layer covers while the view shows it. The path being drawn and its
-/// compound path do not count, nor does art outside the isolated object or the pattern being edited. Outline
-/// view hides nothing.
+/// line that crosses it. Nor does art with an opacity below 100%, a blend mode other than Normal or an
+/// opacity mask, which shows the end, except in a knockout group that holds the end too. A gradient with a
+/// stop or a point below 100% opacity never covers, nor does an image without pixels to show. A template
+/// layer covers while the view shows it, whatever its Preview. The path being drawn and its compound path do
+/// not count, nor does art outside the isolated object or the pattern being edited. Outline view hides nothing.
 fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
     let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
     let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
@@ -399,6 +457,9 @@ impl Tool for PenTool {
     fn readout(&self, _cx: &ToolContext) -> Option<crate::Readout> {
         self.vector.filter(|_| self.dragged && (self.drag.is_some() || self.handle.is_some())).map(crate::Readout::drag)
     }
+    fn pointer_cmd_released(&mut self) {
+        self.pulled.release_cmd();
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.handle_hover = None;
         let tol = cx.tol(5.0).max(cx.point_tol());
@@ -429,6 +490,14 @@ impl Tool for PenTool {
             PointerKind::Down => self.snap.press(cx, ev.pos, drawn.as_slice(), from.as_ref()),
             _ => ev.pos,
         };
+        // A press on an anchor takes it, not the whole pixel beside it.
+        if matches!(ev.kind, PointerKind::Move | PointerKind::Down)
+            && cx.smart_guides
+            && cx.snaps_to_pixel(PixelOp::Drawing)
+            && let Some(at) = anchor_under(cx, active, (ev.pos, p), ev.mods, tol)
+        {
+            self.snap.label(at, "anchor");
+        }
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(p);
@@ -487,7 +556,7 @@ impl Tool for PenTool {
                         return std::iter::once(Action::Exec("path.join".into(), params)).chain(reselect).collect();
                     }
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
-                    self.in_h = p;
+                    self.pulled = PulledHandles::at(p);
                     let params = on_canvas(cx, [id], json!({"id": id.0, "x": p.x, "y": p.y, "subpath": si}));
                     return vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), params)];
                 }
@@ -527,6 +596,7 @@ impl Tool for PenTool {
                 (self.drawing, self.path, self.subpath) = (true, None, None);
                 self.before = Some(DrawingSelection::new(cx.doc, cx.selection.clone()));
                 self.drag = Some(Place { at: p, path: None, subpath: None, closing: false, moved: false });
+                self.pulled = PulledHandles::at(p);
                 vec![Action::Begin("Pen".into()), Action::Preview("path.create".into(), json!({"anchors": [{"x": p.x, "y": p.y}]}))]
             }
             PointerKind::Drag => {
@@ -557,7 +627,7 @@ impl Tool for PenTool {
                 if ev.mods.space {
                     let d = ev.pos - self.last;
                     a += d;
-                    self.in_h += d;
+                    self.pulled.translate(d);
                     if closing && let Some((anchor, out)) = &mut self.first {
                         anchor.translate(d);
                         *out += d;
@@ -570,24 +640,23 @@ impl Tool for PenTool {
                 if ev.mods.shift {
                     out_h = a + craft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
                 }
-                // A closing drag shapes the first anchor's incoming handle, which mirrors the pointer.
-                self.vector = Some(if closing { a - out_h } else { out_h - a });
-                let alt = ev.mods.alt;
+                if closing && let Some(id) = path {
+                    // A closing drag shapes the first anchor's incoming handle, which mirrors the pointer.
+                    self.vector = Some(a - out_h);
+                    return vec![close_drag(cx, id, subpath, moved.then_some(a), a - (out_h - a), ev.mods.alt, self.first.as_mut())];
+                }
+                // Alt and Cmd/Ctrl pressed mid-drag keep the curve already shaped into the anchor. With
+                // Alt held from the start, the incoming handle stays retracted.
+                let out_h = self.pulled.drag(a, ev.pos, out_h, ev.mods);
+                let in_h = self.pulled.incoming;
+                self.vector = Some(out_h - a);
                 let Some(id) = path else {
                     // First anchor of a new path: re-issue create with handles.
-                    let in_h = a - (out_h - a);
                     return vec![Action::Preview(
                         "path.create".into(),
                         json!({"anchors": [{"x": a.x, "y": a.y, "out": [out_h.x, out_h.y], "in": [in_h.x, in_h.y]}]}),
                     )];
                 };
-                if closing {
-                    return vec![close_drag(cx, id, subpath, moved.then_some(a), a - (out_h - a), alt, self.first.as_mut())];
-                }
-                // Alt pressed mid-drag keeps the curve already shaped into the anchor: only the
-                // outgoing handle follows. Held from the start, the incoming handle stays retracted.
-                let in_h = if alt { self.in_h } else { a - (out_h - a) };
-                self.in_h = in_h;
                 let mut params = json!({"id": id.0, "x": a.x, "y": a.y, "in": [in_h.x, in_h.y], "out": [out_h.x, out_h.y]});
                 if let Some(si) = subpath {
                     params["subpath"] = json!(si);
@@ -755,7 +824,7 @@ impl Tool for PenTool {
                 && let Some((end, _)) = segment
                 && last.distance(end) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, end) });
+                o.push(Overlay::Measure { p: past_mark(cx, raw), text: cx.segment_measure_label(last, end) });
             }
         }
         if !self.busy()
@@ -933,6 +1002,67 @@ fn click_end(cx: &ToolContext, (id, si, first, last): (NodeId, usize, Point, Poi
         Some(joined) => Some(joined),
         None => Some((h, h)),
     }
+}
+
+/// Where the first (`at_first`) or last anchor of subpath `si` of path `id` is, as [`open_end_at`] gives
+/// an end.
+pub(crate) fn end_point(cx: &ToolContext, (id, si, at_first): (NodeId, usize, bool)) -> Option<Point> {
+    let sp = crate::drawn::subpath(cx.doc, id, si)?;
+    let end = if at_first { sp.anchors.first() } else { sp.anchors.last() };
+    end.map(|a| a.p)
+}
+
+/// Where the anchor that a press at `raw`, which the snap puts at `snapped`, takes is, within `tol`, in
+/// the order the press looks: the first anchor of the path being drawn (`active`), which closes it;
+/// with Alt an anchor the Anchor Point tool converts, or none when it takes a handle end or a segment
+/// ([`alt_converts`]); a path end ([`end_under`]); or while no path is drawn a point of a selected
+/// blend's spine ([`spine_click`]) or an anchor Auto Add/Delete deletes ([`auto_add_delete`]).
+fn anchor_under(
+    cx: &ToolContext,
+    active: Option<(NodeId, usize, Point, Point, Point)>,
+    (raw, snapped): (Point, Point),
+    m: Mods,
+    tol: f64,
+) -> Option<Point> {
+    let at = |(id, si, ai)| crate::drawn::anchor(cx.doc, id, si, ai).map(|a| a.p);
+    if let Some((id, si, first, last, _)) = active {
+        let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+        if pick_endpoint(closing_end, last, raw, tol, Endpoint::First) == Some(Endpoint::First) {
+            return Some(first);
+        }
+    }
+    if alt_converts(cx, raw, m) {
+        let point = cx.point_tol();
+        let anchor = || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, point).and_then(at);
+        return if hit_handle_over(cx, raw, point, || shown_anchor_owners(cx)).is_some() { None } else { anchor() };
+    }
+    if let Some(end) = [raw, snapped].into_iter().find_map(|at| end_under(cx, active, at, tol)) {
+        return Some(end);
+    }
+    if active.is_some() {
+        return None;
+    }
+    for (_, spine) in crate::direct::selected_spines(cx) {
+        if let Some((_, _, a)) = spine.anchors().find(|(_, _, a)| a.p.distance(snapped) <= tol) {
+            return Some(a.p);
+        }
+    }
+    let deletes = cx.auto_add_delete && !m.shift;
+    deletes.then(|| crate::draw2::anchor_in(cx, editable_anchor_owners(cx), raw, tol)).flatten().and_then(at)
+}
+
+/// Where the path end that a click at `p` takes is, within `tol`: an end of the path being drawn
+/// (`active`), or while none is drawn of the selected path, else an end of another open path
+/// ([`open_end_at`]). Of two ends as near, the click closes the path being drawn at its first one and
+/// continues a selected path from its last one.
+fn end_under(cx: &ToolContext, active: Option<(NodeId, usize, Point, Point, Point)>, p: Point, tol: f64) -> Option<Point> {
+    let tie = if active.is_some() { Endpoint::First } else { Endpoint::Last };
+    if let Some((_, _, first, last, _)) = active.or_else(|| active_path(cx))
+        && let Some(end) = pick_endpoint(Some(first), last, p, tol, tie)
+    {
+        return Some(if end == Endpoint::First { first } else { last });
+    }
+    end_point(cx, open_end_at(cx, p, tol, active.map(|a| (a.0, a.1)))?)
 }
 
 /// The first anchor of subpath `si` of path `id`, where the canvas draws it.

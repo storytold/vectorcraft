@@ -184,7 +184,7 @@ fn strokes_in_inline_graphics_scale_with_the_type() {
 }
 
 /// The strokes of a symbol instance keep their weight in an inline graphic of another symbol as they
-/// do on the page, and Create Outlines keeps them so.
+/// do on the page, and Create Outlines and Flatten Transparency keep them so.
 #[test]
 fn strokes_of_instances_in_an_inline_graphic_keep_their_weight() {
     let (mut s, id) = boxed(60.0, 40.0, 104.0, true);
@@ -195,6 +195,29 @@ fn strokes_of_instances_in_an_inline_graphic_keep_their_weight() {
     exec(&mut s, "type.createOutlines", json!({}));
     let outlined = left_side(&doc(&s), art);
     assert!((outlined - 6.0).abs() <= 0.5, "{outlined}");
+    exec(&mut s, "edit.undo", json!({}));
+    exec(&mut s, "object.flattenTransparency", json!({"ids": [id.0], "textToOutlines": true}));
+    let flattened = left_side(&doc(&s), art);
+    assert!((flattened - 6.0).abs() <= 0.5, "{flattened}");
+}
+
+/// Flatten Transparency with type and strokes as outlines outlines the strokes of inline graphics
+/// too, at the width the canvas draws them.
+#[test]
+fn flattening_outlines_the_strokes_of_inline_graphics() {
+    let (mut s, id) = boxed(60.0, 40.0, 26.0, false);
+    let art = art_rect(&doc(&s), id);
+    exec(&mut s, "object.flattenTransparency", json!({"ids": [id.0], "textToOutlines": true, "strokesToOutlines": true}));
+    let made = doc(&s);
+    let mut kept = vec![];
+    made.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) || n.appearance.painted_strokes().next().is_some() {
+            kept.push(n.id);
+        }
+    });
+    assert!(kept.is_empty(), "{kept:?}");
+    let drawn = left_side(&made, art);
+    assert!((drawn - 3.0).abs() <= 0.5, "{drawn}");
 }
 
 /// The stroke of a box smaller than symbol space reaches past the room the type gives the graphic.

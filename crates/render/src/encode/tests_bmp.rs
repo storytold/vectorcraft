@@ -63,7 +63,9 @@ fn every_depth_writes_its_bit_count_and_decodes() {
         let got = img.get_pixel(5, 3).0;
         let want = on_white(px[(3 * w as usize + 5) * 4..][..4].try_into().unwrap());
         match depth {
+            // test-lint: allow all-unguarded a pixel always has three color channels
             1 => assert!(got[..3].iter().all(|c| *c == 0 || *c == 255), "black and white: {got:?}"),
+            // test-lint: allow all-unguarded a pixel always has three color channels
             16 => assert!(got[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 8), "5 bits a channel: {got:?} vs {want:?}"),
             24 | 4 | 8 => assert_eq!(got[..3], want, "depth {depth}: few colours keep theirs exactly"),
             _ => {}
@@ -134,6 +136,7 @@ fn greys_and_impossible_combinations() {
     for depth in [8, 24] {
         let img = decode(&bmp(&px, w, h, &BmpOptions { depth, gray: true, ..Default::default() }), craft_image_codecs::Format::Bmp);
         assert_eq!(img.dimensions(), (w, h), "depth {depth}");
+        // test-lint: allow all-unguarded the image has the width and height asserted above
         assert!(img.pixels().all(|p| p[0] == p[1] && p[1] == p[2]), "depth {depth}: greys");
     }
     let bad = [

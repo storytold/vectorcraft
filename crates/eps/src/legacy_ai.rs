@@ -24,7 +24,8 @@
 //!   corner), painted `N n F f S s B b` (lower case closes first); guides `(N) *` before and after
 //!   the path (§6); fill rule `XR`; overprint `O`/`R`; stroke `w J j M d`.
 //! - Colours (§5.4): `g`/`G` (grey), `k`/`K` (CMYK), `Xa`/`XA` (`r g b`), `x`/`X` (a spot colour
-//!   at a tint). Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
+//!   at a tint), `Xx`/`XX` (one that an RGB document writes in RGB, `r g b (name) tint 1`).
+//!   Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
 //!   Bh` (`0 0 0 0 Bh` at the center, §3.5.5, §3.5.6), `1 (name) x y angle length 1 0 0 1 0 0 Bg`,
 //!   `f` (or `F`), and `0 BB`, or `2 BB` (`1 BB` open) to stroke it too.
 //! - Images (§8.1, §8.4): `%AI5_File:`, `%AI5_BeginRaster`,
@@ -38,7 +39,9 @@
 //!   character that has space before it (§15.4.6.1) and soft hyphens as `T+` (§15.4.10.1), `TO`. Standard
 //!   Vertical Roman Alignment is written as `1 Tv` and `0 Tv`, and Tate-chu-yoko in horizontal
 //!   type as a Kumi block recorded for later use, `1 TY` … `0 TY` (§15.3.4); neither operator is
-//!   written for type that has neither mark. Only the
+//!   written for type that has neither mark. A paragraph's Force burasagari (binding punctuation)
+//!   and Kurikaeshi Moji Shori (the repeat character) are written as `0` to `3 Tg` (§15.3.4) where
+//!   they change, and not for a file whose type has neither. Only the
 //!   revisable form is written: readers lay the type out again (§15.1). Fonts are named by their
 //!   PostScript names in `%%DocumentFonts` and `%%IncludeFont` (§3.1) and re-encoded to
 //!   Windows-1252 (`TE`, then `%AI3_BeginEncoding: _name name`, `TZ`, §3.3), the 8-bit encoding
@@ -48,7 +51,10 @@
 //!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
 //! - Graphs (§17): a graph whose records VectorCraft's reader reads back as the same graph
 //!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
-//!   followed by `%_2 column 0 0 Go`, and `%_GS`.
+//!   followed by `%_2 column 0 0 Go`, and `%_GS`. The column and marker designs it uses are pattern
+//!   definitions in the setup (§3.4), `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury [`,
+//!   `(colors) @ (path) &` for each object, `] E`, `%AI3_EndPattern`. When the definitions would take
+//!   the file past the objects the reader reads, the graphs with designs are written as their art.
 //!
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
@@ -79,8 +85,8 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify, LeadingModel,
-    Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
+    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify,
+    LeadingModel, Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
@@ -91,6 +97,7 @@ mod encoding;
 mod prolog;
 mod writer;
 
+pub(crate) use encoding::font_line;
 use encoding::{gradient_def, latin_string};
 #[cfg(test)]
 use encoding::{rotated, writable};
@@ -110,7 +117,7 @@ const HEX_LINE: usize = 60;
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
 pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
 pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics and mojikumi, kinsoku, burasagari and repeated-character processing settings) are left out";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics, mojikumi, kinsoku and Regular burasagari settings, and a repeated character that Kurikaeshi Moji Shori draws at the start of a threaded frame) are left out";
 pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";
@@ -130,13 +137,15 @@ const HUE_STOPS: &str = "gradients mixed around the hue wheel are written in pro
 const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGES: usize = 360;
-const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads) are written as filled outlines";
+const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads, characters of stretched or sheared type) are written as filled outlines";
+const TYPE_STROKES: &str = "strokes on the characters of stretched or sheared type that are too complex or too thin to outline are written as thick in every direction, and, where they still can't be outlined, as plain lines of one color, centered on the characters' edges and solid if their dash pattern is too complex";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
 const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
 const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
+const SERIES_PAINT: &str = "the fill and stroke kept for graph series that are drawn with a graph design are left out";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -201,7 +210,22 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
-    let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
+    export_within(doc, o, crate::import::MAX_EDITING_OBJECTS)
+}
+
+/// [`export_legacy_ai`] for a reader that reads at most `max_objects` objects. It counts a graph
+/// design's definition among them, and the design it makes of it. When a file with definitions would hold
+/// more, the graphs drawn with designs are written as their art, so that the definitions take no room from
+/// the art. Reading the file back tells, for files long enough to hold that many.
+fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Result<LegacyAiOutput, String> {
+    let (out, fallback) = stroke::with_lobe_fallback(|| {
+        let (out, most) = export_legacy_ai_inner(doc, o, true)?;
+        let fits = || stroke::without_lobe_fallback(|| crate::import::designs_read_within(&out.bytes, max_objects));
+        if most <= max_objects || fits() {
+            return Ok::<_, String>(out);
+        }
+        Ok(export_legacy_ai_inner(doc, o, false)?.0)
+    });
     let mut out = out?;
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
@@ -209,8 +233,10 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     Ok(out)
 }
 
-/// Write the legacy editing program and its PostScript wrapper.
-fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+/// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
+/// as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
+/// defines no design.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: bool) -> Result<(LegacyAiOutput, usize), String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -227,6 +253,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     let below = top - height;
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y1 + below]);
     let mut w = Writer::new(doc, to_art, o);
+    w.designs_live = designs_live;
     let mut layers = 0usize;
     for layer in &doc.layers {
         if w.layer(layer) {
@@ -265,9 +292,14 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     for (i, (name, _)) in w.spots.iter().enumerate() {
         let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
     }
-    for (i, (name, cmyk)) in w.spots.iter().enumerate() {
+    for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
         s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &cmyk.map(f64::from));
+        ps::push_nums(&mut s, &full.cmyk.map(f64::from));
+        let _ = writeln!(s, "{}", latin_string(name));
+    }
+    for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
+        s.push_str(if i == 0 { "%%RGBCustomColor: " } else { "%%+ " });
+        ps::push_nums(&mut s, &rgb.map(f64::from));
         let _ = writeln!(s, "{}", latin_string(name));
     }
     for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
@@ -294,12 +326,22 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
             gradient_def(&mut s, &w, name, g);
         }
     }
+    for text in w.design_definitions.values() {
+        s.push_str(text);
+    }
     s.push_str("%%EndSetup\n");
     s.push_str(&w.body);
     // The page trailer as the specification's script has it (§3); the document trailer takes the
     // prolog's dictionary off the dictionary stack (its procedure set termination, §3).
     s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\nend\n%%EOF\n");
-    Ok(LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes })
+    // Every object takes a line or more of the body besides comments and image data (`%`), and the reader
+    // may count a fill it takes apart from its lines again with its points. An object of a definition,
+    // counted twice, takes many bytes.
+    let most = match w.design_definitions.values().map(String::len).sum::<usize>() {
+        0 => 0,
+        definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
+    };
+    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
 }
 
 #[cfg(test)]

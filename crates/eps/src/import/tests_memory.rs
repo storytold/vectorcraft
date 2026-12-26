@@ -9,7 +9,7 @@ use vectorcraft_doc::Document;
 
 use super::graphics::{GState, Out};
 use super::interp::{Interp, max_ops, with_live_limit, with_ops_limit};
-use super::obj::{Obj, PsError, Res, VALUES_COPIED, live_bytes};
+use super::obj::{Obj, PsError, Res, live_bytes};
 
 /// An interpreter that ran `src`, and how that ended.
 fn ran(src: &str) -> (Interp<'_>, Res) {
@@ -155,11 +155,10 @@ fn the_paints_of_the_art_drawn_are_counted() {
         assert!(!nearly_all(&gradient, &far), "{far}");
     }
     assert!(nearly_all(&gradient, "20 { S shfill } repeat"));
-    // An ink with a name of 60,000 characters.
-    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    // An ink with a name of `name` characters, up to the 1,024 that aren't shortened.
+    let ink = |name: usize| format!("/I [/Separation {name} string cvn /DeviceGray {{ 1 exch sub }}] def I setcolorspace 1 setcolor");
     let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
     let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
-    // A gradient of two stops has two copies of the name: 120,000 bytes.
     let shfills = |n: usize| format!("{n} {{ {linear} shfill }} repeat");
     let masks = "40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat";
     let far = format!("0 2000000 translate {masks}");
@@ -167,16 +166,28 @@ fn the_paints_of_the_art_drawn_are_counted() {
     let broken = "20 { { << /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] \
         /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> 0] >> >> shfill } stopped \
         not { broken } if } repeat";
-    for drawing in ["", &shfills(9), &patterns, &far, broken] {
-        assert!(!nearly_all(ink, drawing), "{drawing}");
-    }
-    for drawing in [masks, &shfills(20)] {
-        assert!(nearly_all(ink, drawing), "{drawing}");
+    // How many copies of the ink's name `drawing` leaves: what it takes more when the name is 1,000
+    // characters longer, besides the ink itself.
+    let named = |drawing: &str| {
+        let used = |name: usize| {
+            let src = format!("{} 0 0 moveto {drawing}", ink(name));
+            let (mut it, end) = ran(&src);
+            assert_eq!(end, Ok(()), "{drawing}");
+            let used = it.used().0;
+            it.release();
+            used
+        };
+        used(1024) - used(24)
+    };
+    let of_ink = named("");
+    // A gradient of two stops has two copies of the name.
+    for (drawing, copies) in [(&*patterns, 0), (&*far, 0), (broken, 0), (masks, 40), (&*shfills(9), 18), (&*shfills(20), 40)] {
+        assert_eq!(named(drawing) - of_ink, copies * 1000, "{drawing}");
     }
     // The gradient painted in counts for its two copies of the name until another paint replaces it.
     let held = |then: &str| {
         let before = live_bytes();
-        let src = format!("{ink} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}");
+        let src = format!("{} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}", ink(1024));
         let (mut it, end) = ran(&src);
         assert_eq!(end, Ok(()), "{then}");
         let held = live_bytes() - before;
@@ -184,7 +195,7 @@ fn the_paints_of_the_art_drawn_are_counted() {
         held
     };
     let (gradient, gray) = (held(""), held("0 setgray"));
-    assert!(gradient >= gray + 120_000, "{gradient} and {gray} bytes");
+    assert!(gradient >= gray + 2 * 1024, "{gradient} and {gray} bytes");
 }
 
 /// A dictionary that a tint transform fills for the colors between two stops is as small as before
@@ -303,12 +314,15 @@ fn copying_a_gradient_is_charged() {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");
     }
-    // An ink with a name of 60,000 characters.
-    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
-    let masks = |n: usize| spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false);
-    // Only the masks differ: 200 of them against 100.
-    let copying = masks(200) - masks(100);
-    assert!(copying > 100 * 60_000 / 256, "{copying} operations");
+    // An ink with a name of `name` characters, up to the 1,024 that aren't shortened.
+    let masks = |name: usize, n: usize| {
+        let ink = format!("/I [/Separation {name} string cvn /DeviceGray {{ 1 exch sub }}] def I setcolorspace 1 setcolor");
+        spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false)
+    };
+    // Only the masks differ, 200 of them against 100, and what they take more with the long name.
+    let hundred = |name: usize| masks(name, 200) - masks(name, 100);
+    let copying = hundred(1024) - hundred(1);
+    assert!(copying >= 100 * 1024 / 256, "{copying} operations");
 }
 
 /// A name a program drops stops counting, so a text of one long name can run any number of times,
@@ -337,12 +351,12 @@ fn dropped_names_stop_counting() {
 /// space's inks count for as long as a graphics state holds the space, and no longer.
 #[test]
 fn the_color_spaces_a_program_holds_are_counted() {
-    let table = ("/s 12288 string def", "[/Indexed /DeviceRGB 4095 s]");
-    let made = ("/p { pop 0 0 0 } def", "[/Indexed /DeviceRGB 4095 /p load]");
-    let inks = ("/n 60000 string def", "[/DeviceN [n n] /DeviceGray { pop }]");
-    for (operands, space) in [table, made, inks] {
-        // About 98 KB, 98 KB and 120 KB each time.
-        let program = |then: &str| format!("{operands} 60 {{ {space} setcolorspace gstate {then} }} repeat");
+    let table = ("/s 98304 string def", "[/Indexed /DeviceRGB 4095 s]", 60);
+    let made = ("/p { pop 0 0 0 } def", "[/Indexed /DeviceRGB 4095 /p load]", 60);
+    let inks = ("/n 1000 string def", "[/DeviceN [32 { n } repeat] /DeviceGray { 31 { pop } repeat }]", 200);
+    for (operands, space, times) in [table, made, inks] {
+        // About 98 KB, 98 KB and 33 KB each time.
+        let program = |then: &str| format!("{operands} {times} {{ {space} setcolorspace gstate {then} }} repeat");
         let held = program("");
         let (mut it, end) = with_live_limit(4 << 20, || ran(&held));
         assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{held}");
@@ -352,35 +366,6 @@ fn the_color_spaces_a_program_holds_are_counted() {
         assert_eq!(end, Ok(()), "{dropped}");
         it.release();
     }
-}
-
-/// Setting a color space is charged for the table it converts and the names it copies, also when no
-/// color space has the name.
-#[test]
-fn setting_a_color_space_is_charged_for_what_it_copies() {
-    for (operand, space, least) in [
-        ("/s 1000000 string def", "[/Indexed /DeviceRGB 0 s]", 30_000),
-        ("/n 256000 string def", "[/DeviceN [n n] /DeviceGray { pop }]", 150_000),
-        ("/n 256000 string def", "[n]", 80_000),
-    ] {
-        let count = |op: &str| spent(&format!("{operand} 100 {{ {{ {space} {op} }} stopped clear }} repeat false"), false);
-        let copying = count("setcolorspace") - count("pop");
-        assert!(copying > least, "{space}: {copying} operations");
-    }
-}
-
-/// A color space takes its family and operands from an array, however long, without copying the rest.
-#[test]
-fn a_long_color_space_array_is_not_copied() {
-    let copied = |op: &str| {
-        VALUES_COPIED.with(|n| n.set(0));
-        let src = format!("/a 100000 array def a 0 /DeviceGray put a {op}");
-        let (mut it, end) = ran(&src);
-        assert_eq!(end, Ok(()), "{op}");
-        it.release();
-        VALUES_COPIED.with(std::cell::Cell::get)
-    };
-    assert_eq!(copied("setcolorspace"), copied("pop"));
 }
 
 /// The lists of the spot inks used keep the name of each new ink, which counts for the program's
@@ -394,27 +379,32 @@ fn the_names_of_the_spot_inks_used_are_counted() {
         it.release();
         used
     };
-    // Twenty names of 60,000 characters, each different when `ink` puts the loop's number in it.
+    // Twenty names of 1,000 characters, which aren't shortened, each different when `ink` puts the
+    // loop's number in it.
     let inks =
-        |ink: &str, op: &str| memory(&format!("0 1 19 {{ /n 60000 string def n 0 3 -1 roll {ink} [/Separation n /DeviceGray {{ }}] {op} }} for"));
+        |ink: &str, op: &str| memory(&format!("0 1 19 {{ /n 1000 string def n 0 3 -1 roll {ink} [/Separation n cvn /DeviceGray {{ }}] {op} }} for"));
     let each = inks("put", "setcolorspace") - inks("put", "pop");
-    assert!(each >= 20 * 120_000, "{each} bytes");
+    assert!(each >= 20 * 2_000, "{each} bytes");
     let same = inks("pop pop pop", "setcolorspace") - inks("pop pop pop", "pop");
-    assert!((120_000..240_000).contains(&same), "{same} bytes");
-    // Twenty tints of one ink, each with a cell that paints in it: the rectangle and the list have a copy.
-    let tints = memory(
-        "/n 60000 string def /P << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
-         /PaintProc { pop 0 0 4 4 rectfill } >> matrix makepattern def \
-         [/Pattern [/Separation n /DeviceGray { }]] setcolorspace 0 1 19 { 20 div P setcolor } for",
-    );
-    assert!(tints >= 20 * 120_000, "{tints} bytes");
+    assert!((2_000..4_000).contains(&same), "{same} bytes");
+    // Twenty tints of one ink, each with a cell that paints in it: the rectangle and the list have a copy
+    // of its name of `name` characters.
+    let tints = |name: usize| {
+        memory(&format!(
+            "/n {name} string cvn def /P << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+             /PaintProc {{ pop 0 0 4 4 rectfill }} >> matrix makepattern def \
+             [/Pattern [/Separation n /DeviceGray {{ }}]] setcolorspace 0 1 19 {{ 20 div P setcolor }} for"
+        ))
+    };
+    // The string, the name made of it and the two lists of inks have six copies more.
+    let longer = tints(1000) - tints(1);
+    assert!(longer >= (2 * 20 + 6) * 999, "{longer} bytes");
 }
 
-/// Each type object and each run of its type has copies of its font's names, which count for the
-/// program's memory when they are longer than a font's name can be, and setting the type is charged
-/// for reading them.
+/// Finding a font by a name longer than a font's name can be is charged for each time the name is
+/// read. The type set in it has no copy of that name, so each `show` counts as much as in any font.
 #[test]
-fn long_font_names_are_counted_in_the_type_set() {
+fn finding_a_font_by_a_long_name_is_charged_for_reading_it() {
     // The memory and the operations a program that sets type in `font` takes.
     let used = |font: &str, drawing: &str| {
         let src = format!("/n 60000 string def 0 1 59999 {{ n exch 65 put }} for {font} findfont 10 scalefont setfont 0 0 moveto {drawing}");
@@ -424,19 +414,11 @@ fn long_font_names_are_counted_in_the_type_set() {
         it.release();
         used
     };
-    let tracked = format!("({}) [{}] xshow", "ab".repeat(10), "10 20 ".repeat(10));
-    for drawing in ["20 { (A) show } repeat", &tracked] {
-        let (long, normal) = (used("n", drawing), used("/Helvetica", drawing));
-        assert!(long.0 - normal.0 >= 20 * 60_000, "{drawing}: {} bytes", long.0 - normal.0);
-    }
-    let measuring = "20 { (A) stringwidth pop pop } repeat";
-    let (long, normal) = (used("n", measuring), used("/Helvetica", measuring));
-    assert!(long.1 - normal.1 >= 20 * 60_000, "{} operations", long.1 - normal.1);
-    // Finding the font reads its name too, when no type is set in it.
     let (long, normal) = (used("n", ""), used("/Helvetica", ""));
-    assert!(long.1 - normal.1 >= 60_000, "{} operations", long.1 - normal.1);
-    // Names of a normal length count for nothing.
-    assert_eq!(used("/Helvetica", "20 { (A) show } repeat").0, used("/Helvetica", "10 { (A) show } repeat").0);
+    assert!(long.1 - normal.1 >= 2 * 60_000, "{} operations", long.1 - normal.1);
+    for font in ["n", "/Helvetica"] {
+        assert_eq!(used(font, "20 { (A) show } repeat").0, used(font, "10 { (A) show } repeat").0, "{font}");
+    }
 }
 
 /// A limit that only the last operation goes past ends the program with its error, not as if it

@@ -7,8 +7,7 @@
 //! from the pixels named by [`ColorMask::from`]. The image's own key keeps naming its own pixels,
 //! so removing the mask gives them back. While the image's key is [`ColorMask::from`], it is drawn
 //! and output with the masked pixels ([`Document::shown_image`]); when another key replaced it
-//! (a link updated, the image cropped), it shows its own pixels until the engine makes the masked
-//! pixels again.
+//! (a link updated), it shows its own pixels until the engine makes the masked pixels again.
 //!
 //! The concept is that of PDF's color key masking (ISO 32000-1, 8.9.6.4): samples in the chosen
 //! colors are not painted and what is behind the image shows through. Which colors match, and how

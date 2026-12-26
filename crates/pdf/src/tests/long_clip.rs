@@ -275,9 +275,10 @@ fn a_see_through_image_is_painted_once_through_the_mask() {
     assert_eq!([&few, &more].map(|pdf| draws(pdf)), [2; 2], "the form that the mask is on and the image in it");
 }
 
-/// The PDF that prints `d` with `settings`, as text.
+/// The PDF that prints `d` with `settings`, as text, its CMYK colors untagged.
 fn printed(d: &Document, settings: serde_json::Value) -> String {
-    let opts = PrintOptions { settings: serde_json::from_value(settings).unwrap(), created: Some(0), uncompressed: true, ..Default::default() };
+    let settings = serde_json::from_value(settings).unwrap();
+    let opts = PrintOptions { settings, created: Some(0), uncompressed: true, colors: DocumentColors::Device, ..Default::default() };
     String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
 }
 

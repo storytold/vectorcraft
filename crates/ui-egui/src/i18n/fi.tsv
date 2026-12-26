@@ -3052,9 +3052,9 @@ digits	Malayalam	Malajalam
 	Auto-Rotate (turn the paper to each artboard)	Automaattinen kierto (käännä paperi kunkin piirtoalustan mukaan)
 	Automatic flatness	Automaattinen tasaisuus
 	Can't print these settings: see the Summary	Näillä asetuksilla ei voi tulostaa: katso Yhteenveto
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-värit tulostetaan omilla arvoillaan; pois päältä ne kulkevat myös väriasetusten kautta.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-värit tulostetaan omilla arvoillaan; pois päältä ne kulkevat myös väriasetusten kautta.
 	Collate	Lajittele
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Yhdistelmävärit muunnetaan siihen; erottelut tehdään sen mukaan, kun se on CMYK-profiili.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Yhdistelmävärit muunnetaan siihen; erottelut tehdään sen mukaan, kun se on CMYK-profiili.
 	Convert All Spot Colors to Process	Muunna kaikki spottivärit prosessiväreiksi
 	Convert {name} to process	Muunna {name} prosessiväriksi
 	Keep {name} as spot	Säilytä {name} spottivärinä
@@ -3069,7 +3069,7 @@ digits	Malayalam	Malajalam
 	Flatness:	Tasaisuus:
 	Frequencies and angles are the output device's to apply.	Tulostuslaite määrittää taajuudet ja kulmat.
 	General › Placement › X	Yleiset › Sijoittelu › X
-	How colours outside the press's gamut are separated.	Miten painokoneen väriavaruuden ulkopuoliset värit erotellaan.
+	How colors outside the press's gamut are separated.	Miten painokoneen väriavaruuden ulkopuoliset värit erotellaan.
 	Ignore Artboards (all the art as one page)	Ohita piirtoalustat (koko kuvitus yhtenä sivuna)
 	Image:	Kuva:
 	Marks and Bleed	Merkit ja leikkuuvara
@@ -4513,6 +4513,188 @@ effect	Points	Pisteet
 	Difference	Erotus
 	Flatten Transparency	Litistä läpinäkyvyys
 	Fonts	Fontit
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Käytä tyyliä {style}
+	Available to all apps	Kaikkien sovellusten käytettävissä
+	Cancel the download	Peruuta lataus
+	Cancel the download of {style}	Peruuta tyylin {style} lataus
+	Couldn't save where this family should be available: {error}	Tietoa siitä, missä tämän fonttiperheen pitäisi olla käytettävissä, ei voitu tallentaa: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Jätettiin järjestelmän fonttikansioon, koska kopiot olivat muuttuneet: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kopiointi järjestelmän fonttikansioon epäonnistui: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Ei kopioitu järjestelmän fonttikansioon, koska siellä on jo samanniminen tiedosto: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Ei kopioitu järjestelmän fonttikansioon: tiedoston {file} fontilla on jo nimi {name}
+	Couldn't download	Lataus epäonnistui
+	Couldn't install	Asennus epäonnistui
+	Couldn't remove	Poisto epäonnistui
+	Couldn't update system fonts	Järjestelmän fonttien päivitys epäonnistui
+	Designed by {designer}	Suunnittelu: {designer}
+	Downloading	Ladataan
+	Install All	Asenna kaikki
+	Install for All Apps	Asenna kaikille sovelluksille
+	More Install All options	Asenna kaikki: lisää vaihtoehtoja
+	Install for Craft Apps Only	Asenna vain Craft-sovelluksille
+	Install {style}	Asenna tyyli {style}
+	Installed on this system	Asennettu tähän järjestelmään
+	Installing	Asennetaan
+	Keep in Craft apps only	Pidä vain Craft-sovelluksissa
+	Kept in Craft apps only	Käytettävissä vain Craft-sovelluksissa
+	Languages · {n}	Kielet · {n}
+	{list} and {n} more	{list} ja {n} muuta
+	License	Lisenssi
+	License text	Lisenssiteksti
+	Loading…	Ladataan…
+	Make available to all apps	Tuo kaikkien sovellusten käyttöön
+	No styles	Ei tyylejä
+	Not curated	Ei arvioitu
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Tämä fonttiperhe on peräisin lisäämästäsi lähteestä ({url}). Craft ei arvioi lähteen fontteja eikä niiden lisenssejä.
+	Select a font to see its styles.	Valitse fontti, niin näet sen tyylit.
+	Notice	Oikeudellinen ilmoitus
+	Only in Craft apps: {reason}	Vain Craft-sovelluksissa: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Esikatselu lataa tämän fontin ({size}) tätä istuntoa varten asentamatta sitä.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Poista kaikki
+	Remove {style}	Poista tyyli {style}
+	Removing	Poistetaan
+	Retry	Yritä uudelleen
+	Show License Text	Näytä lisenssiteksti
+	Show Notice	Näytä oikeudellinen ilmoitus
+@plural	{n} style|{n} styles	{n} tyyli|{n} tyyliä
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} tyyli asennettu|{n} tyyliä asennettu
+	Some styles haven't been copied to your system's fonts folder yet	Joitakin tyylejä ei ole vielä kopioitu järjestelmän fonttikansioon
+	System fonts are removed with your system's own font tools.	Järjestelmän fontit poistetaan järjestelmän omilla fonttityökaluilla.
+	Remove it with your system's font tools	Poista se järjestelmän fonttityökaluilla
+	Updating system fonts	Päivitetään järjestelmän fontteja
+	Upstream: {url}	Alkuperäinen projekti: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kopioiden poistaminen järjestelmän fonttikansiosta epäonnistui: {error}
+	Preview of {family} unavailable	Fontin {family} esikatselu ei ole saatavilla
+	Unavailable	Ei saatavilla
+	Add a source	Lisää lähde
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Lisäämiäsi lähteitä ei ole arvioitu: lisää vain indeksejä, joihin luotat. Jokainen fontti tarkistetaan silti indeksiään vasten ennen käyttöä.
+	Added. It downloads once downloads are allowed.	Lisätty. Lähde ladataan, kun lataukset on sallittu.
+	Allow downloads to update	Päivitä sallimalla lataukset
+	Changed since added	Muuttunut lisäämisen jälkeen
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Tässä osoitteessa oleva indeksi ei ole sama, joka siitä alun perin ladattiin. Tarkista lähde, ennen kuin asennat siitä mitään.
+	The source couldn't be added: {error}	Lähdettä ei voitu lisätä: {error}
+	The source couldn't be removed: {error}	Lähdettä ei voitu poistaa: {error}
+	Downloading the sources…	Ladataan lähteitä…
+@plural	{n} family|{n} families	{n} fonttiperhe|{n} fonttiperhettä
+	Index address	Indeksin osoite
+	Font list from {date}	Fonttiluettelon päiväys: {date}
+	Remove {source}	Poista lähde {source}
+	Font sources	Fonttilähteet
+	Update sources	Päivitä lähteet
+	All categories	Kaikki luokat
+	All sources	Kaikki lähteet
+	Allow Downloads	Salli lataukset
+	Allow font downloads	Salli fonttien lataaminen
+	Alphabet	Aakkoset
+	Answer the question about downloads first.	Vastaa ensin latauksia koskevaan kysymykseen.
+	Any language	Mikä tahansa kieli
+	Any script	Mikä tahansa kirjoitusjärjestelmä
+	Apply {family}	Käytä fonttia {family}
+	Cancel the download of {family}	Peruuta fontin {family} lataus
+	Families	Fonttiperheet
+	Clear Filters	Tyhjennä suodattimet
+	Clear Search	Tyhjennä haku
+	Keep fonts in Craft apps only	Pidä fontit vain Craft-sovelluksissa
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Kun asetus on pois päältä, Asenna kopioi fontit myös järjestelmän fonttikansioon kaikkien sovellusten käyttöön. Jo asennetut fontit säilyttävät oman asetuksensa.
+	From each font's source, only when you install or preview a font.	Kunkin fontin omasta lähteestä ja vain, kun asennat tai esikatselet fontin.
+	Downloads are off	Lataukset ovat pois päältä
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Asentamattomista fonteista näytetään näyte, kun esikatselet niitä. Mitään ei ladata, ennen kuin sallit sen.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Suodattimet rajaavat luetteloa. Tyhjennä ne, jos haluat hakea kaikista fonteista.
+@plural	Filters: {n} on|Filters: {n} on	Suodattimet: {n} käytössä|Suodattimet: {n} käytössä
+	Hide installed fonts	Piilota asennetut fontit
+	The font indexes can't be read: {error}	Fontti-indeksejä ei voi lukea: {error}
+	Install {family}	Asenna {family}
+	Fonts you install from Browse go here, for every Craft app.	Selaa-välilehdeltä asentamasi fontit tulevat tänne kaikkien Craft-sovellusten käyttöön.
+	Installed from {source}	Asennettu lähteestä {source}
+	The {source} family of this name is installed. Install offers to replace it.	Samanniminen fonttiperhe on jo asennettu lähteestä {source}. Asenna tarjoutuu korvaamaan sen.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Kaikki Craft-sovellukset käyttävät fonttivaraston fontteja. Järjestelmän fontit lisätään ja poistetaan järjestelmän omilla fonttityökaluilla.
+	Nothing is installed until you allow downloads.	Mitään ei asenneta, ennen kuin sallit lataukset.
+	Can't open the font list	Fonttiluetteloa ei voi avata
+	The list on this computer is damaged. Your installed fonts still work.	Tällä tietokoneella oleva luettelo on vioittunut. Asennetut fontit toimivat edelleen.
+	A newer font list couldn't be used in full, so the list in use stays.	Uudempaa fonttiluetteloa ei voitu käyttää kokonaan, joten nykyinen luettelo jää käyttöön.
+	A newer font list needs an app update.	Uudempi fonttiluettelo edellyttää sovelluksen päivittämistä.
+	A newer font list failed its check, so it wasn't used.	Uudempi fonttiluettelo ei läpäissyt tarkistusta, joten sitä ei otettu käyttöön.
+	The font list offered is older than the one in use, so it wasn't used.	Tarjottu fonttiluettelo on vanhempi kuin käytössä oleva, joten sitä ei otettu käyttöön.
+	Couldn't check for a newer font list. Showing the built-in list.	Uudempaa fonttiluetteloa ei voitu tarkistaa. Näytetään sisäinen luettelo.
+	Couldn't check for a newer font list. Showing the list from {date}.	Uudempaa fonttiluetteloa ei voitu tarkistaa. Näytetään luettelo, jonka päiväys on {date}.
+	Loading fonts…	Ladataan fontteja…
+	Looking for installed fonts…	Etsitään asennettuja fontteja…
+	More options for {family}	Lisää vaihtoehtoja: {family}
+	{shown} of {total} families	Fonttiperheitä: {shown}/{total}
+	No installed fonts match	Ei vastaavia asennettuja fontteja
+	No fonts match	Ei vastaavia fontteja
+	No fonts match “{text}”	Mikään fontti ei vastaa hakua ”{text}”
+	This family comes from a source you added. Craft doesn't review it.	Tämä fonttiperhe on peräisin lisäämästäsi lähteestä. Craft ei arvioi sitä.
+	You're offline	Ei verkkoyhteyttä
+	Samples load when you reconnect.	Näytteet ladataan, kun yhteys palautuu.
+	Font previews are unavailable	Fonttien esikatselut eivät ole saatavilla
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Esikatselupalvelimeen {server} ei saada yhteyttä: {error}. Tarkista osoite kohdasta Asetukset → Lisäasetukset.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % / {size}
+	Remove…	Poista…
+	Try {family} again	Yritä uudelleen: {family}
+	Same name installed	Samanniminen asennettu
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Fonttivaraston ulkopuolelle asennetulla fontilla on tämä nimi. Jos haluat asentaa tämän fontin, poista se ensin järjestelmän fonttityökaluilla.
+	Sample Text	Näyteteksti
+@id	fontsBrowse.script	Kirjoitusjärjestelmä
+	Browse	Selaa
+	Category	Luokka
+	Install	Asenna
+	Installed	Asennettu
+@id	fontsBrowse.tabInstalled	Asennetut
+	Source	Lähde
+	Sample	Näyte
+@id	fontsPanel.display	Otsikkofontit
+@id	fontPicker.scriptFilter	Kirjoitusjärjestelmä
+@id	fontPicker.classScript	Kaunokirjoitus
+@id	fontsBrowse.variable	Muuttuva
+@id	fontPicker.formatVariable	Muuttuva
+	Search fonts	Etsi fontteja
+	Search installed fonts	Etsi asennettuja fontteja
+	Selected text	Valittu teksti
+	Sentence	Virke
+	Show Details	Näytä tiedot
+	Show Installed	Näytä asennetut
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} fonttilähdettä ei voitu ladata|{n} fonttilähdettä ei voitu ladata
+	Try Again	Yritä uudelleen
+	Try another name.	Kokeile toista nimeä.
+	Your text	Oma teksti
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Fontin {family} koko on {size}, ja se ladataan lähteestä {source}. Vastauksesi koskee kaikkia ArtCraft-sovelluksia.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Fontin {family} koko on {size}, ja se ladataan palvelimelta {host}, joka kuuluu lisäämällesi lähteelle {source}. Vastauksesi koskee kaikkia ArtCraft-sovelluksia.
+	Allow font downloads?	Sallitaanko fonttien lataaminen?
+	Downloads stay allowed until you turn them off.	Lataukset ovat sallittuja, kunnes poistat ne käytöstä.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager lataa fontin {family} ({size}) lähteestä {source} ja tarkistaa jokaisen tiedoston ennen käyttöä.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager lataa fontin {family} ({size}) palvelimelta {host}, joka kuuluu lisäämällesi lähteelle {source}, ja tarkistaa jokaisen tiedoston ennen käyttöä.
+	Download from {source}?	Ladataanko lähteestä {source}?
+	The Craft apps only setting couldn't be applied: {error}	Asetusta ”Vain Craft-sovelluksissa” ei voitu ottaa käyttöön: {error}
+	Download canceled.	Lataus peruutettu.
+	{family} is installed.	{family} on asennettu.
+	Font store	Fonttivarasto
+	Handwriting	Käsinkirjoitettu
+	Monospace	Tasalevyinen
+	There are no font files to remove.	Poistettavia fonttitiedostoja ei ole.
+	Not Now	Ei nyt
+	Only you can make this change, with your own click or key press. An automation client can't.	Vain sinä voit tehdä tämän muutoksen omalla napsautuksellasi tai näppäinpainalluksellasi. Automaatio-ohjelma ei voi tehdä sitä.
+	{family} couldn't be removed: {error}	Fonttia {family} ei voitu poistaa: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft-sovellukset lakkaavat käyttämästä tätä fonttia. Sitä käyttävissä asiakirjoissa näytetään sen tilalla toinen fontti.
+	Remove {family}?	Poistetaanko {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} on jo asennettu lähteestä {installed}. Korvataanko se lähteen {source} versiolla?
+	Replace {family}?	Korvataanko {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Fonttia {family} asennetaan lähteestä {installed}. Kun asennus on valmis, voit korvata fontin lähteen {source} versiolla.
+	A font from {installed} is being removed. Try again when that finishes.	Lähteestä {installed} asennettua fonttia poistetaan. Yritä uudelleen, kun poisto on valmis.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Fonttivaraston ulkopuolelle asennetulla fontilla on jo sama nimi kuin fonttiperheellä {family} tai jollakin sen tyyleistä, eikä fonttivarasto voi korvata sitä. Jos haluat asentaa lähteen {source} version, poista ensin kyseinen fontti järjestelmän fonttityökaluilla.
+	{family} can't be installed	Fonttia {family} ei voi asentaa
+	Sans serif	Pääteviivaton
+	Serif	Pääteviivallinen
+	The download setting couldn't be saved: {error}	Latausasetusta ei voitu tallentaa: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Seuraavien fonttiperheiden fontteja ei voitu päivittää järjestelmän fonttikansioon: {families}. Näet syyn avaamalla fonttiperheen.
+	Your system's fonts folder couldn't be updated: {error}	Järjestelmän fonttikansiota ei voitu päivittää: {error}
 	Off	Ei käytössä
 	above	yläpuolella
 	Square	Neliö
