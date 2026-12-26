@@ -225,6 +225,8 @@ struct Charges {
     copied_anchors: usize,
     kept_copied_anchors: usize,
     left_out: usize,
+    /// [`on_path::OnPath::cut`].
+    on_path_cut: usize,
     replaced: usize,
     left_out_anchors: usize,
     missing_anchors: usize,
@@ -1063,6 +1065,7 @@ impl<'a> Writer<'a> {
             copied_anchors: self.copied_anchors,
             kept_copied_anchors: self.definition_copied_anchors,
             left_out: self.left_out,
+            on_path_cut: self.on_path.cut,
             replaced: self.replaced,
             left_out_anchors: self.left_out_anchors,
             missing_anchors: self.missing_anchors,

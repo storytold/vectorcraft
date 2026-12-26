@@ -17,7 +17,7 @@ use craft_geom::bez::subpaths;
 use craft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, MidpointCurve, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, StrokeLayer,
     TextKind, TextObject,
@@ -1551,7 +1551,14 @@ impl Writer<'_> {
             };
         }
         let (gradients, space) = (&self.gradients, self.to_art.inverse());
-        let read = |st| crate::import::read_panel_style(st, |name| gradients.named(name).cloned(), &tiles, space);
+        // As the reader has a definition's gradient ([`Gradient::moves_midpoints`]).
+        let named = |name: &str| {
+            let mut gradient = gradients.named(name)?.clone();
+            gradient.midpoints = if gradient.moves_midpoints() { MidpointCurve::Smooth } else { MidpointCurve::default() };
+            gradient.midpoints = gradient.painted_midpoints();
+            Some(gradient)
+        };
+        let read = |st| crate::import::read_panel_style(st, named, &tiles, space);
         let Some((appearance, transparency)) = self.styles.parsed.get(text).and_then(read) else { return false };
         // The opacity within the written number's precision.
         transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
@@ -2373,6 +2380,7 @@ impl Writer<'_> {
                 return Styling::NoRoom;
             }
             self.replaced_since(charges);
+            self.cut_on_path(charges);
             return Styling::Cut;
         }
         let shaped = shaped_image(orig);
@@ -2541,6 +2549,7 @@ impl Writer<'_> {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
             self.image_effects_back(orig, charges, images, shortfalls);
+            self.cut_on_path(charges);
             return Styling::Cut;
         }
         self.forget_left_out(charges);
