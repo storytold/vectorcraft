@@ -189,10 +189,24 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
-/// Whether `id` is an engine command a toolbar held before and holds no more: Select Slices and
-/// Highlight Variable, which without params clear the choice their names say they make.
+/// Whether `id` is a button a toolbar held before and holds no more: Select Slices and Highlight
+/// Variable, which without params clear the choice their names say they make, a query whose answer
+/// a click drops ([`shortcut_editor::UI_ANSWERS`]), and the read-only Custom row of the snapping
+/// presets.
 pub(super) fn retired(id: &str) -> bool {
-    ["object.slice.select", "variable.highlight"].contains(&id)
+    ["object.slice.select", "variable.highlight"].contains(&id) || shortcut_editor::UI_ANSWERS.contains(&id) || names_custom_preset(id)
+}
+
+/// Does the saved button `id` name the Custom row of the snapping presets ([`is_custom_preset`])?
+pub(crate) fn names_custom_preset(id: &str) -> bool {
+    CommandRef::parse_key(id).is_some_and(|c| is_custom_preset(&c))
+}
+
+/// Is `command` the Custom row of View › Snapping › Presets, which shows that the switches match no
+/// preset and never runs?
+fn is_custom_preset(command: &CommandRef) -> bool {
+    use menus::snapping_presets::{COMMAND, CUSTOM};
+    command.id == COMMAND && command.params.get("preset").and_then(Value::as_str) == Some(CUSTOM.0)
 }
 
 /// The id of the button saved as `id`: that of the command that asks for the values of a command a
@@ -255,7 +269,8 @@ pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
 }
 
 /// Why a toolbar can't hold the menu bar's `item`; none when it can. Rows that list the user's own
-/// things come and go with them, and the language rows change the whole interface.
+/// things come and go with them, the language rows change the whole interface, and the snapping
+/// presets' Custom row never runs.
 pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
     let (id, params) = (item.command.id.as_str(), &item.command.params);
     match id {
@@ -267,6 +282,7 @@ pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
         "text.setStyle" => Some("a font"),
         // The tree lists no document's filters, so these are the default ones.
         "svgFilter.apply" => None,
+        _ if is_custom_preset(&item.command) => Some("a read-only row for switches that match no preset"),
         _ if menus::lists_plugin(id, params) => Some("an installed plug-in's own item"),
         _ if menus::shows_a_name(id, &item.label) => Some("a row for the user's own file, font, view, selection, library, script or workspace"),
         _ => None,

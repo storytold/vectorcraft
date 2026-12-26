@@ -79,11 +79,13 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECK
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
-/// The most that geometry effects make in one import to compare objects with their drawn looks, all
-/// its comparisons together ([`EffectWork::work_out`]): VectorCraft's own limit, 16 times what they
-/// may make of one path. An object that needs more than is left keeps its drawn look. Each drawing of
-/// an object counts, and so does measuring what an envelope of type paints ([`painted_of`]). Measuring
-/// an object's bounds before its first drawing doesn't, nor where a moved grid belongs ([`moved_onto`]).
+/// The most that geometry effects make in one reading of a file's editing data to compare objects with
+/// their drawn looks, all its comparisons together ([`EffectWork::work_out`]): VectorCraft's own limit,
+/// 16 times what they may make of one path. An object that needs more than is left keeps its drawn
+/// look. Data read again, for its color mode say, starts with all of it, as with [`MAX_CHECKED`]: what
+/// an earlier reading spent doesn't keep an object from opening live. Each drawing of an object counts,
+/// and so does measuring what an envelope of type paints ([`painted_of`]). Measuring an object's bounds
+/// before its first drawing doesn't, nor where a moved grid belongs ([`moved_onto`]).
 const OPEN_WORK: EffectWork = EffectWork::new(32_000_000, 128_000_000);
 /// The most they make for the same comparisons in one save: a quarter of [`OPEN_WORK`], as opening
 /// can compare an object more than once (with the look of an envelope it is in, too).
@@ -999,7 +1001,7 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
 }
 
 /// The shares of a page, of pixels that differ at all and of those whose neighbors all differ too,
-/// that type under a Warp always has beside live envelopes, images with a Warp and compared paths
+/// that type under a Warp always has beside live envelopes, images with a Warp or Transforms and compared paths
 /// ([`bends_path`]): a quarter of what the page check allows, however much the others, compared
 /// first, spent of their half ([`Spent`]).
 /// The page check itself leaves the box of such type's look out ([`super::Structure::restyled`]).
@@ -1120,7 +1122,7 @@ fn pattern_names(n: &Node, names: &mut Vec<String>) {
 
 /// The comparisons a save makes of paths and type under a Warp with their drawn looks: the ones the
 /// reader makes when the file is opened, of paths as it reads the layers and of type afterwards
-/// ([`WarpedType::settle`]), with what the file's envelopes and images with a Warp, which are
+/// ([`WarpedType::settle`]), with what the file's envelopes and images with a Warp or Transforms, which are
 /// compared before the type, are expected to leave.
 #[derive(Debug)]
 pub(crate) struct WarpedTypeSave {
@@ -1152,7 +1154,7 @@ pub(crate) struct WarpedTypeSave {
 
 impl WarpedTypeSave {
     /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
-    /// one page, and an envelope or image with a Warp for each of `others`: the box it draws in, or
+    /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it draws in, or
     /// `None` for one that may be on any page. `paths` are the boxes of the paths compared
     /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
     /// from the type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
