@@ -3685,6 +3685,12 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
         Paint::Gradient(Box::new(g))
     };
     assert!(!same_lp_paint(&conic(0.0), &conic(-0.0)));
+    let ramp = glow(Rect::new(0.0, 0.0, 50.0, 50.0), 0.5);
+    let mut collapsed = ramp.clone();
+    let geom = collapsed.geom.as_mut().unwrap();
+    collapsed.angle = geom.angle_deg();
+    geom.end = geom.start;
+    assert!(!same_lp_paint(&Paint::Gradient(Box::new(collapsed)), &Paint::Gradient(Box::new(ramp))));
     // Where a pattern lies is not compared either.
     for (id, x) in [(a, 0.0), (b, 50.0)] {
         let xf = craft_geom::Affine::translate((x, 0.0));

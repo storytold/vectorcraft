@@ -238,9 +238,15 @@ pub fn same_lp_paint(a: &Paint, b: &Paint) -> bool {
 
 /// Whether gradients `a` and `b` run in the same direction, with the same aspect and with the focal
 /// point at the same place in their extent ellipse, whatever boxes they lie on. A placed gradient
-/// runs along its vector, and one without a vector, or with a vector of no length, at its angle.
+/// runs along its vector, and one without a vector, or with a vector of no length, at its angle. A
+/// gradient with a vector of no length matches only another such gradient, since one of most kinds
+/// draws flat (a contour gradient ignores its vector).
 fn same_gradient_shape(a: &GradientPaint, b: &GradientPaint) -> bool {
     const NEAR: f64 = 1e-6;
+    let flat = |g: &GradientPaint| g.gradient.kind != GradientKind::Contour && g.geom.is_some_and(|geom| geom.length() == 0.0);
+    if flat(a) != flat(b) {
+        return false;
+    }
     let angle = |g: &GradientPaint| g.geom.filter(|geom| geom.length() > 0.0).map_or(g.angle, |geom| geom.angle_deg());
     let aspect = |g: &GradientPaint| g.geom.map_or(1.0, |geom| geom.aspect);
     let focal = |g: &GradientPaint| {
