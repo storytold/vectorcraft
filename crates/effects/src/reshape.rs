@@ -75,10 +75,10 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
 /// leaves holes where copies overlap, and a partly transparent or blended fill or stroke paints
 /// overlapping copies twice (#5920).
 fn paints_copies_apart(a: &Appearance, rule: FillRule) -> bool {
-    let mut painting = a.items.iter().filter(|i| crate::paints(i));
+    let mut painting = a.items.iter().filter(|i| crate::draws(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
-        // None paints (nothing to draw either way), or several do.
-        return a.items.iter().any(crate::paints);
+        // None draws (nothing to draw either way), or several do.
+        return a.items.iter().any(crate::draws);
     };
     one.opacity() < 1.0 || one.blend() != Default::default() || (one.is_fill() && rule != FillRule::NonZero)
 }
@@ -111,9 +111,10 @@ pub fn has_transform_options(n: &Node) -> bool {
             || n.appearance.items.iter().any(item_transform_options))
 }
 
-/// Does `item` paint and carry a Transform effect of its own that [`reaches_appearance`]?
+/// Does `item` draw ([`crate::draws`]) and carry a Transform effect of its own that
+/// [`reaches_appearance`]?
 fn item_transform_options(item: &AppearanceItem) -> bool {
-    crate::paints(item) && item.effects().iter().any(reaches_appearance)
+    crate::draws(item) && item.effects().iter().any(reaches_appearance)
 }
 
 /// Is `e` a visible Transform effect whose Transform Patterns or Scale Strokes & Effects is on?
@@ -149,13 +150,13 @@ pub fn has_copied_row_raster(n: &Node) -> bool {
     if !n.appearance.items.iter().any(follows_row_raster) {
         return false;
     }
-    n.appearance.items.iter().any(|i| crate::paints(i) && copied_row_raster_at(i.effects()).is_some()) || has_transform_copies(n)
+    n.appearance.items.iter().any(|i| crate::draws(i) && copied_row_raster_at(i.effects()).is_some()) || has_transform_copies(n)
 }
 
-/// Does `item` paint and carry a visible raster effect that follows a Transform effect
-/// ([`crate::raster::follows`])?
+/// Does `item` draw ([`crate::draws`]) and carry a visible raster effect that follows a Transform
+/// effect ([`crate::raster::follows`])?
 fn follows_row_raster(item: &AppearanceItem) -> bool {
-    crate::paints(item) && item.effects().iter().any(|e| e.visible && crate::raster::follows(&e.id))
+    crate::draws(item) && item.effects().iter().any(|e| e.visible && crate::raster::follows(&e.id))
 }
 
 /// Where a fill's or stroke's own effects `fx` split so that each copy of a Transform effect carries
@@ -224,7 +225,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_painted_effects(n)
-        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()));
+        || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
     (carried && !excluded).then_some(t)
 }
 
@@ -301,7 +302,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || effects.iter().any(|e| painted_plugin(e).is_some())
-        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
+        || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))
         || n.projection().is_some();
     (carried && !excluded).then_some(t)
 }
@@ -452,7 +453,7 @@ pub fn has_painted_effects(n: &Node) -> bool {
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints? One on a hidden fill or stroke draws nothing.
 fn painting_plugin_draws(n: &Node) -> bool {
-    paints_pieces(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && paints_pieces(i.effects()))
+    paints_pieces(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::draws(i) && paints_pieces(i.effects()))
 }
 
 /// Does the effect list `fx` have a live-effect plug-in that paints what it returns ([`painted_plugin`])?
@@ -460,7 +461,7 @@ pub(crate) fn paints_pieces(fx: &[Effect]) -> bool {
     fx.iter().any(|e| painted_plugin(e).is_some())
 }
 
-/// Is `n` type without inline graphics that has a fill or stroke of its own that paints and has a
+/// Is `n` type without inline graphics that has a fill or stroke of its own that draws and has a
 /// visible geometry effect, an image with a fill or stroke of its own that paints a shape
 /// ([`image_rows`]), or a symbol instance whose active fill or stroke has a visible geometry effect
 /// ([`active_fill`], [`active_stroke`])? On type, such an effect reshapes the whole outline that its
@@ -469,7 +470,7 @@ pub(crate) fn paints_pieces(fx: &[Effect]) -> bool {
 pub fn has_item_geometry(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Text(t) => {
-            t.runs.iter().all(|r| r.inline.is_none()) && n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
+            t.runs.iter().all(|r| r.inline.is_none()) && n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))
         }
         NodeKind::Image(_) => n.appearance.items.iter().any(shapes_image),
         NodeKind::SymbolInstance { .. } => {
@@ -501,13 +502,13 @@ pub fn has_instance_row_raster(n: &Node) -> bool {
         && (active_fill(n).is_some_and(|f| raster(&f.effects)) || active_stroke(n).is_some_and(|s| raster(&s.effects)))
 }
 
-/// Is `n` type that has a fill or stroke of its own that paints and has a visible raster effect (a
-/// shadow, glow, blur, feather or other painted effect, [`crate::is_raster`])? Its art carries that
-/// fill or stroke, with its effects, on one path of the type's whole outline ([`outline_text`]),
-/// below or above the characters, so the effect is drawn as on a path.
+/// Is `n` type that has a fill or stroke of its own that draws ([`crate::draws`]) and has a visible
+/// raster effect (a shadow, glow, blur, feather or other painted effect, [`crate::is_raster`])? Its art
+/// carries that fill or stroke, with its effects, on one path of the type's whole outline
+/// ([`outline_text`]), below or above the characters, so the effect is drawn as on a path.
 pub fn has_type_row_raster(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
-        && n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id)))
+        && n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id)))
 }
 
 /// The visible geometry and raster effects in `fx`, in order: those a symbol instance's active fill
@@ -2610,7 +2611,7 @@ fn outlined_type_rows<E>(
         let count = if separate { rows.iter().take_while(|i| i.is_fill() == first.is_fill()).count() } else { rows.len() };
         let (batch, rest) = rows.split_at(count);
         rows = rest;
-        if separate && !batch.iter().any(crate::paints) {
+        if separate && !batch.iter().any(crate::draws) {
             continue;
         }
         reserve(1)?;
@@ -2628,10 +2629,9 @@ fn outlined_type_rows<E>(
 /// without painted input.
 pub fn has_painted_type_frame(n: &Node) -> bool {
     type_frame_appearance(n).is_some_and(|appearance| {
-        appearance.items.iter().any(crate::paints)
+        appearance.items.iter().any(crate::draws)
             || paints_pieces(&appearance.effects)
             || crate::raster::paints_without_input(&appearance.effects)
-            || appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && crate::raster::paints_without_input(i.effects()))
     })
 }
 
@@ -4697,7 +4697,7 @@ pub fn placed_image_group(n: &Node) -> Option<Node> {
     })
 }
 
-/// Does the Transform effect of a fill or stroke of `n` that paints, or one of `n` itself, follow a
+/// Does the Transform effect of a fill or stroke of `n` that draws, or one of `n` itself, follow a
 /// Rasterize effect of that fill or stroke? Checked before anything is made: this runs for every object
 /// with effects drawn.
 pub(crate) fn has_item_image(n: &Node) -> bool {
@@ -4721,7 +4721,7 @@ fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     let own = &n.appearance.effects;
     let mut from = item.effects().iter().skip_while(|e| !(e.visible && e.id == crate::RASTERIZE));
     let moves = crate::raster::moves_image;
-    if from.next().is_none() || !crate::paints(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
+    if from.next().is_none() || !crate::draws(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
         return false;
     }
     if !item.is_fill() && clips_to_paint(item.effects()) {
@@ -5332,7 +5332,7 @@ fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = copied_raster_at(n) {
         return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|(art, _)| dressed_keeping_effects(art, n));
     }
-    if n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())) {
+    if n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects())) {
         // One element: its pieces never knock each other out.
         return crate::bake_type_appearance(doc, n).map(|art| Node { knockout: vectorcraft_doc::Knockout::Off, ..art });
     }
@@ -7200,7 +7200,7 @@ fn makes_art(n: &Node) -> bool {
     n.visible
         && (n.is_compound_shape()
             || n.appearance.effects.iter().any(makes)
-            || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(makes))
+            || n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(makes))
             || n.extras().mask.as_deref().is_some_and(|m| makes_art(&m.art))
             || n.children().into_iter().flatten().any(|c| makes_art(c)))
 }
@@ -7225,7 +7225,7 @@ fn effects_cost(leaf: &Node, path: &PathData) -> Budget {
 
 fn measured_effects_cost(leaf: &Node, path: &PathData) -> Budget {
     let none = Budget { anchors: 0, lines: 0 };
-    let items: Vec<&AppearanceItem> = leaf.appearance.items.iter().filter(|i| crate::paints(i) && crate::has_geometry(i.effects())).collect();
+    let items: Vec<&AppearanceItem> = leaf.appearance.items.iter().filter(|i| crate::draws(i) && crate::has_geometry(i.effects())).collect();
     if items.is_empty() && !crate::has_geometry(&leaf.appearance.effects) {
         return none;
     }
@@ -7238,7 +7238,7 @@ fn measured_effects_cost(leaf: &Node, path: &PathData) -> Budget {
         Some(Budget::of(&crate::apply_geometry_with(i.effects(), &own, b, &ctx.item(i))))
     };
     // The object's geometry is drawn as it is only by what has no geometry effect of its own.
-    let plain = items.is_empty() || leaf.appearance.items.iter().any(|i| crate::paints(i) && !crate::has_geometry(i.effects()));
+    let plain = items.is_empty() || leaf.appearance.items.iter().any(|i| crate::draws(i) && !crate::has_geometry(i.effects()));
     let base = if plain { Budget::of(&own) } else { none };
     base.plus(items.iter().filter_map(item_cost).fold(none, Budget::plus)).minus(Budget::of(path))
 }
@@ -7784,9 +7784,10 @@ fn piece_at(fx: &[Effect]) -> Option<usize> {
     }
 }
 
-/// Does `item` paint and carry an effect that makes its piece an object of its own ([`piece_at`])?
+/// Does `item` draw ([`crate::draws`]) and carry an effect that makes its piece an object of its own
+/// ([`piece_at`])?
 fn item_makes_piece(item: &AppearanceItem) -> bool {
-    crate::paints(item) && piece_at(item.effects()).is_some()
+    crate::draws(item) && piece_at(item.effects()).is_some()
 }
 
 /// `leaf`, a path or compound path with a fill or stroke whose own Transform effect has Transform
@@ -7865,7 +7866,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
-        let Some(at) = piece_at(item.effects()).filter(|_| crate::paints(item)) else {
+        let Some(at) = piece_at(item.effects()).filter(|_| crate::draws(item)) else {
             plain.push(item.clone());
             continue;
         };

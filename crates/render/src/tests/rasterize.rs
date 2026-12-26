@@ -1762,6 +1762,33 @@ fn stroked(fx: &[(&str, Value)]) -> Document {
     d
 }
 
+#[test]
+fn expanding_a_strokes_white_rasterize_preserves_row_transparency() {
+    for width in [0.0, 2.0] {
+        for opacity in [0.0, 0.5] {
+            let mut d = on_item(stroked(&[("rasterize", json!({"background": "white"}))]), &[]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            let st = n.appearance.stroke_mut().unwrap();
+            st.width = width;
+            st.opacity = opacity;
+            st.blend = vectorcraft_color::BlendMode::Multiply;
+            n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+
+            let canvas = draw(&d, 1.0, 40);
+            assert_eq!(pixel(&canvas, 20, 18), [255; 4], "the white background is opaque");
+            if width > 0.0 && opacity > 0.0 {
+                assert!(pixel(&canvas, 10, 18)[1] < pixel(&canvas, 20, 18)[1], "the stroke tints the image");
+            }
+            let source = d.node(id).unwrap().clone();
+            let mut stroke_art = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &StrokeLayer| None;
+            let expanded = vectorcraft_effects::expand_leaf(&mut d, &source, &mut stroke_art).unwrap();
+            *d.node_mut(id).unwrap() = expanded;
+            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}");
+        }
+    }
+}
+
 /// A Transform effect after a fill's or a stroke's own Rasterize effect turns or stretches the image
 /// that effect makes, its pixel grid included, and so does the object's own Transform effect, which
 /// comes after the effects of its fills and strokes: the canvas draws what the object without the

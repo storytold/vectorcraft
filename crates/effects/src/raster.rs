@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::appearance::MAX_RASTERIZE;
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -1144,9 +1145,6 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     let ImageRun { at, tail, .. } = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
     (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
 }
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
 pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {

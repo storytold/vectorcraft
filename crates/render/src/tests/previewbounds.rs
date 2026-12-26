@@ -1453,6 +1453,64 @@ fn type_with_a_shadow_on_its_own_fill_measures_as_it_is_painted() {
     }
 }
 
+/// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of
+/// the path. Create Clipping Mask clips the image to the stroke's empty outline, and a Rasterize
+/// without a background has nothing to draw.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_measures_as_the_image_it_paints() {
+    let weightless = |fx: Effect| {
+        let mut ap = Appearance::basic(Paint::None, black(), 0.0);
+        ap.stroke_mut().unwrap().effects.push(fx);
+        ap
+    };
+    let shape = Rect::new(150.0, 150.0, 200.0, 190.0);
+    let cases = [
+        ("a white image", rasterize(true, false, 10.0), Rect::new(140.0, 140.0, 210.0, 200.0)),
+        ("a white image in a mask", rasterize(true, true, 10.0), shape),
+        ("a clear image", rasterize(false, false, 10.0), shape),
+    ];
+    for (what, fx, expected) in cases {
+        let mut d = doc();
+        let n = path(&mut d, shapes::rectangle(shape), weightless(fx));
+        let measured = assert_measured_as_painted(d, n, 1e-6, what);
+        assert!(near(measured, expected, 1e-6), "{what}: {measured:?}");
+    }
+
+    // A Transform before the Rasterize moves the path that the image is made over, and one after it
+    // turns the image: its 70 by 60 pt box by 45° around its center.
+    let moved = effect("distort.transform", json!({"moveH": 100}));
+    let turned = effect("distort.transform", json!({"rotate": 45}));
+    let white = || rasterize(true, false, 10.0);
+    let half = 65.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let turned_image = Rect::new(175.0 - half, 170.0 - half, 175.0 + half, 170.0 + half);
+    let stacks = [
+        ("an image of the moved path", vec![moved, white()], Rect::new(240.0, 140.0, 310.0, 200.0)),
+        ("a turned image", vec![white(), turned], turned_image),
+    ];
+    for (what, fx, expected) in stacks {
+        let mut d = doc();
+        let mut ap = Appearance::basic(Paint::None, black(), 0.0);
+        ap.stroke_mut().unwrap().effects = fx;
+        let n = path(&mut d, shapes::rectangle(shape), ap);
+        let measured = assert_measured_as_painted(d, n, 1.0, what);
+        assert!(near(measured, expected, 1.0), "{what}: {measured:?}");
+    }
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    for white in [true, false] {
+        let mut d = doc();
+        let t = vectorcraft_doc::TextObject::point(Point::new(100.0, 100.0), "HI", vectorcraft_doc::CharStyle::default());
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance = weightless(rasterize(white, false, 60.0)).into();
+        let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let drawn = crate::drawn_bounds(&d, &n).unwrap();
+        let measured = assert_measured_as_painted(d, n, 1.0, &format!("type, white {white}"));
+        let past = measured.y1 - editing.y1;
+        assert!(if white { past > 30.0 } else { past.abs() <= 1.0 }, "white {white}: {measured:?}, {editing:?}");
+        assert!(!white || drawn.y1 >= measured.y1 - 1.0, "an export takes in the image: {drawn:?}, {measured:?}");
+    }
+}
+
 #[test]
 fn the_frame_of_clipping_type_is_measured_with_its_shadow() {
     let mut d = doc();

@@ -344,6 +344,44 @@ fn a_shadow_on_types_own_fill_is_written_to_pdf() {
     }
 }
 
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight,
+/// one of type's own and one of its frame, also when the type is a clipping path. A dark rectangle lies
+/// behind the type.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_type_is_written_to_pdf() {
+    for (on_frame, clips) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dark = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.1, 0.1, 0.3));
+        add(&mut d, dark);
+        let mut row = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let white = Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true };
+        row.stroke_mut().unwrap().effects.push(white);
+        let style = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(0.8, 0.1, 0.1)), ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "H", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)) };
+        text.type_path_paint = on_frame.then(|| Box::new(row.clone()));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if !on_frame {
+            n.appearance = row.into();
+        }
+        if clips {
+            n.set_clipping_path(true);
+            let blue = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
+            n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(blue)], clip: true });
+        }
+        add(&mut d, n);
+
+        let what = format!("on the frame {on_frame}, clipping {clips}");
+        let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count();
+        let canvas = render(&d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        assert!(white(&canvas) > 1000, "{what}: the background is drawn: {} pixels", white(&canvas));
+        assert!(white(&written) > 1000, "{what}: the background is written: {} pixels", white(&written));
+        assert!(mean_diff(&canvas, &written) < 0.02, "{what}");
+    }
+}
+
 fn type_over_blue_frame(d: &mut Document, frame_effects: Vec<Effect>) -> Node {
     let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
     let mut text = TextObject::point(Point::ZERO, "H", style);

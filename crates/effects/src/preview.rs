@@ -70,7 +70,7 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
+    copies_carry_raster, crop_marks_art, draws, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
     has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
     has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects,
     outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
@@ -415,8 +415,8 @@ fn needs_paint(fx: &RasterFx) -> bool {
     }
 }
 
-/// The visible raster effects `n` paints with: for each fill and stroke that paints and has any,
-/// its index and its own effects, following `n`'s Transform effects ([`item_effects_in`]); and
+/// The visible raster effects `n` paints with: for each fill and stroke that draws ([`draws`]) and has
+/// any, its index and its own effects, following `n`'s Transform effects ([`item_effects_in`]); and
 /// `n`'s own.
 struct OwnRaster {
     items: Vec<(usize, Vec<RasterFx>)>,
@@ -442,11 +442,11 @@ fn own_raster(n: &Node) -> OwnRaster {
         .items
         .iter()
         .enumerate()
-        .filter(|(_, i)| paints(i))
+        .filter(|(_, i)| draws(i))
         .map(|(j, i)| (j, i, item_raster(n, i)))
-        // A fill or stroke at 0% opacity gives shadows, glows, blurs and pixel filters nothing to
-        // work on; a white Rasterize and an SVG filter can still paint.
-        .filter(|(_, i, fx)| i.opacity() > 0.0 || !fx.iter().all(needs_paint))
+        // A fill or stroke at 0% opacity and a stroke of no weight give shadows, glows, blurs and pixel
+        // filters nothing to work on; a white Rasterize and an SVG filter can still paint.
+        .filter(|(_, i, fx)| (i.opacity() > 0.0 && paints(i)) || !fx.iter().all(needs_paint))
         .filter(|(_, _, fx)| fx.iter().any(reaches))
         .map(|(j, _, fx)| (j, fx))
         .collect();
@@ -676,9 +676,9 @@ fn clear_type_rows_in(n: &mut Node, area: bool) {
     }
 }
 
-/// Whether `n` has a raster effect on a fill or stroke of its own that paints.
+/// Whether `n` has a raster effect on a fill or stroke of its own that draws.
 fn has_row_raster(n: &Node) -> bool {
-    n.appearance.items.iter().any(|i| paints(i) && !raster_effects(i.effects()).is_empty())
+    n.appearance.items.iter().any(|i| draws(i) && !raster_effects(i.effects()).is_empty())
 }
 
 /// Whether `n` is type with a raster effect on a fill or stroke of its own. One that does not paint
@@ -1650,7 +1650,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return Painted { bounds: placed, raster: true };
         }
         // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
+        if leaf && !n.appearance.items.iter().any(draws) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
             return Painted::default();
         }
         let copies = copies_carry_raster(n) || has_copied_row_raster(n);
@@ -1809,10 +1809,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clipped_stroke = !item.is_fill() && has_raster_clip(fx);
             let page = needs_raster_page(fx, a, clip.is_some() || clipped_stroke).then(|| self.item_box(&alone)).flatten();
             let extent = needs_extent(fx).then(|| page.or_else(|| self.item_box(&alone))).flatten();
-            let frame = measure(&alone).filter(|_| item.opacity() > 0.0);
+            let frame = measure(&alone).filter(|_| item.opacity() > 0.0 && paints(item));
             let Some(base) = RasterBounds::painted(frame, page, extent, a) else { continue };
-            let clip =
-                clip.map(|g| outline_bounds(&g, a, base.page.is_some())).or_else(|| clipped_stroke.then_some(RasterBounds { empty: false, ..base }));
+            // The outline of a stroke of no weight is empty, and a clip to it leaves nothing.
+            let clip = clip
+                .map(|g| outline_bounds(&g, a, base.page.is_some()))
+                .or_else(|| clipped_stroke.then_some(RasterBounds { empty: !paints(item), ..base }));
             out.add(Painted { bounds: spread_stack(fx, base, clip, a, ppi).reach(), raster: true });
         }
         out
@@ -2332,7 +2334,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let ran = self.ran(n);
         let drawn = ran.as_deref().unwrap_or(n);
         let rows = n.appearance.items.iter().zip(&drawn.appearance.items).enumerate();
-        let rows = rows.filter(|(_, (i, _))| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
+        let rows = rows.filter(|(_, (i, _))| evaluated.is_none() && draws(i) && i.effects().iter().any(|e| e.visible));
         let grown = |(j, (i, shown)): (usize, (&AppearanceItem, &AppearanceItem))| {
             let fx = item_raster(drawn, shown);
             // Without raster effects, the copy is measured only here ([`own_raster`]).
@@ -2433,7 +2435,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let ctx = GeomContext { doc, ..GeomContext::of(n) };
         let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
         let ctx = ctx.after(&carry);
-        let reshaped = |i: &AppearanceItem| paints(i) && has_geometry(i.effects());
+        let reshaped = |i: &AppearanceItem| draws(i) && has_geometry(i.effects());
         let mut plain = n.appearance.clone();
         plain.items.retain(|i| !reshaped(i));
         // The path counts too when each of its fills and strokes has a geometry effect of its own.
@@ -2451,7 +2453,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         carry.hide_skipped(&mut owner);
         let row_raster = |i: &AppearanceItem| raster_effects_of(&item_effects_in(&owner, i.effects(), n.id.0), n.id.0);
         let ran = self.ran(n);
-        let rows = ran.as_deref().unwrap_or(n).appearance.items.iter().filter(|i| paints(i));
+        let rows = ran.as_deref().unwrap_or(n).appearance.items.iter().filter(|i| draws(i));
         let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &row_raster(i))));
         let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&owner, n.id.0)), b);
         Some(b.inflate(reach, reach))
@@ -3186,7 +3188,7 @@ fn reshapes(n: &Node) -> bool {
             has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
-            has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
+            has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))
         }
         _ => needs_outline(n) && (!geometry_effects(n).is_empty() || has_item_geometry(n)),
     }
@@ -3194,9 +3196,9 @@ fn reshapes(n: &Node) -> bool {
 
 /// Path or compound path `n` as a group of paths: its geometry after its own geometry effects
 /// painted by its fills and strokes without geometry effects, and that geometry after the
-/// geometry effects of each other fill or stroke that paints, painted by that fill or stroke, as
+/// geometry effects of each other fill or stroke that draws, painted by that fill or stroke, as
 /// the renderer draws them. The first path is left out when only fills or strokes with geometry
-/// effects paint. The paths keep `n`'s id and fill rule and carry no effects.
+/// effects draw. The paths keep `n`'s id and fill rule and carry no effects.
 fn path_art(n: &Node) -> Option<Node> {
     let (path, rule) = leaf_geometry(n)?;
     let ctx = GeomContext::of(n);
@@ -3215,9 +3217,9 @@ fn path_art(n: &Node) -> Option<Node> {
         }
         Arc::new(p)
     };
-    let (own, plain): (Vec<&AppearanceItem>, Vec<&AppearanceItem>) = n.appearance.items.iter().partition(|i| paints(i) && has_geometry(i.effects()));
+    let (own, plain): (Vec<&AppearanceItem>, Vec<&AppearanceItem>) = n.appearance.items.iter().partition(|i| draws(i) && has_geometry(i.effects()));
     let mut pieces = vec![];
-    if own.is_empty() || plain.iter().any(|i| paints(i)) {
+    if own.is_empty() || plain.iter().any(|i| draws(i)) {
         pieces.push(piece(g.clone(), plain.into_iter().cloned().collect()));
     }
     let bounds = g.bounds().unwrap_or_default();

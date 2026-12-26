@@ -2474,3 +2474,55 @@ fn clipping_type_keeps_an_effect_only_frame_as_background() {
     node.visible = false;
     assert!(node.clip_paint().background.is_none());
 }
+
+/// A stroke of no weight is art of a clipping path when an effect of its own paints without input:
+/// on the frame of type, on type itself and on a path. A Rasterize without a background or with
+/// Create Clipping Mask alone gives none, nor does one on a stroke that is hidden or has no paint.
+#[test]
+fn a_clipping_path_keeps_a_stroke_of_no_weight_that_its_effect_paints() {
+    let image = |background: &str, mask: serde_json::Value| {
+        let params = serde_json::json!({"background": background, "clippingMask": mask});
+        crate::Effect { id: "rasterize".into(), params, visible: true }
+    };
+    let (white, clear) = (image("white", false.into()), image("transparent", false.into()));
+    let (white_mask, clear_mask) = (image("white", true.into()), image("transparent", true.into()));
+    let white_then_clear = |count| std::iter::once(white.clone()).chain(std::iter::repeat_n(clear.clone(), count)).collect();
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let cases = [
+        ("a white image", vec![white.clone()], black.clone(), true, true),
+        ("a clear image", vec![clear.clone()], black.clone(), true, false),
+        ("a white image clipped to the stroke", vec![white_mask], black.clone(), true, false),
+        ("a white image with a numeric clipping mask", vec![image("white", 1.into())], black.clone(), true, false),
+        ("a white image and a mask of it", vec![white.clone(), clear_mask.clone()], black.clone(), true, true),
+        ("a mask and a white image", vec![clear_mask, white.clone()], black.clone(), true, true),
+        ("a white image followed by 16 clear images", white_then_clear(16), black.clone(), true, false),
+        ("a white image followed by 15 clear images", white_then_clear(15), black.clone(), true, true),
+        ("a hidden stroke", vec![white.clone()], black, false, false),
+        ("a stroke without a paint", vec![white], vectorcraft_color::Paint::None, true, false),
+    ];
+    for (what, effects, paint, visible, kept) in cases {
+        let mut stroke = crate::StrokeLayer::new(paint, 0.0);
+        stroke.effects = effects;
+        stroke.visible = visible;
+        let appearance = Appearance { items: vec![crate::AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let area = |on_frame: bool| {
+            let mut text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+            text.kind = crate::TextKind::Area { frame: frame.clone() };
+            text.type_path_paint = on_frame.then(|| Box::new(appearance.clone()));
+            let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(text)));
+            if !on_frame {
+                n.appearance = appearance.clone().into();
+            }
+            n.set_clipping_path(true);
+            n
+        };
+        assert_eq!(area(true).clip_paint().background.is_some(), kept, "{what} on the frame");
+        let own = area(false).clip_paint();
+        assert_eq!(own.stroke.is_some(), kept, "{what} on the type");
+        assert!(own.background.is_none(), "{what}: the frame has no paint");
+        let mut path = Node::path(NodeId(9), frame.clone(), appearance.clone());
+        path.set_clipping_path(true);
+        assert_eq!(path.clip_paint().stroke.is_some(), kept, "{what} on a path");
+    }
+}
