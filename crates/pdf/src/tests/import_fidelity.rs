@@ -1174,9 +1174,10 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator() {
 
 /// The opacity of a gradient is read as it is written, and that of a color in 8 bits (0.5 as 128/255). So a
 /// gradient at 0.5 and a color at 0.5 have one opacity, while two gradients at 0.5 and 128/255 have two and
-/// come in as two objects.
+/// come in as two objects. A shading that comes in as its average color has its opacity read as a gradient's.
 #[test]
 fn gradients_filled_and_stroked_at_nearly_the_same_opacity_keep_both() {
+    let _held = shadings();
     let gradient = |c0: &str, c1: &str| {
         format!(
             "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
@@ -1184,22 +1185,35 @@ fn gradients_filled_and_stroked_at_nearly_the_same_opacity_keep_both() {
         )
     };
     let resources = format!(
-        "/ExtGState << /Same << /ca 0.5 /CA 0.5 >> /Near << /ca 0.5 /CA 0.5019608 >> /Nearly << /ca 1 /CA 0.9992 >> >> \
-         /Pattern << /Fill {} /Line {} >>",
+        "/ExtGState << /Same << /ca 0.5 /CA 0.5 >> /Near << /ca 0.5 /CA 0.5019608 >> \
+         /Above << /ca 0.5019608 /CA 0.5 >> /Nearly << /ca 1 /CA 0.9992 >> >> \
+         /Pattern << /Fill {} /Line {} /Mean << /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceRGB \
+         /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R >> >> >>",
         gradient("1 0 0", "1 1 0"),
-        gradient("0 0 1", "0 1 1")
+        gradient("0 0 1", "0 1 1"),
+        first_extra(1)
     );
+    // Its color changes along both axes, so it comes in as the average.
+    let function = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", "{ mul dup 0 }");
     let (fill, line) = ("/Pattern cs /Fill scn", "/Pattern CS /Line SCN");
+    let (mean_fill, mean_line) = ("/Pattern cs /Mean scn", "/Pattern CS /Mean SCN");
     for (state, fill, line, want) in [
         ("/Same", fill, line, vec![0.5]),
         ("/Same", "1 0 0 rg", line, vec![128.0 / 255.0]),
         ("/Same", fill, "0 0 1 RG", vec![0.5]),
         ("/Near", fill, line, vec![0.5, 0.5019608]),
         ("/Nearly", fill, line, vec![1.0, 0.9992]),
+        ("/Same", mean_fill, mean_line, vec![0.5]),
+        ("/Same", "1 0 0 rg", mean_line, vec![128.0 / 255.0]),
+        ("/Near", mean_fill, mean_line, vec![0.5, 0.5019608]),
+        ("/Near", fill, mean_line, vec![0.5, 0.5019608]),
+        ("/Above", mean_fill, line, vec![0.5019608, 0.5]),
     ] {
         let case = format!("{state} gs {fill} {line}");
-        let d = open(&one_page(&format!("{case} 10 w 40 40 20 20 re B"), &resources, &[]));
+        let d = open(&one_page(&format!("{case} 10 w 40 40 20 20 re B"), &resources, &[&function]));
         let painted: Vec<Node> = objects(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
+        let means = painted.iter().flat_map(|n| &n.appearance.items).filter(|i| matches!(i.paint(), Paint::Solid { .. })).count();
+        assert_eq!(means, [fill, line].iter().filter(|p| !p.contains("/Fill") && !p.contains("/Line")).count(), "{case}");
         assert_eq!(painted.len(), want.len(), "{case}");
         for (n, opacity) in painted.iter().zip(&want) {
             // One object has the fill and the stroke, and of two each has one.
