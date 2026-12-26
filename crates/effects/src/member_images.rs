@@ -285,7 +285,8 @@ fn changes_placed_appearance(leaf: &Node, scale: Option<f64>, moves_patterns: bo
     });
     scales_effects
         || a.items.iter().filter(|i| crate::draws(i)).any(|i| {
-            (scale.is_some() && (!i.is_fill() || i.effects().iter().any(|e| e.visible))) || (moves_patterns && matches!(i.paint(), Paint::Pattern(_)))
+            (scale.is_some() && (!i.is_fill() || i.effects().iter().any(|e| e.visible)))
+                || (moves_patterns && matches!(i.paint(), Paint::Pattern { .. }))
         })
 }
 
