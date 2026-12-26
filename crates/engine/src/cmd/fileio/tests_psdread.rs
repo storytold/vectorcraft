@@ -1598,6 +1598,26 @@ fn damaged_clipping_paths_are_read_without_a_panic() {
     assert_eq!(path.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), [2]);
 }
 
+/// For the question File › Open asks, an RGB file's image embeds the profile the file has, and is
+/// missing one only when the file has none that can be used. There is nothing to ask about grays.
+#[test]
+fn an_rgb_psd_is_missing_a_profile_only_when_the_file_has_none() {
+    use super::imagepolicy::ImageProfile;
+    use vectorcraft_doc::ColorMode;
+    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap();
+    let rgb = |resources: &[u8]| psd(1, 3, (2, 1), 8, 3, &[], resources, &[], &raw(&[&[10; 2], &[20; 2], &[30; 2]]));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[90; 2]]));
+    let says = |file: &[u8]| super::load::load_with("a.psd", file, &super::pdfimport::LoadOptions::default()).unwrap().image_profile;
+    let missing = |file: &[u8]| matches!(says(file), Some(ImageProfile::Missing(ColorMode::Rgb)));
+    assert!(missing(&rgb(&[])), "no profile");
+    assert!(missing(&rgb(&resource(1039, b"", &[7; 200]))), "a damaged one");
+    let Some(ImageProfile::Embedded { model: ColorMode::Rgb, icc, .. }) = says(&rgb(&resource(1039, b"", &profile))) else {
+        panic!("the file's profile")
+    };
+    assert!(icc.as_slice() == &*profile, "the profile's bytes");
+    assert!(matches!(says(&gray), Some(ImageProfile::Unasked)), "grays");
+}
+
 /// An RGB profile of sRGB's curves with its red and green primaries swapped: the numbers (200, 40,
 /// 90) are the sRGB color (40, 200, 90).
 pub(super) fn swapped_rgb_profile() -> Vec<u8> {
