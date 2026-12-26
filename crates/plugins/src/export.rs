@@ -84,7 +84,10 @@ pub fn limits(plugin: &Plugin) -> Limits {
 }
 
 /// Runs exporter `plugin` on `document`, the native file's JSON, with `params` (checked against
-/// its manifest: missing ones take their defaults) for the file `target`. A document that, with its
+/// its manifest: missing ones take their defaults) for the file `target`. Its `_context` names the
+/// file, the instructions the run gets (`fuel`, [`Limits::run_fuel`]) and its time budget in
+/// milliseconds (`timeMs`), so an exporter that can estimate its own work declines with a message
+/// of its own before it starts, instead of being stopped part way. A document that, with its
 /// parameters, is more than the exporter takes is refused before it runs, with [`TOO_LARGE`].
 pub fn run(plugin: &Plugin, document: &[u8], params: &Value, target: Target) -> Result<Exported> {
     let m = plugin.manifest();
@@ -92,12 +95,16 @@ pub fn run(plugin: &Plugin, document: &[u8], params: &Value, target: Target) -> 
         return Err(Error::Params(format!("`{}` is a plug-in of kind `{}`, not an exporter", m.id, m.kind.name())));
     }
     let mut params = Value::Object(m.resolve_params(params)?);
-    params["_context"] = json!({"mode": "export", "extension": target.extension, "name": target.name});
+    let limits = limits(plugin);
+    params["_context"] = json!({
+        "mode": "export", "extension": target.extension, "name": target.name,
+        "fuel": limits.run_fuel(document.len()), "timeMs": limits.wall_time_ms,
+    });
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
     if !document.len().checked_add(params.len()).is_some_and(|bytes| plugin.takes(bytes)) {
         return Err(Error::Limit(TOO_LARGE.into()));
     }
-    decode(&plugin.run_limited(document, &params, &limits(plugin))?)
+    decode(&plugin.run_limited(document, &params, &limits)?)
 }
 
 /// An exporter's output: `{"dataBase64": "…", "warnings"?: ["…"]}`, or `{"error": "…"}` to decline
