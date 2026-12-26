@@ -1384,7 +1384,8 @@ fn the_strokes_a_soft_mask_keeps_apart_leave_no_art_out() {
     let mask = format!("/ExtGState << /Soft << /SMask << /Type /Mask /S /Alpha /G {} 0 R >> >> >>", first_extra(1));
     let one_opacity = |content: &str| one_page(&format!("/Soft gs {content}"), &mask, &[&stream(half, "/Half gs 0 0 100 100 re f")]);
     let of_art = |content: &str| under_soft_mask(&five_rectangles(), content, &[]);
-    let pages: [(&str, &dyn Fn(&str) -> Vec<u8>); 2] = [("one opacity", &one_opacity), ("mask art", &of_art)];
+    type Page<'a> = &'a dyn Fn(&str) -> Vec<u8>;
+    let pages: [(&str, Page<'_>); 2] = [("one opacity", &one_opacity), ("mask art", &of_art)];
     for (case, page) in pages {
         let drawn = |stroke: &str| -> Vec<u8> {
             let squares = sixty_places().map(|(x, y)| (format!("{x} {y} 5 5 re f "), format!("{x} {y} 5 5 re S ")));
