@@ -41,11 +41,15 @@ impl<'a> Colorants<'a> {
         colorant
     }
 
-    /// The warnings for those of the spot inks `names` that are written under a shortened name
-    /// ([`ShortenedNames::warnings`]).
-    pub fn shortened_warnings<'n>(&self, names: impl Iterator<Item = &'n str>) -> Vec<String> {
-        self.shortened.warnings(names, "PostScript")
+    /// Those of the spot inks `names` that are written under a shortened name, each with that name.
+    pub fn shortened_names<'n>(&self, names: impl Iterator<Item = &'n str>) -> Vec<(String, String)> {
+        names.filter_map(|n| Some((n.to_string(), self.shortened.get(n)?))).collect()
     }
+}
+
+/// The warnings for the inks `shortened` of a whole file ([`Colorants::shortened_names`]).
+pub(crate) fn shortened_warnings<'n>(shortened: impl IntoIterator<Item = &'n (String, String)>) -> Vec<String> {
+    NameLimit::POSTSCRIPT.warnings(shortened.into_iter().map(|(name, short)| (name.as_str(), short)), "PostScript")
 }
 
 #[cfg(test)]
@@ -67,7 +71,7 @@ mod tests {
             let written = names.each_ref().map(|n| colorants.name(n, in_rip));
             assert_eq!(written, [format!("{base} 2"), format!("{base} 3"), stem.clone()], "{in_rip}");
         }
-        assert!(colorants.shortened_warnings(std::iter::once(stem.as_str())).is_empty(), "a name of 127 bytes fits");
+        assert!(colorants.shortened_names(std::iter::once(stem.as_str())).is_empty(), "a name of 127 bytes fits");
     }
 
     /// [`NameLimit::cut`] counts the characters that [`crate::ps::string`] writes.

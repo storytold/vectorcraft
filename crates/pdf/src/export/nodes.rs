@@ -1681,12 +1681,16 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
+        if matches!(st.paint, Paint::None) {
+            return;
+        }
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
-        // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
+        // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out, before
+        // its paint notes an ink.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
         }
+        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
         let mut pushes = 0;
         if st.blend != BlendMode::Normal {
             s.push_blend_mode(blend(st.blend));
@@ -1755,7 +1759,9 @@ impl Exporter<'_> {
                     self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
                     for (shape, slice) in &ws.slices {
                         let b = shape.bounding_box();
-                        if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
+                        if let Some(p) = to_path(s, shape)
+                            && let Some(paint) = self.paint(s, slice, b)
+                        {
                             let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                             self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                         }

@@ -557,7 +557,8 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 
 /// Returns a map from spot ink names shortened to `limit` to full names. Returns an empty map for
 /// another program's data and `None` when we leave out custom colors because the list fills up or
-/// we cannot read a name.
+/// we cannot read a name. The names are numbered as the header lists them, those the document leaves
+/// out or shortens included; two inks that have one name in the document have it here too.
 #[inline(never)]
 pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding, limit: NameLimit) -> Option<HashMap<String, String>> {
     let header = Reader::header_of(data, names);
@@ -567,8 +568,8 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding, limit: NameLimit)
     if header.custom_colors_left_out {
         return None;
     }
-    let inks = header.custom_colors.iter().map(|n| n.name.as_str());
-    Some(limit.shortened(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
+    let shortened = limit.shortened(header.listed_inks.iter().map(String::as_str));
+    Some(shortened.into_iter().map(|(full, short)| (short, obj::short_swatch_name(full).unwrap_or_else(|| full.to_string()))).collect())
 }
 
 /// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
@@ -899,6 +900,9 @@ struct Reader<'a> {
     author: Option<String>,
     /// The custom colors the header's `%%CMYKCustomColor` and `%%RGBCustomColor` define.
     custom_colors: Vec<Named>,
+    /// The names of those colors as the header writes them, the ones `custom_colors` leaves out or
+    /// has under a shorter name included: at most as many as `custom_colors` holds.
+    listed_inks: Vec<String>,
     /// The reader leaves out a header custom color because the list fills up or it cannot read a name.
     custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
@@ -1466,6 +1470,7 @@ impl<'a> Reader<'a> {
             active_board: None,
             author: None,
             custom_colors: Vec::new(),
+            listed_inks: Vec::new(),
             custom_colors_left_out: false,
             custom_more: None,
             open_comment: None,

@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier, Stream};
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, SRGB};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
 
 use crate::*;
@@ -362,6 +362,33 @@ fn an_ink_name_is_cut_only_past_127_bytes() {
         let text = String::from_utf8_lossy(&out.bytes);
         assert!(text.contains(&gold_separation(&format!("/{written}"))), "{name}: {text}");
         assert_eq!(out.warnings.iter().filter(|w| w.contains("127 bytes")).count(), usize::from(name.len() > 127), "{name}: {:?}", out.warnings);
+    }
+}
+
+/// A gradient placed past the coordinates a PDF holds isn't written, so its ink isn't shortened.
+#[test]
+fn a_gradient_that_is_not_written_warns_of_no_shortened_ink() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let name = "v".repeat(128);
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        for (end, shortened) in [(100.0, 1), (2e9, 0)] {
+            for (other, from) in [(Color::WHITE, "one ink"), (Color::cmyk(1.0, 0.0, 0.0, 0.0), "an ink and cyan")] {
+                let mut d = doc(ColorMode::Cmyk, &[]);
+                d.swatches.push(Swatch { name: name.clone(), paint: Paint::solid(gold), global: true, spot: true });
+                let stop = GradientStop { swatch: Some(name.clone()), ..GradientStop::new(0.0, gold) };
+                let mut g = GradientPaint::new(Gradient::new(kind, vec![stop, GradientStop::new(1.0, other)]));
+                g.geom = Some(GradientGeom { start: Point::new(10.0, 50.0), end: Point::new(end, 50.0), aspect: 1.0, focal: None });
+                let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+                let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, n).unwrap();
+                let out = pdf(&d, json!({}));
+                let text = String::from_utf8_lossy(&out.bytes);
+                assert_eq!(text.contains(&name[..127]), shortened == 1, "{kind:?} to {end}, {from}");
+                let warned = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+                assert_eq!(warned, shortened, "{kind:?} to {end}, {from}: {:?}", out.warnings);
+            }
+        }
     }
 }
 

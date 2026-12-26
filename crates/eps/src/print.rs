@@ -4,7 +4,7 @@
 //! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
@@ -12,7 +12,7 @@ use kurbo::{Shape, Vec2};
 use vectorcraft_doc::ink_names::{NameLimit, shortened_name_warnings};
 use vectorcraft_doc::{Document, Node};
 
-use crate::colorants::Colorants;
+use crate::colorants::{Colorants, shortened_warnings};
 use crate::scene::{Page, Scene};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
@@ -314,7 +314,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, plates: &HashMap<&str, String>, fonts: O
         s.push_str("Q\n");
     }
     let mut art = art;
-    art.warnings.extend(colorants.shortened_warnings(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
+    art.shortened.extend(colorants.shortened_names(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.
@@ -359,6 +359,8 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
     let (plates, mut warnings) = plate_colors(pages, order);
     let fonts = (job.fonts != PrintFonts::Outlines).then(|| RefCell::new(FontJob::new(job.fonts)));
     let mut used = UsedGlyphs::new();
+    // The inks of all sheets, since the warnings list only some of them.
+    let mut shortened = BTreeSet::new();
     // Only the sheets `order` prints are drawn: the fonts, warnings and colors of the others stay
     // out of the file.
     let mut printed = vec![false; pages.len()];
@@ -379,6 +381,7 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
         }
         for page in found {
             has_image_arrays |= page.has_image_arrays;
+            shortened.extend(page.shortened);
             for c in page.custom {
                 if !custom.iter().any(|(n, _)| *n == c.0) {
                     custom.push(c);
@@ -393,6 +396,7 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
         drawn.push(s);
         vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
     }
+    warnings.extend(shortened_warnings(&shortened));
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.
     let (mut setup, mut setting_notes, mut resources) = (String::new(), vec![], vec![]);

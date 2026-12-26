@@ -194,6 +194,25 @@ fn registration_writes_the_image_in_every_ink() {
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
 }
 
+/// An image in Registration names only the spot swatches with a color of their own, so only their
+/// names are shortened.
+#[test]
+fn registration_shortens_only_the_ink_names_it_writes() {
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let name = "v".repeat(128);
+    for (paint, shortened) in [(Paint::None, 0), (Paint::solid(Color::cmyk(1.0, 0.0, 1.0, 0.0)), 1)] {
+        let mut d = doc(ColorMode::Cmyk, Some(reg.clone()));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let mut inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+        inks.extend((shortened == 1).then(|| name[..127].to_string()));
+        let found = images(&out.bytes);
+        assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+        let warned = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+        assert_eq!(warned, shortened, "{:?}", out.warnings);
+    }
+}
+
 /// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an
 /// image in a spot color, in Registration or in an overprinting color is written in process colors,
 /// looks as on the canvas and comes with a warning when it loses an ink or its overprint.

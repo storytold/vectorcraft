@@ -71,6 +71,13 @@ impl NameLimit {
         names
     }
 
+    /// The warnings of [`ShortenedNames::warnings`] for `inks`, each ink's own name with its shortened one.
+    pub fn warnings<'a, S: AsRef<str>>(self, inks: impl Iterator<Item = (&'a str, S)>, format: &str) -> Vec<String> {
+        shortened_name_warnings(inks, format, |name| {
+            if name.len() > self.bytes { format!("{format}'s {} bytes", self.bytes) } else { format!("a line of {format}'s header comments holds") }
+        })
+    }
+
     /// Whether `name` has a length that a name of [`Self::shortened`] can have.
     pub fn may_be_shortened(self, name: &str) -> bool {
         // The shortest numbered name ends before a character of the most length, and adds " 2".
@@ -123,13 +130,7 @@ impl<'a> ShortenedNames<'a> {
     /// `format` file, with the end of its own name, which the shortened one lacks; past
     /// [`MAX_LISTED`] of them, one for the rest.
     pub fn warnings<'n>(&self, names: impl Iterator<Item = &'n str>, format: &str) -> Vec<String> {
-        shortened_name_warnings(names.filter_map(|n| Some((n, self.get(n)?))), format, |name| {
-            if name.len() > self.limit.bytes {
-                format!("{format}'s {} bytes", self.limit.bytes)
-            } else {
-                format!("a line of {format}'s header comments holds")
-            }
-        })
+        self.limit.warnings(names.filter_map(|n| Some((n, self.get(n)?))), format)
     }
 }
 

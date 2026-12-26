@@ -290,6 +290,11 @@ impl Names {
         }
     }
 
+    /// `bytes` read as a name of any length, without a note.
+    pub(super) fn whole_bytes(&self, bytes: &[u8]) -> String {
+        self.encoding.decode(bytes).text
+    }
+
     /// `bytes` read as the name of a color swatch (see [`Names::swatch`]).
     pub(super) fn swatch_bytes(&mut self, bytes: &[u8]) -> String {
         let d = self.encoding.decode(bytes);
