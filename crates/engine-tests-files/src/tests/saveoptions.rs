@@ -142,6 +142,10 @@ fn a_loss_that_only_artboard_files_have_names_their_artboards() {
     let one = added(json!({"separateArtboards": true, "range": "2-3"}));
     assert_eq!(one.len(), 1, "{one:?}");
     assert!(one[0].starts_with("in the file of artboard “B”: "), "{one:?}");
+    // Two artboards with one name are told apart by their numbers.
+    s.execute("artboard.setProps", &json!({"index": 1, "name": "A"})).unwrap();
+    let warnings = ai_copy_warnings(&mut s, json!({"separateArtboards": true}));
+    assert!(warnings.iter().any(|w| w.starts_with("in the files of artboards 1 (“A”), 2 (“A”): ")), "{warnings:?}");
 }
 
 /// What the file of the whole document already reports is not reported again for the artboards'
