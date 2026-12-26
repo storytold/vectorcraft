@@ -308,7 +308,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 *one
             } else if separate(d, art) {
                 let gid = d.alloc_id();
-                d.wrap(art, |children| Node::group(gid, children))?
+                super::textwrap::wrap_objects(d, art, |children| Node::group(gid, children))?
             } else {
                 let last = art[art.len() - 1];
                 let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;

@@ -4,11 +4,13 @@
 //! resolves, for each area text object, the outlines of the wrap objects above it into
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
+use vectorcraft_tools::builder::{is_live_paint, sources};
 
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
@@ -144,9 +146,133 @@ fn image_holds_wrap(n: &Node) -> bool {
     super::is_trace_group(n) && n.children().and_then(|c| c.first()).is_some_and(|image| image.extras().wrap.is_some())
 }
 
+/// Is `n` a compound path or a live object whose text wrap stands in for that of the objects it is
+/// made of, its children? A Live Paint group's are in its sources group.
+fn stands_in_for_children(n: &Node) -> bool {
+    matches!(
+        n.kind,
+        NodeKind::Compound { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }
+    )
+}
+
+/// The text wrap options that shown object `id`, without any of its own, takes along when it goes
+/// from container `from` to container `to` (`None`: into no container of the document), before or
+/// after the move: those of the innermost live object or compound path it leaves that has some,
+/// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
+/// none.
+pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
+    wrap_from_holder(wrap_holder_left(d, id, from, to)?, d.node(id)?)
+}
+
+/// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None
+/// when its outline is too large for them. Pieces of an object are measured together instead
+/// ([`Node::text_wrap_to_give`]): each has its own ends, so they can be larger than the object.
+pub(crate) fn wrap_from_holder(holder: &Node, art: &Node) -> Option<TextWrap> {
+    // An object is no larger than the compound path it was in.
+    let part = matches!(holder.kind, NodeKind::Compound { .. });
+    if part { holder.extras().wrap } else { holder.text_wrap_to_give([art]) }
+}
+
+/// The live object or compound path whose text wrap options object `id` takes along
+/// ([`wrap_to_take_along`]).
+pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<&Node> {
+    d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
+    let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
+    // The object left last, and whether it is the sources group of the Live Paint group around it.
+    let (mut left, mut is_sources) = (id, false);
+    for at in d.ancestry(from)?.into_iter().rev() {
+        let holder = d.node(at).filter(|_| !stays_in.contains(&at))?;
+        // Art drawn in a Live Paint group beside its faces and edges.
+        let drawn = !is_sources && is_live_paint(holder) && d.node(left).is_some_and(|n| !super::buildcmds::is_face_or_edge(n));
+        if is_sources || drawn || stands_in_for_children(holder) {
+            if holder.repeater_boundary() == Some(left) {
+                return None;
+            }
+            if holder.extras().wrap.is_some() {
+                return Some(holder);
+            }
+            is_sources = false;
+        } else {
+            let around = d.parent_of(at).and_then(|p| d.node(p));
+            is_sources = around.is_some_and(|p| is_live_paint(p) && sources(p).is_some_and(|s| s.id == at));
+            if !is_sources {
+                return None;
+            }
+        }
+        left = at;
+    }
+    None
+}
+
+/// Object `id`, before it moves, with the text wrap options it takes along to container `to`
+/// ([`wrap_to_take_along`]).
+pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<Cow<'_, Node>> {
+    let n = d.node(id)?;
+    let Some(wrap) = d.parent_of(id).and_then(|from| wrap_to_take_along(d, id, from, to)) else { return Some(Cow::Borrowed(n)) };
+    let mut n = n.clone();
+    n.extras_mut().wrap = Some(wrap);
+    Some(Cow::Owned(n))
+}
+
+/// Give `made`, the one object that takes the place of objects `ids` where the last of them is, the
+/// text wrap options they share ([`Node::take_shared_text_wrap`]), each with those it takes along
+/// ([`taken_to`]).
+pub(crate) fn share_wrap(d: &Document, made: &mut Node, ids: &[NodeId]) {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let taken: Vec<Cow<'_, Node>> = ids.iter().filter_map(|id| taken_to(d, *id, to)).collect();
+    let sources: Vec<&Node> = taken.iter().map(Cow::as_ref).collect();
+    made.take_shared_text_wrap(&sources);
+}
+
+/// [`Document::wrap`], with the text wrap options that each object of `ids` takes along to the new
+/// object from a live object or compound path it leaves ([`wrap_to_take_along`]).
+pub(crate) fn wrap_objects(
+    d: &mut Document,
+    ids: &[NodeId],
+    make: impl FnOnce(Vec<Arc<Node>>) -> Node,
+) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let wraps: Vec<Option<TextWrap>> = ids.iter().map(|id| wrap_to_take_along(d, *id, d.parent_of(*id)?, to)).collect();
+    d.wrap(ids, |nodes| {
+        let taken = nodes.into_iter().zip(wraps).map(|(n, wrap)| if wrap.is_some() { Node::with_text_wrap(&n, wrap) } else { n });
+        make(taken.collect())
+    })
+}
+
+/// Take the text wrap options off the shown objects that live object or compound path `n` is made
+/// of, and those drawn in a Live Paint group, so they do not come back when it is released. The live
+/// objects among them lose the options they hold in the same way, with or without some of their own.
+fn clear_held_wrap(n: &mut Node) {
+    fn clear(c: &mut Arc<Node>) {
+        let own = c.extras().wrap.is_some() || image_holds_wrap(c);
+        // An object without options in it stays shared with the undo history.
+        if c.visible && (own || (is_live_paint(c) || stands_in_for_children(c)) && c.holds_text_wrap()) {
+            set_wrap(Arc::make_mut(c), None);
+        }
+    }
+
+    let live_paint = is_live_paint(n);
+    if !live_paint && !stands_in_for_children(n) {
+        return;
+    }
+    let held_in = if live_paint { sources(n).map(|s| s.id) } else { None };
+    let boundary = n.repeater_boundary();
+    for c in n.children_mut().into_iter().flatten() {
+        if Some(c.id) == held_in {
+            Arc::make_mut(c).children_mut().into_iter().flatten().for_each(clear);
+        } else if Some(c.id) != boundary {
+            clear(c);
+        }
+    }
+}
+
 /// Set the text wrap options of `n`. The hidden image of an Image Trace object loses the ones it
-/// holds, so they do not come back after these.
+/// holds, and with none to set so do the objects of a live object or compound path
+/// ([`clear_held_wrap`]), so they do not come back after these.
 fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
+    if wrap.is_none() {
+        clear_held_wrap(n);
+    }
     if image_holds_wrap(n)
         && let Some(image) = n.children_mut().and_then(|c| c.first_mut())
     {
@@ -523,23 +649,8 @@ mod tests {
     /// Adds an object above area type and gives its id.
     type Add = fn(&mut Session) -> u64;
 
-    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
-        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-    }
-
     fn headline(s: &mut Session) -> u64 {
         run(s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap()
-    }
-
-    /// The objects above the lowest one of the first layer, bottom to top, and the text wrap options
-    /// in them, each with its object's id.
-    fn above_type(s: &Session) -> (Vec<u64>, Vec<(u64, vectorcraft_doc::TextWrap)>) {
-        let (mut ids, mut wraps) = (vec![], vec![]);
-        for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
-            ids.push(n.id.0);
-            n.walk(&mut |c| wraps.extend(c.extras().wrap.map(|w| (c.id.0, w))));
-        }
-        (ids, wraps)
     }
 
     /// A command that makes other art of one object leaves its text wrap on that art, once, so the
@@ -620,14 +731,6 @@ mod tests {
                 assert_eq!((above_type(&s), lines(&s, t)), (art, around), "{name}: undone");
             }
         }
-    }
-
-    /// A closed path of `anchors` corners.
-    fn zigzag(anchors: usize) -> craft_geom::PathData {
-        use craft_geom::{PathData, Point, SubPath};
-
-        let corners: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64 * 0.05, if i % 2 == 0 { 0.0 } else { 5.0 })).collect();
-        PathData::single(SubPath::polyline(&corners, true))
     }
 
     /// Break Link gives the instance's text wrap to the symbol's art. Art too large to take it keeps
