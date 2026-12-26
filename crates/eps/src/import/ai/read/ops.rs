@@ -2395,7 +2395,9 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                         Some(p) => p.clone(),
                         // A stroke that shows has its gradient in the look, unless the look draws it
                         // another way (along the stroke, say) or draws nothing (type of spaces).
-                        None if s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible) && look.visual_bounds().is_some() => return None,
+                        None if s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0) && look.visual_bounds().is_some() => {
+                            return None;
+                        }
                         None => fitted(name, g.angle)?,
                     };
                 }

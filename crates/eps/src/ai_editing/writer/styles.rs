@@ -1582,18 +1582,20 @@ impl Writer<'_> {
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
             // As for the objects above.
             self.define_mask_symbols(orig);
+            let (before, definitions) = (self.texts.written(), self.typed_definitions);
+            let typed = self.styled_type(orig.id, t);
             // Gradients are defined for the style only with room for the objects it is written on,
-            // which [`Self::styled_object`] and [`Self::outlined_text`] count again.
-            if orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
+            // which [`Self::styled_object`] and [`Self::outlined_text`] count again. Type that the text
+            // document doesn't hold is written as its outlines, which may take fewer.
+            if typed.is_some() && orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
                 let own = 1 + texts::stub_objects(t);
                 if !self.take_objects(own) {
+                    self.texts_back(before, definitions);
                     return true;
                 }
                 self.objects -= own;
                 self.painted -= own;
             }
-            let (before, definitions) = (self.texts.written(), self.typed_definitions);
-            let typed = self.styled_type(orig.id, t);
             let (mark, warned) = (self.style_mark(), self.warnings.len());
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let told = self.warnings.get(warned..).unwrap_or_default().to_vec();

@@ -411,7 +411,7 @@ struct Filter {
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
     /// Inside a gradient instance on the stroke (`1 Bb` … `BB`).
-    on_stroke: bool,
+    in_stroke_instance: bool,
     /// The swatch (`None` when its name isn't read) and angle of a gradient on the stroke, when it is
     /// the stroke's last paint.
     stroke_gradient: Option<(Option<String>, f64)>,
@@ -465,7 +465,7 @@ impl Default for Filter {
             knockout_shape: false,
             gradient: false,
             gradient_of: None,
-            on_stroke: false,
+            in_stroke_instance: false,
             stroke_gradient: None,
             fill_gradient: false,
             pattern: None,
@@ -1009,15 +1009,15 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
             let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
-            if f.on_stroke {
+            if f.in_stroke_instance {
                 (f.stroke_gradient, f.stroke_pattern) = (Some((name.clone(), angle)), None);
             } else {
                 f.fill_gradient = true;
             }
             f.gradient_of = Some((name, angle));
         }
-        "Bb" => f.on_stroke = last == Some(1.0),
-        "BB" => f.on_stroke = false,
+        "Bb" => f.in_stroke_instance = last == Some(1.0),
+        "BB" => f.in_stroke_instance = false,
         "p" => {
             if let Some(pattern) = pattern_operands(vals, names) {
                 (f.pattern, f.fill_last) = (Some(pattern), LastPaint::Pattern);

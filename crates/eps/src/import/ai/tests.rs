@@ -13174,7 +13174,7 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
         slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
     };
     // `under`: the paint of a fill under the stroke, when it has one.
-    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| {
+    let read_stroke_at = |opacity: u8, shown: u8, effect: &str, under: Option<&str>, look: &str| {
         let under = under.map_or(String::new(), |paint| {
             format!(
                 "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
@@ -13184,12 +13184,13 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
         let edge = format!(
             "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
              /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
-             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 {opacity} 0 0 0 Xy\n0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
              1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
              /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
         );
         read_type(edge, look)
     };
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| read_stroke_at(1, shown, effect, under, look);
     let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
     let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
         [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
@@ -13202,7 +13203,8 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
     assert_eq!(one(read("", &format!("{0}{0}", graded(20.0))), "twice at one place").1, place);
     assert_eq!(one(read(&moved(0), &graded(20.0)), "a hidden effect").1, place);
     let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link, None));
+    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link.clone(), None));
+    assert_eq!(one(read_stroke_at(0, 1, "", None, &red), "a stroke at 0% opacity"), (sky_link, None));
     let otherwise = read("", &red);
     assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
     let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
