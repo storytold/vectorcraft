@@ -241,10 +241,10 @@ impl Session {
     }
 
     /// The text, ordered byte range, and threaded-story flag for a character paint selection.
+    /// A local range rounds down to character boundaries, as a paint edit rounds it.
     /// Moving this selection leaves the document revision unchanged.
     pub fn proxy_text_selection(&self) -> Option<(NodeId, usize, usize, bool)> {
-        let (id, a, b, story) = super::textedit::selection_scope(self)?;
-        (a != b).then_some((id, a.min(b), a.max(b), story))
+        super::textedit::selected_characters(self)
     }
 
     /// The type object ID, selected start byte within its frame, and paint of each selected run.
@@ -397,7 +397,7 @@ impl Session {
             return None;
         }
         // The command would give the opacity to the characters, which have none of their own.
-        if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
+        if self.proxy_text_selection().is_some() {
             return None;
         }
         // Selected type paths: the first one that has that fill or stroke.
@@ -1026,7 +1026,7 @@ impl Session {
         if self.tool_paints(stroke) {
             return true;
         }
-        if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
+        if self.proxy_text_selection().is_some() {
             return false;
         }
         let Some(st) = self.active() else { return true };
@@ -1356,13 +1356,10 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let on_characters = recorded.is_none() && !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
     // An opacity for the characters is refused before their typing session ends, so the session
     // and its undo step stay as they are.
-    if on_characters && opacity.is_some() && super::textedit::selected_range(s).is_some_and(|(_, a, b)| a != b) {
+    if on_characters && opacity.is_some() && super::textedit::selected_characters(s).is_some() {
         return Err(characters_have_no_opacity(cmd));
     }
-    if on_characters
-        && let Some((id, a, b)) = super::textedit::editing_range(s)?
-        && a != b
-    {
+    if on_characters && let Some((id, a, b)) = super::textedit::editing_characters(s)? {
         let (Some(paint), None) = (paint, opacity) else { return Err(characters_have_no_opacity(cmd)) };
         // After Select All in threaded text, every frame's text takes it.
         let story = super::textedit::editing_story(s);
@@ -1374,7 +1371,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         // The graph labels whose whole text takes the paint: a graph keeps it for their kind of label.
         let whole = super::gradient::wholly_selected(&before, &ranges);
         let outer_suppression = std::mem::replace(&mut s.suppress_step_subject, true);
-        let edited = super::overprint::edit_counted(s, if fill { "Fill Color" } else { "Stroke Color" }, |d| {
+        let edited = s.keeping_new_art_paints(if fill { "Fill Color" } else { "Stroke Color" }, |d| {
             for &(id, a, b) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (xf, lb) = (t.xf, t.local_bounds());
@@ -1826,13 +1823,38 @@ pub(crate) fn defaults_only(s: &mut Session, p: &Value, cmd: &str, stroke: bool)
 }
 
 impl Session {
-    /// Note that the running command changed only the paint defaults, with the appearance new art
-    /// takes from the selection now ([`Session::inherit_new_art`]). No appearance is captured
-    /// while inheritance does not run (New Art Has Basic Appearance on, or the active tool painting
-    /// with both the fill and the stroke).
+    /// Keep the current selection from replacing the paint defaults after this command
+    /// ([`Session::inherit_new_art`]). In a batch, mark the step as choosing or keeping its
+    /// defaults. Capture the selection's appearance only when inheritance is active.
     pub(crate) fn note_defaults_only(&mut self) {
+        self.note_paint_defaults(false);
+    }
+
+    fn note_paint_defaults(&mut self, characters: bool) {
         let inherits = !self.prefs.new_art_basic && !(self.tool_paints(false) && self.tool_paints(true));
-        self.defaults_only_ran = Some(if inherits { self.new_art_source() } else { None });
+        let source = if inherits { self.new_art_source() } else { None };
+        if let Some(stash) = &mut self.batch_stash {
+            stash.noted = true;
+            if characters {
+                stash.characters_edited = true;
+            } else {
+                stash.chosen = Some(source.clone());
+            }
+        }
+        self.defaults_only_ran = Some(source);
+    }
+
+    /// Edit the selected characters while keeping the new-art paints from before the edit.
+    pub(crate) fn keeping_new_art_paints(&mut self, label: &str, f: impl FnOnce(&mut Document) -> Result<usize>) -> Result<usize> {
+        let inherits = !self.prefs.new_art_basic;
+        if inherits && self.batch_stash.as_ref().is_some_and(|stash| stash.ordinary) {
+            self.inherit_new_art();
+        }
+        let edited = super::overprint::edit_counted(self, label, f)?;
+        if inherits {
+            self.note_paint_defaults(true);
+        }
+        Ok(edited)
     }
 }
 

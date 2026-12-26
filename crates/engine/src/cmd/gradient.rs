@@ -518,9 +518,7 @@ impl Session {
     /// A character selection reads the selected ranges, including Select All across threaded
     /// frames. A caret keeps whole-object scope.
     pub fn gradient_fill_paints(&self) -> Result<(Paint, GradientEditPaints)> {
-        if let Some((id, start, end)) = super::textedit::selected_range(self)
-            && start != end
-        {
+        if let Some((id, start, end, _)) = self.proxy_text_selection() {
             let story = super::textedit::editing_story(self);
             let ranges = if story.is_empty() { vec![(id, start, end)] } else { story.into_iter().map(|id| (id, 0, usize::MAX)).collect() };
             let out = self.character_edit_paints(false, ranges)?;
@@ -1359,9 +1357,10 @@ pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<
 }
 
 /// The text ranges of the characters selected with the Type tool: one in the type it edits, or the
-/// whole text of every frame of the story that holds text after Select All in threaded text. Empty at a caret.
+/// whole text of every frame of the story that holds text after Select All in threaded text. Empty at a
+/// caret and for a range that rounds to one ([`super::textedit::selected_characters`]).
 pub(super) fn character_ranges(s: &Session) -> Vec<(NodeId, usize, usize)> {
-    let Some((id, start, end)) = super::textedit::selected_range(s).filter(|(_, start, end)| start != end) else { return vec![] };
+    let Some((id, start, end, _)) = s.proxy_text_selection() else { return vec![] };
     let story = super::textedit::editing_story(s);
     if story.is_empty() {
         return vec![(id, start, end)];
@@ -1443,7 +1442,7 @@ pub(super) fn edit_characters(
     let whole = wholly_selected(&before, &ranges);
     let mut targets = vec![];
     let outer_suppression = std::mem::replace(&mut s.suppress_step_subject, true);
-    let edited = super::overprint::edit_counted(s, "Gradient", |d| {
+    let edited = s.keeping_new_art_paints("Gradient", |d| {
         for &(id, start, end) in &ranges {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
             let (xf, lb) = (t.xf, t.local_bounds());
@@ -1929,7 +1928,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn gradient_has_text_range(s: &Session) -> bool {
-    super::textedit::selection_scope(s).is_some_and(|(_, start, end, story)| start != end || story)
+    s.proxy_text_selection().is_some()
 }
 
 /// Resolve a recorded frame edit against the raw selection before resolving appearance rows.

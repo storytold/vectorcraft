@@ -605,8 +605,7 @@ fn a_gradient_picker_targets_the_object_when_the_text_range_rounds_to_a_caret() 
     app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
     app.select_tool("type");
     app.session.set_tool_option("textSelection", &json!({"id": id, "start": 1, "end": 2}));
-    assert_eq!(app.session.proxy_text_selection(), Some((NodeId(id), 1, 2, false)));
-    assert!(app.session.proxy_character_paints(false).is_empty());
+    assert_eq!(app.session.proxy_text_selection(), None);
     let (target, _, _) = proxy_target(&app, false, None);
     assert!(matches!(target, Target::GradientStop { owner: Some((owner, _)), characters: None, .. } if owner == NodeId(id)));
     app.run("ui.colorPicker", json!({"stroke": false})).unwrap();

@@ -3935,9 +3935,14 @@ line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
 `gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
 text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
-art as it is. In `paint.setGradientGeom`, `index` is an alias of `item`, so a call that gives it edits that appearance
-item instead of the characters. With `defaultsOnly: true`, `paint.editGradient` and `gradient.presets.apply` change
-only the default for new art and leave the characters as they are. A graph keeps such an edit for the other labels of
+art as it is, as `paint.setFill`, `paint.setStroke`, `addon.color.fillToStroke` and `addon.color.strokeToFill` do for
+selected characters. With New Art Has Basic Appearance off, the next command can inherit the selected type's look
+again. Consecutive character edits keep the previous defaults, and a `defaultsOnly` command can choose new defaults.
+Both ends of a local character selection round down to a character boundary. A selection that rounds to a caret,
+such as one inside a character, stands for the whole object. In `paint.setGradientGeom`, `index` is an alias of
+`item`, so a call that gives it edits that appearance item instead of the characters. With `defaultsOnly: true`,
+`paint.editGradient` and `gradient.presets.apply` change only the default for new
+art and leave the characters as they are. A graph keeps such an edit for the other labels of
 the same kind only when the whole text of the label is selected. A gradient stroke kept that way takes the weight the
 label shows when the graph keeps none for that kind. When the selected characters have different gradients, an edit
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without

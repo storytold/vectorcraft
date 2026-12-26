@@ -532,6 +532,8 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 s.notify_text_tool("batch.end");
             }
+            // The cancel already updated the paints. Keep them through the outer command.
+            s.note_defaults_only();
             s.prune_concept_jobs();
             // The entry records what the preview and the steps took from the preferences or the
             // clock, as a batch's own steps do.
@@ -786,13 +788,19 @@ fn run_steps(
         let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);
         let restored = restores && c[RESTORED_SELECTION] == true;
         let keep_paints = restored && c[KEEP_NEW_ART_PAINTS] == true;
-        if standalone_paints {
+        let previous_guards = standalone_paints.then(|| {
             // Like a top-level command, this step starts without the preceding command's
             // defaults-only guard. Ordinary batch steps keep sharing that guard.
-            s.defaults_only_ran = None;
-        }
+            (s.defaults_only_ran.take(), s.batch_stash.as_mut().and_then(|stash| stash.chosen.take()))
+        });
         let selection =
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
+        // Keep the preceding edit's marker in this step's stack frame. A shape trail can
+        // run its own steps using the same stash.
+        let kept = s.batch_stash.as_mut().is_some_and(|stash| {
+            stash.noted = false;
+            std::mem::take(&mut stash.characters_edited)
+        });
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
@@ -805,6 +813,10 @@ fn run_steps(
         });
         s.restoring_selection = false;
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
+        let step_succeeded = step.is_ok();
+        if !step_succeeded && let Some(stash) = &mut s.batch_stash {
+            stash.characters_edited = kept;
+        }
         let (v, noted) = match step {
             Ok(done) => {
                 s.follow_bookmarks();
@@ -824,10 +836,23 @@ fn run_steps(
             super::action_batch::keep_step_note(kept, c.get("params"), &noted).map_err(|e| step_error(&e.to_string()))?;
         }
         hook(Step::Completed(&v));
+        if !step_succeeded && let Some((guard, chosen)) = previous_guards {
+            s.defaults_only_ran = guard;
+            if let Some(stash) = &mut s.batch_stash {
+                stash.chosen = chosen;
+            }
+        }
         if keep_paints {
-            // The enclosing batch inherits after its last step, so use the restored source.
+            // The enclosing batch inherits after its last step, so note the current source.
             s.note_defaults_only();
-        } else if standalone_paints {
+        }
+        if step_succeeded && let Some(stash) = &mut s.batch_stash {
+            stash.ordinary = !stash.noted;
+            if stash.ordinary && kept {
+                s.defaults_only_ran = stash.chosen.clone();
+            }
+        }
+        if step_succeeded && !keep_paints && standalone_paints {
             s.inherit_new_art();
             if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
                 s.load_selection_paints();

@@ -555,6 +555,9 @@ impl Session {
         if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
             return;
         }
+        if let Some(stash) = &mut self.batch_stash {
+            stash.chosen = None;
+        }
         let before = self.paint.clone();
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
