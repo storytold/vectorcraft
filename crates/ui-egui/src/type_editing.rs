@@ -761,7 +761,8 @@ impl Component for TypeEditor<'_> {
         let view = self.app.view_info();
         self.apply_steps(steps, view, pasted, || cx.ime_interrupt());
         for command in fired {
-            if self.app.session.tool_wants_text() {
+            // A question that a Paste of the frame opened has the keys.
+            if self.app.session.tool_wants_text() && !self.app.modal_pending() {
                 self.run(command, view);
             }
         }
