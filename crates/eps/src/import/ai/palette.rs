@@ -30,7 +30,7 @@ use vectorcraft_color::Color;
 use vectorcraft_doc::swatches::color_name;
 
 use super::lex::{Lexer, Tok};
-use super::obj::{Names, V};
+use super::obj::{Names, ReadAs, V, paint_text};
 use super::paint::{self, Named};
 
 /// Largest number of swatches read from one palette.
@@ -54,7 +54,46 @@ pub(super) enum Cell {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Entry {
     pub name: String,
+    /// The swatch inherits the display name of its gradient or pattern.
+    pub from_paint: bool,
+    /// The internal key of an explicit label that is shortened or is the name of the swatch's gradient or
+    /// pattern, used to keep its name notes.
+    pub read_as: Option<String>,
     pub cell: Cell,
+}
+
+impl Entry {
+    /// A color swatch.
+    fn color(name: String, color: Color, global: bool, spot: bool) -> Self {
+        Self { name, from_paint: false, read_as: None, cell: Cell::Color { color, global, spot } }
+    }
+
+    /// A swatch that `cell` makes of the gradient or pattern the file names `name` ([`Names::paint`]),
+    /// named by it.
+    fn of_paint(cell: impl FnOnce(String) -> Cell, name: String) -> Self {
+        Self { name: paint_text(&name), from_paint: true, read_as: None, cell: cell(name) }
+    }
+
+    /// Apply the explicit label, if any, and report whether the resulting name was shortened.
+    fn label(&mut self, label: Option<String>, shortened: bool) -> bool {
+        match (label, &self.cell) {
+            (Some(label), Cell::Color { .. }) => {
+                self.name = label;
+                shortened
+            }
+            (Some(label), Cell::Gradient(paint) | Cell::Pattern(paint, _)) if label != *paint => {
+                (self.name, self.from_paint) = (paint_text(&label), false);
+                self.read_as = (self.name != label).then_some(label);
+                self.read_as.is_some()
+            }
+            (None, Cell::Color { .. }) => shortened,
+            // Shortening the paint's own name is tracked at its definition or page fallback.
+            (label, _) => {
+                self.read_as = label;
+                false
+            }
+        }
+    }
 }
 
 /// The palette: the swatches outside any group, then each colour group's, in order.
@@ -80,8 +119,7 @@ impl Palette {
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {
-        let named = |e: &Entry| !matches!(&e.cell, Cell::Gradient(n) | Cell::Pattern(n, _) if *n == e.name);
-        let swatches = self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter(move |e| named(e));
+        let swatches = self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter(|e| !e.from_paint);
         self.groups.iter().map(|(name, _)| name.as_str()).chain(swatches.map(|e| e.name.as_str()))
     }
 }
@@ -92,12 +130,14 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
     let mut lex = Lexer::new(data);
     // Only the names of the swatches kept count as shortened.
     let shortened = names.take_shortened();
+    let mut kept_short = Vec::new();
     let mut out = Palette::default();
     let mut vals: Vec<V> = Vec::new();
     // The array brackets among them.
     let mut marks: Vec<Mark> = Vec::new();
-    // The paint of the swatch being read, with the name it gets when `Pc` gives none.
-    let mut cell: Option<Entry> = None;
+    // The paint of the swatch being read, with the name it gets when `Pc` gives none, and whether that
+    // is a color's name that was shortened.
+    let (mut cell, mut cell_short) = (None::<Entry>, false);
     // How many swatches have been read.
     let mut count = 0usize;
     // Inside a gradient's `Bb` … `BB`.
@@ -154,21 +194,24 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 cell = None;
             }
             "Bg" if in_gradient => {
-                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v)) {
-                    cell = Some(Entry { cell: Cell::Gradient(name.clone()), name });
+                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v, ReadAs::GRADIENT)) {
+                    cell = Some(Entry::of_paint(Cell::Gradient, name));
                 }
             }
             "BB" => in_gradient = false,
             "p" => {
                 let matrix = pattern_matrix(&vals, &marks);
-                cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone(), matrix), name });
+                let pattern = |name: String| Cell::Pattern(name, matrix);
+                cell = first_string(&vals).and_then(|v| names.paint(v, ReadAs::PATTERN)).map(|name| Entry::of_paint(pattern, name));
             }
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
+                names.take_shortened();
                 cell = paint::color_op_in(w, &vals, names).and_then(|(p, named)| match named {
-                    Some(Named { name, color, spot, .. }) => Some(Entry { name, cell: Cell::Color { color, global: true, spot } }),
-                    None => p.color().map(|color| Entry { name: color_name(color), cell: Cell::Color { color, global: false, spot: false } }),
+                    Some(Named { name, color, spot, .. }) => Some(Entry::color(name, color, true, spot)),
+                    None => p.color().map(|color| Entry::color(color_name(color), color, false, false)),
                 });
+                cell_short = !names.take_shortened().is_empty();
             }
             "Pg" => {
                 cell = None;
@@ -182,15 +225,18 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             "Pc" => {
                 // The name before `Pc`, or the one the paint gives; `[Registration]` and the other
                 // built-in swatches every document has are left out. The name is shortened as the
-                // paints linked to it have it.
+                // paints linked to it have it. A swatch is named by its gradient or pattern when the
+                // file gives both the same name, not when they are the same once shortened.
+                names.take_shortened();
                 let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
-                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v) });
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v, ReadAs::LABEL) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
                 {
-                    if let Some(name) = name {
-                        e.name = name;
+                    let shortened = if name.is_some() { !names.take_shortened().is_empty() } else { cell_short };
+                    if e.label(name, shortened) {
+                        kept_short.push(e.read_as.as_ref().unwrap_or(&e.name).clone());
                     }
                     count += 1;
                     match out.groups.last_mut() {
@@ -207,7 +253,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
         vals.clear();
         marks.clear();
     }
-    names.keep_shortened(shortened, out.own_names());
+    names.keep_shortened(shortened, kept_short.iter().map(String::as_str));
     out
 }
 
@@ -254,7 +300,7 @@ mod tests {
     use super::*;
 
     fn color(name: &str, color: Color, global: bool, spot: bool) -> Entry {
-        Entry { name: name.into(), cell: Cell::Color { color, global, spot } }
+        Entry::color(name.into(), color, global, spot)
     }
 
     fn palette(data: &[u8]) -> Palette {
@@ -287,13 +333,46 @@ mod tests {
         );
         let mut names = Names::default();
         let p = super::palette(format!("0 0 Pb\n{shade}{dots}PB\n").as_bytes(), &mut names);
-        let entry = |cell: Cell| Entry { name: short.clone(), cell };
-        assert_eq!(p.swatches, [entry(Cell::Gradient(short.clone())), entry(Cell::Pattern(short.clone(), Affine::IDENTITY))]);
+        let paint = Names::default().paint_bytes(long.as_bytes(), ReadAs::GRADIENT);
+        let entry = |cell: Cell| Entry { name: short.clone(), from_paint: true, read_as: Some(paint.clone()), cell };
+        assert_eq!(p.swatches, [entry(Cell::Gradient(paint.clone())), entry(Cell::Pattern(paint.clone(), Affine::IDENTITY))]);
         assert_eq!(p.own_names().count(), 0);
+        assert!(names.notes().is_empty());
         let own = format!("0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n");
         let p = super::palette(own.as_bytes(), &mut names);
-        assert_eq!(p.swatches, [Entry { name: short.clone(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) }]);
+        let read_as = Some(Names::default().paint_bytes(long.as_bytes(), ReadAs::LABEL));
+        let cell = Cell::Pattern("Dots".into(), Affine::IDENTITY);
+        assert_eq!(p.swatches, [Entry { name: short.clone(), from_paint: false, read_as, cell }]);
         assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// A swatch whose name in the file is the text its gradient's or pattern's longer name is shortened
+    /// to has a name of its own, which wasn't shortened.
+    #[test]
+    fn a_name_like_a_shortened_one_is_the_swatchs_own() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        for (paint, own) in [(long.clone(), short.clone()), (format!("{long}\n1"), format!("{short}\n1"))] {
+            let body = format!(
+                "0 0 Pb\nBb\n2 ({paint}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n({own})\nPc\n({paint}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({own})\nPc\nPB\n",
+                paint = paint.replace('\n', "\\n"),
+                own = own.replace('\n', "\\n")
+            );
+            let mut names = Names::default();
+            let p = super::palette(body.as_bytes(), &mut names);
+            assert!(p.swatches.iter().all(|e| !e.from_paint));
+            assert_eq!(p.own_names().collect::<Vec<_>>(), [own.as_str(); 2]);
+            assert!(names.notes().is_empty(), "{:?}", names.notes());
+        }
+        // The names of colors too: only one the palette shortened leaves the note, not one that is the
+        // text the color's own name is shortened to.
+        for (name, notes) in [(&short, &[][..]), (&long, &[SWATCH_NAMES_SHORTENED][..])] {
+            let mut names = Names::default();
+            let p = super::palette(format!("0 0 Pb\n0 1 1 0 ({long}) 0 x\n({name})\nPc\nPB\n").as_bytes(), &mut names);
+            assert_eq!(p.own_names().collect::<Vec<_>>(), [short.as_str()]);
+            assert_eq!(names.notes(), notes);
+        }
     }
 
     /// The long names of swatches the palette leaves out give no note that names were shortened: the
@@ -349,8 +428,8 @@ mod tests {
                 color("Ink 185", Color::cmyk(0.1, 0.9, 0.8, 0.0), true, true),
                 color("Brand", Color::rgb(1.0, 0.5, 0.0), true, false),
                 color("Lab ink", Color::lab(50.0, 40.0, -20.0), true, true),
-                Entry { name: "Sky".into(), cell: Cell::Gradient("Sky".into()) },
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
+                Entry::of_paint(Cell::Gradient, "Sky".into()),
+                Entry::of_paint(|name| Cell::Pattern(name, Affine::IDENTITY), "Dots".into()),
             ]
         );
     }
@@ -456,11 +535,11 @@ mod tests {
                 color("Gray K=100", Color::gray(1.0), false, false),
                 color("C=0 M=0 Y=0 K=0", Color::cmyk(0.0, 0.0, 0.0, 0.0), false, false),
                 color("Gray K=25", Color::gray(0.25), false, false),
-                Entry { name: "B&W".into(), cell: Cell::Gradient("B&W".into()) },
+                Entry::of_paint(Cell::Gradient, "B&W".into()),
                 color("C=25 M=0 Y=0 K=0", Color::cmyk(0.25, 0.0, 0.0, 0.0), false, false),
                 color("Spot A", Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true),
                 color("Gray K=25", Color::gray(0.25), false, false),
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
+                Entry::of_paint(|name| Cell::Pattern(name, Affine::IDENTITY), "Dots".into()),
             ]
         );
         // RGB and global process colours too.

@@ -431,7 +431,11 @@ impl<'a> Reader<'a> {
         }
         match legacy_pattern(section) {
             Legacy::No => {}
-            Legacy::Malformed => return,
+            Legacy::Malformed(name) => {
+                let name = obj::Names::new(self.names.encoding).paint_bytes(&name, obj::ReadAs::PATTERN);
+                self.global_names.pattern_unread(name);
+                return;
+            }
             Legacy::Yes(def) => return self.define_legacy_pattern(&def),
         }
         let mut sub = Reader::new(section);
@@ -475,7 +479,8 @@ impl<'a> Reader<'a> {
         sub.names = self.names.part();
         sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.pattern = Some(PatternHead { taken: true, name: self.names.paint_bytes(&def.name), tile: Some(def.tile) });
+        let name = self.names.paint_bytes(&def.name, obj::ReadAs::PATTERN);
+        sub.pattern = Some(PatternHead { taken: true, name, tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
@@ -586,6 +591,9 @@ impl<'a> Reader<'a> {
             let shown = self.global_names.get(Global::Pattern, &head.name);
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
+            if head.tile.is_some() {
+                self.global_names.pattern_unread(head.name);
+            }
             // Why the swatch is missing.
             if without_foreign {
                 for w in &sub.warnings {
@@ -1123,7 +1131,7 @@ impl<'a> Reader<'a> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
         let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
-        let Some(name) = vals.get(at).and_then(|v| self.names.paint(v)) else { return vals };
+        let Some(name) = vals.get(at).and_then(|v| self.names.paint(v, obj::ReadAs::PATTERN)) else { return vals };
         head.name = name;
         head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
@@ -1157,8 +1165,8 @@ struct LegacyLayer {
 enum Legacy {
     /// Another form: the definition's art follows its head as operators.
     No,
-    /// The version 7 form, which can't be read.
-    Malformed,
+    /// An unread version 7 definition, with its name.
+    Malformed(Vec<u8>),
     Yes(LegacyPattern),
 }
 
@@ -1214,29 +1222,29 @@ fn legacy_pattern(section: &[u8]) -> Legacy {
             }
             t @ Some((Tok::Str(_) | Tok::Hex(_), _)) => match string(t) {
                 Some(s) => s,
-                None => return Legacy::Malformed,
+                None => return Legacy::Malformed(name),
             },
             _ if first => return Legacy::No,
-            _ => return Legacy::Malformed,
+            _ => return Legacy::Malformed(name),
         };
         if !word(next(), b"@") {
-            return Legacy::Malformed;
+            return Legacy::Malformed(name);
         }
         let tile = match next() {
             Some((Tok::Word(b"_"), _)) => None,
             t => match string(t) {
                 Some(s) => Some(s),
-                None => return Legacy::Malformed,
+                None => return Legacy::Malformed(name),
             },
         };
         if !word(next(), b"&") || layers.len() >= MAX_LAYERS {
-            return Legacy::Malformed;
+            return Legacy::Malformed(name);
         }
         layers.push(LegacyLayer { color, tile });
     }
     // `] E` ends the definition: nothing but comments may follow it.
     if !word(next(), b"E") || !matches!(next_operand(&mut lex), Ok(None)) {
-        return Legacy::Malformed;
+        return Legacy::Malformed(name);
     }
     Legacy::Yes(LegacyPattern { name, tile: Rect::new(x0, y0, x1, y1), layers })
 }

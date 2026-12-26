@@ -19,7 +19,7 @@
 //!   last stops). Without `Xm`, a radial gradient's one `Bm` takes the unit circle onto it.
 //!
 //! - The name shown for a gradient's or a pattern's name in the file is the part before its first
-//!   newline (`\n`) ([`ShownNames`]).
+//!   newline (`\n`), shortened when it is too long ([`ShownNames`]).
 //!
 //! "AI7 spec": Adobe Illustrator File Format Specification, version 7.0 (1998), listed by PRONOM at
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §3.5 documents the gradient operators and §4
@@ -31,8 +31,9 @@ use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_color::{Color, Paint};
 
+use super::MAX_PATTERNS;
 use super::lex::{Lexer, Tok};
-use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
+use super::obj::{NameEncoding, Names, ReadAs, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
 
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
@@ -204,7 +205,7 @@ pub(super) struct GradientDef {
 impl GradientDef {
     /// `(name) type stops Bd`, the name read by `names`.
     pub fn begin(vals: &[V], names: &mut Names) -> Option<Self> {
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, ReadAs::GRADIENT))?;
         let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
         let kind = if nums.first().copied() == Some(1.0) { GradientKind::Radial } else { GradientKind::Linear };
         Some(Self { name, gradient: Gradient::new(kind, vec![]) })
@@ -561,7 +562,7 @@ impl ColorNames {
 }
 
 /// A kind of global object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Global {
     Gradient,
     Pattern,
@@ -573,13 +574,23 @@ pub(super) enum Global {
 /// newline is shown as the part before it unless that name is reserved (a custom color's, or a
 /// gradient's or pattern's name without a newline) or an object defined earlier (of either kind)
 /// got it; then it is the first free "Sky 2", "Sky 3"… A name shown as nothing (`(\n3)`) is shown
-/// as "Gradient" or "Pattern", numbered the same way. A name without a newline is kept. An object
-/// defined again under the same name in the file keeps the name it got.
+/// as "Gradient" or "Pattern", numbered the same way. A name shortened when it was read
+/// ([`Names::paint`]) is numbered the same way too, so it takes no other object's name. Another name
+/// without a newline is kept. An object defined again under the same name in the file keeps the name
+/// it got.
 #[derive(Debug, Default)]
 pub(super) struct ShownNames {
     gradients: HashMap<String, String>,
     patterns: HashMap<String, String>,
     taken: HashSet<String>,
+    /// The names given for names that were shortened, by the kind of object that got them.
+    shortened: HashSet<(Global, String)>,
+    /// Names of unread patterns, up to the pattern limit.
+    unread: HashSet<String>,
+    /// An unread pattern's name was left out of `unread` at the limit.
+    unread_left_out: bool,
+    /// Shortened references resolved to patterns from the page, by file and display name.
+    others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
     /// ([`numbered_stem`]).
     next: HashMap<String, usize>,
@@ -596,7 +607,54 @@ impl ShownNames {
     /// The name the object of `kind` defined as `name` in the file got ([`Self::define`]), or
     /// `name` for one not defined.
     pub fn get<'n>(&'n self, kind: Global, name: &'n str) -> &'n str {
-        self.by_file(kind).get(name).map_or(name, String::as_str)
+        self.defined(kind, name).unwrap_or(name)
+    }
+
+    /// The name the object of `kind` defined as `name` in the file got, `None` for one not defined.
+    pub fn defined(&self, kind: Global, name: &str) -> Option<&str> {
+        self.by_file(kind).get(name).map(String::as_str)
+    }
+
+    /// The document names assigned to patterns defined in the file.
+    pub fn pattern_names(&self) -> impl Iterator<Item = &str> {
+        self.patterns.values().map(String::as_str)
+    }
+
+    /// Record an unread pattern while there is room.
+    pub fn pattern_unread(&mut self, name: String) {
+        if self.unread.len() < MAX_PATTERNS {
+            self.unread.insert(name);
+        } else if !self.unread.contains(&name) {
+            self.unread_left_out = true;
+        }
+    }
+
+    /// Block page fallback for unread patterns, or for any name once one didn't fit in the set.
+    pub fn pattern_is_unread(&self, name: &str) -> bool {
+        self.unread_left_out || self.unread.contains(name)
+    }
+
+    /// Record a pattern reference resolved to `shown` in the page's patterns.
+    pub fn show(&mut self, name: String, shown: String) {
+        if paint_shown(&name).1 {
+            self.shortened.insert((Global::Pattern, shown.clone()));
+        }
+        self.others.push((name, shown));
+    }
+
+    /// Return the original keys for display names that `used` accepts for their kind and that differ
+    /// from their keys, with their kinds. Encoding notes are recorded under the original keys.
+    pub fn read_as(&self, used: impl Fn(Global, &str) -> bool) -> Vec<(ReadAs, &str)> {
+        let others = self.others.iter().map(|(name, shown)| (name, shown));
+        let gradients = self.gradients.iter().map(|names| (Global::Gradient, names));
+        let shown = gradients.chain(self.patterns.iter().chain(others).map(|names| (Global::Pattern, names)));
+        let differ = shown.filter(|(kind, (name, shown))| name != shown && used(*kind, shown));
+        differ.map(|(kind, (name, _))| (ReadAs::of(kind), name.as_str())).collect()
+    }
+
+    /// Does `used` accept, for its kind, a name given for one that was shortened?
+    pub fn shortened(&self, used: impl Fn(Global, &str) -> bool) -> bool {
+        self.shortened.iter().any(|(kind, shown)| used(*kind, shown))
     }
 
     /// Keep `name` from the objects defined after.
@@ -609,28 +667,31 @@ impl ShownNames {
         if let Some(shown) = self.by_file(kind).get(name) {
             return shown.clone();
         }
-        let shown = match name.split_once('\n') {
-            None => name.to_string(),
-            Some((base, _)) => {
-                let base = match (base.is_empty(), kind) {
-                    (false, _) => base,
-                    (true, Global::Gradient) => "Gradient",
-                    (true, Global::Pattern) => "Pattern",
-                };
-                if self.taken.contains(base) {
-                    // The first free number from the one after the last number this base got. Of
-                    // the numbers `from..=tries`, at least one is free.
-                    let stem = numbered_stem(base);
-                    let from = self.next.get(stem).copied().unwrap_or(2);
-                    let tries = from.saturating_add(self.taken.len());
-                    let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
-                    self.next.insert(stem.to_string(), i.saturating_add(1));
-                    numbered_name(base, i)
-                } else {
-                    base.to_string()
-                }
+        let (base, shortened) = paint_shown(name);
+        let shown = if paint_shown_whole(name) {
+            name.to_string()
+        } else {
+            let base = match (base.is_empty(), kind) {
+                (false, _) => base,
+                (true, Global::Gradient) => "Gradient",
+                (true, Global::Pattern) => "Pattern",
+            };
+            if self.taken.contains(base) {
+                // The first free number from the one after the last number this base got. Of
+                // the numbers `from..=tries`, at least one is free.
+                let stem = numbered_stem(base);
+                let from = self.next.get(stem).copied().unwrap_or(2);
+                let tries = from.saturating_add(self.taken.len());
+                let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
+                self.next.insert(stem.to_string(), i.saturating_add(1));
+                numbered_name(base, i)
+            } else {
+                base.to_string()
             }
         };
+        if shortened {
+            self.shortened.insert((kind, shown.clone()));
+        }
         self.taken.insert(shown.clone());
         let by_file = match kind {
             Global::Gradient => &mut self.gradients,
@@ -675,7 +736,7 @@ impl Instance {
     /// `flag (name) x y angle length a b c d tx ty Bg`, the name read by `names`.
     pub fn bg(&mut self, vals: &[V], names: &mut Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Str(_))) else { return };
-        self.name = vals.get(at).and_then(|v| names.paint(v));
+        self.name = vals.get(at).and_then(|v| names.paint(v, ReadAs::GRADIENT));
         let n: Vec<f64> = vals.get(at + 1..).unwrap_or_default().iter().filter_map(V::num).collect();
         if let [x, y, angle, length, m @ ..] = n.as_slice() {
             self.origin = Point::new(*x, *y);
@@ -983,6 +1044,28 @@ mod tests {
         assert_eq!(shown.get(Global::Pattern, "Sky\n2"), "Sky\n2", "not a pattern's name");
     }
 
+    #[test]
+    fn unread_pattern_names_block_page_fallback_at_the_limit() {
+        let mut shown = ShownNames::default();
+        for i in 0..MAX_PATTERNS - 1 {
+            shown.pattern_unread(i.to_string());
+        }
+        assert!(shown.pattern_is_unread("0"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
+        // A full set still has every name, also when one of them comes again.
+        shown.pattern_unread("Last unread pattern".into());
+        shown.pattern_unread("0".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Last unread pattern"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
+        shown.pattern_unread("Another unread pattern".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Another unread pattern"));
+        assert!(shown.pattern_is_unread("Page pattern"));
+    }
+
     /// Long names that start alike take their numbers from one count, so each finds a free one at the
     /// first try.
     #[test]
@@ -995,6 +1078,34 @@ mod tests {
             assert_eq!(shown.define(Global::Gradient, &format!("{base}\n2")), format!("{start} {}", n + 2));
             assert_eq!(shown.next, HashMap::from([(start.clone(), n + 3)]));
         }
+    }
+
+    /// A shortened name is numbered when another object of the file has it, reserved or defined before,
+    /// and only the names given for shortened ones count as shortened.
+    #[test]
+    fn a_shortened_name_takes_no_other_objects_name() {
+        use super::super::obj::{MAX_SWATCH_NAME, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let numbered = |n: usize| format!("{} {n}", &short[..1003]);
+        let mut names = Names::default();
+        let mut read = |name: &str| names.paint_bytes(name.as_bytes(), ReadAs::GRADIENT);
+        let mut shown = ShownNames::default();
+        shown.reserve(&short);
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.define(Global::Gradient, &read(&short)), short);
+        assert_eq!(shown.define(Global::Gradient, &read(&format!("{long}\n1"))), numbered(3));
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2), "defined again");
+        assert_eq!(shown.get(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.get(Global::Gradient, &read(&short)), short);
+        for (name, shortened) in [(&short, false), (&numbered(2), true), (&numbered(3), true), (&numbered(4), false)] {
+            assert_eq!(shown.shortened(|kind, n| kind == Global::Gradient && n == *name), shortened, "{name}");
+        }
+        // Without another of its name, it keeps it.
+        let mut shown = ShownNames::default();
+        assert_eq!(shown.define(Global::Pattern, &read(&long)), short);
+        assert!(shown.shortened(|kind, n| kind == Global::Pattern && n == short));
+        assert!(!shown.shortened(|kind, _| kind == Global::Gradient));
     }
 
     #[test]
