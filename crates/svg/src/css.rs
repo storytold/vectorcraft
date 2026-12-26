@@ -1141,7 +1141,7 @@ mod tests {
         assert!(variable.axes().len() == 2 && variable.variations().is_empty() && fixed.axes().is_empty());
         // The type's family, style and axis settings, and whether they suit.
         type Case = (&'static str, &'static str, &'static [(&'static str, f64)], bool);
-        let cases: [Case; 8] = [
+        let cases: [Case; _] = [
             // `font-optical-sizing: none`.
             (OPTICAL_SIZE_FAMILY, "Regular", &[], true),
             // The named instance's size and weight.
