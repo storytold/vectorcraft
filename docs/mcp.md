@@ -13680,8 +13680,8 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies;
   a clipping layer keeps its clipping path below the new sublayers; refused for a group that is a clipping path or is
   inside one, or when there are no objects to release; the menu turns both off in those cases),
-  `layer.reverse {ids?}` (two or more rows of one layer or group; a clipping path keeps its place and does not count as
-  one of them; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
+  `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path
+  keeps its place and does not count as one of them; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
   `layer.outlineOthers` / `layer.previewAll` (Ctrl/Cmd+Alt-clicking an eye runs Outline Others for the row's layer, or
   Preview All Layers when the others are in Outline already), `layer.lockOthers` / `layer.unlockAll` (Alt-clicking an eye or a lock
   runs Hide or Lock Others for the row's layer, or Show or Unlock All when the others already are; in isolation mode

@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reverse Order",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group; each keeps the places the others held. A clipping path keeps its place and does not count as one of the rows. One undo step",
+            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group, or of two or more top-level layers; each keeps the places the others held. A clipping path keeps its place and does not count as one of the rows. One undo step",
             has_doc,
             reverse
         ),

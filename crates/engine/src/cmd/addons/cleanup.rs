@@ -396,11 +396,8 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     // The separated clipping paint that the groups and layers around these keep out of their effect
     // bounds, and the objects left of each group in it.
     let holders = release::clip_paint_holders(d, groups.iter().copied());
-    let listed: HashSet<NodeId> = holders
-        .iter()
-        .filter_map(|id| d.node(*id)?.clip_paint_bounds())
-        .flat_map(|bounds| bounds.paint.iter().copied())
-        .collect();
+    let listed: HashSet<NodeId> =
+        holders.iter().filter_map(|id| d.node(*id)?.clip_paint_bounds()).flat_map(|bounds| bounds.paint.iter().copied()).collect();
     let mut left = HashMap::new();
     let (mut items, mut selected, mut count) = (vec![], vec![], 0);
     for id in &groups {

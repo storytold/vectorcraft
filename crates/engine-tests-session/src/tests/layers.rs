@@ -1594,6 +1594,25 @@ fn reverse_order_keeps_a_clipping_path_in_its_place() {
     }
 }
 
+/// Reverse Order takes top-level layers, which no layer or group holds. A layer and an object in another
+/// one are refused, with no undo step.
+#[test]
+fn reverse_order_takes_top_level_layers() {
+    let mut s = session();
+    let a = s.doc().unwrap().doc.layers[0].id;
+    let art = rect(&mut s, 0.0);
+    let [b, c] = [(); 2].map(|()| id(&run(&mut s, "layer.new", json!({"top": true}))));
+    let order = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
+    assert_eq!(order(&s), [a, b, c]);
+    let steps = undos(&s);
+    assert!(s.execute("layer.reverse", &json!({"ids": [art.0, b.0]})).is_err());
+    assert_eq!((order(&s), undos(&s)), (vec![a, b, c], steps));
+    run(&mut s, "layer.reverse", json!({"ids": [a.0, c.0]}));
+    assert_eq!((order(&s), undos(&s)), (vec![c, b, a], steps + 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(order(&s), [a, b, c]);
+}
+
 #[test]
 fn hide_lock_and_outline_others_and_their_all_counterparts() {
     let mut s = session();
