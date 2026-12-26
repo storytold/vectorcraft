@@ -1908,6 +1908,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         if !expand {
             let mut hidden = image.clone();
             hidden.visible = false;
+            hidden.extras_mut().wrap = None;
             children.push(Arc::new(hidden));
         }
         let paint_of = |tp: &tr::TracedPath| {
@@ -2004,6 +2005,16 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = if expand { None } else { Some(TRACE_NAME.into()) };
+        // A tracing too large for the text wrap leaves it on the hidden image, for Release to give
+        // back and for a smaller tracing of it to take.
+        let wrapped = if src.extras().wrap.is_some() { &src } else { &image };
+        g.take_text_wrap(wrapped);
+        if !expand
+            && g.extras().wrap.is_none()
+            && let Some(hidden) = g.children_mut().and_then(|c| c.first_mut())
+        {
+            Arc::make_mut(hidden).take_text_wrap(wrapped);
+        }
         // Tracing again keeps the tracing's note, tags and URL, including when expanding.
         // Without expansion, it also keeps the tracing's other object settings.
         if is_trace_group(&src) {
@@ -2188,6 +2199,7 @@ pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
             let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
             img.visible = true;
+            img.take_text_wrap(&n);
             out.push(img.id);
             released.put(d, *g, vec![img])?;
         }

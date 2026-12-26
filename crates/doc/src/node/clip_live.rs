@@ -336,6 +336,18 @@ mod tests {
         }
     }
 
+    /// A Repeat that clips is measured with all its instances while the room for copies is limited, and
+    /// the measure, which is kept, takes none of that room.
+    #[test]
+    fn a_live_clip_is_measured_whole_without_room_for_copies() {
+        let clip = clip(&Arc::new(grid(vec![square(1, 0.0, 0.0, 20.0), instance(2, 300.0)])));
+        let (measured, made) = crate::live::with_copy_room(0, || clip.geometric_bounds());
+        assert_eq!(made, crate::live::CopiesMade::default());
+        let measured = measured.unwrap();
+        assert!(measured.width() > 300.0 && measured.height() > 60.0, "three columns and rows: {measured:?}");
+        assert_eq!(clip.geometric_bounds(), Some(measured));
+    }
+
     /// Hidden type in an envelope that clips adds nothing to the region or to its box.
     #[test]
     fn hidden_type_in_an_envelope_adds_nothing_to_its_region() {
