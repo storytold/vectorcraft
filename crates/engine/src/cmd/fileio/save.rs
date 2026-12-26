@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -21,9 +21,10 @@ use vectorcraft_render::effects::stroke::{
 };
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
+use super::load::WrittenFile;
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, load_with, read_document_file,
-    with_compression_pref, write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, is_loss_of, load_with,
+    read_document_file, same_file, with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -699,6 +700,10 @@ pub struct SaveJob {
     /// before anything is written is named as [`super::access::naming_in_error`] names it
     /// ([`SaveJob::naming_refusals`]).
     redact_paths: bool,
+    /// Files written by the job, shared with the copy that finishes it.
+    written: Arc<Mutex<Vec<WrittenFile>>>,
+    /// [`DocState::reverts`] when the job was made.
+    reverts: u64,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -1233,6 +1238,8 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
         stamped,
         boards,
         redact_paths,
+        written: Arc::default(),
+        reverts: st.reverts,
     })
 }
 
@@ -1390,6 +1397,7 @@ impl SaveJob {
         stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
         mut write: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<Value> {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1448,7 +1456,7 @@ impl SaveJob {
                 }
             }
         }
-        for (n, (i, (p, bytes))) in writes.into_iter().enumerate() {
+        for (n, &(i, (p, bytes))) in writes.iter().enumerate() {
             let mut write_one = || {
                 if n == 0 {
                     write(p, bytes)
@@ -1463,6 +1471,7 @@ impl SaveJob {
             } else {
                 write_one()?;
             }
+            self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(p));
         }
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
@@ -1493,6 +1502,7 @@ impl SaveJob {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
             return self.write(|p, b| stream(p, &mut |w| w.write_all(b)));
         };
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         crate::cancel::check()?;
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let doc = self.doc.without_edit_modes();
@@ -1537,6 +1547,7 @@ impl SaveJob {
         };
         let r = stream(path, &mut fill);
         r.map_err(|e| failed.take().unwrap_or(e))?;
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(path));
         // What the file loses first: the status bar shows only the first warning.
         let lost = fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(limited).map(str::to_owned);
         let warnings: Vec<_> = lost.chain(self.known_warnings()).collect();
@@ -1550,7 +1561,17 @@ impl SaveJob {
     /// the stamped baseline. A dialog preview started after a newer edit also keeps the dates
     /// on its baseline when canceled. Saved outside a command a script runs, from the document's
     /// content as it is now, the document is as the person left it ([`DocState::by_script`]).
+    /// A file written over the one the document was read from no longer has what reading left out,
+    /// unless another file has replaced the written one, or a File › Revert has read the document
+    /// again, since.
     pub fn finish(self, st: &mut DocState) {
+        if let Some(source) = st.imported_from.as_deref()
+            && st.reverts == self.reverts
+            && self.written.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(WrittenFile::unreplaced).any(|p| same_file(source, p))
+        {
+            st.imported_from = None;
+            st.import_losses.clear();
+        }
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
             let from_preview_base = Self::stamp_preview_base(st, &self.source, &self.snapshot, self.stamped);
@@ -1784,7 +1805,8 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 
 /// File → Revert: read and decode the saved file first (on any failure the document is left as it
 /// is), then replace the document in its tab. A PDF's text is read as it was when the document
-/// opened (`textAs`).
+/// opened (`textAs`). What reading the file leaves out this time is what a save over it asks about,
+/// unless the document already has the losses of another file it was read from.
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
     let st = s.doc()?;
@@ -1799,6 +1821,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
+    let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let notes: Vec<String> = warnings.into_iter().chain(policy_notes).collect();
     // Back to the saved file: its recovery copy has nothing left to recover.
     let uid = s.doc()?.uid;
@@ -1810,6 +1833,12 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
+    // Another file the document was read from, before a Save As, still holds what that left out.
+    let other = !st.import_losses.is_empty() && st.imported_from.as_deref().is_some_and(|source| !same_file(source, &path));
+    if !other {
+        st.imported_from = (!losses.is_empty()).then(|| path.clone());
+        st.import_losses = losses;
+    }
     if policy_changed {
         st.mark_unsaved();
     }

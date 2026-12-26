@@ -49,6 +49,7 @@ use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
+pub use note_kind::is_loss;
 pub(super) use prepass::Edits;
 use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
@@ -64,6 +65,7 @@ mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod nesting;
+mod note_kind;
 mod scan;
 mod server_transform;
 mod symbol_units;
@@ -525,6 +527,8 @@ pub(crate) fn import_finding(
         im.found.retain(|_, id| retained.contains(id));
     }
     let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
+    // Every import test checks this for the warnings it gets.
+    debug_assert!(im.warnings.iter().all(|w| note_kind::loses(w).is_some()), "a warning without a row in note_kind.rs: {:?}", im.warnings);
     Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
 }
 
