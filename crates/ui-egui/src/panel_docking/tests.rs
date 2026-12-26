@@ -32,6 +32,8 @@ struct Harness {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// The window each frame is drawn in.
     screen: Rect,
+    /// Held by a window from [`settled`], whose runs a test counts.
+    _steady: Option<crate::testing::SteadyInputs>,
 }
 
 impl Harness {
@@ -41,7 +43,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN, _steady: None };
         h.frames(3);
         h
     }
@@ -716,7 +718,7 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
 fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
     const TOOLS: &str = crate::toolbar::TOOLS;
     let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true, "side": "Start"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
     h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
     h.frames(3);
     let layout = h.layout();
@@ -3108,12 +3110,10 @@ fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] 
 }
 
 /// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
-/// settle.
+/// settle. While it lasts, no other test's plug-in or font runs the docked columns ([`crate::testing::steady_inputs`]).
 fn settled() -> Harness {
     let mut h = Harness::new();
-    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
-    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
-    vectorcraft_text::FontDb::global().family_list();
+    h._steady = Some(crate::testing::steady_inputs());
     h.frames(10);
     h
 }

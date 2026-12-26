@@ -604,6 +604,28 @@ fn stop_patch_rejects_invalid_fields_without_edits() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// `colorMode` cmyk gives a stop and a freeform point the inks Document Color Mode gives their
+/// colors, and a stop that is CMYK already keeps its own.
+#[test]
+fn color_mode_cmyk_separates_a_stop_and_a_point_through_the_color_settings() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let ink = Color::cmyk(0.12, 0.34, 0.56, 0.07);
+    let stops = json!([{"offset": 0, "color": "#53aadf"}, {"offset": 1, "color": ink}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    for index in [0, 1] {
+        s.execute("paint.editGradient", &json!({"stop": {"index": index, "colorMode": "cmyk"}})).unwrap();
+    }
+    let want = Color::rgb8(83, 170, 223).separated();
+    let stops = fill_gradient(&s, id).gradient.stops;
+    assert_eq!([stops[0].color, stops[1].color], [want, ink]);
+
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#53aadf"})).unwrap();
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "colorMode": "cmyk"})).unwrap();
+    assert_eq!(fill_gradient(&s, id).freeform.unwrap().points[0].color, want);
+}
+
 #[test]
 fn stop_patch_preserves_other_points_in_a_freeform_default() {
     let mut s = session();

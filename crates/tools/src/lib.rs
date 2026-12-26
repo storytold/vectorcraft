@@ -82,7 +82,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
     nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -231,6 +231,14 @@ pub trait Tool: Send {
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
+    /// Whether the text being edited is point type the tool made, which is discarded when it is
+    /// empty at the end of the edit.
+    fn edits_new_type(&self) -> bool {
+        false
+    }
+    /// Take the point type being edited as type the tool made ([`Self::edits_new_type`]), or as type
+    /// that stays when it is empty.
+    fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -300,6 +308,11 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -641,6 +654,23 @@ pub(crate) mod testutil {
         id
     }
 
+    /// What `t` draws in the color of the Smart Guides, in order.
+    pub fn drawn_smart_guides(t: &dyn Tool, cx: &ToolContext) -> Vec<Overlay> {
+        let guide = |o: &Overlay| match o {
+            Overlay::Path { color, .. }
+            | Overlay::SharedPath { color, .. }
+            | Overlay::Line { color, .. }
+            | Overlay::Anchor { color, .. }
+            | Overlay::CurvePoint { color, .. }
+            | Overlay::Handle { color, .. }
+            | Overlay::Label { color, .. }
+            | Overlay::Distance { color, .. }
+            | Overlay::GridSnapGuide { color, .. } => *color == cx.smart_guide_color,
+            _ => false,
+        };
+        t.overlays(cx).into_iter().filter(guide).collect()
+    }
+
     /// `c` with the guides hidden (View → Hide Guides).
     pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
         ToolContext { guides: false, guides_visible: false, ..*c }
@@ -954,6 +984,41 @@ pub(crate) mod testutil {
         Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0), bars: (0.0, 0.0) })
     }
 
+    /// Where the measurement label `t` shows is.
+    fn measure_label(t: &dyn Tool, c: &ToolContext) -> Option<Point> {
+        t.overlays(c).iter().find_map(|o| if let Overlay::Measure { p, .. } = o { Some(*p) } else { None })
+    }
+
+    /// `drive` uses a tool in the view it is given and returns it with the point its measurement label
+    /// belongs to: the label shows right of and below that point on screen, by the same amount in views
+    /// turned 90° and 180° as in one that is not turned.
+    pub fn check_label_beside_point(what: &str, c: &ToolContext, drive: impl Fn(&ToolContext) -> (Box<dyn Tool>, Point)) {
+        let offset = |deg: f64| {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let (t, at) = drive(&c);
+            crate::select::screen_offset(&c, measure_label(&*t, &c).unwrap_or_else(|| panic!("{what} at {deg}: no label")) - at)
+        };
+        let straight = offset(0.0);
+        assert!(straight.0 > 0.0 && straight.1 > 0.0, "{what}: {straight:?}");
+        for deg in [90.0, 180.0] {
+            let turned = offset(deg);
+            assert!((turned.0 - straight.0).abs() < 0.01 && (turned.1 - straight.1).abs() < 0.01, "{what} at {deg}: {turned:?}, not {straight:?}");
+        }
+    }
+
+    /// `drive` uses a tool in the view it is given; the measurement label it shows for `r` is right of
+    /// and below every corner of `r` on screen, in views turned 90° and 180° too.
+    pub fn check_label_beside_box(what: &str, c: &ToolContext, r: Rect, drive: impl Fn(&ToolContext) -> Box<dyn Tool>) {
+        for deg in [0.0, 90.0, 180.0] {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let label = measure_label(&*drive(&c), &c).unwrap_or_else(|| panic!("{what} at {deg}: no label"));
+            for corner in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+                let (x, y) = crate::select::screen_offset(&c, label - corner);
+                assert!(x > 0.0 && y > 0.0, "{what} at {deg}: {label:?} is ({x}, {y}) from {corner:?}");
+            }
+        }
+    }
+
     pub fn cx<'a>(d: &'a Document, s: &'a Selection, p: &'a PaintDefaults) -> ToolContext<'a> {
         ToolContext {
             doc: d,
@@ -1111,6 +1176,9 @@ pub(crate) mod testutil {
 }
 
 #[cfg(test)]
+mod label_place_tests;
+
+#[cfg(test)]
 mod widget_order_tests;
 
 #[cfg(test)]
@@ -1162,6 +1230,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
