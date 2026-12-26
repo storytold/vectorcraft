@@ -23551,6 +23551,20 @@ Repeater, the envelope's own shape and a blend's spine do not take part. A blend
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
 
+`object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
+give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
+The group's options replace those that a member has, because type uses the options of the outermost object; when the
+group has none, the members keep theirs. With Invert Wrap on, each object holds the type inside it, so two objects that
+lie apart leave the type no room. Type wraps around the clipping path of a clip group, so that path has the group's
+options and the art it clipped has none; when the path is hidden, the objects keep the options they have. The lines
+below can move in three more cases. With a negative offset and without Invert Wrap, type runs into the area of a whole
+group, and afterward into that of each object that takes the options, so it can go between objects that touch or
+overlap. When a group of objects clipped to where they overlap, type wraps around all of them once the clip group is
+taken apart. Area type that was clipped then wraps around the wrap objects stacked above it, as other area type does.
+Build gives the group's options to each object in the lowest layer that holds it, and to area type in every layer. A shape that `shaper.releaseSource` takes out of a Shaper
+Group has the group's options, and so has a shape without its own that is moved out in the Layers panel. The group keeps
+them.
+
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
@@ -23564,12 +23578,14 @@ The limit of 20,000 anchors and subpaths applies here too. When the outline of t
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
 Make Compound Path drops those of a group when the paths in the group are over the limit and larger than its outline.
 Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
-than that of the object it releases, none of them gets its options, however small each one is. A Pathfinder result,
+than that of the object it releases, none of them gets its options, however small each one is. When a clip group
+is taken apart, only its clipping path counts, and the art it clipped does not. A Pathfinder result,
 expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
 is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol and Expand when their
 outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
-its own outline, and the pieces of a path copied out of one count by theirs together. A whole path that leaves a compound
-path always has its options. These rules are VectorCraft's own.
+its own outline against that of the live object it was in, and the pieces of a path copied out of one count by theirs
+together. A whole path without options of its own that leaves a compound path takes its options however large the path is.
+These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
 type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has

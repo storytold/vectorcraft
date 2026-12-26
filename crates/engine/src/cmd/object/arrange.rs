@@ -1,5 +1,5 @@
 use super::align::choice;
-use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
 
 pub(super) enum Arrange {
     Front,
@@ -237,8 +237,8 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let mut out = Vec::with_capacity(children.len());
-            for c in children {
-                let mut c = (**c).clone();
+            for c in n.members_with_text_wrap() {
+                let mut c = Arc::unwrap_or_clone(c);
                 // The clipping path keeps its paint (none, unless painted after Make) and loses the
                 // mark only a clip holds.
                 if *clip {

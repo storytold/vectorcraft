@@ -161,7 +161,19 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
-    wrap_from_holder(wrap_holder_left(d, id, from, to)?, d.node(id)?)
+    let holder = wrap_holder_left(d, id, from, to)?;
+    // The outline of a Live Paint group counts the art drawn in it, also the paths of a compound path,
+    // so that art is no larger than the group was before the move.
+    if is_live_paint(holder) {
+        let mut at = from;
+        while d.node(at).is_some_and(|n| n.visible && matches!(n.kind, NodeKind::Compound { .. })) {
+            at = d.parent_of(at)?;
+        }
+        if at == holder.id {
+            return holder.extras().wrap;
+        }
+    }
+    wrap_from_holder(holder, d.node(id)?)
 }
 
 /// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None
@@ -178,7 +190,8 @@ pub(crate) fn wrap_from_holder(holder: &Node, art: &Node) -> Option<TextWrap> {
 pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<&Node> {
     d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
     let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
-    // The object left last, and whether it is the sources group of the Live Paint group around it.
+    // The object left last, and whether it is the sources group of the Live Paint or Shaper group
+    // around it.
     let (mut left, mut is_sources) = (id, false);
     for at in d.ancestry(from)?.into_iter().rev() {
         let holder = d.node(at).filter(|_| !stays_in.contains(&at))?;
@@ -194,7 +207,9 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
             is_sources = false;
         } else {
             let around = d.parent_of(at).and_then(|p| d.node(p));
-            is_sources = around.is_some_and(|p| is_live_paint(p) && sources(p).is_some_and(|s| s.id == at));
+            is_sources = around.is_some_and(|p| {
+                is_live_paint(p) && sources(p).is_some_and(|s| s.id == at) || super::shaper::source_group(p).is_some_and(|s| s.id == at)
+            });
             if !is_sources {
                 return None;
             }

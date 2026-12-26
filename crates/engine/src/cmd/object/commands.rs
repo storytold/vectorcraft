@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ungroup",
             ["Object"],
             Some("Cmd+Shift+G"),
-            "{ids?: [id…] (selected first; default: the selection), includeClipGroups?: bool (default: the opposite of the ungroupKeepsClippingMasks preference; false: outermost selected clip groups and groups used as clipping paths stay whole and selected, and when the outermost selected objects hold no other group, nothing changes and the reply carries a warning)} Ungroup takes apart only the outermost selected objects: an object selected inside a selected group is not taken apart on its own, and stays selected only when it is a direct member of a group that Ungroup takes apart",
+            "{ids?: [id…] (selected first; default: the selection), includeClipGroups?: bool (default: the opposite of the ungroupKeepsClippingMasks preference; false: outermost selected clip groups and groups used as clipping paths stay whole and selected, and when the outermost selected objects hold no other group, nothing changes and the reply carries a warning)} Ungroup takes apart only the outermost selected objects: an object selected inside a selected group is not taken apart on its own, and stays selected only when it is a direct member of a group that Ungroup takes apart. The shown members take the text wrap options of the group when it has some; in a clip group, the clipping path does and the art it clipped has none",
             has_object_selection,
             ungroup
         ),
