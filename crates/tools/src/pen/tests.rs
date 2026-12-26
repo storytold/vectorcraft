@@ -414,7 +414,7 @@ fn a_click_beside_a_hidden_end_of_an_unselected_path_does_not_continue_it() {
         let mut art = Node::path(id, line, vectorcraft_doc::Appearance::default_art());
         if compound {
             art = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(art)], rule: Default::default() });
-            art.appearance = vectorcraft_doc::Appearance::default_art();
+            art.appearance = vectorcraft_doc::Appearance::default_art().into();
         }
         add_masked_layer(&mut d, craft_geom::Rect::new(left, 350.0, 395.0, 450.0), art);
         let c = cx(&d, &s, &paint);
