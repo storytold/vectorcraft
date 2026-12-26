@@ -59,18 +59,21 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    let own_bpc = own.is_some().then_some(active.settings().bpc);
+    note(InkSource { settings: own.is_none().then(|| Arc::clone(&active)), own_bpc });
+    own.map_or(active, Arc::new)
+}
+
+/// Adds `inks` to what [`watch_inks`] notes on this thread, if it does. One read can turn the inks of
+/// several files into RGB, each through a space of its own: the first of each kind is kept.
+fn note(inks: InkSource) {
     WATCHED.with(|watched| {
-        // One read can turn the inks of several files into RGB, each through a space of its own.
         if let Some(noted) = watched.borrow_mut().as_mut() {
             let noted = noted.get_or_insert_default();
-            if own.is_some() {
-                noted.own_bpc.get_or_insert(active.settings().bpc);
-            } else {
-                noted.settings.get_or_insert_with(|| Arc::clone(&active));
-            }
+            noted.settings = noted.settings.take().or(inks.settings);
+            noted.own_bpc = noted.own_bpc.or(inks.own_bpc);
         }
     });
-    own.map_or(active, Arc::new)
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
@@ -111,6 +114,40 @@ pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     let r = read();
     let noted = WATCHED.with(|watched| watched.borrow_mut().take()).flatten();
     (r, noted)
+}
+
+/// The color settings in effect on a thread that hands work over to another one
+/// ([`crate::depth::with_deep_stack`]), and whether it watches the inks that become RGB.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Handed {
+    /// The settings of [`vectorcraft_color::cms::with_active`], if the thread is inside it.
+    settings: Option<Arc<Cms>>,
+    watched: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Handed {
+    /// Those of this thread.
+    pub(crate) fn over() -> Self {
+        Self { settings: vectorcraft_color::cms::scoped(), watched: WATCHED.with(|watched| watched.borrow().is_some()) }
+    }
+
+    /// Runs `work` on the other thread under them → its result, and the inks noted there for
+    /// [`Self::take_back`].
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+        let work = || match self.settings {
+            Some(settings) => vectorcraft_color::cms::with_active(settings, work),
+            None => work(),
+        };
+        if self.watched { watch_inks(work) } else { (work(), None) }
+    }
+
+    /// Notes, on the thread that handed the work over, the inks [`Self::run`] noted.
+    pub(crate) fn take_back(inks: Option<InkSource>) {
+        if let Some(inks) = inks {
+            note(inks);
+        }
+    }
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
@@ -336,6 +373,21 @@ mod tests {
             let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| noted.changed(&settings(cmyk, bpc)));
             assert_eq!(changed, changes, "{tags:?}");
         }
+    }
+
+    /// Work moved to a thread with a deep stack turns inks into RGB with the color settings in effect
+    /// where it was moved from, and what it notes of them is noted there.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings_and_the_watch_of_the_inks() {
+        let settings = |cmyk: &str| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let magenta = || cmyk_source(None).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| (v * 255.0).round() as u8);
+        let moved = || crate::depth::with_deep_stack(magenta);
+        let (shown, noted) = cms::with_active(settings(cms::DEVICE_CMYK), || watch_inks(moved));
+        assert_eq!(shown, [255, 0, 255]);
+        let noted = noted.expect("noted where the work was moved from");
+        assert!(!noted.changed(&settings(cms::DEVICE_CMYK)) && noted.changed(&settings(cms::GENERIC_CMYK)));
+        let (read, noted) = watch_inks(|| crate::depth::with_deep_stack(|| 1));
+        assert!(read == 1 && noted.is_none(), "no inks became RGB");
     }
 
     /// Only a well-formed RGB profile is stored beside RGB samples.

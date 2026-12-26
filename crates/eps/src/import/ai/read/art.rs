@@ -916,7 +916,10 @@ impl<'a> Reader<'a> {
         // Small 8-bit gray images keep the same channels as large ones. An image
         // in one ink still needs the colorization below.
         let gray8 = channels == 1 && *bits == 8.0 && !image_mask && ink.is_none();
-        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 {
+        // 1-bit CMYK images keep their ink amounts at every size, so they show as a fill in the same
+        // inks does, whatever CMYK space the document is shown through.
+        let cmyk1 = channels == 4 && *bits == 1.0;
+        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 || cmyk1 {
             // An image mask keeps the color that colorizes it, an ink image its ink.
             let colorize = if mask { Some(self.mask_paint()) } else { ink };
             let nodes = self.nodes;
@@ -926,11 +929,12 @@ impl<'a> Reader<'a> {
         }
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps a CMYK
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
-        if channels == 4
-            && *bits == 8.0
-            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None))
-        {
-            return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
+        if channels == 4 {
+            // One that can't be encoded is left to the page's art, as a large image is.
+            return match Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None)) {
+                Some(blob) => self.add_raster(blob, opacity, &m, (w as u32, h as u32), None),
+                None => self.too_large_image(&m, w, h),
+            };
         }
         if mask {
             let paint = self.mask_paint();
@@ -954,13 +958,6 @@ impl<'a> Reader<'a> {
                 };
                 let px = match channels {
                     1 => [s(0); 3],
-                    4 => {
-                        let key = [s(0), s(1), s(2), s(3)];
-                        if self.cmyk_cache.len() > 1 << 16 {
-                            self.cmyk_cache.clear();
-                        }
-                        *self.cmyk_cache.entry(key).or_insert_with(|| cmyk_rgb(key))
-                    }
                     _ => [s(0), s(1), s(2)],
                 };
                 let a = opacity.and_then(|o| o.get(y * w as usize + x)).copied().unwrap_or(255);
@@ -1747,13 +1744,6 @@ pub(super) fn two(v: &str) -> Option<(f64, f64)> {
         [a, b, ..] => Some((*a, *b)),
         _ => None,
     }
-}
-
-/// A CMYK sample in RGB.
-fn cmyk_rgb([c, m, y, k]: [u8; 4]) -> [u8; 3] {
-    let f = |v: u8| f32::from(v) / 255.0;
-    let rgb = vectorcraft_color::Color::cmyk(f(c), f(m), f(y), f(k)).to_rgba8(1.0);
-    [rgb[0], rgb[1], rgb[2]]
 }
 
 /// The colour channels of an image in the colour space `space` (`XN`), else of image type `kind`.
