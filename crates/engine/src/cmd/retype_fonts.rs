@@ -373,9 +373,9 @@ pub(super) fn rank_pieces(
         faces.iter().cloned().chain(found).collect()
     };
     let mut room = super::touching::Room::new(pieces.len());
-    let (mut read, mut limited) = super::touching::read(&search, &mut room, &compared)?;
+    let (mut read, mut limited) = super::touching::read(&search, &mut room, compared)?;
     // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
-    let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, &compared)?;
+    let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
     limited |= left;
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
     let super::touching::Separated { pieces, from, matches, .. } = super::touching::separated(pieces, read, area);

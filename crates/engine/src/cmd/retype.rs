@@ -2408,7 +2408,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         truncated |= limited;
         let united = united::into_found(united, &votes, &mut found);
         // The letters of united shapes vote too, so their neighbors take the same font.
-        let votes = Some(votes).filter(|_| united.is_empty()).unwrap_or_else(|| face_votes(&found));
+        let votes = if united.is_empty() { votes } else { face_votes(&found) };
         let united_pieces = || united.iter().filter_map(|i| pieces.get(*i));
         let rank = |face: u32| votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
         // Most votes, then the least summed distance, then the first (the matches come upright and
