@@ -4715,6 +4715,27 @@ fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) ->
     (with_bound_images(doc, images, &[a, b]), a, b)
 }
 
+/// An empty frame's subset of the same font leaves the story in the one its type is set in, and stays
+/// on the frame.
+#[test]
+fn an_unused_saved_subset_does_not_veto_an_edits_carried_font() {
+    let (doc, a, b) = thread_with_two_subsets("Hi", "", 400.0);
+    let texts = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(texts[1].file_fonts_in_use()[0].key, "second-subset");
+
+    let (_, fonts) = load::fit_in_edited_fonts(&doc, &texts, |_| vec![]);
+    assert_eq!(fonts.len(), 1);
+
+    let mut resized = doc.clone();
+    halve_frame(&mut resized, a);
+    crate::cmd::fileio::reflow_edited_threads(&doc, &mut resized);
+    assert_eq!(imported_frame(&resized, a).plain_text(), "Hi");
+    assert_frame_in_carried_font(imported_frame(&resized, a));
+    let empty = imported_frame(&resized, b);
+    assert!(empty.plain_text().is_empty());
+    assert_eq!(empty.file_fonts_in_use(), texts[1].file_fonts_in_use());
+}
+
 #[test]
 fn a_native_thread_reopens_with_each_frames_saved_subset() {
     assert_native_thread_keeps_saved_subsets("X\n", "iiii", 1000.0);
