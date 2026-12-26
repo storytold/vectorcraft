@@ -235,6 +235,9 @@ fn place(s: &mut Session, id: NodeId, source: NodeId, text: TextObject) -> Resul
             set_text(d, id, text)?;
             Ok(((), false))
         })?;
+        if s.doc()?.selection.objects != [group] {
+            s.select(|_, sel| sel.set([group]))?;
+        }
         return Ok(group);
     }
     // The group of the path the text followed before, which has only that path left in it.

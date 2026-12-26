@@ -26020,7 +26020,8 @@ and the distance. Click to place the text or press Escape to return to the previ
 
 The text follows its path: after an edit that reshapes, moves or transforms the path, the text runs along it again at
 the same distance with its brackets at the same fractions of its length. If the path opens and splits the text's
-span, the longer piece of the span stays. Text moved on its own goes back to its path.
+span, the longer piece of the span stays. If the path closes, text that ran to its end still ends there.
+Text moved on its own goes back to its path.
 If an edit leaves no room at that distance or the offset exceeds the segment or work limit, the text runs on the
 contour itself and keeps its stored distance. It returns to that distance when the offset can be made again.
 Where the distance fits only in separate parts of a path, such as the two ends of a dumbbell, the text

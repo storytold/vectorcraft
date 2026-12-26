@@ -11,13 +11,16 @@
 //! Selection a round handle at the end of the text's line sets the tracking of all of the text
 //! ([`TrackingDrag`], `text.setStyle`). Each drag is one undo step, and Escape cancels it.
 
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
 use craft_geom::{ArcPath, BezPath, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::fitted_text::{FittedPath, contours, fitted, nearest_contour, offset_at};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::objects_on_path::{Held, held};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject};
-use vectorcraft_text::{FitAt, FontDb, Side, TextLayout, fit_to_path, layout, side_of, spacing_scale, upright_spacing_scale};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_text::{FitAt, FontDb, LIGATURE_TRACKING_LIMITS, Side, fit_to_path, layout, side_of, spacing_scale, upright_spacing_scale};
 
 use crate::builder::is_live_group;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -272,10 +275,14 @@ pub struct DistanceDrag {
     contour: SubPath,
     text: TextObject,
     record: FittedPath,
+    /// The distance the text is drawn at when the drag starts: 0 when its own distance has no room.
+    base: f64,
     /// How far to the left of the contour the press was.
     from: f64,
     /// The last distance with room for the text.
     distance: f64,
+    /// Whether a preview has set a distance.
+    previewed: bool,
 }
 
 impl DistanceDrag {
@@ -292,18 +299,21 @@ impl DistanceDrag {
         let source = cx.doc.node(group)?.children()?.iter().find(|n| n.id == record.path)?;
         let contour = contours(source).into_iter().nth(record.contour)?;
         let from = offset_at(&contour, p)?.left;
-        Some(Self { id, source: (**source).clone(), contour, text: text.clone(), record, from, distance: record.distance })
+        let base = if record.type_path(source, text.xf).is_ok() { record.distance } else { 0.0 };
+        Some(Self { id, source: (**source).clone(), contour, text: text.clone(), record, base, from, distance: base, previewed: false })
     }
 
-    /// The preview with the pointer at `p`, and the distance it sets as a label.
-    pub fn drag(&mut self, cx: &ToolContext, p: Point) -> (Action, String) {
+    /// The preview with the pointer at `p`, and the distance it sets as a label. No preview while text
+    /// whose own distance has no room has not moved: it keeps that distance.
+    pub fn drag(&mut self, cx: &ToolContext, p: Point) -> (Option<Action>, String) {
         let moved = offset_at(&self.contour, p).map_or(0.0, |o| (o.left - self.from) * self.record.side(self.text.xf));
-        let distance = snapped(cx, self.record.distance + moved);
+        let distance = snapped(cx, self.base + moved);
         if (FittedPath { distance, ..self.record }).type_path(&self.source, self.text.xf).is_ok() {
             self.distance = distance;
         }
+        self.previewed |= self.distance != self.base || self.base == self.record.distance;
         let params = json!({ "ids": [self.id.0], "distance": self.distance });
-        (Action::Preview("type.pathTextDistance".into(), params), cx.len(self.distance))
+        (self.previewed.then(|| Action::Preview("type.pathTextDistance".into(), params)), cx.len(self.distance))
     }
 }
 
@@ -315,7 +325,8 @@ pub struct TrackingDrag {
     id: NodeId,
     text: TextObject,
     arc: ArcPath,
-    weights: (f64, f64),
+    /// [`tracking_weights`] of the text, measured when a drag first needs them.
+    weights: OnceLock<(f64, f64)>,
     /// Where the handle stands along the type path.
     at: f64,
     /// Where the press was along it.
@@ -357,9 +368,16 @@ impl TrackingDrag {
             let gap = cx.tol(HANDLE_GAP_PX).max(cx.point_tol() + cx.tol(1.0));
             edge + sign * gap / scale
         };
-        at.is_finite().then(|| {
-            let weights = tracking_weights(text, &laid, length);
-            Self { id, text: text.clone(), arc, weights, at, grab: at, start: Point::ZERO, began: false, shown: None }
+        at.is_finite().then(|| Self {
+            id,
+            text: text.clone(),
+            arc,
+            weights: OnceLock::new(),
+            at,
+            grab: at,
+            start: Point::ZERO,
+            began: false,
+            shown: None,
         })
     }
 
@@ -423,7 +441,7 @@ impl TrackingDrag {
             Side::Center => 2.0 * moved,
             Side::End => -moved,
         };
-        let (em, now) = self.weights;
+        let (em, now) = *self.weights.get_or_init(|| tracking_weights(&self.text));
         let tracking = ((now + longer) / em).round().clamp(TRACKING.0, TRACKING.1);
         tracking.is_finite().then_some(tracking)
     }
@@ -444,30 +462,53 @@ impl TrackingDrag {
     }
 }
 
-/// The total tracking weight and current tracking distance in text space.
-fn tracking_weights(text: &TextObject, laid: &TextLayout, length: f64) -> (f64, f64) {
-    let weights = text.runs.iter().map(|r| {
-        let count = r.text.chars().filter(|c| *c != '\n').count() as f64;
-        let em = r.style.size * spacing_scale(&r.style, text.vertical);
-        (count * em / 1000.0, r.style.tracking)
-    });
-    let base = weights.fold((0.0, 0.0), |(em, now), (weight, tracking)| (em + weight, now + weight * tracking));
-    if !text.vertical || text.runs.iter().all(|r| upright_spacing_scale(&r.style) == 1.0) {
+/// The total tracking weight and current tracking distance in text space. Tracking goes after each
+/// cluster of characters that are drawn together, such as a letter with its marks.
+fn tracking_weights(text: &TextObject) -> (f64, f64) {
+    // The drag gives all of the text one tracking, which joins clusters that trackings of their own keep
+    // apart and drops ligatures.
+    let mut tracked = text.clone();
+    tracked.runs.iter_mut().for_each(|r| r.style.tracking = LIGATURE_TRACKING_LIMITS.1 + 1.0);
+    let (em, _) = cluster_weights(&tracked);
+    let first = text.runs.first().map_or(0.0, |r| r.style.tracking);
+    let now = if text.runs.iter().all(|r| r.style.tracking == first) { em * first } else { cluster_weights(text).1 };
+    (em, now)
+}
+
+/// The weight of the clusters of `text` with its own tracking, and the distance that tracking adds.
+fn cluster_weights(text: &TextObject) -> (f64, f64) {
+    let characters = |s: &str| s.chars().filter(|c| *c != '\n').count() as f64;
+    let (mut base, mut room) = ((0.0, 0.0), 1.0);
+    for r in &text.runs {
+        let size = characters(&r.text) * r.style.size;
+        let weight = size * spacing_scale(&r.style, text.vertical) / 1000.0;
+        base = (base.0 + weight, base.1 + weight * r.style.tracking);
+        room += 4.0 * size * spacing_scale(&r.style, false).max(upright_spacing_scale(&r.style));
+    }
+    let own_scale = |r: &TextRun| text.vertical && upright_spacing_scale(&r.style) != 1.0;
+    if text.runs.iter().all(|r| r.text.is_ascii() && !own_scale(r)) {
         return base;
     }
 
-    // Give hidden glyphs room so their orientation also counts toward the drag.
-    let full = (laid.overflow || text.kind.starts_before_path()).then(|| {
-        let mut t = text.clone();
-        let line = SubPath::polyline(&[Point::ZERO, Point::new(2.0 * length.abs() + 1.0, 0.0)], false);
-        t.kind = TextKind::OnPath { path: PathData::single(line), start: 0.0, end: None };
-        layout(FontDb::global(), &t)
-    });
+    // A line with room for all of the text.
+    let mut full = text.clone();
+    let line = SubPath::polyline(&[Point::ZERO, Point::new(room + 2.0 * base.1.abs(), 0.0)], false);
+    full.kind = TextKind::OnPath { path: PathData::single(line), start: 0.0, end: None };
+    // Each cluster by its first byte: its length, its run and whether it stands upright.
+    let mut clusters: BTreeMap<usize, (usize, usize, bool)> = BTreeMap::new();
+    for g in &layout(FontDb::global(), &full).glyphs {
+        clusters.entry(g.byte).or_insert((g.len, g.run, false)).2 |= g.upright;
+    }
     let plain = text.plain_text();
-    full.as_ref().filter(|l| !l.overflow).unwrap_or(laid).glyphs.iter().filter(|g| g.upright).fold(base, |(em, now), g| {
-        let Some(run) = text.runs.get(g.run) else { return (em, now) };
-        let count = plain.get(g.byte..g.byte.saturating_add(g.len)).map_or(0, |s| s.chars().count()) as f64;
-        let extra = count * run.style.size * (upright_spacing_scale(&run.style) - 1.0) / 1000.0;
+    clusters.into_iter().fold(base, |(em, now), (byte, (len, run, upright))| {
+        let Some(run) = text.runs.get(run) else { return (em, now) };
+        let counted = plain.get(byte..byte.saturating_add(len)).map_or(0.0, characters);
+        if counted == 0.0 {
+            return (em, now);
+        }
+        let own = spacing_scale(&run.style, text.vertical);
+        let scale = if upright { upright_spacing_scale(&run.style) } else { own };
+        let extra = run.style.size * (scale - counted * own) / 1000.0;
         (em + extra, now + extra * run.style.tracking)
     })
 }
@@ -625,7 +666,7 @@ mod tests {
             let cx = cx(&d, &s, &p);
             let mut drag = DistanceDrag::at(&cx, on).expect("a press on the text");
             let mut to = |by: f64| {
-                let (Action::Preview(command, params), label) = drag.drag(&cx, on + away * by) else { panic!() };
+                let (Some(Action::Preview(command, params)), label) = drag.drag(&cx, on + away * by) else { panic!() };
                 assert_eq!((command.as_str(), &params["ids"]), ("type.pathTextDistance", &json!([text.0])));
                 let distance = params["distance"].as_f64().unwrap();
                 assert_eq!(label, cx.len(distance));
@@ -747,6 +788,58 @@ mod tests {
             let Some(Action::Preview(command, params)) = actions.last() else { panic!("{actions:?}") };
             assert_eq!(command, "text.setStyle");
             assert!(params["tracking"].as_f64().unwrap() < 500.0, "{params}");
+        }
+    }
+
+    /// A letter with a combining mark takes tracking once.
+    #[test]
+    fn a_letter_with_a_mark_is_tracked_once() {
+        let (mut d, _, text) = fitted_doc();
+        let (selection, paint) = (select(text), paint());
+        // At 20 pt a letter takes 0.02 pt for each unit of tracking.
+        for (content, expected) in [("q", 500.0), ("q\u{301}", 500.0), ("q\u{301}q", 250.0)] {
+            let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
+            let style = vectorcraft_doc::CharStyle { size: 20.0, ..t.first_style() };
+            t.runs = vec![TextRun::new(content, style)];
+            let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
+            assert_eq!(drag.tracking(drag.grab + 10.0), Some(expected), "{content:?}");
+        }
+        // A mark with tracking of its own is apart from its letter until the drag gives both one tracking.
+        for (letter, mark) in [(100.0, 0.0), (0.0, 100.0)] {
+            let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
+            let style = |tracking: f64| vectorcraft_doc::CharStyle { size: 20.0, tracking, ..t.first_style() };
+            t.runs = vec![TextRun::new("q", style(letter)), TextRun::new("\u{301}", style(mark))];
+            let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
+            assert_eq!(drag.tracking(drag.grab + 10.0), Some(600.0), "{letter} {mark}");
+        }
+    }
+
+    /// Text whose distance has no room is drawn on its path, and a small drag starts from there.
+    #[test]
+    fn dragging_text_without_room_starts_on_the_path() {
+        let (mut d, circle, text) = circle_and_text();
+        let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+        let mut placed = fit_to_path(FontDb::global(), t, d.node(circle).unwrap(), 0, -50.0, FitAt::Fraction(0.0)).unwrap();
+        let small = shapes::ellipse(Rect::new(370.0, 370.0, 430.0, 430.0));
+        d.node_mut(circle).unwrap().kind = Node::path(circle, small, Appearance::default_art()).kind;
+        assert!(placed.follow_fitted_path(d.node(circle).unwrap()));
+        assert_eq!(placed.fitted.as_ref().map(|f| f.distance), Some(-50.0));
+        let on = layout(FontDb::global(), &placed).glyphs[1].outline.elements()[0].end_point().unwrap();
+        let on = placed.xf * on;
+        d.node_mut(text).unwrap().kind = NodeKind::Text(Box::new(placed));
+        let group = d.alloc_id();
+        d.wrap(&[circle, text], |children: Vec<Arc<Node>>| Node::group(group, children)).unwrap();
+
+        let center = Point::new(400.0, 400.0);
+        let away = (on - center) / (on - center).hypot();
+        let (s, p) = (select(group), paint());
+        let cx = cx(&d, &s, &p);
+        let mut drag = DistanceDrag::at(&cx, on).expect("a press on the text");
+        assert_eq!(drag.drag(&cx, on + away).0, None, "the text has not moved and keeps its distance");
+        for (by, expected) in [(10.0, 10.0), (-10.0, -10.0), (1.0, 0.0)] {
+            let (Some(Action::Preview(_, params)), _) = drag.drag(&cx, on + away * by) else { panic!("a preview") };
+            let distance = params["distance"].as_f64().unwrap();
+            assert!((distance - expected).abs() < 0.05, "{by}: {distance}");
         }
     }
 

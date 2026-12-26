@@ -174,6 +174,23 @@ fn area_threaded_and_vertical_type_go_along_a_path() {
     assert!(text(&s, vertical).vertical);
 }
 
+/// Text fitted again to the path it follows selects its group, as any other fit does, and a fit that
+/// changes nothing adds no undo step.
+#[test]
+fn fitting_the_text_again_selects_its_group() {
+    let mut s = session();
+    let path = line(&mut s);
+    let id = words(&mut s, "Again");
+    let group = made(&mut s, FIT, json!({"id": id.0, "path": path.0}));
+    let before = steps(&s);
+    for (distance, added) in [(0, 0), (4, 1), (4, 1)] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(made(&mut s, FIT, json!({"path": path.0, "distance": distance})), group);
+        assert_eq!(s.doc().unwrap().selection.objects, [group], "{distance}");
+        assert_eq!(steps(&s), before + added, "{distance}");
+    }
+}
+
 /// The text runs along the path again after the path moves, turns or changes shape, with its
 /// brackets at the same fractions. The text alone goes back to the path.
 #[test]

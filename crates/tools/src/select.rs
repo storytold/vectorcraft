@@ -3720,7 +3720,7 @@ impl SelectionTool {
             self.measure = cx.measurement_labels.then_some((p, distance));
             (self.last_move, self.moved, self.move_copies, self.snapped) = (None, None, false, false);
             self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
-            out.push(preview);
+            out.extend(preview);
             return out;
         }
         if !began {

@@ -92,14 +92,22 @@ impl FittedPath {
 impl TextObject {
     /// Updates the type path to follow `source` and returns whether it changed.
     /// Brackets keep their fractions unless an opening path splits the span.
-    /// In that case, the longer piece stays.
+    /// In that case, the longer piece stays. When the path closes, text that ran to its end still ends there.
     pub fn follow_fitted_path(&mut self, source: &Node) -> bool {
         let Some(fitted) = self.fitted.as_deref().copied() else { return false };
         let Ok(path) = fitted.follow(source, self.xf) else { return false };
         let Some(before) = self.type_path() else { return false };
         let span = if before.is_closed() && !path.is_closed() { self.kind.path_span() } else { None };
+        let closes = !before.is_closed() && path.is_closed();
         if near(&before, &path) || !self.set_type_path(&path) {
             return false;
+        }
+        // Without an end bracket, text on a closed path runs a full turn from its start.
+        if closes
+            && let TextKind::OnPath { start, end: end @ None, .. } = &mut self.kind
+            && *start > 0.0
+        {
+            *end = Some(1.0);
         }
         if let Some((s, e)) = span
             && e >= 1.0
@@ -852,6 +860,24 @@ mod tests {
             t.kind = TextKind::OnPath { path: t.type_path().unwrap(), start, end };
             assert!(t.follow_fitted_path(&open));
             assert_eq!(t.kind.path_span(), Some(expected), "{start} {end:?}");
+        }
+    }
+
+    #[test]
+    fn closing_the_path_keeps_the_end_of_the_span() {
+        let closed = path_node(1, square());
+        let mut open = square();
+        open.closed = false;
+        let open = path_node(1, open);
+        for (start, end, expected) in
+            [(0.25, None, (0.25, 1.0)), (0.0, None, (0.0, 1.0)), (0.25, Some(0.75), (0.25, 0.75)), (0.25, Some(1.0), (0.25, 1.0))]
+        {
+            let mut t = text_on(&open, record(0.0));
+            t.kind = TextKind::OnPath { path: t.type_path().unwrap(), start, end };
+            assert!(t.follow_fitted_path(&closed));
+            assert_eq!(t.kind.path_span(), Some(expected), "{start} {end:?}");
+            assert!(t.follow_fitted_path(&open));
+            assert_eq!(t.kind.path_span(), Some(expected), "open again: {start} {end:?}");
         }
     }
 

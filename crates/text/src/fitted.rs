@@ -28,7 +28,9 @@ pub enum FitAt {
 pub fn fit_to_path(db: &FontDb, t: &TextObject, source: &Node, contour: usize, distance: f64, at: FitAt) -> Result<TextObject, Refused> {
     let on_path = matches!(t.kind, TextKind::OnPath { .. });
     let mut out = t.clone();
-    if out.dynamic_text {
+    // Shrink Text to Fit goes with the area options.
+    let shrinks = matches!(t.kind, TextKind::Area { .. }) && t.area.fit.min_scale().is_some();
+    if out.dynamic_text || shrinks {
         let f = layout(db, &out).fit_scale;
         if f.is_finite() && f != 1.0 {
             out = scaled(&out, f);
@@ -190,6 +192,20 @@ mod tests {
         let drawn = t.first_style().size * layout(FontDb::global(), &t).fit_scale;
         let out = fit(&t, &line(400.0), 0.0, FitAt::Fraction(0.0));
         assert!(!out.dynamic_text && (out.first_style().size - drawn).abs() < 1e-6, "{drawn}");
+    }
+
+    /// Area type that Shrink Text to Fit draws smaller goes along a path at the size it is drawn at.
+    #[test]
+    fn shrunken_area_type_keeps_its_drawn_size() {
+        let frame = [Point::ZERO, Point::new(60.0, 0.0), Point::new(60.0, 30.0), Point::new(0.0, 30.0)];
+        let mut t = text("Several words that overflow");
+        t.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&frame, true)) };
+        t.area.fit = vectorcraft_doc::AreaFit::ShrinkText { min_percent: 20.0 };
+        let scale = layout(FontDb::global(), &t).fit_scale;
+        assert!(scale < 0.9, "the text shrinks: {scale}");
+        let out = fit(&t, &line(800.0), 0.0, FitAt::Fraction(0.0));
+        assert!((out.first_style().size - 20.0 * scale).abs() < 1e-6, "{} {scale}", out.first_style().size);
+        assert!(out.area.fit.min_scale().is_none());
     }
 
     /// The point is where the line starts, its middle or its end, as the text is aligned.
