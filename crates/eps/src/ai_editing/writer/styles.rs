@@ -2312,7 +2312,7 @@ fn type_of(n: &Node) -> Option<&TextObject> {
 /// anywhere else: moved by an effect, or painting a fill and a stroke, whose boxes differ. A placed
 /// gradient that the look doesn't have (hidden, say) gives `None` too: the reader fits it to the
 /// type. So does a gradient that repeats or reflects, whose stops the look repeats over each piece's
-/// own box.
+/// own box, and one too small for the written decimals ([`keeps_its_place`]).
 ///
 /// The reader takes a pattern's place from the look by the pattern's name too, whether a fill or a
 /// stroke, the type's own or its characters', has it there: `None` when the look has a pattern of the
@@ -2344,7 +2344,7 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject) -> Option<(Appearance, Bez
         };
         // The reader takes a stroke that shows only with its gradient in a look that draws anything.
         let shows = || matches!(item, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0) && look.visual_bounds().is_some();
-        if placed.gradient.is_spread() {
+        if placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
             return None;
         }
         let place = placed.geom?;
