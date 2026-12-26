@@ -682,6 +682,7 @@ impl Renderer {
                     }
                 });
                 self.made_again = outer;
+                self.ask_for_placed_files(f, a, &items);
                 self.outline_type_ids.truncate(type_outer);
             }
             _ => {}

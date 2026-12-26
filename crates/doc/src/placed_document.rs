@@ -830,6 +830,11 @@ impl ReadDocument {
         if key == self.key { self.named.0[usize::from(names_brush_owners())].get_or_init(make).clone() } else { make() }
     }
 
+    /// Whether this is the saved preview, one image, and not the file.
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
     /// The art to put in the document that shows the file, in place of the placed document.
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)

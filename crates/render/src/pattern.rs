@@ -612,6 +612,9 @@ fn rasterize_as<T>(
     r.check_plugins(doc);
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
+    for a in &def.art {
+        crate::placed_document::read_reshaped_files(&symbols, a);
+    }
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.contour_fallbacks = 0;

@@ -14,11 +14,16 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
         ("inner-nib", b"nib".as_slice())
     } else if bytes.ends_with(b"bad") {
         ("inner-extent", b"bad".as_slice())
+    } else if bytes.ends_with(b"moved") {
+        ("inner-moved", b"moved inner page".as_slice())
     } else {
         ("inner-extent", b"tall".as_slice())
     };
     d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
     let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if bytes.ends_with(b"moved") {
+        art = reshaped(Arc::new(art), "effect");
+    }
     if bytes.ends_with(b"symbol") {
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
         art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
@@ -927,6 +932,166 @@ fn reshaped(mut placed: Arc<Node>, made: &str) -> Node {
             Node::new(NodeId(60), envelope)
         }
     }
+}
+
+/// `d`, which shows one placed document, with that object given to `make` and what it makes in its
+/// place.
+fn remade(mut d: Document, make: impl FnOnce(&mut Document, Arc<Node>) -> Node) -> Document {
+    let placed = d.remove(NodeId(50)).unwrap();
+    let made = make(&mut d, placed);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, made).unwrap();
+    d
+}
+
+/// On screen, a file not read yet whose placed document only an effect or a live object draws is
+/// read once in the background, not by the frame, and shows in the next frame.
+#[test]
+fn on_screen_a_file_that_only_an_effect_shows_is_read_in_the_background() {
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let with = |mut n: Node, id: &str, params: serde_json::Value| {
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        n
+    };
+    let shadow = || serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100});
+    for what in ["effect", "group effect", "envelope", "new envelope", "shadow", "pathfinder", "symbol", "extrude"] {
+        let key = format!("unread-{what}");
+        let d = remade(doc(&key), |d, placed| match what {
+            "shadow" => with(Arc::unwrap_or_clone(placed), "stylize.dropShadow", shadow()),
+            "pathfinder" => with(Node::group(NodeId(60), vec![placed]), "pathfinder.add", serde_json::json!({})),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+                let instance = Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+                with(instance, "distort.transform", serde_json::json!({"moveH": 4}))
+            }
+            "extrude" => {
+                let params = serde_json::json!({"render": {"mode": "rendered", "quality": "low"}});
+                with(Arc::unwrap_or_clone(placed), vectorcraft_effects::EXTRUDE, params)
+            }
+            made => reshaped(placed, made),
+        });
+        let mut r = Renderer::new();
+        let generation = placed_document::generation();
+        let gate = shut_gate();
+        let before = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        let mut read = 0;
+        d.visit_placed(|_, p| read += usize::from(vectorcraft_doc::placed_document::read_cached(p).is_some()));
+        assert_eq!(read, 0, "{what}: the frame does not read the file");
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(placed_document::pending_for(&key), "{what}: the file is being read");
+        drop(gate);
+        settle();
+        let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+        assert_eq!(made, std::iter::once(key.clone()).collect(), "{what}: the screen is told which file to draw again");
+        assert_ne!(placed_area(&d, &made), Changed::Nothing, "{what}: and it shows somewhere");
+        let after = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        settle();
+        assert!(after != before, "{what}: the file's art shows");
+        assert_eq!(placed_document::scheduled(&key), 1, "{what}: the file is read once");
+        let _read = d.with_placed_art();
+        assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}: as once an export read it");
+    }
+}
+
+/// A file that an effect shows and that can't be read is tried once, not in every frame.
+#[test]
+fn on_screen_a_file_that_an_effect_shows_and_that_cannot_be_read_is_tried_once() {
+    let _serial = serial();
+    let key = "unread-bad";
+    let d = remade(doc_with(key, b"bad effect source"), |_, placed| reshaped(placed, "effect"));
+    for _ in 0..3 {
+        render(&d, true);
+        settle();
+    }
+    assert_eq!(placed_document::scheduled(key), 1);
+}
+
+/// An effect shows the saved preview of a file that can't be read, which is read again once it is let
+/// go.
+#[test]
+fn on_screen_an_effect_shows_the_saved_preview_of_a_file_that_cannot_be_read() {
+    let _serial = serial();
+    let key = "unread-preview";
+    let mut d = remade(doc_with(key, b"bad effect source"), |_, placed| reshaped(placed, "effect"));
+    let preview = |px: [u8; 4]| {
+        let red = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, px.to_vec())
+            .expect("a 1×1 image");
+        let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+        Arc::new(png.to_vec())
+    };
+    let mut blob = d.images.get(key).unwrap().clone();
+    blob.proxy = Some(preview([255, 0, 0, 255]));
+    d.images.insert(key.into(), blob.clone());
+    render(&d, true);
+    settle();
+    assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "the preview shows");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1);
+    // Another preview takes the place of the one kept, which is let go.
+    let other = ImageBlob { proxy: Some(preview([0, 255, 0, 255])), ..blob };
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read_saved_preview(p, &other).is_some()));
+    render(&d, true);
+    settle();
+    assert_eq!(placed_document::scheduled(key), 2, "it is asked for again");
+    assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "and shows again");
+}
+
+/// A file placed in a file that an effect shows is read in the background as well, also when the
+/// outer file was read when it was placed, and its read tells the screen to draw the outer file.
+#[test]
+fn on_screen_a_file_placed_in_a_file_that_an_effect_shows_is_read() {
+    let _serial = serial();
+    let key = "unread-outer";
+    let d = remade(doc_with(key, b"nested-extent"), |_, placed| reshaped(placed, "envelope"));
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read(p, &bytes).is_some(), "the outer file is read"));
+    let generation = placed_document::generation();
+    let gate = shut_gate();
+    assert_eq!(render(&d, true).pixel(50, 30), [255; 4], "the inner file is not read yet");
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+    assert_eq!(made, std::iter::once(key.to_string()).collect());
+    assert_eq!(render(&d, true).pixel(50, 30), [0, 0, 255, 255], "the inner file's art shows");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1, "the files are read once");
+    // Another read of the inner file takes the place of the one kept, which is let go.
+    let mut inner = vec![];
+    d.visit_placed(|_, p| inner.push(PlacedDocument { key: "inner-extent".into(), ..p.clone() }.within(p)));
+    let page = blue_page(&inner[0], b"tall").expect("the inner file");
+    vectorcraft_doc::placed_document::prime(&inner[0], Arc::new(b"tall".to_vec()), page);
+    render(&d, true);
+    settle();
+    assert_eq!(placed_document::scheduled(key), 2, "the inner file is asked for again once its read is let go");
+}
+
+/// The bitmap of a file, and the file drawn exactly, show the art that an effect in the file makes
+/// of a file placed there that was not read before.
+#[test]
+fn a_placed_file_shows_the_file_placed_in_it_with_an_effect() {
+    let _serial = serial();
+    for progressive in [true, false] {
+        let d = doc_with(&format!("moved-outer-{progressive}"), b"nested-extent moved");
+        render(&d, progressive);
+        settle();
+        assert_eq!(render(&d, progressive).pixel(50, 30), [0, 0, 255, 255], "progressive: {progressive}");
+    }
+}
+
+/// A pattern tile shows the art that an effect in it makes of a placed file not read before.
+#[test]
+fn a_pattern_tile_shows_a_placed_file_with_an_effect() {
+    let _serial = serial();
+    let d = remade(doc("tile-moved"), |d, _| {
+        let card = reshaped(Arc::new(placed_node(51, "tile-moved", 40.0, 20.0, Affine::IDENTITY)), "effect");
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(card)]);
+        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(def);
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Cards"), Paint::None, 0.0);
+        Node::path(NodeId(60), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), look)
+    });
+    assert_eq!(render(&d, true).pixel(60, 30), [0, 0, 255, 255]);
 }
 
 /// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its
