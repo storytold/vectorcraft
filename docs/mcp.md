@@ -22911,7 +22911,8 @@ Conflict, each only about the characters as they paste there. OK pastes what the
 holds then at the selection the question was asked for, or pastes nothing, with a message, when the clipboard has no
 text any more, that type is no longer being edited or its text has changed. A paste that waited behind another paste
 is the exception: OK pastes the characters its question was about, whatever was copied since. Cancel pastes nothing.
-`text.paste` and a script's `app.paste()` do not ask.
+`text.paste` and a script's `app.paste()` do not ask. Neither does Paste of a lone straight quote that Use Typographer's
+Quotes sets as the document's quote: it goes in without the copied formatting, in the look of the text around it.
 The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
 resources are one undo step, which typing does not join. A paste that leaves the text as it was and brings nothing in
 makes no undo step, so Undo then takes back the edit before it. In threaded text, the Type tool goes on after the

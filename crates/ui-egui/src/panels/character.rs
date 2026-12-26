@@ -1611,8 +1611,14 @@ fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool,
         // What the Type tool copied last, while the clipboard still holds it.
         let ours = app.placing.takes_internal_clipboard() || app.type_paste_has_our_clipboard();
         let copied = if !plain && ours { app.session.clipboard.type_range.clone() } else { None };
-        // A clipboard may give line breaks back as CR LF.
-        if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
+        let v = app.view_info();
+        // A clipboard may give line breaks back as CR LF. Text that the tool changes, such as a lone straight quote with
+        // Use Typographer's Quotes on, goes in plain, so nothing is asked about its colors.
+        let copied = copied.filter(|f| {
+            let text = f.text();
+            text == s.replace("\r\n", "\n") && app.session.tool_text_inserts(&s, &text, v)
+        });
+        if let Some(f) = copied {
             let mut copy = json!(*f);
             // The document gets the resources of the copied characters with them.
             if app.session.active().is_some_and(|st| app.session.clipboard.type_brings_resources(st)) {

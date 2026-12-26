@@ -296,6 +296,32 @@ fn pastes_without_a_conflict_ask_nothing() {
     pasted(&mut app, "edit.paste", json!({}), "abHi");
 }
 
+/// A copied straight quote that Use Typographer's Quotes changes goes in as the document's quote, without its swatch,
+/// so nothing asks about that swatch. With the option off, the same paste brings the swatch and asks.
+#[test]
+fn a_straight_quote_that_pastes_as_another_quote_asks_nothing() {
+    let (mut app, _, _board) = copied(0, 2);
+    run(&mut app, "document.activate", json!({"index": 0}));
+    let source = new_type(&mut app, "6\"");
+    run(&mut app, "paint.setFill", json!({"ids": [source], "swatch": "Brand"}));
+    copy_type(&mut app, source, 1, 2);
+    run(&mut app, "document.activate", json!({"index": 1}));
+    let into = new_type(&mut app, "ab");
+    edit_type(&mut app, into, 2, 2);
+    assert_eq!(run(&mut app, "edit.paste", json!({})), Value::Null);
+    assert!(swatch_conflict::id(&app).is_none());
+    assert_eq!((type_at(&app, into).runs.len(), text_at(&app, into)), (1, "ab\u{201D}".into()), "in the look of the text around it");
+    assert_eq!(brands(&app), ["Brand"]);
+
+    run(&mut app, "document.setup", json!({"typographersQuotes": false}));
+    let into = new_type(&mut app, "ab");
+    edit_type(&mut app, into, 2, 2);
+    paste_asks(&mut app);
+    answer(&mut app, "add");
+    assert_eq!(text_at(&app, into), "ab\"");
+    assert_eq!(fill_of(&app, into, "\""), (Some("Brand 2".into()), Color::from_hex("#ff0000").unwrap()));
+}
+
 /// While the question is open: a selection moved in the type goes back for the paste, and a changed text, an edit that
 /// ended and another document made active each get no characters.
 #[test]
@@ -311,7 +337,7 @@ fn what_changes_while_the_question_is_open() {
     /// Something that happens to the type with the given id.
     type Change = fn(&mut VectorcraftApp, u64);
     // Each with the text the type has then.
-    let changes: [(Change, &str); 3] = [
+    let changes: [(Change, &str); _] = [
         (|app, into| drop(app.session.execute("text.setText", &json!({"id": into, "text": "wxyz"})).unwrap()), "wxyz"),
         (
             |app, _| {

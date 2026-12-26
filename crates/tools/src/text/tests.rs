@@ -926,7 +926,29 @@ fn a_paste_that_brings_resources_passes_the_answers_on() {
     let copy = |clipboard: Value| json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": clipboard});
     let answers = json!({"swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
     assert_eq!(tool.check_option("copy", &copy(answers.clone())), Ok(()));
-    assert!(tool.check_option("copy", &copy(json!({"end": 0}))).unwrap_err().contains("swatchConflict?, profileMismatch?"));
+    for taken in [
+        json!({"swatchConflict": "merge", "profileMismatch": "preserveNumbers"}),
+        json!({"swatchConflict": null, "profileMismatch": {"rgb": "convert", "cmyk": "preserveNumbers"}}),
+        json!({}),
+        json!(true),
+        json!(false),
+    ] {
+        assert_eq!(tool.check_option("copy", &copy(taken.clone())), Ok(()), "{taken}");
+    }
+    for refused in [
+        json!({"end": 0}),
+        json!({"end": null}),
+        json!({"swatchConflict": true}),
+        json!({"swatchConflict": "convert"}),
+        json!({"swatchConflict": {"Brand": 1}}),
+        json!({"profileMismatch": 42}),
+        json!({"profileMismatch": "merge"}),
+        json!({"profileMismatch": {"rgb": null}}),
+        json!({"profileMismatch": {"lab": "convert"}}),
+    ] {
+        let error = tool.check_option("copy", &copy(refused.clone())).unwrap_err();
+        assert!(error.contains("swatchConflict?, profileMismatch?"), "{refused}: {error}");
+    }
     tool.set_option("copy", &copy(answers));
     let acts = tool.text_input(&cx(&d, &sel, &p), "xyz");
     let [Action::Exec(cmd, params), Action::Notify(_)] = &acts[..] else { panic!("{acts:?}") };

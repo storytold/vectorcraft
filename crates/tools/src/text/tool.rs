@@ -9,7 +9,7 @@ use super::{
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
 /// `clipboard` beside its keys when `text.paste` is to paste it ([`from_clipboard`]).
 fn copy_option(v: &Value) -> Option<TypeFragment> {
-    let answers = |c: &Value| c.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "swatchConflict" | "profileMismatch")));
+    let answers = |c: &Value| c.as_object().is_some_and(|o| o.iter().all(|(k, a)| paste_answer(k, a)));
     if v.get("clipboard").is_some_and(|c| !c.is_boolean() && !answers(c)) {
         return None;
     }
@@ -18,6 +18,25 @@ fn copy_option(v: &Value) -> Option<TypeFragment> {
         return Some(TypeFragment { runs, ..Default::default() });
     }
     serde_json::from_value(v.clone()).ok()
+}
+
+/// Whether `text.paste` takes `value` as its answer `key`: one choice for everything the question is
+/// about, or an object with a choice for each swatch or color model; null is no answer.
+fn paste_answer(key: &str, value: &Value) -> bool {
+    let one = |v: &Value| match key {
+        "swatchConflict" => matches!(v.as_str(), Some("merge" | "add")),
+        "profileMismatch" => matches!(v.as_str(), Some("preserveNumbers" | "convert")),
+        _ => false,
+    };
+    match value {
+        Value::Null => matches!(key, "swatchConflict" | "profileMismatch"),
+        Value::Object(each) => match key {
+            "swatchConflict" => each.values().all(one),
+            "profileMismatch" => each.iter().all(|(model, v)| matches!(model.as_str(), "rgb" | "cmyk") && one(v)),
+            _ => false,
+        },
+        v => one(v),
+    }
 }
 
 /// The `clipboard` key of a `copy` option as [`TypeTool::from_clipboard`] keeps it: `true`, or the
@@ -248,6 +267,9 @@ impl Tool for TypeTool {
             out.extend(self.start_typed_list(cx));
         }
         out
+    }
+    fn text_as_inserted(&self, cx: &ToolContext, s: &str) -> Option<String> {
+        self.input_text(cx, s)
     }
     /// Handle an editing key: ignore keys while an IME composes, remap arrows in vertical text, step
     /// type attributes with Alt, and otherwise edit, navigate or end the session.
