@@ -1167,6 +1167,11 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     } else {
         return;
     };
+    add_note(app, note);
+}
+
+/// Insert `note` after the current status message and update the indexes of existing notes.
+pub(crate) fn add_note(app: &mut VectorcraftApp, note: String) {
     let status = app.ui.status.clone();
     let mut notes = app
         .ui

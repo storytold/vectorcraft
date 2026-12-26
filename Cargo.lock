@@ -1606,11 +1606,15 @@ name = "craft-artcraft-account"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=42439cfceb6a8278da61ec4f8c79baa960912d06#42439cfceb6a8278da61ec4f8c79baa960912d06"
 dependencies = [
+ "craft-atomic",
  "craft-image-codecs",
  "craft-suite-account",
+ "getrandom 0.3.4",
  "jiff",
  "log",
  "serde_json",
+ "sha2 0.10.9",
+ "time",
  "ureq",
 ]
 
@@ -5273,6 +5277,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -9437,6 +9442,7 @@ dependencies = [
  "craft-cdr",
  "craft-nightly",
  "craft-svg",
+ "dirs",
  "eframe",
  "egui",
  "egui_extras",
