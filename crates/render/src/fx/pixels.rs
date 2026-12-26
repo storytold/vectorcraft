@@ -11,6 +11,7 @@ use super::raster::{
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
+use super::work::RepeatCharge;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
@@ -143,8 +144,8 @@ struct PixelDraw<'a, 'f> {
     space: &'a effects::PixelSpace,
 }
 
-/// The work allowances besides band pixels that the live and coverage draws share.
-type BitmapWork = (u64, u64, u64, u64, u32);
+/// The work counters that the live and coverage draws share, apart from band pixels.
+type BitmapWork = (u64, u64, u64, u64, u32, u64, RepeatCharge);
 
 /// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
 pub(crate) struct DrawWork {
@@ -156,8 +157,11 @@ pub(crate) struct DrawWork {
 impl DrawWork {
     /// These charges, with each counter raised to that of `other`.
     pub(super) fn with_most_work(self, other: &Self) -> Self {
-        let ((a, b, c, d, e), other) = (self.counters, other.counters);
-        Self { counters: (a.max(other.0), b.max(other.1), c.max(other.2), d.max(other.3), e.max(other.4)), ..self }
+        let ((a, b, c, d, e, g, charge), other) = (self.counters, other.counters);
+        Self {
+            counters: (a.max(other.0), b.max(other.1), c.max(other.2), d.max(other.3), e.max(other.4), g.max(other.5), charge.max(other.6)),
+            ..self
+        }
     }
 }
 
@@ -798,6 +802,8 @@ impl Renderer {
         let banded = !inside_band && draws_in_bands(frame.opts);
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
         let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work);
+        let repeat_symbols = self.repeat_symbol_nodes;
+        let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
         let mut cmy = vello_cpu::Pixmap::new(w, h);
         let ((), cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }));
@@ -811,7 +817,8 @@ impl Renderer {
         } else {
             (self.band_extra_symbol_nodes, self.band_extra_stack_work) = band_work;
         }
-        self.symbol_nodes = budgets.0;
+        (self.symbol_nodes, self.repeat_symbol_nodes) = (budgets.0, repeat_symbols);
+        let cmy_repeat_charge = std::mem::replace(&mut self.repeat_charge, repeat_charge);
         if !banded {
             self.stack_work = budgets.4;
         }
@@ -819,6 +826,7 @@ impl Renderer {
         let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
         });
+        self.repeat_charge = self.repeat_charge.max(cmy_repeat_charge);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
@@ -1428,13 +1436,15 @@ impl Renderer {
             draw(r, opts)
         });
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
-        let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
+        let (symbols, stacks, band_symbols, band_stacks, twice_drawn, repeat_symbols, repeat_charge) = self.bitmap_work();
         self.set_bitmap_work((
             symbols.max(live_work.0),
             stacks.max(live_work.1),
             band_symbols.max(live_work.2),
             band_stacks.max(live_work.3),
             twice_drawn.max(live_work.4),
+            repeat_symbols.max(live_work.5),
+            repeat_charge.max(live_work.6),
         ));
         self.rasterize_band = match (live_band, self.rasterize_band) {
             (Some(WorkDenied), _) | (_, Some(WorkDenied)) => Some(WorkDenied),
@@ -1458,12 +1468,16 @@ impl Renderer {
 
     /// Save the counters shared by the Bitmap's two passes.
     fn bitmap_work(&self) -> BitmapWork {
-        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.twice_drawn)
+        let bands = (self.band_extra_symbol_nodes, self.band_extra_stack_work);
+        (self.symbol_nodes, self.stack_work, bands.0, bands.1, self.twice_drawn, self.repeat_symbol_nodes, self.repeat_charge)
     }
 
     /// Restore the counters shared by the Bitmap's two passes.
     fn set_bitmap_work(&mut self, work: BitmapWork) {
-        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.twice_drawn) = work;
+        (self.symbol_nodes, self.stack_work) = (work.0, work.1);
+        (self.band_extra_symbol_nodes, self.band_extra_stack_work) = (work.2, work.3);
+        (self.twice_drawn, self.repeat_symbol_nodes) = (work.4, work.5);
+        self.repeat_charge = work.6;
     }
 
     /// Draw the chain's source or the finished coverage when both passes need to run the chain.
@@ -1749,6 +1763,8 @@ impl Renderer {
         #[cfg(test)]
         BAND_DESTINATION.set(data.as_ptr() as usize);
         let work = (self.symbol_nodes, self.stack_work);
+        let repeat_charge = self.repeat_charge;
+        let mut largest_repeat_charge = repeat_charge;
         let mut largest_charge = (0, 0);
         // Several bands can each charge up to the stack budget, which may be u64::MAX.
         let mut total_charge = (0_u128, 0_u128);
@@ -1768,6 +1784,7 @@ impl Renderer {
                 break;
             }
             (self.symbol_nodes, self.stack_work) = work;
+            self.repeat_charge = repeat_charge;
             #[cfg(test)]
             if BAND_STACK_WORK.get() > 0 {
                 let _ = self.charge_stack_work(BAND_STACK_WORK.get());
@@ -1776,6 +1793,7 @@ impl Renderer {
             // Only the kept image contributes stroke warnings to the enclosing draw.
             let (image, band_lobe_fallback) = without_lobe_fallback(|| with_lobe_fallback(|| self.rasterize_image(f, r, *part, Some(rect), paint)));
             lobe_fallback |= band_lobe_fallback;
+            largest_repeat_charge = largest_repeat_charge.max(self.repeat_charge);
             (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = live;
             let charge = (self.symbol_nodes.saturating_sub(work.0), self.stack_work.saturating_sub(work.1));
             largest_charge = (largest_charge.0.max(charge.0), largest_charge.1.max(charge.1));
@@ -1806,6 +1824,7 @@ impl Renderer {
         }
         let rejection = self.rasterize_band.take().filter(|status| matches!(status, Rejected | WorkDenied));
         let charged = if rejection.is_some() { (0, 0) } else { largest_charge };
+        self.repeat_charge = if rejection.is_some() { repeat_charge } else { largest_repeat_charge };
         (self.symbol_nodes, self.stack_work) = (work.0.saturating_add(charged.0), work.1.saturating_add(charged.1));
         let extra_symbols = u64::try_from(total_charge.0 - u128::from(charged.0)).unwrap_or(u64::MAX);
         let extra_stacks = u64::try_from(total_charge.1 - u128::from(charged.1)).unwrap_or(u64::MAX);
@@ -2093,6 +2112,7 @@ impl Renderer {
             let content = Content {
                 node: n,
                 owner: None,
+                instance: None,
                 cache: Some((j + 1) << 8),
                 reach,
                 object: reach,

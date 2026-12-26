@@ -1438,6 +1438,76 @@ fn the_effects_around_a_symbol_instance_charge_its_symbol_once() {
     }
 }
 
+/// The draws that stacked shadows add to a symbol instance are counted apart from the frame's symbol
+/// budget, up to a limit of their own. Past it, each draw is charged to the frame, which stops them.
+#[test]
+fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
+    use crate::renderer::{REPEAT_SYMBOL_START, SYMBOL_START};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let limited = |d: &Document, room: u64, repeats: u64| {
+        let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - room);
+        let repeat_start = REPEAT_SYMBOL_START.replace(MAX_SYMBOL_NODES - repeats);
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let image = draw_with(&mut renderer, d);
+        SYMBOL_START.set(start);
+        REPEAT_SYMBOL_START.set(repeat_start);
+        let counts = (renderer.symbol_nodes - (MAX_SYMBOL_NODES - room), renderer.repeat_symbol_nodes - (MAX_SYMBOL_NODES - repeats));
+        (image, counts)
+    };
+    let counted = |d: &Document, room: u64, repeats: u64| limited(d, room, repeats).1;
+    let shadows = 40;
+    let stack = || (0..shadows).map(|_| hard_shadow()).collect::<Vec<_>>();
+
+    let mut d = art_doc(Art::Symbol, &[stack()]);
+    nest_mark(&mut d);
+    // A group and the instance in it, and the group of two boxes that one shows.
+    let each = 2 + 3;
+    assert_eq!(counted(&d, 1_000, 1_000), (each, shadows * each), "every shadow draws the symbols again");
+    assert_eq!(counted(&d, 1_000, 10 * each), ((1 + 30) * each, 10 * each), "the frame is charged for 30 of the 40 shadows");
+    assert_eq!(counted(&d, 3 * each, 0), (3 * each, 0), "the frame has room for three draws");
+
+    // The shadows of an instance nested in another one with a shadow: the frame is charged for its
+    // symbol, and their draws are counted.
+    let mut d = art_doc(Art::Symbol, &[vec![hard_shadow()]]);
+    nest_mark(&mut d);
+    let mut art = (*d.symbols[0].art).clone();
+    Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.effects =
+        stack().into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    d.symbols[0].art = Arc::new(art);
+    assert_eq!(counted(&d, 1_000, 1_000), (each, each + 2 * shadows * 3), "the outer shadow draws every nested one again");
+
+    let turn = ("distort.transform", json!({"rotate": 30}));
+    for (effects, shared) in
+        [(vec![hard_shadow()], false), (vec![white_raster(), turn, hard_shadow()], false), (vec![white_raster(), hard_shadow()], true)]
+    {
+        let what = format!("{effects:?}");
+        let d = art_doc(Art::Symbol, &[effects]);
+        let (image, counts) = limited(&d, 3, 0);
+        assert_eq!(counts, (3, 0), "{what}: only the instance is charged");
+        let [red, green, _, alpha] = pixel(&image, 20, 20);
+        assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
+        let green_pixels = image.pixels.chunks_exact(4).filter(|p| p[1] > 200 && p[0] < 50).count();
+        if shared {
+            assert!(green_pixels > 0, "{what}: the shadow uses the same image as the red art");
+        } else {
+            assert_eq!(green_pixels, 0, "{what}: the shadow has no room");
+        }
+    }
+
+    // A shadow in the darkened colors of the image, 40 points to its right, is cast by an image of its own.
+    let darkness = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 40, "y": 0, "blur": 0, "shade": "darkness", "darkness": 25}));
+    let d = art_doc(Art::Symbol, &[vec![white_raster(), darkness]]);
+    let beside = |r: &Rendered| r.pixels.chunks_exact(4).enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
+    let (denied, _) = limited(&d, 3, 0);
+    let [red, green, _, alpha] = pixel(&denied, 20, 20);
+    assert!(alpha == 255 && red > 200 && green < 50, "the red art shows");
+    assert_eq!(beside(&denied), 0, "a shadow without room leaves no white patch");
+    let (admitted, _) = limited(&d, 3, 1_000);
+    assert!(beside(&admitted) > 0, "the shadow shows when it has room");
+}
+
 /// Symbols nested in each other, each instance with a shadow, are charged for the draws that the shadows
 /// add: every level doubles the draws of the levels in it.
 #[test]

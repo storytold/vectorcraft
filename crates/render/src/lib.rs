@@ -491,6 +491,14 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
+    /// Objects of symbol art that the shadows and glows of symbol instances drew again in this frame
+    /// without charging `symbol_nodes`, up to [`vectorcraft_doc::MAX_SYMBOL_NODES`]. A draw that starts
+    /// below that can pass it by the nested symbols it holds.
+    repeat_symbol_nodes: u64,
+    /// What the raster effects of the symbol instance being drawn charged the frame.
+    repeat_charge: fx::RepeatCharge,
+    /// The content of raster effects is drawn to cast a shadow or glow around it, not as itself.
+    fx_casting: bool,
     /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
     /// shared draws included.
     band_pixels: fx::BandPixels,
