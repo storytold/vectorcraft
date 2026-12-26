@@ -40,6 +40,15 @@ pub(super) struct TypeNotes {
 }
 
 impl TypeNotes {
+    /// Adds what `other` says, about other type of the file.
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.taller += other.taller;
+        self.deeper += other.deeper;
+        self.tabs_left_out |= other.tabs_left_out;
+        self.kinsoku_left_out |= other.kinsoku_left_out;
+        self.mojikumi_left_out |= other.mojikumi_left_out;
+    }
+
     /// Counts the paragraph settings left out of `story`, which a text object has just been made from
     /// (making it can leave out more tab stops, see [`Story::tabs_left_out`]).
     fn left_out_of(&mut self, story: &Story) {
