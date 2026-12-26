@@ -684,15 +684,18 @@ impl Session {
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
-        let (targets, groups, art) = match o.in_layers {
-            true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
-            false => whole_document(doc, &o),
-        };
-        let mut r = with_trim_inner_lobes(trim, || report_targets(&art, targets, &groups, &o))?;
-        // The highlight and its bounds leave out the template layers too.
-        if let Cow::Owned(art) = art {
-            r.prepared.get_or_insert(art);
-        }
+        let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
+            let (targets, groups, art) = match o.in_layers {
+                true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
+                false => whole_document(doc, &o),
+            };
+            let mut r = report_targets(&art, targets, &groups, &o)?;
+            // The highlight and its bounds leave out the template layers too.
+            if let Cow::Owned(art) = art {
+                r.prepared.get_or_insert(art);
+            }
+            Ok(r)
+        })?;
         Ok((o, r))
     }
 }
