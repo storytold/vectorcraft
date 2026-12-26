@@ -69,6 +69,24 @@ fn automatic_align_reaches_the_align_steps_of_a_recorded_batch_run() {
     assert_eq!(actions[1].steps[0].params, batch, "the stored Batch run keeps its recorded Align target");
 }
 
+/// Accelerated playback runs the steps as one batch, which remembers the paint of each `standalonePaints` step.
+#[test]
+fn accelerated_playback_remembers_the_paint_of_each_standalone_step() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let before = app.session.last_gradient.clone();
+    let stops = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
+    let batch = json!({"commands": [
+        {"command": "paint.setFill", "params": {"gradient": {"stops": stops}}, "standalonePaints": true},
+        {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
+    ]});
+    app.ui.actions.replace(ActionList::new());
+    push_set(&mut app, "Test", vec![action("Paint", &[("command.batch", batch)])]);
+    play(&mut app, 0, 0).unwrap();
+    assert_ne!(app.session.last_gradient, before);
+    assert_eq!(app.session.last_solid.to_hex(), "#ff0000");
+}
+
 /// Actions recorded with Align to Artboard and Paste in Place, and the default Center on
 /// Artboard, play on the artboard active when they play, not on the one active when they were
 /// recorded.
@@ -1054,24 +1072,6 @@ fn a_script_playing_a_recorded_drawing_keeps_its_explicit_new_art_paint() {
         let fill = &app.session.active().unwrap().doc.node(NodeId(next)).unwrap().appearance.fill().unwrap().paint;
         assert_eq!(*fill, if keep_paint { explicit } else { original }, "script={script}");
     }
-}
-
-/// Accelerated playback runs the steps as one batch, which remembers the paint of each `standalonePaints` step.
-#[test]
-fn accelerated_playback_remembers_the_paint_of_each_standalone_step() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let before = app.session.last_gradient.clone();
-    let stops = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
-    let batch = json!({"commands": [
-        {"command": "paint.setFill", "params": {"gradient": {"stops": stops}}, "standalonePaints": true},
-        {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
-    ]});
-    app.ui.actions.replace(ActionList::new());
-    push_set(&mut app, "Test", vec![action("Paint", &[("command.batch", batch)])]);
-    play(&mut app, 0, 0).unwrap();
-    assert_ne!(app.session.last_gradient, before);
-    assert_eq!(app.session.last_solid.to_hex(), "#ff0000");
 }
 
 #[test]
