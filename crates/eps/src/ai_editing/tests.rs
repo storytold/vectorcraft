@@ -18474,6 +18474,46 @@ fn a_cmyk_documents_default_graph_lines_stay_live() {
     }
 }
 
+/// In a CMYK document's file, markers in a color that shows near the default one of their series are
+/// taken for it beside a line in the default color, and keep their own color without a line. Markers in
+/// the CMYK equivalent of the default color are the graph's own either way.
+#[test]
+fn a_cmyk_documents_markers_without_a_line_keep_a_color_near_the_default_one() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{ColorMode, default_series_color};
+
+    // The second series' default color is a gray.
+    let default = default_series_color(1, ColorMode::Rgb);
+    let Color::Cmyk { c, m, y, k } = crate::ai_ops::in_mode(default, ColorMode::Cmyk) else { panic!("{default:?} isn't converted") };
+    let near = Color::cmyk(c + 0.01, m + 0.01, y + 0.01, k + 0.01);
+    for (fill, line, kept) in [(near, true, false), (near, false, true), (default, true, false), (default, false, false)] {
+        let what = format!("{fill:?}, with a line: {line}");
+        let mut doc = sample_graph("line with markers");
+        doc.color_mode = ColorMode::Cmyk;
+        let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+        graph.extras_mut().graph.as_mut().unwrap().connect_points = line;
+        let series = graph.children_mut().unwrap().iter_mut().filter(|c| c.extras().series_index.is_some());
+        for (s, group) in series.enumerate() {
+            let marks = Arc::make_mut(group).children_mut().unwrap();
+            marks.retain(|p| line || p.appearance.fill_paint().color().is_some());
+            let marker = marks.last_mut().unwrap();
+            if s == 1 {
+                Arc::make_mut(marker).appearance = Appearance::basic(solid(fill), Paint::None, 0.0).into();
+            }
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        let read = sample::graphs(&read_back(&doc));
+        assert_eq!(read.len(), 1, "{what}");
+        let slot = &read[0].0.series_paints[1];
+        assert_eq!(slot.fill.is_some(), kept, "{what}: {slot:?}");
+        if let Some(read) = slot.fill.as_ref().and_then(Paint::color) {
+            let off = read.to_rgb().iter().zip(near.to_rgb()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1e-3, "{what}: {read:?}");
+        }
+    }
+}
+
 /// In a CMYK document a freeform gradient of RGB points is written as a gradient mesh of the CMYK
 /// equivalents of the colors it shows.
 #[test]
