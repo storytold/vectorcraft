@@ -1619,6 +1619,32 @@ fn a_spot_ink_named_for_a_process_plate_and_process_colors_are_process_inks_at_b
     }
 }
 
+/// In an RGB export, an RGB or Lab stop mixed with a spot ink named for a process plate is written
+/// in its CMYK amounts, with one warning. An export in CMYK writes the same shading without it.
+#[test]
+fn rgb_and_lab_stops_mixed_with_a_spot_ink_named_for_a_process_plate_are_written_in_cmyk() {
+    let source = vectorcraft_color::cms::active();
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 0.5), GradientStop::new(1.0, other)]);
+        let amounts = source.to_cmyk(&other, source.settings().intent);
+        let [c, m, y, k] = amounts.map(|v| crate::ps::num(f64::from(v)));
+        for (level, cmyk) in [(Level::Two, false), (Level::Two, true), (Level::Three, false), (Level::Three, true)] {
+            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            let what = format!("{other:?}, {level:?}, cmyk {cmyk}: {:?}\n{ps}", out.warnings);
+            assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{what}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(!cmyk), "{what}");
+            assert_eq!(warned(&out.warnings, "spot"), usize::from(!cmyk), "{what}");
+            if level == Level::Three {
+                assert!(checked_page(&ps).contains(&format!("/C0 [0.5 0 0 0] /C1 [{c} {m} {y} {k}]")), "{what}");
+            } else {
+                let colors = fill_colors(&import(&out.bytes).unwrap().document);
+                assert!(has_cmyk(&colors, [0.5, 0.0, 0.0, 0.0]) && has_cmyk(&colors, amounts), "{colors:?}: {what}");
+            }
+        }
+    }
+}
+
 /// A gradient of that ink alone is a Separation shading with the ink's own color, as its fills are.
 #[test]
 fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_ink() {
@@ -1631,6 +1657,13 @@ fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_i
         let colors = fill_colors(&import(&out.bytes).unwrap().document);
         assert!(has_cmyk(&colors, [1.0, 0.0, 1.0, 0.0]), "{level:?}: {colors:?}");
     }
+    // Process plates of a stop are other ink, so the gradient is in process inks: 50% over a cyan
+    // plate of 50% covers 75%.
+    let over = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..spot_stop(1.0, "Cyan", LEAF, 0.5) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), over]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0.75 0 0 0]"), "{ps}");
     // At 0% with empty process plates it prints no ink, whatever color the stops store.
     let bare = |offset: f32, name: &str| GradientStop {
         swatch: Some(name.into()),
