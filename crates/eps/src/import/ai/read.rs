@@ -3,7 +3,8 @@
 //! - Art space has y up; the first artboard's top left corner is the document's origin.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed … colorIndex r g b
 //!   template dimPercent … Lb` (ten operands in the legacy format, without the one before the
-//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`.
+//!   colour index; see `Reader::layer_attrs`), `(name) Ln`, its art, `LB`. One in an opacity mask's
+//!   art, on `%_` lines, opens at its `Lb`.
 //! - Multi-layer masks `Mb` <path> `W n` `Md` … `MB`, whose objects can go on past `LB` into the
 //!   next layers: a clipping group in each layer, read by [`masks`].
 //! - Ruler guides: a straight `(N) *` guide path, directly on a layer, that runs across the whole
@@ -146,7 +147,7 @@
 //! can't read, fills with a pattern it can't read, placed files without a preview and operators
 //! it doesn't know are errors. So is data that ends inside a layer, a group or a compound path.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -200,9 +201,11 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
+pub(crate) use ops::LOOKS_LIMIT;
+#[cfg(test)]
 pub(crate) use ops::array_slots;
-pub(crate) use ops::show_look_members;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
@@ -1049,6 +1052,14 @@ struct Reader<'a> {
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
     /// left for ([`super::envelope::WarpedType::settle_dashed`]).
     dashed_type: Vec<super::envelope::DashedLook>,
+    /// The drawn looks of objects that came in with their appearance in the art of opacity masks, by the
+    /// objects' ids ([`super::envelope::WarpedType::settle_masked`]). None holds an object of these or a
+    /// text slot.
+    masked_looks: BTreeMap<NodeId, Node>,
+    /// How much more the looks in `masked_looks`, those of copied objects included, and the looks of warped
+    /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
+    /// objects read ([`MAX_NODES`]).
+    looks_room: usize,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1511,6 +1522,11 @@ impl<'a> Reader<'a> {
             warped_type: Vec::new(),
             warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
+            masked_looks: BTreeMap::new(),
+            #[cfg(not(test))]
+            looks_room: types::MAX_NODES,
+            #[cfg(test)]
+            looks_room: ops::LOOKS_LIMIT.get(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),

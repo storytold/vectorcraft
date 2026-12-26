@@ -1625,8 +1625,8 @@ fn in_path(h: &Host, a: &[Data], on_path: bool) -> Answer {
         check_open(h, doc, c)?;
         params["parent"] = json!(c.0);
     }
-    // The new type gets its start and end, and is threaded after or before the base frame when there
-    // is one. Type that cannot have them or be threaded is not made.
+    // The new type takes its start and end and is threaded after or before the base frame when there
+    // is one, and type that cannot take them or be threaded is not made.
     let id = super::atomically(h, |h| {
         let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
         let id = result_id(&r);
@@ -1969,9 +1969,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.extend(layout::frame_members(l));
     frame.push(selection::member(l));
     frame.extend(lists::members(l));
-    frame.extend(layout::frame_members(l));
     let mut range = named(vec![
         ("typename", get(l, range_typename), typed("string")),
         ("parent", get(l, range_parent), typed("*")),

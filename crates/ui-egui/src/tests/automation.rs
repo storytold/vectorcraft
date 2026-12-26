@@ -1195,8 +1195,8 @@ fn ui_inspect_checks_a_folder_preference_as_written() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// `ui.inspect` names the file selected in JavaScript Files by its file name alone when it is
-/// outside the read root, and keeps one inside it; the person sees the whole path.
+/// `ui.inspect` and `ui.dialog.set` name the file selected in JavaScript Files by its file name alone
+/// when it is outside the read root, and keep one inside it; the person sees the whole path.
 #[test]
 fn ui_inspect_hides_a_selected_javascript_file_outside_the_read_root() {
     let (mut app, tx, base) = confined("inspect-javascript-files");
@@ -1213,6 +1213,9 @@ fn ui_inspect_hides_a_selected_javascript_file_outside_the_read_root() {
     let r = request(&mut app, &tx, "ui.inspect", json!({}));
     assert_eq!(selected(&r["result"]), "menu.js", "{r}");
     assert!(!r.to_string().contains(&json!(outside).to_string().trim_matches('"').to_string()), "{r}");
+    // A set of another field answers with the whole dialog.
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "file", "value": "https://example.com/a.js"}));
+    assert_eq!(r["result"]["fields"]["selected"], "menu.js", "{r}");
     set_top_fields(&mut app, &[("selected", json!(inside))]);
     let r = request(&mut app, &tx, "ui.inspect", json!({}));
     assert_eq!(selected(&r["result"]), json!(inside), "{r}");

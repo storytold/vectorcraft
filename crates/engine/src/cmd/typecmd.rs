@@ -398,6 +398,7 @@ fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    t.cache_fit(lay.fit_scale);
     let lay = Arc::new(lay);
     vectorcraft_text::share_layout(t, stamp, &lay);
     lay
@@ -450,6 +451,7 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    t.cache_fit(lay.fit_scale);
     vectorcraft_text::keep_layout(t, stamp, lay);
 }
 
@@ -893,6 +895,7 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
                 let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
                 t.cached_bounds = Some(lay.bounds);
                 t.cached_ink = Some((lay.bounds, ink));
+                t.cache_fit(lay.fit_scale);
             }
             match t.try_scale_text_attributes() {
                 Ok(true) => {
@@ -1974,7 +1977,7 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
 /// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    let scale = |old: f64, new: f64| (old > 1e-9).then(|| new / old);
+    let scale = |old: f64, new: f64| (old > 1e-9).then_some(new / old);
     let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
     let xf = Affine::translate(b.origin().to_vec2())
         * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
@@ -2141,6 +2144,16 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
     if w.is_none() && h.is_none() && !fit_given && given.is_empty() {
         return options(s);
     }
+    // A length given that one of the frames already has goes to every frame as it is, past the limit
+    // too, so one call gives them all the same.
+    let rows_gutter = |o: &vectorcraft_doc::AreaOptions| o.row_gutter.unwrap_or(o.gutter);
+    let doc = &s.doc()?.doc;
+    let held = |key: &str, of: &dyn Fn(&vectorcraft_doc::AreaOptions) -> f64| {
+        let has = |v: &f64| ids.iter().any(|id| area_text(doc.node(*id)).is_some_and(|t| of(&t.area) == *v));
+        p.get(key).and_then(Value::as_f64).filter(has)
+    };
+    let (held_gutter, held_rows) = (held("gutter", &|o| o.gutter), held("rowGutter", &rows_gutter));
+    let (held_inset, held_min) = (held("inset", &|o| o.inset), held("firstBaselineMin", &|o| o.first_baseline_min));
     // Each area type takes the options given over its own (#3759): setting one option on several
     // frames leaves their other options as they were.
     let merged = |own: &vectorcraft_doc::AreaOptions, block: bool| -> Result<(vectorcraft_doc::AreaOptions, bool)> {
@@ -2153,15 +2166,19 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         let mut opts: vectorcraft_doc::AreaOptions = serde_json::from_value(v).map_err(|e| bad(C, e.to_string()))?;
         opts.rows = opts.rows.clamp(1, vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS);
         opts.columns = opts.columns.clamp(1, vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS);
-        let finite = |x: f64| if x.is_finite() { x } else { 0.0 };
-        opts.gutter = finite(opts.gutter).clamp(0.0, 10_000.0);
+        // Scaled type can have a length past the limit, and keeps it until it is given another.
+        let limited = |x: f64, own: f64, held: Option<f64>| {
+            let x = if x.is_finite() { x } else { 0.0 };
+            if x == own || held == Some(x) { x.max(0.0) } else { x.clamp(0.0, 10_000.0) }
+        };
+        opts.gutter = limited(opts.gutter, own.gutter, held_gutter);
         // A gutter given alone is the rows' and the columns'.
         if p.get("gutter").is_some() && p.get("rowGutter").is_none() {
             opts.row_gutter = None;
         }
-        opts.row_gutter = opts.row_gutter.map(|g| finite(g).clamp(0.0, 10_000.0)).filter(|g| *g != opts.gutter);
-        opts.inset = finite(opts.inset).clamp(0.0, 10_000.0);
-        opts.first_baseline_min = finite(opts.first_baseline_min).clamp(0.0, 10_000.0);
+        opts.row_gutter = opts.row_gutter.map(|g| limited(g, rows_gutter(own), held_rows)).filter(|g| *g != opts.gutter);
+        opts.inset = limited(opts.inset, own.inset, held_inset);
+        opts.first_baseline_min = limited(opts.first_baseline_min, own.first_baseline_min, held_min);
         // Each frame's fit from its own (`fitMinPercent` alone changes only Shrink Text frames).
         let (fit, block) = fit_param(p, own.fit, block, C)?.unwrap_or((own.fit, block));
         opts.fit = fit;

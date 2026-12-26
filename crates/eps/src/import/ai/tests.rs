@@ -2817,6 +2817,39 @@ fn several_clipping_paths_clip_to_their_intersection() {
     assert_eq!(in_mask[1].len(), 2, "{in_mask:?}");
 }
 
+/// Layers in an opacity mask's art, on `%_` lines, open and close as those of the page do: a layer keeps its
+/// name, its options, its objects and the layer in it, and the layer around the masked object goes on after
+/// the mask. A `%AI5_BeginLayer` without its `%_` opens the same layer once.
+#[test]
+fn layers_in_an_opacity_masks_art_are_read() {
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let part =
+        |name: &str, art: &str| format!("%AI5_BeginLayer\n1 1 0 0 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n0 A\n0 Xw\n{art}LB\n%AI5_EndLayer--\n");
+    let mask_art = part("Shade", &format!("0.5 g\n{square}f\n{}", part("Low", &format!("1 g\n{square}f\n"))));
+    let hidden: String = mask_art.lines().map(|l| format!("%_{l}\n")).collect();
+    let printed_start = hidden.replace("%_%AI5_BeginLayer", "%AI5_BeginLayer");
+    for mask_art in [hidden, printed_start] {
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let doc = read_ok(&layer(&format!("{RED}{square}f\n{mask}{square}f\n"))).doc;
+        assert_eq!((doc.layers.len(), art(&doc).len()), (1, 2), "{mask}");
+        let shade = art(&doc)[0].extras().mask.clone().unwrap().art;
+        let low = &shade.children().unwrap()[1];
+        for (n, name, objects) in [(&shade, "Shade", 2), (low, "Low", 1)] {
+            assert!(matches!(n.kind, NodeKind::Layer { printable: false, .. }), "{name}: {:?}", n.kind);
+            assert_eq!((n.name.as_deref(), n.locked, n.children().unwrap().len()), (Some(name), true, objects), "{mask}");
+        }
+        // A multi-layer mask around the masked object covers both objects of the page, and none of the layers in the art.
+        let doc = read_ok(&layer(&format!("0 Ae\nMb\n{square}h\nW\nn\nMd\n{RED}{square}f\n{mask}{square}f\nMB\n"))).doc;
+        let mut found = (0, 0);
+        doc.layers[0].walk(&mut |n| {
+            let Some(m) = &n.extras().mask else { return };
+            found.0 += 1;
+            m.art.walk(&mut |n| found.1 += usize::from(matches!(n.kind, NodeKind::Layer { .. })));
+        });
+        assert_eq!(found, (1, 2), "{mask}");
+    }
+}
+
 /// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity
 /// mask's art. Past it, eligible plain clipping paths are read as one path for their common area, with a note.
 /// Unsupported clips and output that still exceeds the limit keep the refusal path.
@@ -7624,6 +7657,22 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_eq!(texts[0].paragraph_count(), 2);
     assert_ne!(texts[cases.len()].runs[0].style.font_style, test.1, "an Identity CMap is not read");
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
+}
+
+/// Legacy type in a font whose CMap is read with the nearest one VectorCraft carries warns once
+/// that it may show other characters, unless it is hidden on `%_` lines or the nearest CMap gives
+/// the same characters.
+#[test]
+fn legacy_type_in_a_cmap_read_with_the_nearest_one_warns_once() {
+    const NEAR_CMAP: &str = super::super::text::NEAR_CMAP;
+    let typed = |cmap: &str, chars: &str| point_type("", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+    let shown = typed("78-RKSJ-H", "\\223\\372");
+    assert_eq!(legacy_read(&shown.repeat(2)).warnings, [NEAR_CMAP]);
+    assert_eq!(legacy_read(&typed("B5-H", "\\244\\244")).warnings, [NEAR_CMAP]);
+    assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
+    for (cmap, chars) in [("GB-H", "VP"), ("90ms-RKSJ-V", "\\223\\372"), ("78-RKSJ-H", "\\r")] {
+        assert_eq!(legacy_read(&typed(cmap, chars)).warnings, Vec::<String>::new(), "{cmap}");
+    }
 }
 
 /// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
@@ -14340,17 +14389,56 @@ fn an_object_with_a_distort_effect_that_draws_alike_comes_in_as_itself_with_it_l
     }
 }
 
+/// Free Distort whose corners make no parallelogram, on a path with straight and curved sides, a
+/// stroked path, a compound path and a group: each comes in as itself with it live, and the path is
+/// drawn with each anchor and handle at its place between the moved corners.
+#[test]
+fn an_object_with_a_free_distort_to_any_corners_comes_in_as_itself_with_it_live() {
+    // GUARDS: only corners that make a parallelogram were read, and any others left the drawn look.
+    let keys = free_distort_keys([[25.0, 50.0], [65.0, 56.0], [20.0, 20.0], [56.0, 20.0]]);
+    let object = |hidden: &str| {
+        format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{}0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 58.0), hidden.replace('\n', "\n%_"))
+    };
+    let shape = "20 20 m\n20 50 L\n60 50 L\n60 30 50 20 40 20 C\n20 20 L\nf\n";
+    let frame = format!("*u\n{}f\n{}f\n*U\n", rect_path(20.0, 20.0, 60.0, 50.0), rect_path(30.0, 30.0, 50.0, 40.0));
+    let filled = distort_styles("Adobe Free Distort", &keys, BLUE_FILL);
+    for (what, styles, art_, members) in [
+        ("a path", filled.clone(), object(shape), None),
+        ("a stroked path", with_red_stroke(&filled), object(shape), None),
+        ("a compound path", filled, object(&frame), Some(2)),
+        ("a group", distort_styles("Adobe Free Distort", &keys, None), distort_group(), Some(2)),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&art_)));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert_eq!(a[0].children().map(|c| c.len()), members, "{what}: the object, not its look: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!((e.id.as_str(), &e.params["version"]), ("distort.freeDistort", &serde_json::json!(1)), "{what}");
+        let NodeKind::Path { path, .. } = &a[0].kind else { continue };
+        // The object's box in the file is 20 to 60 across and 20 to 50 up.
+        let b = path.bounds().unwrap();
+        let place = |h: f64, v: f64| Point::new(b.x0 + h - 20.0, b.y0 + 50.0 - v);
+        let drawn = vectorcraft_effects::apply_geometry(std::slice::from_ref(e), path, b);
+        let [sp] = drawn.subpaths.as_slice() else { panic!("{what}: {drawn:?}") };
+        let want = [place(20.0, 20.0), place(25.0, 50.0), place(65.0, 56.0), place(38.0, 20.0)];
+        assert_eq!(sp.anchors.len(), want.len(), "{what}: {sp:?}");
+        for (an, want) in sp.anchors.iter().zip(want) {
+            assert!(an.p.distance(want) < 1e-6, "{what}: {want:?}: {sp:?}");
+        }
+        assert!(sp.anchors[2].h_out.distance(place(59.0, 32.0)) < 1e-6, "{what}: {sp:?}");
+        assert!(sp.anchors[3].h_in.distance(place(47.0, 20.0)) < 1e-6, "{what}: {sp:?}");
+    }
+}
+
 #[test]
 fn an_object_with_a_distort_effect_drawn_another_way_keeps_its_drawn_look() {
-    // The look isn't the outline Pucker & Bloat or Zig Zag draws, a Free Distort whose corners
-    // aren't a parallelogram bends the curves differently, and Transform's copies lie elsewhere.
+    // The look isn't the outline Pucker & Bloat or Zig Zag draws, and Transform's copies lie elsewhere.
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden_rect}f\n%_0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 54.0));
-    let bent = free_distort_keys([[25.0, 50.0], [65.0, 52.0], [20.0, 20.0], [60.0, 20.0]]);
     for (name, keys) in [
         ("Adobe Punk and Bloat", "-50 /Real (d_factor) ,\n"),
         ("Adobe Zigzag", "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n"),
-        ("Adobe Free Distort", bent.as_str()),
         ("Adobe Scribble and Tweak", "30 /Real (horz) ,\n"),
         ("Adobe Transform", "1 /Bool (randomize) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n"),
         ("Adobe Transform", "5 /Real (moveH_Pts) ,\n2 /Int (numCopies) ,\n0 /Bool (transformPatterns) ,\n"),
@@ -15044,6 +15132,7 @@ fn transform_and_free_distort_keep_the_drawn_look_where_a_guide_reaches_past_the
     // Transform Objects off and Transform Patterns on: only a pattern moves, and a solid fill has none.
     let scale_patterns = "0.5 /Real (scaleH_Factor) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformObjects) ,\n1 /Bool (transformPatterns) ,\n";
     let slanted = free_distort_keys([[25.0, 50.0], [65.0, 50.0], [20.0, 20.0], [60.0, 20.0]]);
+    let bent = free_distort_keys([[25.0, 50.0], [65.0, 56.0], [20.0, 20.0], [60.0, 20.0]]);
     let read = |name: &str, keys: &str, paint, art_: &str| read_ok(&format!("{}{}", distort_styles(name, keys, paint), layer(art_)));
     let tr = "Adobe Transform";
     let fd = "Adobe Free Distort";
@@ -15082,6 +15171,7 @@ fn transform_and_free_distort_keep_the_drawn_look_where_a_guide_reaches_past_the
         ("a group scaled, its guide past", read(tr, &scale, None, &group(&past))),
         ("a group turned, its guide past", read(tr, &turn, None, &group(&past))),
         ("a group distorted, its guide past", read(fd, &slanted, None, &group(&past))),
+        ("a group distorted to no parallelogram, its guide past", read(fd, &bent, None, &group(&past))),
         ("a group scaled, its guide past in a group in it", read(tr, &scale, None, &group(&nested))),
         (
             "a group scaled, its guide past in a compound path in it",
@@ -21507,7 +21597,12 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
 
 /// The one live graph of a file whose layer holds `text`, read without a warning.
 fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
-    let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
+    one_live_graph_with_header(text, "")
+}
+
+fn one_live_graph_with_header(text: &str, header: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    let file = stream7(&layer7("Graph", text)).replacen("%%EndComments", &format!("{header}%%EndComments"), 1);
+    let r = read(file.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
     assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
     let (graphs, tagged) = live_graphs(&r.doc);
     assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
@@ -21707,7 +21802,8 @@ fn a_pie_graph_keeps_the_side_of_its_value_axis() {
 }
 
 /// A paint style customization (`1 Gp`) of all series, one, its marks or its legend's leaves the graph
-/// live, its paint operators on `%_` lines painting nothing: the drawn art gives the series' paint.
+/// live, its paint operators on `%_` lines painting nothing: the drawn art gives the series' paint, except where
+/// the art has a series' default color and the customization paints all of that series.
 #[test]
 fn a_painted_series_keeps_the_paint_its_art_has() {
     let magenta = series_bar(140.0).replace("0 0 0 1 k", "0 1 0 0 k");
@@ -21716,10 +21812,236 @@ fn a_painted_series_keeps_the_paint_its_art_has() {
     for target in targets {
         let g = one_live_graph(&customized(&format!("{paint}%_{target} 0 Gx\n%_GX\n"), [series_bar(110.0), magenta.clone()]));
         let fills: Vec<_> = g.series_paints.iter().map(|p| p.fill.clone()).collect();
-        let want = [Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)].map(|c| Some(Paint::solid(c)));
+        let east = if target == 1 { Color::cmyk(0.0, 0.5, 0.5, 0.0) } else { Color::cmyk(0.0, 0.0, 0.0, 1.0) };
+        let want = [east, Color::cmyk(0.0, 1.0, 0.0, 0.0)].map(|c| Some(Paint::solid(c)));
         assert_eq!(fills, want, "{target}");
         assert_eq!(g.label_styles, vectorcraft_doc::LabelStyles::default(), "{target}");
     }
+}
+
+/// A series drawn in its default color takes the fill and stroke of the last customization of all of it, or of every
+/// series. The settings a customization leaves out are those given before it, a paint that isn't a color is left to
+/// the graph, and a customization of one column or of the legend alone paints no series.
+#[test]
+fn a_series_in_its_default_color_takes_the_paint_of_its_customizations() {
+    use vectorcraft_doc::{Dash, SeriesPaint, SeriesStrokeStyle};
+    let red = "%_0 1 1 0 k 1 O\n%_1 0 0 0 K 0 R\n%_2 w 1 J 1 j 5 M [4 2] 1 d\n";
+    let apply = |flags: &str, target: usize| format!("%_{flags} 1 1 0 Gf\n%_1 Gp\n%_{target} 0 Gx\n%_GX\n");
+    let paint = |c, m, y, k| Some(Paint::solid(Color::cmyk(c, m, y, k)));
+    let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false });
+    let style = SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Round, miter_limit: 5.0, dash };
+    let drawn = SeriesPaint { fill: paint(0.0, 0.0, 0.0, 1.0), stroke: Some(Paint::None), ..SeriesPaint::default() };
+    let both = SeriesPaint {
+        fill: paint(0.0, 1.0, 1.0, 0.0),
+        fill_overprint: true,
+        stroke: paint(1.0, 0.0, 0.0, 0.0),
+        stroke_width: Some(2.0),
+        stroke_style: Some(style),
+        ..SeriesPaint::default()
+    };
+    let default_gray = SeriesPaint { fill: Some(Paint::solid(Color::gray(1.0))), ..both.clone() };
+    let default_rgb = SeriesPaint { fill: Some(Paint::solid(Color::BLACK)), ..both.clone() };
+    let filled = SeriesPaint { stroke: Some(Paint::None), stroke_width: None, stroke_style: None, ..both.clone() };
+    let stroked = SeriesPaint { fill: drawn.fill.clone(), ..both.clone() };
+    let outlined = SeriesPaint { fill: Some(Paint::None), fill_overprint: false, ..stroked.clone() };
+    let empty = SeriesPaint { fill: Some(Paint::None), ..drawn.clone() };
+    let hairline = SeriesPaint { stroke_width: Some(super::super::graphics::HAIRLINE), ..both.clone() };
+    let long = "a".repeat(1021);
+    for (what, customs, want) in [
+        ("one series", format!("%_0 Gl\n{red}{}", apply("1 1", 2)), &both),
+        ("a default gray fill", format!("{red}%_0 g\n{}", apply("1 1", 2)), &default_gray),
+        ("a default RGB fill", format!("{red}%_0 0 0 1 0 0 0 Xa\n{}", apply("1 1", 2)), &default_rgb),
+        ("every series", format!("{red}{}", apply("1 1", 1)), &both),
+        ("a fill alone", format!("{red}{}", apply("1 0", 2)), &filled),
+        ("a stroke alone", format!("{red}{}", apply("0 1", 2)), &outlined),
+        ("neither", format!("{red}{}", apply("0 0", 2)), &empty),
+        ("a paint without its flags", format!("{red}%_1 Gp\n%_2 0 Gx\n%_GX\n"), &drawn),
+        ("truncated paint flags", format!("{red}%_1 1 1 1 0 Gf\n%_0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n"), &both),
+        ("a flag outside 0 and 1", format!("{red}%_1 1 1 1 0 Gf\n%_1 2 1 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n"), &both),
+        ("the thinnest stroke", format!("{red}%_0 w\n{}", apply("1 1", 2)), &hairline),
+        ("another series", format!("%_1 Gl\n{red}{}", apply("1 1", 2)), &drawn),
+        ("without its legend", format!("{red}{}", apply("1 1", 3)), &drawn),
+        ("one column", format!("{red}{}", apply("1 1", 4)), &drawn),
+        ("its legend", format!("{red}{}", apply("1 1", 19)), &drawn),
+        ("the marks of a line, which it has none of", format!("{red}{}", apply("1 1", 6)), &drawn),
+        ("one series and then every one", format!("%_0 1 0 0 k\n{}{red}{}", apply("1 1", 2), apply("1 1", 1)), &both),
+        ("a color set before another part's paint", format!("{red}%_2 Gi\n{}{}", apply("0 1", 17), apply("1 1", 2)), &both),
+        ("a pattern", format!("{red}%_(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", apply("1 1", 2)), &stroked),
+        ("a color with a long name", format!("{red}%_0 1 0 0 ({long}) 0 x\n{}", apply("1 1", 2)), &stroked),
+    ] {
+        let g = one_live_graph(&plain_columns(&customs));
+        assert_eq!(g.series_paints[0], *want, "{what}");
+        assert_eq!(g.series_paints[1], drawn, "{what}: its art isn't in the default color");
+    }
+    let customs = format!("{red}{}", apply("1 1", 2));
+    let gray = one_live_graph(&customized(&customs, [series_bar(110.0).replace("0 0 0 1 k", "0 g"), series_bar(140.0)]));
+    assert_eq!(gray.series_paints[0], both, "a series in a gray that is its default color");
+}
+
+#[test]
+fn pie_series_stroke_customizations_use_the_default_width_and_drawn_paint() {
+    use vectorcraft_doc::{Dash, SeriesStrokeStyle};
+    let width = GraphKind::Pie.default_mark_stroke_width();
+    let pie = even_pies(PIE_STYLE)
+        .replace("0.5 0 0 0 k\n", &format!("0 g\n1 G\n{width} w\n"))
+        .replace("0 0.5 0 0 k\n", &format!("0.55 g\n1 G\n{width} w\n"))
+        .replace("\nf\n", "\nb\n");
+    let customized_pie = |stroke: &str| {
+        one_live_graph(&pie.replacen(" Gc GC\n", &format!(" Gc GC\n%_2 Gt\n{stroke}%_1 1 0 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n%_GT\n"), 1))
+    };
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let g = customized_pie("%_1 1 0 0 K\n%_-- w\n");
+    let slot = &g.series_paints[0];
+    assert_eq!((slot.stroke.as_ref(), slot.stroke_width), (Some(&blue), Some(width)));
+
+    let white = Paint::solid(Color::gray(0.0));
+    let g = customized_pie("%_2 w 1 J 1 j 5 M [4 2] 1 d 1 R\n");
+    let slot = &g.series_paints[0];
+    let dash = Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false };
+    let style = SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Round, miter_limit: 5.0, dash: Some(dash) };
+    assert_eq!(
+        (slot.stroke.as_ref(), slot.stroke_width, slot.stroke_style.as_ref(), slot.stroke_overprint),
+        (Some(&white), Some(2.0), Some(&style), true)
+    );
+}
+
+/// A line series drawn by default takes its fill from the marks' style when it fits any bands, or from the
+/// whole-series style when there is no marks' style. Unfilled lines with a custom drawn stroke and no drawn fill
+/// use the same fill selection. Unconnected, unstroked marks can keep their drawn fill and a default-width
+/// connecting line style. A width of `--` is the graph's own.
+#[test]
+fn a_line_series_takes_the_paint_of_its_line_and_its_marks() {
+    let line = "0 0 0 1 K\n1 w\n110 120 m\n150 150 L\nS\n";
+    let marker = format!("0 0 0 1 k\n{}f\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let band = format!("0 0 0 1 k\n0 0 0 1 K\n0.25 w\n{}B\n1 w\n", rect_path(110.0, 120.0, 150.0, 128.0));
+    let customs = "%_0 1 0 0 K\n%_-- w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n\
+                   %_0 0 1 0 k\n%_1 0 0 0 K\n%_3 w\n%_1 1 1 1 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n";
+    let paint = |c, m, y, k| Some(Paint::solid(Color::cmyk(c, m, y, k)));
+    let (magenta, cyan) = (paint(0.0, 1.0, 0.0, 0.0), paint(1.0, 0.0, 0.0, 0.0));
+    let yellow = || paint(0.0, 0.0, 1.0, 0.0);
+    let black = || paint(0.0, 0.0, 0.0, 1.0);
+    let hollow = customs.replace("%_1 1 1 1 0 Gf", "%_0 1 1 1 0 Gf");
+    let unstroked = customs.replace("%_1 1 1 1 0 Gf", "%_1 0 1 0 0 Gf");
+    let default_width = unstroked.replace("%_-- w", "%_1 w");
+    let wider_line = unstroked.replace("%_-- w", "%_2 w");
+    let (whole_only, marks_only) = customs.split_once("%_GX\n").unwrap();
+    let whole_only = format!("{whole_only}%_GX\n");
+    let whole_with_fill = whole_only.replace("%_0 1 0 1 0 Gf", "%_0 0 1 0 k\n%_1 1 1 1 0 Gf");
+    let unstroked_marks_only = "%_0 0 1 0 k\n%_0 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n";
+    let overprinted = "%_0 0 1 0 k\n%_0 0 0 1 K\n%_1 R\n%_0.25 w\n%_1 1 1 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n\
+                       %_0 0 1 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n";
+    let mismatched = customs.replace("%_0 1 0 1 0 Gf", "%_1 0 0 0 k\n%_1 1 1 1 0 Gf");
+    // The bands in the color of the marks' stroke, and the marks in the default color.
+    let banded = mismatched.replace("%_0 0 1 0 k", "%_0 0 0 1 k");
+    let band_only = overprinted.replacen("%_0 0 1 0 k", "%_1 0 0 0 k", 1).replace("%_0 0 1 0 k", "%_0 0 0 1 k");
+    let gray_bands = format!("{band}{marker}").replace("0 0 0 1 k", "0 g");
+    let gray_line = line.replace("0 0 0 1 K", "0 G");
+    let cyan_line = line.replace("0 0 0 1 K\n1 w", "1 0 0 0 K\n2 w");
+    let yellow_mark = marker.replace("0 0 0 1 k", "0 0 1 0 k");
+    let cyan_mark = marker.replace("0 0 0 1 k", "1 0 0 0 k");
+    for (what, drawn, customs, art, want) in [
+        ("lines", "1 0", customs, format!("{line}{marker}"), (yellow(), magenta.clone(), Some(1.0), false)),
+        ("a custom line without drawn marks", "1 0", customs, cyan_line.clone(), (yellow(), cyan.clone(), Some(2.0), false)),
+        ("a custom line with only a whole-series style", "1 0", whole_with_fill.as_str(), cyan_line, (yellow(), cyan.clone(), Some(2.0), false)),
+        ("a line drawn in default gray", "1 0", "", format!("{gray_line}{yellow_mark}"), (yellow(), None, None, false)),
+        ("hollow marks", "1 0", hollow.as_str(), format!("{line}{marker}"), (Some(Paint::None), magenta.clone(), Some(1.0), false)),
+        ("a 1 pt line with unstroked marks", "1 0", default_width.as_str(), format!("{line}{marker}"), (yellow(), magenta.clone(), None, false)),
+        (
+            "unfilled lines with fill off in the whole-series style",
+            "1 0",
+            whole_only.as_str(),
+            format!("{line}{marker}"),
+            (Some(Paint::None), magenta.clone(), Some(1.0), false),
+        ),
+        (
+            "filled lines with fill off in the whole-series style",
+            "1 1",
+            whole_only.as_str(),
+            format!("{band}{marker}"),
+            (Some(Paint::None), None, None, false),
+        ),
+        ("filled lines with different fills", "1 1", mismatched.as_str(), format!("{band}{marker}"), (black(), cyan.clone(), Some(3.0), false)),
+        ("filled lines with no whole-series style", "1 1", marks_only, format!("{band}{marker}"), (black(), cyan.clone(), Some(3.0), false)),
+        ("bands in the stroke's color", "1 1", banded.as_str(), format!("{band}{marker}"), (None, cyan.clone(), Some(3.0), false)),
+        ("bands and marks drawn in default gray", "1 1", banded.as_str(), gray_bands, (None, cyan.clone(), Some(3.0), false)),
+        ("a band color with unstroked default marks", "1 1", band_only.as_str(), format!("{band}{marker}"), (None, cyan.clone(), None, true)),
+        ("bands with an overprinted outline", "1 1", overprinted, format!("{band}{marker}"), (yellow(), None, None, true)),
+        ("points not connected", "0 0", customs, marker.clone(), (yellow(), cyan.clone(), Some(3.0), false)),
+        ("unconnected points with only a mark fill style", "0 0", unstroked_marks_only, marker.clone(), (yellow(), None, None, false)),
+        ("points not connected with a 1 pt line style", "0 0", unstroked.as_str(), marker.clone(), (yellow(), magenta.clone(), None, false)),
+        ("custom marks without a connecting line", "0 0", default_width.as_str(), cyan_mark, (cyan, magenta, None, false)),
+        ("points not connected with a wider line style", "0 0", wider_line.as_str(), marker.clone(), (yellow(), Some(Paint::None), None, false)),
+    ] {
+        let tag = "%_5 1 0 0 Go\n";
+        let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", &format!("%_7 0 0 14 1 {drawn}"));
+        let west = format!("{}{tag}", marker.replace("0 0 0 1 k", "0 1 0 0 k"));
+        let text = customized(customs, [format!("{art}{tag}"), west]).replace(LIVE_STYLE, &style);
+        let slot = one_live_graph(&text).series_paints[0].clone();
+        assert_eq!((slot.fill, slot.stroke, slot.stroke_width, slot.stroke_overprint), want, "{what}");
+    }
+}
+
+#[test]
+fn a_line_series_keeps_stroke_settings_without_a_recorded_color() {
+    let line = "0 0 0 1 K\n1 w\n110 120 m\n150 150 L\nS\n%_5 1 0 0 Go\n";
+    let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 0");
+    for (header, mode) in [("%AI9_ColorModel: 1\n", ColorMode::Rgb), (CMYK_MODEL, ColorMode::Cmyk)] {
+        let paint = Paint::solid(vectorcraft_doc::default_series_color(0, mode));
+        for (settings, width, dashes, overprint) in [
+            ("", None, false, false),
+            ("%_2 w\n", Some(2.0), false, false),
+            ("%_[4 2] 0 d\n", Some(1.0), true, false),
+            ("%_1 R\n", Some(1.0), false, true),
+        ] {
+            let customs = format!("%_0 Gl\n{settings}%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n");
+            let text = customized(&customs, [line.into(), west_line()]).replace(LIVE_STYLE, &style);
+            let graph = one_live_graph_with_header(&text, header);
+            let slot = &graph.series_paints[0];
+            assert_eq!((slot.stroke.as_ref(), slot.stroke_width, slot.stroke_overprint), (width.map(|_| &paint), width, overprint));
+            let pattern = slot.stroke_style.as_ref().and_then(|style| style.dash.as_ref()).map(|dash| dash.pattern.as_slice());
+            assert_eq!(pattern, dashes.then_some([4.0, 2.0].as_slice()));
+        }
+    }
+}
+
+/// Records that turn a series' fill on without a color give the drawn fill their overprint.
+#[test]
+fn series_keep_fill_overprint_without_a_recorded_color() {
+    let whole = "%_0 Gl\n%_1 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+    let marks = "%_1 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n";
+    let band = |x| band_series(x).replace("0.5 0 0 0 k", "0 0 0 1 k");
+    let filled_lines = customized(&format!("{whole}{marks}"), [band(110.0), band(140.0)]).replace(LIVE_STYLE, "%_7 0 0 14 1 1 1 0 8 44 Gy\n");
+    let black = Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    for text in [plain_columns(whole), filled_lines] {
+        let g = one_live_graph(&text);
+        assert_eq!(g.series_paints[0].fill, black);
+        assert!(g.series_paints[0].fill_overprint, "{text}");
+    }
+}
+
+#[test]
+fn a_cmyk_graph_distinguishes_a_recorded_near_default_fill_from_the_default() {
+    let rgb = vectorcraft_doc::default_series_color(1, ColorMode::Rgb);
+    let Color::Cmyk { c, m, y, k } = crate::ai_ops::in_mode(rgb, ColorMode::Cmyk) else { panic!("CMYK color") };
+    let (c, m, y, k) = (c + 0.01, m + 0.01, y + 0.01, (k + 0.01).min(1.0));
+    let near = Paint::solid(Color::cmyk(c, m, y, k));
+    let fill = format!("%_{c} {m} {y} {k} k\n");
+    let customs = format!("%_1 Gl\n{fill}%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n");
+    let bar = series_bar(140.0).replace("0 0 0 1 k", "0 0 0 0.45 k");
+    let columns = customized(&customs, [series_bar(110.0), bar]);
+    assert_eq!(one_live_graph_with_header(&columns, CMYK_MODEL).series_paints[1].fill.as_ref(), Some(&near));
+
+    let cyan = "%_1 0 0 0 k\n%_1 0 0 0 K\n";
+    let record = |part| format!("%_1 1 1 1 0 Gf\n%_1 Gp\n%_{part} 0 Gx\n%_GX\n");
+    let customs = format!("%_1 Gl\n{cyan}{}{fill}{}", record(2), record(6));
+    let marker = format!("0.55 g\n{}f\n", rect_path(148.0, 122.0, 153.0, 127.0));
+    let band = format!("0.55 g\n0 0 0 1 K\n0.25 w\n{}B\n1 w\n", rect_path(140.0, 120.0, 180.0, 128.0));
+    let east = format!("0 g\n{}f\n%_5 1 0 0 Go\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 1");
+    let bands = customized(&customs, [east, format!("{band}{marker}%_5 2 0 0 Go\n")]).replace(LIVE_STYLE, &style);
+    let graph = one_live_graph_with_header(&bands, CMYK_MODEL);
+    assert_eq!(graph.series_paints[1].stroke.as_ref(), Some(&Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+    assert_eq!(graph.series_paints[1].fill.as_ref(), Some(&Paint::solid(Color::gray(0.45))));
 }
 
 /// [`plain_columns`] with its axis lines stroked by the operators `stroke`, after the customizations
@@ -21801,8 +22123,6 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
         ("a series' character style", paint("%_10 Gp\n%_2 0 Gx")),
         ("a locked series", paint("%_1 A\n%_2 0 Gx")),
         ("an operator that isn't a style's", paint("%_0 0 m\n%_2 0 Gx")),
-        ("a painted series with dashes", two_dashed("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
-        ("a painted series with its corners cut off", two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
         ("painted axis lines with dashes", stroked_axes(axis, "0 0 0 1 K\n[4 2]0 d")),
         ("painted axis lines with their corner cut off", stroked_axes(axis, "0 0 0 1 K\n1 M")),
         ("painted axis lines of two weights", stroked_axes(axis, "0 0 0 1 K\n100 100 m\n95 100 L\nS\n3 w")),
@@ -21816,12 +22136,15 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
         r.doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
         assert_eq!(paths, drawn, "{what}: the drawn art is kept");
     }
-    // Without a customization of its paint, a dashed series or one with its corners cut off leaves the
-    // graph live, as does a painted one with a miter limit that cuts none off.
-    let uncut = two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n").replace("1 M\n", "4 M\n");
-    for (what, text) in [("dashed", two_dashed("")), ("cut off", two_cut("")), ("painted, uncut", uncut)] {
-        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
-        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.len()), (0, 1), "{what}: {:?}", r.warnings);
+    // A dashed series or one with its corners cut off keeps that line, with a customization of its paint or
+    // without one.
+    let painted = "%_1 Gp\n%_1 0 Gx\n%_GX\n";
+    for customs in ["", painted] {
+        for (what, text, dashes, limit) in [("dashed", two_dashed(customs), 2, 10.0), ("cut off", two_cut(customs), 0, 1.0)] {
+            let style = one_live_graph(&text).series_paints[0].stroke_style.clone().unwrap_or_else(|| panic!("{what}: a line style"));
+            let lengths = style.dash.map_or(0, |d| d.pattern.len());
+            assert_eq!((lengths, style.miter_limit), (dashes, limit), "{what}: {customs}");
+        }
     }
 }
 

@@ -1,16 +1,22 @@
-//! The layout of a text frame in the script object model: the rows and columns of area type, where
-//! type on a path starts and ends, the anchor of point type, and the `opticalAlignment`,
-//! `antialias` and `matrix` of every kind, as the help page
-//! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/> describes them.
+//! The layout of a text frame in the script object model: the rows and columns of area type and the
+//! order text fills them in, where type on a path starts and ends and its spacing round curves, the
+//! anchor of point type, and the `opticalAlignment`, `antialias` and `matrix` of every kind, as the
+//! help page <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/> describes them.
 //!
 //! VectorCraft's own rules, which the help page does not state:
-//! - `rowCount`, `columnCount`, `rowGutter` and `columnGutter` throw for a frame that is not area
-//!   type, `startTValue` and `endTValue` for one that is not type on a path, and `anchor` for one
-//!   that is not point type, read or set.
-//! - A count is a whole number from 1 to 100 and a gutter is 0 to 10000 points. Setting one gutter
-//!   leaves the other as it is.
+//! - `rowCount`, `columnCount`, `rowGutter`, `columnGutter` and `flowLinksHorizontally` throw for a
+//!   frame that is not area type, `startTValue`, `endTValue` and `spacing` for one that is not type
+//!   on a path, and `anchor` for one that is not point type, read or set.
+//! - A count is a whole number from 1 to 100 and a gutter is 0 to 10000 points. A frame that has a
+//!   gutter past that range, from scaled type, reads it and takes it back; any other value past the
+//!   range throws. Setting one gutter leaves the other as it is.
+//! - `flowLinksHorizontally` is Text Flow: true fills each row's columns before the next row, and
+//!   false each column's rows before the next column. It sets the frame alone, and the order of the
+//!   frames of a thread stays as it is.
+//! - `spacing` is Type on a Path Options › Spacing, -1000 to 1000 points. A frame that has a value
+//!   past that range reads it and takes it back; any other value past the range throws.
 //! - `opticalAlignment` sets every frame of the thread the frame is in; when one of them is hidden
-//!   or locked it throws. `antialias` sets the frame alone.
+//!   or locked it throws, unless every frame has the value already. `antialias` sets the frame alone.
 //! - A T value counts the path's segments from 0, the one that closes a closed path last: its whole
 //!   part is the segment and its fraction the curve's own parameter in that segment, so 1.5 is
 //!   halfway through the second segment's parameter range and the number of segments is the end of
@@ -29,14 +35,14 @@
 //!   space runs the way `app.coordinateSystem`'s does, so upright type has the identity's `a` to
 //!   `d` in both coordinate systems.
 //! - A value the frame already has runs no command, except an `endTValue` that adds a bracket and a
-//!   `startTValue` of 0 for type that starts before its path.
+//!   `startTValue` of 0 for type that starts before an open path.
 
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, Homography, ParamCurve, PathData, PathSeg, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{AreaOptions, Node, TextKind, TextObject};
+use vectorcraft_doc::{AreaOptions, Node, TextFlow, TextKind, TextObject};
 use vectorcraft_js::{Data, HostError};
 
 use super::super::{
@@ -49,6 +55,8 @@ use crate::cmd::threads::with_threads;
 
 /// The most points between rows or columns.
 const MAX_GUTTER: f64 = 10_000.0;
+/// The most points of `spacing` either way, as `type.pathOptions` limits it.
+const MAX_SPACING: f64 = 1000.0;
 /// Two places on a path, as fractions of its length or as T values, are the same within this at most.
 const SAME_PLACE: f64 = 1e-9;
 /// Type on a closed path whose end is less than this part of the path past its start goes all the
@@ -97,10 +105,14 @@ fn count(d: &Data, name: &str) -> Result<usize, HostError> {
         .ok_or_else(|| HostError::Range(format!("{name} must be a whole number from 1 to {}", AreaOptions::MAX_ROWS_COLUMNS)))
 }
 
-/// A gutter argument, in points.
-fn gutter(d: &Data, name: &str) -> Result<f64, HostError> {
+/// A gutter argument, in points, or `None` for `now`, the gutter the frame has. Scaled type can have
+/// a gutter past the limit, and takes its own value back.
+fn gutter(d: &Data, now: f64, name: &str) -> Result<Option<f64>, HostError> {
     let n = number(d, name)?;
-    if (0.0..=MAX_GUTTER).contains(&n) { Ok(n) } else { Err(HostError::Range(format!("{name} must be 0 to {MAX_GUTTER}"))) }
+    if n == now {
+        return Ok(None);
+    }
+    if (0.0..=MAX_GUTTER).contains(&n) { Ok(Some(n)) } else { Err(HostError::Range(format!("{name} must be 0 to {MAX_GUTTER}"))) }
 }
 
 /// Runs `text.areaOptions` with `params` on the area type of `item`.
@@ -138,8 +150,8 @@ fn row_gutter(h: &Host, a: &[Data]) -> Answer {
 
 fn set_row_gutter(h: &Host, a: &[Data]) -> Answer {
     let (item, now) = read(h, a, |t| Ok(row_gutter_of(area(t, "rowGutter")?)))?;
-    let to = gutter(arg(a, 1), "rowGutter")?;
-    if to == now { Ok(Data::Undefined) } else { set_area(h, item, json!({"rowGutter": to})) }
+    let Some(to) = gutter(arg(a, 1), now, "rowGutter")? else { return Ok(Data::Undefined) };
+    set_area(h, item, json!({"rowGutter": to}))
 }
 
 fn column_gutter(h: &Host, a: &[Data]) -> Answer {
@@ -148,12 +160,54 @@ fn column_gutter(h: &Host, a: &[Data]) -> Answer {
 
 fn set_column_gutter(h: &Host, a: &[Data]) -> Answer {
     let (item, (now, rows)) = read(h, a, |t| area(t, "columnGutter").map(|o| (o.gutter, row_gutter_of(o))))?;
-    let to = gutter(arg(a, 1), "columnGutter")?;
+    let Some(to) = gutter(arg(a, 1), now, "columnGutter")? else { return Ok(Data::Undefined) };
     // A `gutter` given alone is the rows' as well, so the rows' own is given with it.
-    if to == now { Ok(Data::Undefined) } else { set_area(h, item, json!({"gutter": to, "rowGutter": rows})) }
+    set_area(h, item, json!({"gutter": to, "rowGutter": rows}))
+}
+
+/// Whether text fills each row's columns before it goes on to the next row.
+fn flows_by_rows(o: &AreaOptions) -> bool {
+    o.flow == TextFlow::Rows
+}
+
+fn flow_horizontally(h: &Host, a: &[Data]) -> Answer {
+    Ok(Data::Bool(read(h, a, |t| Ok(flows_by_rows(area(t, "flowLinksHorizontally")?)))?.1))
+}
+
+fn set_flow_horizontally(h: &Host, a: &[Data]) -> Answer {
+    let (item, now) = read(h, a, |t| Ok(flows_by_rows(area(t, "flowLinksHorizontally")?)))?;
+    let to = boolean(arg(a, 1), "flowLinksHorizontally")?;
+    let flow = if to { TextFlow::Rows } else { TextFlow::Columns };
+    if to == now { Ok(Data::Undefined) } else { set_area(h, item, json!({"flow": flow})) }
 }
 
 // ---- type on a path ----
+
+/// The `spacing` of type on a path, or the error for other type.
+fn spacing_of(t: &TextObject) -> Result<f64, HostError> {
+    match t.kind {
+        TextKind::OnPath { .. } => Ok(t.path_spacing),
+        _ => Err(HostError::Error("TextFrame.spacing is for type on a path only".into())),
+    }
+}
+
+fn spacing(h: &Host, a: &[Data]) -> Answer {
+    Ok(num(read(h, a, spacing_of)?.1))
+}
+
+fn set_spacing(h: &Host, a: &[Data]) -> Answer {
+    let (item, now) = read(h, a, spacing_of)?;
+    let to = number(arg(a, 1), "spacing")?;
+    // Type from a file can have a spacing past the limit, and takes its own value back.
+    if to == now {
+        return Ok(Data::Undefined);
+    }
+    if to.abs() > MAX_SPACING {
+        return Err(HostError::Range(format!("spacing must be -{MAX_SPACING} to {MAX_SPACING}")));
+    }
+    edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "spacing": to}))?;
+    Ok(Data::Undefined)
+}
 
 /// How many segments `path` has, the ones that close its closed subpaths among them.
 fn segment_count(path: &PathData) -> usize {
@@ -353,7 +407,7 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
             (to, t) = (0.0, 0.0);
         }
     }
-    // Type that starts before its path moves to the path's start, however little that is.
+    // Type that starts before an open path, however little, is on no place a T value gives.
     if b.start >= 0.0 && (segments.same_place(to, b.start) || same(t, segments.start_t(&b))) {
         return Ok(Data::Undefined);
     }
@@ -522,9 +576,11 @@ pub(super) fn frame_members(l: &Link) -> Vec<Described> {
         ("columnCount", property(l, column_count, set_column_count), typed("number")),
         ("rowGutter", property(l, row_gutter, set_row_gutter), typed("number")),
         ("columnGutter", property(l, column_gutter, set_column_gutter), typed("number")),
+        ("flowLinksHorizontally", property(l, flow_horizontally, set_flow_horizontally), typed("boolean")),
         ("opticalAlignment", property(l, optical, set_optical), typed("boolean")),
         ("startTValue", property(l, start_t, set_start_t), typed("number")),
         ("endTValue", property(l, end_t, set_end_t), typed("number")),
+        ("spacing", property(l, spacing, set_spacing), typed("number")),
         ("anchor", property(l, anchor, set_anchor), typed("Array")),
         ("antialias", property(l, antialias, set_antialias), typed("TextAntialias")),
         ("matrix", get(l, frame_matrix), typed("Matrix")),

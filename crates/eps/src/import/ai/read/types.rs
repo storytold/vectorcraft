@@ -31,7 +31,8 @@ pub(crate) const MAX_NODES: usize = 4_000_000;
 
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
-/// by the type, members and anchors in it.
+/// by the type, members and anchors in it, and in other blends by the members and anchors laid out past
+/// those drawn.
 pub(crate) const BLEND_BUDGET: usize = 50_000;
 
 /// Most points in one path.

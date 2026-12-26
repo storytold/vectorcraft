@@ -206,6 +206,34 @@ fn tab_menu_opens_by_where_the_secondary_button_was_released() {
     assert!(release_then_move(room, tab), "a release beside the tabs opens the menu");
 }
 
+/// The menu beside the tabs names the document closed last, and choosing the item reopens it.
+#[test]
+fn the_menu_beside_the_tabs_reopens_the_document_closed_last() {
+    let mut app = app_with(3);
+    let title = app.session.documents()[1].title();
+    app.run("file.close", json!({"index": 1})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let room = pos2(strip(&ctx).right() - 20.0, tab_at(&shapes, &app.session.documents()[0].title()).y);
+    let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(room), button(room, egui::PointerButton::Secondary, true)]);
+    frame(&mut app, &ctx, vec![button(room, egui::PointerButton::Secondary, false)]);
+    frame(&mut app, &ctx, vec![]);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let label = format!("Reopen “{title}”");
+    let item = shapes.iter().find_map(|s| match s {
+        Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    });
+    let item = item.expect("the menu names the closed document");
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(item), button(item, egui::PointerButton::Primary, true)]);
+    frame(&mut app, &ctx, vec![button(item, egui::PointerButton::Primary, false)]);
+    assert_eq!(app.session.documents().len(), 3);
+    assert_eq!(app.session.documents()[1].title(), title);
+    assert_eq!(app.session.active_index(), Some(1));
+}
+
 #[test]
 fn float_in_window_moves_the_current_document_out_of_the_tabs() {
     let mut app = app_with(3);
