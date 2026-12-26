@@ -17,9 +17,10 @@
 //!   in the order of their first frames in `document.textFrames`, topmost first. `index` with a string finds the first story whose
 //!   first frame has that name.
 //! - The text of a story of two or more frames is its frames' text in thread order. Its ranges keep
-//!   their place through edits made through them, as a frame's ranges do, and are stale after any
-//!   other change to the story's text and after File › Revert. A story of one frame gives that
-//!   frame's own ranges.
+//!   their place through edits made through them, as a frame's ranges do, and through `duplicate`,
+//!   `move`, `changeCaseTo`, `app.cut` and `app.paste` on the text of one of its frames. They are
+//!   stale after any other change to the story's text and after File › Revert. A story of one frame
+//!   gives that frame's own ranges.
 //! - `areaText` and `pathText` with a `baseFrame` thread the new frame after it, or before it when
 //!   `postFix` is false; `postFix` is true when it is left out.
 
@@ -37,7 +38,7 @@ use super::super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, arg, boolean, class, current, doc_of, doc_ref, edit_item, find_doc, float, function, get,
     handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, property, returns, text, typed, whole, with_doc,
 };
-use super::edits::one_step;
+use super::edits::{Whole, one_step};
 use super::{
     ATTRS, How, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
     to_script, touched, usize_of, whole_span, words,
@@ -447,8 +448,19 @@ pub(super) fn record(
             let own = anchor == story.id.0;
             let current = l.reverts == st.reverts;
             if !own {
-                h.charge_call(l.index.text.len() as u64)?;
-                if !expected || !current || l.index.text != before.text {
+                // The logs of one story mostly share one index, whose text is not compared again.
+                let shared = std::ptr::eq(&*l.index, before);
+                let edits = if let How::Resized(characters) = how { characters.len() } else { 1 };
+                h.charge_call(if shared { edits } else { edits + l.index.text.len() } as u64)?;
+                if !shared && l.index.text != before.text {
+                    // Its ranges are stale, also when a later step of the same edit gives the
+                    // story the text they were made of again.
+                    l.stamp += 1;
+                    l.floor = l.stamp;
+                    l.edits.clear();
+                    continue;
+                }
+                if !expected || !current {
                     continue;
                 }
             }
@@ -466,6 +478,69 @@ pub(super) fn record(
         }
         if found { Ok(()) } else { Err(HostError::Error(STALE_RANGE.into())) }
     })
+}
+
+/// Records for the ranges of the story, when the script has read any, an edit made through a range
+/// of one of its frames: `w` is that frame's text before the edit, whose `removed` bytes at byte
+/// `at` of the story's text became `inserted`. The frames can flow again, so the text of `w`'s
+/// frame need not be what the edit gives. An edit that leaves the story's text as it was leaves the
+/// ranges where they are.
+pub(super) fn record_from_frame(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
+    let doc = w.item.doc;
+    if w.frames.len() < 2 {
+        return Ok(());
+    }
+    h.charge_call(w.frames.len() as u64)?;
+    let read: Vec<(NodeId, Rc<Index>)> = {
+        let logs = h.dom.text.stories.logs.borrow();
+        w.frames.iter().filter_map(|f| logs.get(&(doc.uid, f.0)).map(|l| (*f, l.index.clone()))).collect()
+    };
+    if read.is_empty() {
+        return Ok(());
+    }
+    let now = with_doc(h, doc, |_, st| story_text(st, &w.frames));
+    h.charge_call(now.len() as u64)?;
+    let units = |s: &str| s.encode_utf16().count();
+    // The logs of one story mostly share one index, whose text is looked at once.
+    let mut seen: Option<Rc<Index>> = None;
+    let mut recorded = false;
+    for (id, index) in read {
+        if seen.as_ref().is_some_and(|s| Rc::ptr_eq(s, &index)) {
+            continue;
+        }
+        // A frame listed in two threads can belong to another story.
+        if with_doc(h, doc, |_, st| charged_frames(h, st, id))? != w.frames {
+            continue;
+        }
+        let was = &index.text;
+        h.charge_call(was.len() as u64)?;
+        // Whether it is the text right before the edit, not one the story had earlier.
+        let knew = was.get(w.before..w.before + w.index.text.len()) == Some(w.index.text.as_str());
+        let parts = was.get(..at).zip(was.get(at..at + removed)).zip(was.get(at + removed..));
+        let parts = parts.filter(|((kept, _), rest)| knew && now.strip_prefix(*kept).and_then(|n| n.strip_prefix(inserted)) == Some(*rest));
+        match parts {
+            // The ranges read from the other frames of the story record it with these.
+            Some(((kept, gone), _)) if *was != now && !recorded => {
+                record(h, Item { doc, id }, &index, units(kept), units(gone), inserted, how)?;
+                recorded = true;
+            }
+            Some(_) => {}
+            // The story changed in another way since. Its ranges go stale now, as a later step of the
+            // same edit can give the story the text they were made of again.
+            None => {
+                let mut logs = h.dom.text.stories.logs.borrow_mut();
+                for f in &w.frames {
+                    if let Some(l) = logs.get_mut(&(doc.uid, f.0)).filter(|l| Rc::ptr_eq(&l.index, &index)) {
+                        l.stamp += 1;
+                        l.floor = l.stamp;
+                        l.edits.clear();
+                    }
+                }
+            }
+        }
+        seen = Some(index);
+    }
+    Ok(())
 }
 
 /// The frames of the story in thread order, each with the bytes of the story's text it holds.

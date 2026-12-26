@@ -3222,8 +3222,20 @@ pub(crate) fn previewed_images(d: &Document) -> BTreeSet<String> {
 /// read now, into the object's bounds, which isn't a change to report. A placed document whose
 /// file's bytes are gone isn't showing a preview. Links in the art of the stored brushes count too,
 /// and that art keeps the ids they are listed by. Nothing here is an undo step.
+///
+/// Inks of a file that can't be kept, such as those of a CMYK image with transparency, become RGB
+/// through the active color settings: those of the document in front, or of the one being read or
+/// drawn. That is the document a placed file's art joins or shows in. A document read to be one of
+/// its own takes `resolve_in_own_colors`.
 pub fn resolve(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
     editing_brush_art(d, |d| resolve_links(d, base, update, low_res_proxy_eps))
+}
+
+/// [`resolve`] through the color settings `d` draws with, whatever document is in front. This thread
+/// has the settings it had before once the files are read.
+pub(crate) fn resolve_in_own_colors(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
+    let own = super::colormgmt::doc_cms(d);
+    vectorcraft_color::cms::with_active(own, || resolve(d, base, update, low_res_proxy_eps))
 }
 
 /// [`resolve`] in the art `d` stores.

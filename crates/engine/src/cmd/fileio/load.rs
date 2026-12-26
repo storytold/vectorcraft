@@ -1792,12 +1792,11 @@ impl TakenImages {
     }
 }
 
-/// Reads the linked files of `doc` ([`crate::cmd::links::resolve`]) with the color settings the document
-/// opens with, whatever document is in front → what became of them, and the settings noted when inks of
-/// a file became RGB, in its pixels or its preview, as it was read.
+/// Reads the linked files of `doc` with the color settings the document opens with
+/// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
+/// of a file became RGB, in its pixels or its preview, as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
-    let through = crate::cmd::colormgmt::doc_cms(doc);
-    watch_inks_and_previews(|| vectorcraft_color::cms::with_active(through, || crate::cmd::links::resolve(doc, base, update, low_res_proxy_eps)))
+    watch_inks_and_previews(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
@@ -2417,9 +2416,9 @@ impl ReadFile {
 }
 
 /// The note for images whose inks became RGB and that couldn't be decoded again for the color settings of
-/// their document: those of a raster image file or a drawing that opens ([`ReadFile::decode_again`]), or
-/// a placed, embedded or pasted one ([`InkColors::note`]).
-pub(super) const OLD_INK_COLORS: &str =
+/// their document: those of a raster image file or a drawing that opens, or a placed, embedded or
+/// pasted one.
+pub const OLD_INK_COLORS: &str =
     "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
 /// The note for the answer to use the CMYK profile of a file that opens as a CMYK document.
