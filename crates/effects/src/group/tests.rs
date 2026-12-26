@@ -669,6 +669,25 @@ fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
     assert_eq!(areas(blue), [50.0, 100.0]);
 }
 
+/// Merge leaves a member with Isolate Blending apart from one without it when their fills are the same
+/// and have a shadow in Multiply, which only the other one shows on the art below, and joins them when
+/// the shadow is in Normal mode.
+#[test]
+fn merge_keeps_a_member_that_isolates_its_shadow_apart() {
+    let areas = |mode: &str| {
+        let mut members = vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+        for m in &mut members {
+            let shadow = effect("stylize.dropShadow", serde_json::json!({"mode": mode}));
+            Arc::make_mut(m).appearance.items[0].effects_mut().push(shadow);
+        }
+        Arc::make_mut(&mut members[1]).isolate = true;
+        let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.merge", serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas("multiply"), [50.0, 100.0]);
+    assert_eq!(areas("normal"), [150.0]);
+}
+
 /// Outline strokes each edge with the top fill that paints, keeping that fill's opacity, blend
 /// mode and overprint. A hidden fill or a fill of no paint gives the edges nothing; with no fill
 /// that paints, the edges take the top stroke that paints, which skips hidden and 0 pt strokes.

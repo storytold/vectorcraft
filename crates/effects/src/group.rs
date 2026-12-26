@@ -819,9 +819,14 @@ fn stays_with_effects(doc: Option<&Document>, n: &Node, masked: &mut HashMap<Str
 fn within(l: &mut Node, n: &Node) {
     if n.isolate {
         l.blend = BlendMode::Normal;
-        l.isolate |= l.blends_through() || l.appearance.items.iter().any(shades);
+        l.isolate |= blends_inside(l);
     }
     drawn_in(l, n.opacity, n.blend);
+}
+
+/// Does path `l` have a blend mode other than Normal on a fill, a stroke, or a shadow or glow of one?
+fn blends_inside(l: &Node) -> bool {
+    l.blends_through() || l.appearance.items.iter().any(shades)
 }
 
 /// Does `item` paint with a shadow or glow in a blend mode other than Normal?
@@ -2094,7 +2099,7 @@ fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Jo
         let bits = |v: f32| (v + 0.0).to_bits();
         let candidates = looks.entry((fill_cmyk(src).map(|c| c.map(bits)), bits(src.opacity), src.blend)).or_default();
         // One that isolates its blend modes shows them only on its own fills.
-        let isolates = |o: &Node| o.isolate && o.blends_through();
+        let isolates = |o: &Node| o.isolate && blends_inside(o);
         let alike = |o: &Node| same_items(&o.appearance.items, &src.appearance.items) && o.opacity == src.opacity && isolates(o) == isolates(src);
         match candidates.iter().copied().find(|&k| sources.get(k).is_some_and(alike)) {
             Some(k) => shape.key = k as u64,
