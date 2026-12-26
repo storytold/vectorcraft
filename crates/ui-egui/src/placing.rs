@@ -894,6 +894,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             .place_queue_read(read)
             .map(|r| {
                 crate::place::show_thumbnails(app, &r, asks);
+                crate::place::report_thumbnails(app, &r);
                 None
             })
             .map_err(|e| e.to_string()),

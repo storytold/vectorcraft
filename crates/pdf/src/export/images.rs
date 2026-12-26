@@ -325,6 +325,7 @@ impl Exporter<'_> {
                     crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
                 )
             };
+            self.lacks_inks |= r.no_memory && self.image_left_out.is_none();
             budget_refused = r.budget_refused;
             oversize = r.oversize;
             let keep_original = budget_refused.is_none() && oversize.is_none();

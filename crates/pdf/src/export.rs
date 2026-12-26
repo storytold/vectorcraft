@@ -75,6 +75,9 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<images::ImageKey, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
+    /// Whether a CMYK image outside opacity masks was left out, or written in RGB, because there
+    /// isn't enough memory for its inks.
+    pub(crate) lacks_inks: bool,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
     /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
     shared_masks: nodes::SharedMasks,

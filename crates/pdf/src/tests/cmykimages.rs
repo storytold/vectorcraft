@@ -1689,6 +1689,26 @@ fn a_separation_without_the_memory_for_a_cmyk_images_inks_is_refused() {
     assert_eq!(planned(&d, usize::MAX).unwrap(), 4);
 }
 
+/// The composite PDF page of In-RIP Separations is refused without the memory for the ink amounts of
+/// a CMYK image, with and without Preserve CMYK Numbers: the image is neither left out nor written
+/// in RGB. A composite print is made without them.
+#[test]
+fn an_in_rip_pdf_page_without_the_memory_for_a_cmyk_images_inks_is_refused() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let inks = Inks::new(4, 4, flat([0, 102, 255, 0], 16)).unwrap();
+    let d = image_doc(ImageBlob::cmyk_tiff(&inks).unwrap(), 4, 4);
+    let printed = |mode: &str, preserve: bool, room| {
+        let color = json!({"profile": GENERIC_CMYK, "preserveNumbers": preserve});
+        let settings: PrintSettings = serde_json::from_value(json!({"color": color, "output": {"mode": mode}})).unwrap();
+        with_image_room(room, || print(&d, &PrintOptions { settings, ..Default::default() }).map(|r| r.pages))
+    };
+    for preserve in [true, false] {
+        assert!(matches!(printed("inRipSeparations", preserve, 63), Err(PdfError::NoPlateMemory)), "preserve: {preserve}");
+        assert_eq!(printed("inRipSeparations", preserve, usize::MAX).unwrap(), 1, "preserve: {preserve}");
+        assert_eq!(printed("composite", preserve, 63).unwrap(), 1, "preserve: {preserve}");
+    }
+}
+
 /// Only an image that prints refuses the separations for want of memory: a hidden one, one in a
 /// symbol, pattern or brush that nothing shown draws with, and the pixels under a color mask stop
 /// nothing.

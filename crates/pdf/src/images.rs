@@ -530,7 +530,8 @@ pub(crate) struct Recoded {
     /// budget or written with them: the source image, kept as it is, would be in its own colors.
     /// [`Self::budget_refused`] takes precedence in the export's warnings.
     pub unconverted: bool,
-    /// Set with [`Self::unconverted`] when there wasn't enough memory for the inks of a CMYK image.
+    /// Set when there wasn't enough memory for the inks of a CMYK image that is then left out
+    /// ([`Self::unconverted`]) or written in RGB; not for a JPEG kept as it is, in its inks.
     pub no_memory: bool,
     /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) or a decoder's
     /// allocation limit refused the image, or its compressed JPEG data ran out of room.
@@ -1703,7 +1704,8 @@ pub(crate) fn recode_cmyk(
         Ok(None) if convert.is_some() => return unconverted,
         Ok(None) => return Recoded { warning: Some(if jpeg { CMYK_KEPT } else { CMYK_RGB }), ..Recoded::default() },
         Err(TooLarge) if convert.is_some() => return Recoded { no_memory: true, ..unconverted },
-        Err(TooLarge) => return Recoded { warning: Some(if jpeg { CMYK_KEPT_NO_MEMORY } else { CMYK_RGB_NO_MEMORY }), ..Recoded::default() },
+        Err(TooLarge) if jpeg => return Recoded { warning: Some(CMYK_KEPT_NO_MEMORY), ..Recoded::default() },
+        Err(TooLarge) => return Recoded { warning: Some(CMYK_RGB_NO_MEMORY), no_memory: true, ..Recoded::default() },
     };
     let (width, height) = sized(&rule, (inks.width, inks.height), size);
     let (inks, alpha) = match resampled_inks(inks, alpha, &rule, (width, height)) {

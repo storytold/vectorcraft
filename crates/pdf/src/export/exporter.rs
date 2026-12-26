@@ -57,6 +57,7 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            lacks_inks: false,
             shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),

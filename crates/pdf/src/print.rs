@@ -1291,6 +1291,10 @@ fn print_inner(
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
+        // The output device would make the plates without the image, or from its RGB preview.
+        if opts.settings.output.mode == OutputMode::InRip && ex.lacks_inks {
+            return Err(PdfError::NoPlateMemory);
+        }
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     if w.masked_pages.len() > masked.len() {
