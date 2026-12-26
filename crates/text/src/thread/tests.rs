@@ -1260,6 +1260,17 @@ fn the_spelling_of_greek_frames_is_read_from_their_text() {
     let mut quoted = greek("ἔχοντες");
     quoted.runs[0].style.language = Some("fr".into());
     assert_eq!(polytonic_ends(&[&greek("λέγοντες "), &quoted]), [PolytonicEnds::default(); 2]);
+    // The start of a frame's text takes its last mark from the paragraph it ends in.
+    let cut = |text: &str, first: bool, last: bool, head: &str| {
+        let mut t = greek(text);
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let ends = polytonic_ends_of_head(&t, &greek(head).runs);
+        (ends.first, ends.last)
+    };
+    assert_eq!(cut("λέγοντες\nἔχοντες", false, true, "λέγον"), (false, false), "the marked paragraph is cut off");
+    assert_eq!(cut("και\nλέγοντες ἔχοντες\nεγώ", false, false, "και\nλέγον"), (false, true), "the letter is cut off");
+    assert_eq!(cut("λέγοντες\nεγώ", true, false, "λέγον"), (true, true), "the letter is in the frame before");
+    assert_eq!(cut("και\nλέγοντες εγώ", false, true, "και\nλέγον"), (false, true), "the letter is in the frame after");
 }
 
 #[test]

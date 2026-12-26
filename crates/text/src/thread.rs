@@ -481,6 +481,15 @@ pub fn polytonic_ends(frames: &[&TextObject]) -> Vec<PolytonicEnds> {
         .collect()
 }
 
+/// [`TextObject::polytonic_ends`] of a copy of `frame` that holds only `head`, the start of its
+/// text: the paragraph `head` ends in keeps the spelling it has in the whole text of `frame`.
+pub fn polytonic_ends_of_head(frame: &TextObject, head: &[TextRun]) -> PolytonicEnds {
+    let ends = frame.polytonic_ends;
+    let last = paragraph_breaks(head);
+    let marked = (last == 0 && ends.first) || (last == paragraph_breaks(&frame.runs) && ends.last);
+    PolytonicEnds { first: ends.first, last: marked || polytonic_paragraphs(frame.runs.iter()).contains(&last) }
+}
+
 /// Whether text put at the end of a frame is in one paragraph with text of `later`, the frames
 /// after it that keep their text: the first character they hold is not a paragraph break.
 pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool {

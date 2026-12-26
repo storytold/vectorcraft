@@ -39,9 +39,10 @@ a macron, composed or written with combining marks in any order, every Greek wor
 the paragraph uses the polytonic patterns, one with only an acute included. In any
 other paragraph Greek words use the monotonic ones. The two files divide some
 consonants differently: `πάντων` breaks as `πάν-των` in the first kind of paragraph
-and as `πά-ντων` in the second. VectorCraft sets this rule; the files do not say
-which text each is for. In a word that uses the polytonic patterns there is no
-break between an iota and the `η`, the `ω` or the `α` with a circumflex or a
+and as `πά-ντων` in the second. The headers of the two files name the spelling each
+is for (`el-polyton`, `el-monoton`). They give no way to tell the spelling of text
+tagged only `el`; choosing it by paragraph is VectorCraft's own rule. In a word that
+uses the polytonic patterns there is no break between an iota and the `η`, the `ω` or the `α` with a circumflex or a
 breathing that it is written beside (`ἀρετῆι-σι`, `Ἅι-δης`). The polytonic file
 has more characters than craft-proof's reader holds, so the matcher described
 under Indian languages reads it. No pattern names a Greek letter with a breve or a

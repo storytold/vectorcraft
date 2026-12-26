@@ -928,6 +928,7 @@ fn cut_to_shown(n: &mut Node, ids: &Ids) {
             if head.runs.is_empty() {
                 head.runs.push(vectorcraft_doc::TextRun::new("", t.first_style()));
             }
+            t.polytonic_ends = vectorcraft_text::thread::polytonic_ends_of_head(t, &head.runs);
             t.runs = head.runs;
             // Shown art keeps readings over visible base glyphs, including a base that
             // continues into overflow. Selection copies still require the whole base.

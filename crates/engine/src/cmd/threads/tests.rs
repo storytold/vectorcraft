@@ -2616,6 +2616,34 @@ fn symbol_art_keeps_polytonic_marks_and_an_unthreaded_duplicate_drops_them() {
     assert_eq!(greek_breaks(d, duplicate), ((false, false), Some(4)));
 }
 
+/// The last frame of a thread goes into a symbol without the text it has no room for. Its words break
+/// there as on the page, by the spelling of the paragraph the shown text ends in.
+#[test]
+fn symbol_art_of_a_last_frame_breaks_greek_by_the_paragraph_it_shows() {
+    for (story, marks, shown) in [
+        ("λέγοντες έχοντες\nἔχοντες", (false, true), (false, false)),
+        ("λέγοντες ἔχοντες\nέχοντες", (true, false), (true, true)),
+    ] {
+        let (mut s, [_, b]) = greek_thread(["λέγοντες\n", story]);
+        let (page, at) = greek_breaks(&s.doc().unwrap().doc, b);
+        assert_eq!(page, marks, "{story}: on the page");
+        assert_eq!(at, Some(if marks.0 { 5 } else { 4 }), "{story}: on the page");
+        s.execute("symbol.new", &json!({"name": "Greek", "ids": [b], "keepArt": true})).unwrap();
+
+        let d = &s.doc().unwrap().doc;
+        let symbol = d.symbols.iter().find(|symbol| symbol.name == "Greek").unwrap();
+        let mut copy = None;
+        symbol.art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                copy = Some(t);
+            }
+        });
+        let copy = copy.unwrap();
+        assert_eq!(copy.plain_text(), "λέγοντες ", "{story}: only the text it shows");
+        assert_eq!(greek_frame_breaks(copy), (shown, at), "{story}: in the symbol");
+    }
+}
+
 /// A frame whose type becomes outlines takes its polytonic letter out of the thread, and the frames
 /// that stay break their words by the text they hold.
 #[test]
