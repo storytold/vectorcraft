@@ -316,6 +316,20 @@ fn a_fill_shows_through_its_stroke_in_a_see_through_form_in_a_knockout_group() {
     assert_colors(&r.document, &[(5, GREEN), (45, [191, 191, 255]), (85, GREEN)]);
 }
 
+/// A path with a blend mode takes the opacity of a form whose box cuts it. With one opacity for its fill
+/// and its stroke it hides the art of the knockout group below it, and the import says nothing. With two
+/// that art shows, and the import says so.
+#[test]
+fn a_blended_path_cut_by_a_see_through_form_is_noted_only_when_the_art_below_it_shows() {
+    let path = "/M gs 0 0 1 rg 0 0 1 RG 20 w 20 30 40 40 re f 20 30 40 40 re S";
+    let r = page("", true, UNDER, "/H gs /X1 Do", ("", 65, &format!("/H gs {path}")));
+    assert!(!shows_below(&r), "{:?}", r.warnings);
+    assert_colors(&r.document, &[(5, GREEN), (45, [191, 191, 255]), (62, [191, 191, 255]), (85, GREEN)]);
+    // The fill is at 25% and the stroke at 50%.
+    let r = page("", true, UNDER, "/H gs /X1 Do", ("", 65, &format!("/H gs /Q gs {path}")));
+    assert!(shows_below(&r), "{:?}", r.warnings);
+}
+
 /// Where the see-through objects of such a form overlap, they show each other, the form stays one group,
 /// and the import says that the art below it shows. It says nothing with no art below, nor where an opaque
 /// object of the form hides that art.

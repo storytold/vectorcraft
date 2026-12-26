@@ -767,8 +767,9 @@ impl<'p> Builder<'p> {
     /// isolation (`isolate`) and mask (`masks`) of the form in the clips, as it does without them? One with
     /// a blend mode that the form's would replace does not, nor one whose fills and strokes show through
     /// each other: as an element of the knockout group they would not ([`lift_opacity`]). The import says
-    /// so when other art is below the clipped object ([`GROUP_SHOWS_BELOW`]).
-    fn folds_in_clips(&mut self, children: &[Arc<Node>], art: &[Arc<Node>], blend: BlendMode, isolate: bool, masks: bool) -> bool {
+    /// so when other art is below the clipped object ([`GROUP_SHOWS_BELOW`]), unless the object takes the
+    /// form's opacity anyway (`reaches_in`) and hides that art.
+    fn folds_in_clips(&mut self, children: &[Arc<Node>], art: &[Arc<Node>], blend: BlendMode, isolate: bool, masks: bool, reaches_in: bool) -> bool {
         let [only] = art else { return false };
         if !self.open_groups.draws_elements() || only.is_container() {
             return false;
@@ -778,7 +779,14 @@ impl<'p> Builder<'p> {
             return false;
         }
         if paints_show_through(only) {
-            if children.iter().any(|n| self.is_over_art(n)) {
+            let hides = || {
+                let mut element = Arc::clone(only);
+                let n = Arc::make_mut(&mut element);
+                lift_opacity(n);
+                (n.opacity, n.blend) = (1.0, BlendMode::Normal);
+                hides_all_below(&element)
+            };
+            if !(reaches_in && hides()) && children.iter().any(|n| self.is_over_art(n)) {
                 self.warn(GROUP_SHOWS_BELOW);
             }
             return false;
@@ -996,7 +1004,7 @@ impl<'p> Builder<'p> {
                     && mask.is_none()
                     && self.open_groups.draws_elements()
                     && matches!(art, [only] if only.blend != BlendMode::Normal && (!only.is_container() || blended_shading(only)));
-                let folds = composited && self.folds_in_clips(&children, art, blend, isolate, mask.is_some());
+                let folds = composited && self.folds_in_clips(&children, art, blend, isolate, mask.is_some(), reaches_in);
                 // Round nothing but a group that knocks out now, the form knocks out too when it can't be
                 // that group: the elements of the group are its own.
                 let lone = inner && composited && !merges && art.len() == 1;
