@@ -1288,7 +1288,7 @@ mod step_arrow_tests {
     fn simplify_tolerance_has_step_arrows() {
         let mut panel = panel();
         crate::menus::invoke(&mut panel.app(), "object.path.simplify", json!({}));
-        crate::dialogs::simplify_slider::more_options(&mut panel.app()).unwrap();
+        crate::dialogs::simplify_slider::more_options(&mut *panel.app()).unwrap();
         panel.frame();
         let before = path_fields(&panel, PathOp::Simplify).number("tolerance").unwrap();
 
