@@ -381,8 +381,8 @@ own.
   plug-in may call at all ([command calls](#command-calls)): none that reads or writes a file or folder, changes the
   preferences (such as `object.blend.options` with nothing selected), uses the clipboard, opens or switches documents,
   runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
-  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
-  none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
+  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, or add a
+  new swatch to a library, runs none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
   all of them are rolled back, with what they changed outside the documents (paint defaults, a command's options for
   its next run), and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. The app passes the view's active artboard with each event, so a command that
@@ -659,8 +659,9 @@ how much there is only once the run has ended.
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
   applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
   selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
-  status bar says to run it again. On the web it runs in a worker of its own, under the same instruction budget and
-  300 s limit ([The web build](#the-web-build)).
+  status bar says to run it again. A result that is ready while a tool press is held on the canvas waits for the
+  release, and is dropped in the same way if the press or drag changed the document or its selection. On the web it
+  runs in a worker of its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
   the script can't be stopped in it until the filter ends.
@@ -676,7 +677,8 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
 - **Installing.** Install Plug-in… and File › Open send the module to a worker, which loads it as the desktop app
   does: its start function, `vc_abi_version` and `vc_manifest` run there. The page then makes the checks that run
   none of the module's code and installs it with the manifest the worker read. A module that fails in the worker is
-  not installed, and the status bar says why. `ui.installPlugin` with module bytes that no worker has checked yet
+  not installed, and the status bar says why. While a tool press is held on the canvas, the install, or the report of
+  its failure, waits for the release, since either may open a dialog. `ui.installPlugin` with module bytes that no worker has checked yet
   returns `{"pending": true}` while the worker checks them, before it is known whether the install needs approval.
   The install then goes on in the app: an approval question, if one is needed, shows in its dialog, and the reply
   to that `ui.installPlugin` does not report it.
@@ -1184,7 +1186,8 @@ handler, or after a call in the run failed).
 - A call whose arguments hold a file or folder key (`path`, `paths`, `file`, `files`, `folder`, `folders`, `dir`,
   `directory`, `destinationFolder`, `sourceFolder` or `url`) at any depth, such as an effect's `textureImage.path`,
   returns `-6`; only a key that names part of the document in that command, as its own param, is let through. A
-  command a plug-in calls can't read or write any file or folder.
+  command a plug-in calls can't read or write any file or folder. A `swatch.new` call that asks for a library
+  (`addToLibrary` or `newLibrary`) returns `-6` too.
 - An id in `commandAllowlist` that no command has installs, so a plug-in can list a command a later version adds;
   `plugin.install` and `plugin.inspect` list such ids as `unknownCommands`, and calling one returns `-5` (`-6` without
   `doc.read`).
@@ -1211,7 +1214,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 |---|---|---|
 | `selection.changed` | The selection in a document changed: other objects, anchors or segments, or nothing (`count` 0). | `{"type", "document", "count", "ids", "truncated"}`: `ids` lists the selected objects, at most 2,048 of them (`truncated` is then `true`), and is `null` without `doc.read`. |
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
-| `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
+| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic or text item back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 | `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
@@ -1520,10 +1523,12 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
 - `fills`, `strokes`: the object's fills and strokes in paint order (bottom first); `null` is no paint. A stroke has its
   `paint`, `width` in points, `join` (`"miter"`, `"round"` or `"bevel"`), `cap` (`"butt"`, `"round"` or `"square"`)
   and `miterLimit`. Paints use the native file format's form: `{"type": "solid", "color", "swatch"?, "tint"?}`,
-  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Freeform", "stops": [{offset, color, opacity,
-  midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise"}, "geom"?, "angle", "freeform"?}`, `{"type": "pattern", "pattern",
-  "xf"?}`. Colours are `{"model": "rgb", r, g, b}`, `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0
-  white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
+  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
+  color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
+  "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
+  "inward"|"outward"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors carry on past the ends
+  (`"Pad"`), and without `repeats` the stops run once. Colours are `{"model": "rgb", r, g, b}`,
+  `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
 - `bounds`: `[x0, y0, x1, y1]`, the geometric bounds (read only).
@@ -1587,7 +1592,8 @@ every attribute:
   perspective at the middle of its pixels. Corners that make a parallelogram are described by `transform` alone. An
   embedded image whose pixels take at most 1 MiB in base64 (443 × 443
   pixels fit) has them in `pixelsBase64`: straight RGBA, 8 bits a channel, row by row from the top, and
-  `pixelsOmitted: false`. A CMYK image's pixels are its inks through the working CMYK profile, as sRGB. The pixels of
+  `pixelsOmitted: false`. A CMYK image's pixels are its inks through the working CMYK profile, as sRGB. The pixels
+  of a gray or RGB image that embeds an ICC profile are converted from it to sRGB. The pixels of
   all the images in one input take at most 16 MiB in base64, and an image the host starts to decode takes its size
   from those 16 MiB even when decoding fails. A larger image, one whose pixels don't fit what the images before
   it in paint order left, and a linked image (`linked: true`) have `pixelsOmitted: true` and no pixels; the host checks
@@ -1770,7 +1776,15 @@ For an **object filter**, the output is the new state of the input objects:
   live-effect plug-in, with parameters it takes (filled in to their defaults; a plug-in's checked against its
   manifest), at most one 3D effect (its fills' and strokes' own effects counted), which must fit the object, and a
   Glass `textureImage` as Glass stores it (base64 of a PNG: a plug-in can't have the host read a file). A tool can
-  then set up objects for a live effect in one step.
+  then set up objects for a live effect in one step. The symbols a 3D effect's `graphics` and `mapArt` name must be in
+  the document, unless a 3D effect of an object the plug-in can be given already names them (for a filter, before its
+  calls), or generated art that maps a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. A name in the
+  output means the document's symbol of that name once the filter's calls have run. When it has none because a call
+  renamed the symbol, the name the filter was given stands for the renamed symbol, unless a call also redefined the
+  symbol's art: the output then has to give the new name. A symbol that a call deleted may still be named. Checking the
+  symbol art that the visible 3D effects of one output map may take as much work as cutting 64,000,000 points at the
+  objects' faces, reading or outlining an anchor of the art counting as 16. One effect alone has only the limits
+  `effect.apply` has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.
@@ -1799,7 +1813,10 @@ The host validates everything before the document changes: coordinates must be f
 most 100,000 objects and 4,000,000 anchors, 256 fills, strokes or gradient stops; colours, opacities and offsets are
 clamped into range, stroke weights to 0–1,000 pt and miter limits to 1–500; a pattern must exist in the document. A
 gradient stop's four process `plates` are clamped to 0–1 as well: a value that is not a number becomes 0, and an
-infinite one becomes 0 or 1 by its sign. A paint returned unchanged keeps its swatch link; any other paint is
+infinite one becomes 0 or 1 by its sign. A gradient's `aspect` is clamped to 0.005–327.67, the range of the gradient
+commands (a conic one's may be negative, clamped by its size), and a contour gradient's `distance` that is not above 0 and at most
+4,000,000 pt refuses the output. An `aspect` or `distance` past those limits that a gradient the plug-in was given
+already has is taken as it is. A paint returned unchanged keeps its swatch link; any other paint is
 unlinked, and each of its gradient stops then has no swatch, a tint of 1 and no `plates`. One refused effect record refuses the whole output.
 
 A filter's output may also hold `documentData`: any JSON of at most 1 MiB, which replaces what the plug-in keeps with
@@ -1883,7 +1900,7 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   ignored, as is a top-level `notice`. Any other key (`opacity`, `effects`, `guide`, `locked`, `name`, a top-level
   `documentData`…) refuses the result (an effect that declares `appearanceOutput` also takes `opacity`, `blend` and
   `effects`, [below](#opacity-blending-and-effects-on-pieces)), as does a key that a paint, its color, a gradient stop,
-  a gradient's placement or a freeform point does not have, such as `opacity` on a solid paint.
+  a gradient's placement or contour, or a freeform point does not have, such as `opacity` on a solid paint.
 - `fills` and `strokes` take the forms a filter returns ([Input](#input)). A piece without `fills` (or `strokes`) is
   painted with the ones the effect was given; an empty list paints none. Given ones replace the object's in order, as
   a filter's output sets them: an existing fill or stroke keeps its own effects, opacity and blending, and a new stroke
@@ -1901,14 +1918,19 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   path or compound path is hit-tested on its source path and appearance. On an object with no geometry effect of its
   own, Pathfinder effects and compound shapes use the object's path for an effect on a fill or stroke, as they do for
   every other effect on a fill or stroke; on an object that has one, they also use the pieces of a painted effect on a
-  fill or stroke. A 3D effect later in the stack uses the object's input path when the pieces name a swatch or pattern.
+  fill or stroke. A compound shape among the objects they combine gives the pieces of a painted effect in its own list,
+  unless that list also has a visible Pathfinder effect other than Trap, and stays one shape when only its fills or
+  strokes have a painted effect. A 3D effect later in the stack uses the object's input path when the pieces name a
+  swatch or pattern.
   Each piece counts against the budget of the object's geometry effects as well as its anchors, so all the painted
   effects in a stack make at most 100,000 pieces together; a run whose pieces would pass the budget draws its input as
   it was.
 - The result is checked whole before any of it is drawn: the limits of a filter's output (100,000 objects, 4,000,000
   anchors, 256 fills and 256 strokes per piece, 256 stops per gradient), finite numbers in range with nothing clamped
-  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, stroke
-  widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
+  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, `spread` one of
+  its names, `repeats` a whole number from 1 to 100, a gradient's `aspect` 0.005 to 327.67 or, for a conic one, also
+  -327.67 to -0.005, a contour gradient's `distance` above 0 and at most 4,000,000 pt, an `aspect` or a contour distance past those
+  limits only where a gradient the effect was given has it, stroke widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
   pattern named in the document. A gradient stop's `plates` need that stop's own link to a spot swatch of the document;
   the gradient's `swatch` does not link its stops. One fault refuses the whole result: that step of the stack draws
   its input as it was, the effect record stays, and `plugin.info`'s `lastError` names the plug-in and the field, for

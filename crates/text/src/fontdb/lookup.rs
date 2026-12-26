@@ -276,6 +276,14 @@ impl FontDb {
     /// from the system fonts if need be, else the font of that name a document uses from a file of its
     /// own ([`Self::use_document_fonts`]). `None` when no font has the name.
     pub fn find_postscript(&self, name: &str) -> Option<Arc<FontFace>> {
+        self.installed_postscript(name).or_else(|| {
+            let key = norm(name);
+            self.document_faces().into_iter().find(|f| !key.is_empty() && f.keys.postscript.contains(&key))
+        })
+    }
+
+    /// [`Self::find_postscript`] without the fonts documents use from files of their own.
+    pub fn installed_postscript(&self, name: &str) -> Option<Arc<FontFace>> {
         let key = norm(name);
         if key.is_empty() {
             return None;
@@ -287,11 +295,9 @@ impl FontDb {
         if let Some(face) = self.cataloged_postscript(name) {
             // The file may have been removed or changed since the scan: no loaded face has the name then.
             let _ = self.installed_face(&face.family, &face.style);
-            if let Some(f) = loaded(self) {
-                return Some(f);
-            }
+            return loaded(self);
         }
-        self.document_faces().into_iter().find(|f| f.keys.postscript.contains(&key))
+        None
     }
 
     /// Every loaded, installed, or document face with PostScript name `name`

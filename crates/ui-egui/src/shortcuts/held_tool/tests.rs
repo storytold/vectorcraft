@@ -418,23 +418,25 @@ fn the_held_tools_own_button_keeps_it_when_the_key_is_let_go() {
     assert_eq!(app.session.tool_id(), "scale");
 }
 
-/// [`pen_app`] with hold shortcuts on: L chooses Rectangle, and holding L chooses `held`.
-fn hold_l_app(held: &str) -> VectorcraftApp {
+/// [`pen_app`] in a window that has drawn its first frame, which builds the keymap the shortcuts are set in, with hold
+/// shortcuts on: L chooses Rectangle, and holding L chooses `held`.
+fn hold_l_app(held: &str) -> (VectorcraftApp, Keyboard) {
     let mut app = pen_app();
+    let keys = Keyboard::new();
+    keys.frame(&mut app, 0.0, vec![]);
     app.run("prefs.set", json!({"values": {"holdShortcuts": true, "holdToolKeys": true}})).unwrap();
     app.run("shortcuts.set", json!({"id": "tool:rectangle", "shortcut": "L", "force": true})).unwrap();
     app.run("shortcuts.set", json!({"id": format!("tool:{held}"), "hold": "L"})).unwrap();
-    app
+    keys.frame(&mut app, 0.05, vec![]);
+    (app, keys)
 }
 
 /// Another key pressed after the delay, before any pass saw the delay end, runs L's Hold shortcut: the tool it
 /// chooses stays when L is let go.
 #[test]
 fn a_hold_shortcut_run_by_another_keys_press_keeps_its_tool() {
-    let mut app = hold_l_app("ellipse");
+    let (mut app, keys) = hold_l_app("ellipse");
     app.run("shortcuts.set", json!({"id": "select.none", "shortcut": "K", "force": true})).unwrap();
-    let keys = Keyboard::new();
-    keys.frame(&mut app, 0.0, vec![]);
     keys.press(&mut app, 0.1, Key::L, "l");
     assert_eq!(app.session.tool_id(), "pen", "L waits for its release or its delay");
     keys.press(&mut app, 2.0, Key::K, "k");
@@ -448,9 +450,7 @@ fn a_hold_shortcut_run_by_another_keys_press_keeps_its_tool() {
 /// let go.
 #[test]
 fn an_ordinary_shortcut_run_by_alt_returns_when_its_key_is_let_go() {
-    let mut app = hold_l_app("ellipse");
-    let keys = Keyboard::new();
-    keys.frame(&mut app, 0.0, vec![]);
+    let (mut app, keys) = hold_l_app("ellipse");
     keys.press(&mut app, 0.1, Key::L, "l");
     keys.frame(&mut app, 0.15, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)]);
     assert_eq!(app.session.tool_id(), "rectangle", "Alt ends the wait before the delay");
@@ -462,9 +462,7 @@ fn an_ordinary_shortcut_run_by_alt_returns_when_its_key_is_let_go() {
 /// Scale, held with S, chosen again by a Hold shortcut stays chosen when S is let go.
 #[test]
 fn a_hold_shortcut_for_the_held_tool_keeps_it() {
-    let mut app = hold_l_app("scale");
-    let keys = Keyboard::new();
-    keys.frame(&mut app, 0.0, vec![]);
+    let (mut app, keys) = hold_l_app("scale");
     keys.press_s(&mut app, 0.1);
     assert_eq!(app.session.tool_id(), "scale");
     keys.press(&mut app, 0.2, Key::L, "l");
@@ -477,9 +475,7 @@ fn a_hold_shortcut_for_the_held_tool_keeps_it() {
 /// L let go after its Hold shortcut chose Scale does not end S's own hold of Scale.
 #[test]
 fn a_hold_shortcuts_release_leaves_another_keys_hold_of_the_same_tool() {
-    let mut app = hold_l_app("scale");
-    let keys = Keyboard::new();
-    keys.frame(&mut app, 0.0, vec![]);
+    let (mut app, keys) = hold_l_app("scale");
     keys.press(&mut app, 0.1, Key::L, "l");
     keys.frame(&mut app, 1.0, vec![]);
     assert_eq!(app.session.tool_id(), "scale", "the Hold shortcut chooses Scale");

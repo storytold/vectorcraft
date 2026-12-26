@@ -637,6 +637,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
+        "window.documentBar" => {
+            let on = !crate::workspaces::document_bar_on(&app.ui);
+            app.ui.document_bar = Some(on);
+            Ok(json!(on))
+        }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
         "window.control.dock" => {
@@ -745,6 +750,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         Ok(json!(*b))
     };
     let r = match id {
+        id if let Some(why) = crate::application_frame::off_reason(app, id) => Err(why.into()),
+        crate::application_frame::FRAME | crate::application_frame::BAR => crate::application_frame::run(app, id, p),
         "window.taskBar" => flag(&mut app.ui.task_bar),
         "window.pathfinder.compoundShapes" => flag(&mut app.ui.shape_modes_compound),
         "window.taskBar.pin" => pin_bar(&mut app.ui.task_bar_place, p),

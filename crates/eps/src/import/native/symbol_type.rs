@@ -12,7 +12,9 @@ use vectorcraft_doc::TextObject;
 
 use super::build::{SlotFonts, frames_join_slots, place_frame_paint};
 use super::plan::{Made, StoryReads, blank_frame, make_slots};
-use super::slots::{Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, collect_slots, drawn_box, extent, fill_slots, private_use, words};
+use super::slots::{
+    Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, private_use, words,
+};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
@@ -193,7 +195,7 @@ pub(super) fn symbols_hold_type(doc: &Document) -> bool {
 
 /// Does `n` or an object in it hold a text slot? Art deeper than any the reader keeps counts as
 /// holding one, so that the import fills or leaves out what it holds.
-fn holds_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_slot(n: &Node, depth: usize) -> bool {
     if ai::slot_of(n.name.as_deref()).is_some() || depth > MAX_GROUP_DEPTH {
         return true;
     }
@@ -241,7 +243,6 @@ fn symbol_content(
     template: (f64, f64),
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
-    notes: &mut Vec<String>,
 ) -> Result<(Vec<Content>, Vec<SlotInfo>), &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
@@ -263,7 +264,7 @@ fn symbol_content(
         info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);
-    let made = make_slots(&infos, &stories, Some(template), to, notes, bind);
+    let made = make_slots(&infos, &stories, Some(template), to, &mut read.notes, bind);
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
@@ -297,7 +298,7 @@ fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
 pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames: &Frames, template: Option<(f64, f64)>) -> Option<usize> {
     let mut budget = MAX_TEXT;
     for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
-        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false, &mut vec![]).ok()?;
+        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false).ok()?;
     }
     Some(MAX_TEXT - budget)
 }
@@ -324,12 +325,12 @@ fn fill_symbol_type(
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
         let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
         let boxes = if place { type_regions(&content, &infos) } else { vec![] };
         // The art takes the layers' place while its text objects' frames are painted. A symbol
         // whose type clips its group is left out when it is read.
         let layers = std::mem::replace(&mut doc.layers, vec![art]);
-        let framed = place_frame_paint(doc, &infos, &mut content, &HashMap::new(), notes);
+        let framed = place_frame_paint(doc, 0, &infos, &mut content, &BTreeSet::new(), notes);
         let mut nodes = std::mem::replace(&mut doc.layers, layers);
         let mut empty = 0;
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
@@ -623,7 +624,8 @@ impl Placing<'_> {
 /// type next to other type on a line: it is when one region has it, or several regions have it
 /// together ([`have_type_together`]), or one region has it with those next to it
 /// ([`take_split_type`]). A stroke goes with the text it overlaps the most, and stays with text that
-/// isn't an instance's where that is as near.
+/// isn't an instance's where that is as near. A fill and its outlined line go together
+/// ([`box_with_line`]).
 ///
 /// Returns an error when `checks` runs out.
 fn instance_type_in(object: &[Arc<Node>], boxes: &[Region], shown: bool, checks: &mut Checks) -> Result<Vec<bool>, &'static str> {
@@ -662,12 +664,12 @@ fn instance_type_in(object: &[Arc<Node>], boxes: &[Region], shown: bool, checks:
     let of_text = |i: usize| texts.iter().any(|(t, ..)| *t == i);
     let marked: Vec<(Rect, bool)> = texts.iter().map(|(i, at, _)| (*at, taken.get(*i) == Some(&true))).collect();
     if marked.iter().any(|(_, theirs)| *theirs) {
-        for (i, n) in object.iter().enumerate() {
+        for i in 0..object.len() {
             checks.compare(texts.len())?;
             if of_text(i) {
                 continue;
             }
-            let reach = n.visual_bounds().unwrap_or_default().inflate(OUTLINE_REACH, OUTLINE_REACH);
+            let reach = box_with_line(object, i, |n| n.visual_bounds()).unwrap_or_default().inflate(OUTLINE_REACH, OUTLINE_REACH);
             let nearest =
                 marked.iter().map(|(at, theirs)| (reach.intersect(*at).area(), !theirs)).max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             if let Some(mark) = taken.get_mut(i) {
@@ -1095,6 +1097,22 @@ mod tests {
         let between = page_object(&mut doc, Rect::new(38.0, 10.0, 40.0, 20.0)).remove(0);
         let object = [framed_text(&mut doc, at(0.0), "Sale"), between, framed_text(&mut doc, at(1.0), "Notes")];
         assert_eq!(instance_type_in(&object, &boxes, true, &mut Checks::new()), Ok(vec![true, false, false]));
+    }
+
+    /// A fill and its outlined line go to the same text: here the one their line overlaps the most,
+    /// though the fill alone overlaps the other one more.
+    #[test]
+    fn a_fill_and_its_outlined_line_go_with_one_text() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let mut doc = Document::new(100.0, 100.0);
+        let at = |x0: f64, x1: f64| Rect::new(x0, 10.0, x1, 20.0);
+        let (mut fill, mut line) = (page_object(&mut doc, at(8.0, 12.0)).remove(0), page_object(&mut doc, at(-2.0, 22.0)).remove(0));
+        Arc::make_mut(&mut fill).name = Some(STROKED_FILL.into());
+        Arc::make_mut(&mut line).name = Some(LINE_OUTLINE.into());
+        let object = [framed_text(&mut doc, at(0.0, 10.0), "Sale"), fill, line, framed_text(&mut doc, at(12.0, 50.0), "Notes")];
+        let of = |region: Region| instance_type_in(&object, &[region], true, &mut Checks::new());
+        assert_eq!(of(region(at(0.0, 10.0), "Sale")), Ok(vec![true, false, false, false]));
+        assert_eq!(of(region(at(12.0, 50.0), "Notes")), Ok(vec![false, true, true, true]));
     }
 
     /// The page can split a word into texts next to each other, as kerning does: they are the type of

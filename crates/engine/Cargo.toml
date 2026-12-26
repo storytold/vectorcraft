@@ -195,14 +195,18 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks
 # an open performs.
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
-# How many times the symbol list is read to find symbols by name, and how many objects are
-# measured against locked artboards.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count"] }
+# How many times the symbol list is read to find symbols by name, how many objects are measured
+# against locked artboards, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
+
+# The time the process has spent on the processor, which `cargo xtask reader-growth` compares.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]

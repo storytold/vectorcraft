@@ -5,6 +5,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
 
 use super::*;
+use crate::solids::members;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();

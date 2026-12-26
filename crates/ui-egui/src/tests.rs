@@ -7,6 +7,7 @@ pub(super) mod background;
 mod clipboard;
 mod close_waits;
 mod contextmenu;
+mod contextwidget;
 mod cut;
 mod dialog_backdrop;
 mod dialog_layout;

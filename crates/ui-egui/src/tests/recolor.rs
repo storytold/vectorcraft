@@ -295,6 +295,16 @@ fn enter_in_a_field_is_ok() {
     assert_eq!(doc.swatch_groups.last().map(|g| g.name.as_str()), Some("Enter Group"));
 }
 
+/// A click on an Edit › Edit Colors › Recolor with Preset item, and a key given to the item, open Recolor with Preset,
+/// not a form of the command's params.
+#[test]
+fn a_click_and_a_key_on_a_preset_item_open_recolor_with_preset() {
+    let one = json!({"colors": 1, "preset": true});
+    let clicked = crate::menus::click_target("1 Color Job…", "ui.recolorDialog", &one);
+    assert_eq!(clicked, ("ui.recolorDialog".to_string(), one.clone()));
+    assert_eq!(crate::shortcut_editor::item_row_target("ui.recolorDialog", &one), Some(clicked));
+}
+
 #[test]
 fn presets_open_colour_jobs_and_libraries_and_both_tabs_draw() {
     let mut app = app();
@@ -1135,6 +1145,42 @@ fn a_marker_on_the_brightness_wheel_sets_hue_and_brightness() {
         }
         assert_eq!(snapshot(&r.app()), before);
     }
+}
+
+/// A drag on the wheel goes on while Limit to Library keeps each new color a library color, away from the pointer.
+#[test]
+fn a_marker_drag_goes_on_with_colors_limited_to_a_library() {
+    let mut r = edit(&["#ff0000", "#0000ff"]);
+    put(&mut r, "linked", json!(false));
+    put(&mut r, "limitTo", json!("web-safe-216"));
+    let rows = field(&r, "rows");
+    let red = (0..2).find(|&i| rows[i]["to"] == json!("rgb 255 0 0")).expect("a red row");
+    let (c, radius) = wheel(&r);
+    let mut path = vec![marker(&r, red)];
+    path.extend((1..=20).map(|k| polar(c, 6.0 * k as f32, radius)));
+    drag_path(&mut r, &path);
+    let_go(&mut r, path[path.len() - 1]);
+    let rows = field(&r, "rows");
+    assert_eq!([&rows[red]["to"], &rows[1 - red]["to"]], ["rgb 0 255 0", "rgb 0 0 255"], "the red marker went around to green");
+}
+
+/// A drag on the hue and brightness wheel goes on after the pointer passes the center, where the color is black and has
+/// neither hue nor saturation.
+#[test]
+fn a_marker_drag_on_the_brightness_wheel_goes_on_past_the_center() {
+    let mut r = edit(&["rgb 200 100 100", "rgb 100 200 200"]);
+    put(&mut r, "__sel", json!([0]));
+    tap(&mut r, "Show brightness and hue on wheel");
+    let start = new_hsb(&r);
+    let (c, radius) = wheel(&r);
+    let end = polar(c, 120.0, radius * 0.6);
+    let mut path = line(marker(&r, 0), c, 6);
+    path.extend(line(c, end, 6));
+    drag_path(&mut r, &path);
+    let_go(&mut r, end);
+    let [hue, s, v] = new_hsb(&r)[0];
+    assert!(hue_gap(hue, 120.0) < 1.5 && (v - 0.6).abs() < 0.02, "hue {hue}, brightness {v}");
+    assert!((s - start[0][1]).abs() < 0.02, "saturation stays: {} -> {s}", start[0][1]);
 }
 
 /// On the hue and brightness wheels the Add Color tool adds the hue and brightness clicked at the

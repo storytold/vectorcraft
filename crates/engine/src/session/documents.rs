@@ -57,9 +57,10 @@ impl Session {
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
         vectorcraft_doc::hit::set_clip_region(vectorcraft_render::effects::reshaped_clip_outline);
-        // Clicks and marquees find paths, compound paths, groups and layers where their geometry
-        // effects draw them.
+        // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
+        // geometry effects draw them.
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_render::effects::has_geometry(&n.appearance.effects));
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
             stroke::trimmed_stroke_hit_segment,
@@ -123,6 +124,8 @@ impl Session {
             hover_lent: None,
             borrowed_handle_hover: None,
             last_view: ViewInfo::default(),
+            press_shown: None,
+            shown_picks: None,
             preview_memo: Default::default(),
             depth: 0,
             suppress_step_subject: false,
@@ -171,7 +174,6 @@ impl Session {
             plugin_dir: None,
             plugin_loads: Default::default(),
             plugin_loads_in_background: false,
-            packs_seen: 0,
             scripts_dir: None,
             startup_scripts_dir: None,
             script_listing_clock: Default::default(),
@@ -218,6 +220,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            art_hand_off: None,
             embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
@@ -226,6 +229,8 @@ impl Session {
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
+            mesh_hand_off: None,
+            print_hand_off: None,
             web_hand_off: None,
             replace_check: None,
             recovery: Default::default(),
@@ -243,6 +248,7 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            tool_pressed: false,
             holds_previews: false,
             sampled_preview: None,
             feeds_samples: false,
@@ -273,6 +279,8 @@ impl Session {
             keyboard_text: false,
             toasts: Default::default(),
             script_key: None,
+            script_user_text: None,
+            script_text_left: None,
             script_engines: crate::script::EnginesKey::new(),
             script_stop: vectorcraft_js::Interrupt::new(),
             script_report: None,
@@ -377,6 +385,7 @@ impl Session {
         if self.active.is_none() {
             return;
         }
+        self.leave_user_text();
         self.restart_tool();
         let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
         if self.draw_mode == crate::DrawMode::Inside {
@@ -403,7 +412,7 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state.
-    fn restart_tool(&mut self) {
+    pub(crate) fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -428,6 +437,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
+        self.tool_pressed = false;
         self.tool_resets = self.tool_resets.wrapping_add(1);
         self.tool_set_since_reset = false;
     }
@@ -436,6 +446,7 @@ impl Session {
     /// does, while the current document stays the same (a switch to another view of it). Draw
     /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
+        self.leave_user_text();
         self.restart_tool();
     }
 
@@ -600,11 +611,12 @@ impl Session {
     }
 
     /// Lays out again the type of each open document, and of the clipboard, measured before the
-    /// fonts last changed (Refresh Font List, in this session or another of the process) → whether
-    /// some of it still waits, so the app looks again. As [`Session::poll_language_packs`], it is a
-    /// change that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
-    /// Only threads with a frame that changed flow again and only area type on a layer that
+    /// fonts or the Language packs last changed (Refresh Font List, or a pack installed or removed,
+    /// in this session or another of the process) → whether some of it still waits, so the app looks
+    /// again. It is a change that is not an edit: no undo step, and a saved document stays saved.
+    /// Only what measuring changes is replaced, and live Repeater backdrops that may draw text are
+    /// sampled again. Only threads with a frame that changed flow again, and after a change of the
+    /// packs those with type in a language that hyphenates with one; only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
@@ -737,15 +749,9 @@ impl Session {
             let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
-            // A panic (a bug) leaves the document as it was, counted as measured so that it is not
-            // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok(changed) => active_changed |= changed && self.active == Some(index),
-                Err(_) => {
-                    st.doc = kept;
-                    st.doc.type_measured.set(now);
-                    st.revision += 1;
-                }
+                Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
         }
@@ -1018,9 +1024,41 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
 }
 
-/// Measure the type of `st`'s document in the fonts now ([`Session::poll_fonts`]) → whether it
-/// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
-/// when none differs, the document is left as it is, marked measured.
+impl DocState {
+    /// Go back to `kept`, the document before measuring it at count `now` panicked (a bug). It counts
+    /// as measured, so that it is not tried again until the fonts or the Language packs next change.
+    /// When the packs had changed, its threads flow again then.
+    pub(crate) fn measuring_failed(&mut self, kept: Arc<Document>, now: u64) {
+        self.threads_wait_for_packs |= measured_before_packs(&kept);
+        self.doc = kept;
+        self.doc.type_measured.set(now);
+        self.revision += 1;
+    }
+}
+
+/// Whether `doc` was last measured before the Language packs last changed.
+fn measured_before_packs(doc: &Document) -> bool {
+    doc.type_measured.get() < cmd::fonts::packs_generation()
+}
+
+/// The threads of `st`'s document that may break between their frames elsewhere since the Language
+/// packs changed, as a frame of each: those with type in a language that reads a pack's patterns,
+/// when the document was measured before that change or measuring it since then failed. A word that
+/// moves to another frame can leave every frame measuring as before.
+fn threads_pack_changes_reach(st: &DocState) -> Vec<NodeId> {
+    let doc = &st.doc;
+    if !st.threads_wait_for_packs && !measured_before_packs(doc) {
+        return vec![];
+    }
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
+    doc.text_threads.iter().filter_map(frame).collect()
+}
+
+/// Measure the type of `st`'s document in the fonts and with the Language packs now
+/// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
+/// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
+/// document is left as it is, marked measured.
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
@@ -1042,7 +1080,8 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let changed = !(trees.is_empty() && original.is_empty());
+    let flowing = threads_pack_changes_reach(st);
+    let changed = !(trees.is_empty() && original.is_empty() && flowing.is_empty());
     let before = st.doc.clone();
     st.change_unsaved(|doc| {
         if !changed {
@@ -1068,6 +1107,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // flow again, and the symbol or opacity mask being edited takes what its editing layer
         // has now.
         cmd::textwrap::refresh(&before, d);
+        // A thread flows again when a frame of it is another node than in `before`.
+        for id in flowing {
+            let _ = d.node_mut(id);
+        }
         if !d.text_threads.is_empty() {
             cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }
@@ -1105,6 +1148,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
+    st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
     changed || sampled_changed
 }
@@ -1119,7 +1163,7 @@ fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
 /// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
 /// follow. `None` when none of its type has been measured yet: pasting measures that.
 fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
-    let before = clip.to_document();
+    let before = clip.measuring_document();
     if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
         return None;
     }
@@ -1151,18 +1195,12 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    super::edit::refresh_repeater_dependents(
-        &mut sampled,
-        &mut selection,
-        &mut inline,
-        &st.doc,
-        &HashSet::new(),
-        &mut cmd::textwrap::WrapRefreshBudget::new(),
-        Some(inputs),
-    )?;
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, &mut selection, &mut inline, &st.doc, &HashSet::new(), &mut wrap, Some(inputs))?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);
     }
+    cmd::refresh_symbol_variants(&st.doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }
@@ -1229,7 +1267,7 @@ fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
 }
 
 /// Whether tree `n` (opacity mask art included) holds type that `pick` picks.
-fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
+pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if pick(t))
         || n.extras().mask.as_deref().is_some_and(|m| has_text_where(&m.art, pick))
         || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_where(c, pick)))
@@ -1237,11 +1275,14 @@ fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
 /// on the way to such type are copied.
-fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
-    if !has_text_where(n, pick) {
-        return;
+pub(crate) fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
+    if has_text_where(n, pick) {
+        each_text_in(Arc::make_mut(n), pick, act);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`each_text_where`] for a node that is already the caller's to change.
+pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
     if let NodeKind::Text(t) = &mut n.kind
         && pick(t)
     {

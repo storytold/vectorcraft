@@ -75,6 +75,22 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
     assert!(anchor.lengths.iter().all(|length| *length > 0.0));
 }
 
+/// In a wide panel as in a narrow one, the full-width buttons end inside the panel, at the edge the fields above them end at.
+#[test]
+fn the_anchor_inspectors_buttons_end_at_the_panels_edge() {
+    let mut panel = Panel::new(app_with_smooth_anchor(), super::show);
+    for width in [PANEL_MIN_WIDTH, 2.0 * PANEL_MIN_WIDTH, 3.0 * PANEL_MIN_WIDTH] {
+        panel.room(egui::vec2(width, 1600.0)).frame();
+        panel.frame();
+        let field = panel.rect("Angle: Outgoing handle");
+        for name in ["Make Smooth", "Remove Points, Keep Shape", "Apply to Selected Anchors", "Set Corners…"] {
+            let button = panel.rect(name);
+            assert!(button.left() >= -0.5 && button.right() <= width + 0.5, "{name} is inside the {width} pt panel: {button:?}");
+            assert!((button.right() - field.right()).abs() <= 0.5, "{name} ends where the fields end at {width} pt: {button:?}, {field:?}");
+        }
+    }
+}
+
 /// The Anchor Inspector's anchor fields with what each test types: the field's name, which of the fields with that name
 /// it is (each contextual name is unique) and the text typed.
 const ANCHOR_TYPED: [(&str, usize, &str); 6] = [
