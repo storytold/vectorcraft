@@ -284,6 +284,27 @@ fn place_within(d: &mut Document, limits: symbols::Limits) -> (RasterBudget, sym
     (raster, placed)
 }
 
+#[test]
+fn blurred_symbol_art_counts_toward_the_work_limit() {
+    let mut d = Document::new(200.0, 100.0);
+    let squares = [0.0, 10.0, 20.0].map(|x| Arc::new(square(&mut d, x, 0.0, filled(RED))));
+    let mut art = Node::group(d.alloc_id(), squares.into());
+    art.appearance.effects.push(effect("blur.gaussian", json!({"radius": 2})));
+    let objects = art.count_with_masks();
+    symbol(&mut d, "S", art);
+    let instances = 3;
+    let placed = (0..instances).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
+    d.layers = vec![Arc::new(layer(&mut d, "Art", placed))];
+
+    // Two art trees plus their temporary layers use all the work. Three image pages would fit.
+    let expanded = 2;
+    let limits = symbols::Limits { made: expanded * (objects + 1), ..symbols::Limits::FILE };
+    let (_, symbols) = place_within(&mut d, limits);
+    assert_eq!((symbols.any, symbols.left), (true, true));
+    assert_eq!(count(&d, |n| matches!(n.kind, NodeKind::Image(_))), expanded);
+    assert_eq!(count(&d, is_instance), instances - expanded);
+}
+
 /// A repeat or bare group mask is checked before expansion. A shadowed square's mask is
 /// checked after its shadow takes one image per attempt, even when that image is discarded.
 #[test]

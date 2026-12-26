@@ -328,6 +328,7 @@ impl Placer<'_> {
         if let Some(children) = page.children_mut() {
             children.push(Arc::new(art));
         }
+        let before = page.count_with_masks();
         let layers = std::mem::replace(&mut d.layers, vec![Arc::new(page)]);
         d.drop_lookup_cache();
         if let Some(renders) = &mut self.raster.renders {
@@ -338,9 +339,9 @@ impl Placer<'_> {
         d.drop_lookup_cache();
         let Some(mut page) = page else { return Ok(None) };
         super::empty_guide_templates(&mut page, &templates);
-        // Work includes the temporary page. Only its art takes room.
+        // Work takes the larger page count. Only the resulting art takes room.
         let objects = page.count_with_masks();
-        self.work = self.work.saturating_sub(objects);
+        self.work = self.work.saturating_sub(before.max(objects));
         self.room = self.room.checked_sub(objects - 1).ok_or(Full)?;
         if self.raster.render_refused() || has_seeded_frame(&page) {
             return Ok(None);
