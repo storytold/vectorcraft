@@ -12,6 +12,14 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["avif", "craft-objects"]
+# Run the tests of the AVIF reader and of the craft-objects clipboard format, as
+# vectorcraft-engine's features of these names do. The engine is built with its default features
+# here, so both are always there.
+avif = []
+craft-objects = []
+
 # The crate holds only tests, so everything it links is a dev-dependency.
 [dev-dependencies]
 # The features of these crates are the ones vectorcraft-engine's own tests build with. Every
@@ -30,6 +38,7 @@ craft-zip = { workspace = true, features = ["lenient"] }
 
 vectorcraft-engine-test-support = { workspace = true }
 vectorcraft-brush = { workspace = true }
+vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-metafile = { workspace = true }
@@ -37,24 +46,36 @@ vectorcraft-render = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-testkit = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-trace = { workspace = true }
 # Generate independent Word fixtures and damaged compound files for the reader tests.
 cfb = "0.15"
+# DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 craft-geom = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-objects = { workspace = true }
 craft-proof = { workspace = true }
 craft-psd = { workspace = true }
 crc32fast = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
 kurbo = { workspace = true }
+proptest = { workspace = true }
+ruzstd = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.10", default-features = false }
 skrifa = { workspace = true }
+tiff = { workspace = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+ttf-parser = "0.25.1"
 wat = { workspace = true }
+zune-core = { workspace = true }
+# JPEG XL files for the `.jxl` open and place tests.
+zune-jpegxl = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["std", "process", "fs"] }
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]
-reads = ["crates/engine/src/tests/support"]
+reads = ["crates/engine/src/tests/support", "crates/engine/tests/fixtures"]
