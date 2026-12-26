@@ -4381,18 +4381,21 @@ fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(
     }
 }
 
-/// How many Transform effects of `n` split its effects so that their copies carry the raster effects
-/// listed before them ([`copied_raster_at`]): `n` with the effects before the last of those splits
-/// again at the one before it. The art of [`copied_raster_art`] is that many groups of copies, one
-/// inside another.
+/// How many Transform effects of live object `n` split its effects so that their copies carry the
+/// raster effects listed before them ([`copied_raster_at`]): `n` with the effects before the last of
+/// those splits again at the one before it. The art of [`copied_raster_art`] is that many groups of
+/// copies, one inside another. Counted in one pass: when the last one splits them, so does each
+/// earlier one that makes copies and has a raster effect that paints before it.
 fn copying_splits(n: &Node) -> usize {
-    let mut rest = n.clone();
-    let mut splits = 0;
-    while let Some(t) = copied_raster_at(&rest) {
-        rest.appearance.effects.truncate(t);
-        splits += 1;
-    }
-    splits
+    let Some(last) = copied_raster_at(n) else { return 0 };
+    let before = n.appearance.effects.iter().take(last);
+    let painted = before.skip_while(|e| !crate::raster::paints_on_copies(e));
+    1 + painted.filter(|e| makes_copies(e)).count()
+}
+
+/// Is `e` a visible Transform effect that makes copies?
+fn makes_copies(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
 }
 
 /// Give `copy`, which the copying Transform effect of a live object with `id` made from `original`,
