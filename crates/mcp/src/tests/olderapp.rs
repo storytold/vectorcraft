@@ -4,12 +4,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
+use vectorcraft_engine::cancel;
 
 use super::{Server, call, id_of, server, text_of};
 use crate::{Backend, Headless};
 
 /// The scales and reflections an [`Older`] app was asked for: each one's params.
 type Asked = Rc<RefCell<Vec<Value>>>;
+
+/// An edit that another client makes in an [`Older`] app once: just before which probe is answered,
+/// the command and its params.
+type OtherEdit = Rc<RefCell<Option<(&'static str, &'static str, Value)>>>;
 
 /// An app that refuses `pivot` and uses the turned box center by default. Before `basis`, it also
 /// refuses that key and always uses the page axes.
@@ -22,6 +27,12 @@ struct Older {
     dialog_open: bool,
     failed_probe: Option<&'static str>,
     malformed_guides: bool,
+    other_edit: OtherEdit,
+    /// The probe that `other_edit` names fails from its second request on.
+    fail_probe_after_edit: bool,
+    /// Cancels the call while this request is answered. A scale or a flip still gets its answer, a
+    /// probe the error of a wait that ended.
+    canceled_at: Option<(&'static str, cancel::CancelToken)>,
 }
 
 impl Backend for Older {
@@ -31,6 +42,20 @@ impl Backend for Older {
         let probe = if method == "engine.execute" && command != "document.inspect" { command } else { method };
         if self.failed_probe == Some(probe) {
             return Err(format!("unknown command `{probe}`"));
+        }
+        if let Some((at, token)) = &self.canceled_at
+            && *at == probe
+        {
+            token.cancel();
+            if !matches!(probe, "object.scale" | "object.reflect") {
+                return Err(format!("`{probe}` cancelled"));
+            }
+        }
+        if let Some((at, command, params)) = self.other_edit.borrow_mut().take_if(|(at, ..)| *at == probe) {
+            self.app.call("engine.execute", json!({"command": command, "params": params}))?;
+            if self.fail_probe_after_edit {
+                self.failed_probe = Some(at);
+            }
         }
         if self.malformed_guides && probe == "guide.list" {
             return Ok(json!({}));
@@ -83,6 +108,9 @@ fn older_with(configure: impl FnOnce(&mut Older)) -> (Server, Asked) {
         dialog_open: false,
         failed_probe: None,
         malformed_guides: false,
+        other_edit: OtherEdit::default(),
+        fail_probe_after_edit: false,
+        canceled_at: None,
     };
     configure(&mut backend);
     (Server::new(Box::new(backend)), asked)
@@ -285,6 +313,129 @@ fn an_older_app_scales_once_when_the_center_probe_fails() {
         assert!(warnings[0].contains("that app's own center"), "{probe:?}: {warnings:?}");
         let got = bounds(&mut s);
         assert!(near(got, want), "{probe:?}: {got:?}, want {want:?}");
+    }
+}
+
+/// Selecting a different triangle during the center probes, of the same page size or not, stops the
+/// transform before a retry.
+#[test]
+fn selecting_other_objects_during_the_center_probe_returns_an_error_without_retrying() {
+    for (case, other_angle, angle, command) in
+        [("same size", 30.0, 30.0, "object.scale"), ("another size", 50.0, 30.0, "object.scale"), ("turned", 30.0, 0.0, "object.reflect")]
+    {
+        let other_edit = OtherEdit::default();
+        let (mut s, asked) = older_with(|app| app.other_edit = other_edit.clone());
+        let other = triangle(&mut s, other_angle);
+        run(&mut s, "object.move", json!({"dx": 200, "dy": 0}));
+        let other_before = bounds(&mut s);
+        let id = triangle(&mut s, angle);
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        let before = bounds(&mut s);
+        other_edit.replace(Some(("info.readout", "select.set", json!({"ids": [other]}))));
+        let args = if command == "object.scale" { json!({"ids": [id], "scale": 50}) } else { json!({"reflect": "vertical"}) };
+        let r = call(&mut s, 70, "transform", args);
+        assert!(other_edit.borrow().is_none(), "{case}: the other client's edit ran");
+        assert_eq!(r["isError"], true, "{case}: {r}");
+        assert!(text_of(&r).contains(&format!("`{command}` changed nothing because the selection changed while its center was read")), "{case}: {r}");
+        assert_eq!(asked.borrow().len(), 1, "{case}: {:?}", asked.borrow());
+        run(&mut s, "select.set", json!({"ids": [other]}));
+        assert_eq!(bounds(&mut s), other_before, "{case}: replacement triangle");
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        assert_eq!(bounds(&mut s), before, "{case}: original triangle");
+    }
+}
+
+/// The second round of probes fails after another client selected the other triangle.
+#[test]
+fn a_failed_repeat_probe_still_checks_for_a_selection_change() {
+    let other_edit = OtherEdit::default();
+    let (mut s, asked) = older_with(|app| {
+        app.other_edit = other_edit.clone();
+        app.fail_probe_after_edit = true;
+    });
+    let other = triangle(&mut s, 30.0);
+    let id = triangle(&mut s, 30.0);
+    other_edit.replace(Some(("prefs.get", "select.set", json!({"ids": [other]}))));
+
+    let r = call(&mut s, 70, "transform", json!({"ids": [id], "scale": 50}));
+    assert!(other_edit.borrow().is_none());
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("`object.scale` changed nothing because the selection changed while its center was read"), "{r}");
+    assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+}
+
+/// A document made active during the probes has the same selection ids, here none, and another `uid`.
+#[test]
+fn switching_documents_with_the_same_selection_stops_the_transform() {
+    let other_edit = OtherEdit::default();
+    let (mut s, asked) = older_with(|app| app.other_edit = other_edit.clone());
+    let inspect = |s: &mut Server| -> Value {
+        let r = call(s, 80, "inspect_document", json!({"depth": 0}));
+        serde_json::from_str(&text_of(&r)).unwrap()
+    };
+    let before = inspect(&mut s);
+    other_edit.replace(Some(("info.readout", "file.new", json!({}))));
+
+    let r = call(&mut s, 70, "transform", json!({"scale": 50}));
+    assert!(other_edit.borrow().is_none());
+    let after = inspect(&mut s);
+    assert_ne!(before["uid"], after["uid"]);
+    assert_eq!(before["selection"], json!([]));
+    assert_eq!(before["selection"], after["selection"]);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("`object.scale` changed nothing because the selection changed while its center was read"), "{r}");
+    assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+}
+
+/// Moving the selected triangle or adding a guide to the selection during the probes leaves the
+/// center unverified. The scale runs without an `origin` and returns a warning.
+#[test]
+fn moving_the_selection_or_selecting_a_guide_during_the_center_probe_gives_no_fixed_origin() {
+    for (case, probe, command, params) in [
+        ("moved", "info.readout", "object.move", json!({"dx": 50, "dy": 0})),
+        ("a guide", "prefs.get", "guide.select", json!({"indexes": [0], "toggle": true})),
+    ] {
+        let other_edit = OtherEdit::default();
+        let (mut s, asked) = older_with(|app| app.other_edit = other_edit.clone());
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": 400}));
+        let id = triangle(&mut s, 30.0);
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        other_edit.replace(Some((probe, command, params)));
+        let warnings = transform(&mut s, &json!({"scale": 50}));
+        assert!(other_edit.borrow().is_none(), "{case}: the other client's edit ran");
+        assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
+        assert!(warnings[0].contains("that app's own center"), "{case}: {warnings:?}");
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 2, "{case}: {asked:?}");
+        assert!(asked.iter().all(|p| p.get("origin").is_none()), "{case}: {asked:?}");
+    }
+}
+
+/// A call canceled while the app refuses `basis` or `pivot`, or while the tool asks for the center,
+/// sends no second scale or flip and changes nothing.
+#[test]
+fn a_canceled_transform_is_not_sent_again_to_an_older_app() {
+    let scale = json!({"scale": 50});
+    let flip = json!({"reflect": "vertical"});
+    for (at, args, before_basis) in [
+        ("object.scale", &scale, true),
+        ("object.reflect", &flip, false),
+        ("document.inspect", &scale, false),
+        ("info.readout", &flip, false),
+        ("prefs.get", &scale, false),
+    ] {
+        let token = cancel::CancelToken::new();
+        let (mut s, asked) = older_with(|app| {
+            app.before_basis = before_basis;
+            app.canceled_at = Some((at, token.clone()));
+        });
+        triangle(&mut s, 30.0);
+        let before = bounds(&mut s);
+        let r = cancel::scope(&token, None, || call(&mut s, 71, "transform", args.clone()));
+        assert_eq!(r["isError"], true, "{at}: {r}");
+        assert!(text_of(&r).contains("cancelled before it ran"), "{at}: {r}");
+        assert_eq!(asked.borrow().len(), 1, "{at}: {:?}", asked.borrow());
+        assert_eq!(bounds(&mut s), before, "{at}");
     }
 }
 

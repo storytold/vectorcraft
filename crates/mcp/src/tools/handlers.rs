@@ -304,23 +304,32 @@ pub(super) fn add_text(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
 /// Runs `object.scale` or `object.reflect` along the page axes. Without an explicit `origin`, it
 /// requests the page center. Older apps refuse unsupported keys before editing. Apps from before
 /// `basis` already use the page axes. If an app refuses `pivot`, use a fixed center if available
-/// and warn when the step uses a fixed origin or an unknown center.
+/// and warn when the step uses a fixed origin or an unknown center. A canceled call sends no
+/// further request: the app has run none of those it refused.
 fn exec_about_page_center(b: &mut dyn Backend, cmd: &str, mut p: Value) -> Result<(Value, Option<String>), String> {
     if p.get("origin").is_none() {
         p["pivot"] = json!("page");
     }
     let mut warning = None;
     loop {
+        // An open window whose probe was canceled reconnects and would run the next request.
+        vectorcraft_engine::cancel::check().map_err(|e| format!("`{cmd}` {e} before it ran"))?;
         match exec(b, cmd, p.clone()) {
             Err(e) if e.contains("unknown parameter `basis`") && p.as_object_mut().is_some_and(|p| p.remove("basis").is_some()) => {}
             Err(e) if e.contains("unknown parameter `pivot`") && p.as_object_mut().is_some_and(|p| p.remove("pivot").is_some()) => {
-                // A failed probe leaves the center unknown. The transform itself still reports a lost connection.
+                // A failed probe leaves the center unknown. The transform itself still reports a lost
+                // connection, and the check above a cancellation.
                 warning = match page_center(b).unwrap_or(PageCenter::Unknown) {
                     PageCenter::Own => None,
+                    PageCenter::SelectionChanged => {
+                        return Err(format!(
+                            "`{cmd}` changed nothing because the selection changed while its center was read. Inspect the selection and run it again."
+                        ));
+                    }
                     PageCenter::At(center) => {
                         p["origin"] = json!(center);
                         Some(format!(
-                            "the connected app is an older version: `{cmd}` was sent with a fixed `origin`, so an action that records this step replays it about that point"
+                            "the connected app is an older version: `{cmd}` was sent with a fixed `origin`, the center the selection had just before, so an action that records this step replays it about that point"
                         ))
                     }
                     PageCenter::Unknown => Some(format!(
@@ -335,7 +344,10 @@ fn exec_about_page_center(b: &mut dyn Backend, cmd: &str, mut p: Value) -> Resul
 
 /// Where the center of the selection's bounds square to the page is in a connected app from before
 /// `pivot` ([`page_center`]).
+#[derive(PartialEq)]
 enum PageCenter {
+    /// Other objects were selected during the probes, so a transform would change those.
+    SelectionChanged,
     /// The bounding box is not turned, so the app acts about that center without an `origin`.
     Own,
     At([f64; 2]),
@@ -356,13 +368,28 @@ fn may_nest(b: &mut dyn Backend, selection: &Value) -> Result<bool, String> {
     Ok(listed["nodes"].as_array().is_none_or(|nodes| nodes.iter().any(|n| n["childCount"].as_u64().is_some_and(|count| count > 0))))
 }
 
-/// Finds the [`PageCenter`] of the selection. A drag or dialog can preview an upright box.
-/// Check both before trusting the reported rotation. Apps through v0.24 lack `info.readout`.
-/// For a turned box, use its geometric bounds only if the app confirms they match the transform
-/// bounds. Selected guides, anchors or blends and the preview and glyph bounds preferences can affect
-/// that match.
+/// Finds the [`PageCenter`] of the selection. The person or another connection can select or move
+/// something between the requests, so the center holds only when the app gives the same answers twice.
+/// The last request reads what is selected and where; a change after it goes unnoticed.
 fn page_center(b: &mut dyn Backend) -> Result<PageCenter, String> {
     let doc = b.call("document.inspect", json!({"depth": 0}))?;
+    let center = center_of(b, &doc).unwrap_or(PageCenter::Unknown);
+    vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
+    let again = if center == PageCenter::Unknown { PageCenter::Unknown } else { center_of(b, &doc).unwrap_or(PageCenter::Unknown) };
+    let now = b.call("document.inspect", json!({"depth": 0}))?;
+    if now["uid"] != doc["uid"] || now["selection"] != doc["selection"] {
+        return Ok(PageCenter::SelectionChanged);
+    }
+    let same = again == center && ["selectionBounds", "selectionRotation"].iter().all(|k| now[k] == doc[k]);
+    Ok(if same { center } else { PageCenter::Unknown })
+}
+
+/// The [`PageCenter`] of the selection that `doc`, a reply of `document.inspect`, reports. A drag or
+/// dialog can preview an upright box. Check both before trusting the reported rotation. Apps through
+/// v0.24 lack `info.readout`. For a turned box, use its geometric bounds only if the app confirms
+/// they match the transform bounds. Selected guides, anchors or blends and the preview and glyph
+/// bounds preferences can affect that match.
+fn center_of(b: &mut dyn Backend, doc: &Value) -> Result<PageCenter, String> {
     let shown = exec(b, "info.readout", json!({}))?;
     // Between drags only the Paintbrush has a readout. A Free Transform drag has none, and neither has
     // a resize or a rotation at the bounding box, which no reply of an older app tells of.
