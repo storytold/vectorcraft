@@ -801,28 +801,56 @@ fn a_shading_without_its_spot_inks_shows_them_printed_over_each_other() {
     assert!(!kept.warnings.iter().any(|w| w.contains("spot")), "{:?}", kept.warnings);
 }
 
-/// The overlaps of seventeen spot inks need more stops than a conic shading holds. The ones left out
-/// lie between the inks, so the shading still turns a corner at every ink's own stop.
+/// The overlaps of seventeen spot inks need more stops than a conic shading holds. PDF 1.4
+/// draws the overlaps in a CMYK image. PDF 1.7 keeps the inks in a DeviceN shading.
 #[test]
-fn a_conic_shading_without_its_spot_inks_keeps_the_stop_of_every_ink() {
+fn a_conic_gradient_draws_long_spot_overlaps_as_an_image_when_it_loses_its_inks() {
+    use craft::pdf::syntax::object::Object;
+
     let inks: Vec<_> = (0..17).map(|i| (format!("Spot{i}"), ORANGE)).collect();
     let mut d = spot_ramp_doc(ColorMode::Cmyk, &inks, None);
     let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
     let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
     g.gradient.kind = GradientKind::Conic;
     let ramp = g.gradient.clone();
+    assert!(ramp.expanded().nth(97).is_none(), "the ink stops fit in a shading");
     let shown = vectorcraft_doc::inks::shown_gradient(&d, &ramp).unwrap();
-    assert!(shown.stops.len() > 97, "more stops than a conic shading holds: {}", shown.stops.len());
+    assert!(shown.expanded().nth(97).is_some(), "more stops than a conic shading holds");
 
     let report = pdf(&d, json!({"compatibility": "1.4"}));
     let text = String::from_utf8_lossy(&report.bytes);
-    assert!(text.contains("/ShadingType 1") && !text.contains("/DeviceN") && !text.contains("/Subtype/Image"), "{text}");
-    assert!(report.warnings.iter().any(|w| w.contains("can't share a DeviceN color space")), "{:?}", report.warnings);
-    // The shading's function takes the angle where an interval starts from the angle it is given.
-    for i in 1..16 {
-        let angle = 22.5 * i as f32;
-        assert!(text.contains(&format!(" {angle:?} sub ")), "an interval starts at {angle} degrees: {text}");
+    assert!(text.contains("/Subtype/Image") && !text.contains("/ShadingType") && !text.contains("/DeviceN"), "{text}");
+    let file = Pdf::new(Arc::new(report.bytes.clone())).unwrap();
+    let images: Vec<Vec<u8>> = file
+        .objects()
+        .into_iter()
+        .filter_map(|object| match object {
+            Object::Stream(s) if s.dict().get::<Name<'_>>(b"ColorSpace").is_some_and(|n| n.as_ref() == b"DeviceCMYK") => {
+                Some(s.decoded().unwrap().into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1, "one CMYK image");
+    // Every ink is full yellow. Halfway between two, half of each lets a quarter of the light through.
+    let yellow: Vec<u8> = images[0].as_chunks::<4>().0.iter().map(|&[_, _, y, _]| y).collect();
+    let (least, most) = yellow.iter().fold((255, 0), |(a, b), &y| (y.min(a), y.max(b)));
+    assert!((185..=200).contains(&least) && most > 245, "yellow from {least} to {most}");
+    for warning in [
+        "gradients whose spot inks can't share a DeviceN color space are exported without the spot inks",
+        "spot colors in gradients exported as images are written in process colors where the file keeps the colors shown \
+         (opacity mask art, composite print jobs, and gradients along or across strokes), in PDF/A, in freeform and contour gradients, \
+         in gradients mixed around the hue wheel, and in gradients with too many stops, inks that can't share a DeviceN image, \
+         or too many pixels for their inks",
+        "conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), \
+         in a PDF/A file or with more than 97 stops are exported as images",
+    ] {
+        assert!(report.warnings.iter().any(|w| w == warning), "{:?}", report.warnings);
     }
+
+    let report = pdf(&d, json!({"compatibility": "1.7"}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/ShadingType 1") && text.contains("/DeviceN") && !text.contains("/Subtype/Image"), "{text}");
 }
 
 /// The canvas takes an opacity mask from the colors on screen, so in the mask art of a CMYK document
