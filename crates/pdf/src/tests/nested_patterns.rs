@@ -211,6 +211,21 @@ fn tiles_past_the_number_limits_are_drawn_already_placed() {
     }
 }
 
+/// A stroke too wide for a PDF's numbers, as a pattern can enlarge one to, is left out with a warning.
+#[test]
+fn a_stroke_past_the_number_limits_is_left_out_with_a_warning() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((0.0, 20.0));
+    line.line_to((40.0, 20.0));
+    for (width, left_out) in [(4.0, false), (4e9, true)] {
+        let mut d = Document::new(40.0, 40.0);
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), width);
+        add(&mut d, Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line), look));
+        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w.contains("strokes that reach past PDF's number limits")), left_out, "{width}: {warnings:?}");
+    }
+}
+
 /// The strokes of tiles drawn already placed take the scale of the pattern, as in other tiles. One
 /// that stretches them gives them its mean scale, and the export warns of it.
 #[test]

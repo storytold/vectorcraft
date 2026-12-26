@@ -1775,6 +1775,7 @@ impl Exporter<'_> {
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
+            self.warn("strokes that reach past PDF's number limits are left out");
             return;
         }
         let mut pushes = 0;

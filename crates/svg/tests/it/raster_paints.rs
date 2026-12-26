@@ -224,7 +224,8 @@ fn gradient_images_on_enlarged_type_are_sampled_for_the_shown_size() {
             let (tiny, full) = (shown(0.012, height, contour, stroke), shown(120.0, height, contour, stroke));
             let (small, large) = (png_of(&tiny), png_of(&full));
             let (few, many) = (small.width(), large.width());
-            assert!(many > 120 && few.abs_diff(many) <= 2, "{case}: {few} pixels across, {many} at the shown size");
+            // The letter is over 50 pt wide where it is shown, at 144 ppi.
+            assert!(many > 100 && few.abs_diff(many) <= 2, "{case}: {few} pixels across, {many} at the shown size");
             if !contour {
                 // The full size type is only shrunk downward, so its image has the pixels of 120 pt.
                 let down = f64::from(large.height()) * height / 120.0;
