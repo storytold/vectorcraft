@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex};
 
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
-use egui::accesskit::{Action, NodeId, TreeUpdate};
+use egui::accesskit::{Action, NodeId, Role, TreeUpdate};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session as Engine;
@@ -413,10 +413,16 @@ impl Rig {
         }
     }
 
-    /// `tree` with only the nodes of the dialog that takes the input, which leaves out what the dialog covers.
+    /// `tree` with only the nodes of the dialog or menu that takes the input, which leaves out what it covers.
     fn on_top(&self, mut tree: TreeUpdate) -> TreeUpdate {
         let ctx = self.app.ui_ctx.as_ref().expect("a window context");
         let dialog = craft::ui::runtime::overlay::top(ctx).expect("a dialog is open");
+        // An open menu has no node of its own, so these are the options and buttons at its place.
+        if let Some((.., place)) = craft::ui::runtime::overlay::open_popups(ctx).into_iter().find(|(id, ..)| *id == dialog) {
+            let options = |node: &egui::accesskit::Node| [Role::ListBoxOption, Role::Button].contains(&node.role());
+            tree.nodes.retain(|(_, node)| options(node) && node.bounds().is_some_and(|bounds| place.contains(center(&bounds))));
+            return tree;
+        }
         let mut inside = vec![NodeId(dialog.value())];
         let mut next = 0;
         while let Some(id) = inside.get(next) {
@@ -431,6 +437,23 @@ impl Rig {
     /// The person's own click on the control named `name` of the dialog on top.
     #[track_caller]
     fn click(&mut self, name: &str) {
+        let mut at = self.place_of(name);
+        for _ in 0..20 {
+            // Past the moment in which a new dialog's buttons take no press.
+            self.frame(2.0, true, vec![Event::PointerMoved(at)]);
+            // News of a thread can move a control under the pointer.
+            let now = self.place_of(name);
+            if now == at {
+                return self.click_at(at);
+            }
+            at = now;
+        }
+        panic!("`{name}` never held still");
+    }
+
+    /// Where the one control on top that is named `name` is.
+    #[track_caller]
+    fn place_of(&mut self, name: &str) -> Pos2 {
         let tree = self.settle();
         let mut dialog = self.on_top(tree);
         // The text beside a checkbox has the checkbox's name.
@@ -438,7 +461,11 @@ impl Rig {
         let shown = named(&dialog);
         let found: Vec<Pos2> = shown.iter().filter(|(label, _)| label == name).map(|(_, at)| *at).collect();
         assert_eq!(found.len(), 1, "one control on top is named `{name}`: {shown:?}");
-        let at = found[0];
+        found[0]
+    }
+
+    /// The person's own click at the place `at`.
+    fn click_at(&mut self, at: Pos2) {
         // Past the moment in which a new dialog's buttons take no press.
         self.frame(2.0, true, vec![Event::PointerMoved(at)]);
         self.settle();
@@ -512,9 +539,13 @@ fn named(tree: &TreeUpdate) -> Vec<(String, Pos2)> {
     let of = |node: &egui::accesskit::Node| {
         let bounds = node.bounds()?;
         let name = node.label().or_else(|| node.value())?.trim().to_owned();
-        Some((name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
+        Some((name, center(&bounds)))
     };
     tree.nodes.iter().filter_map(|(_, node)| of(node)).collect()
+}
+
+fn center(bounds: &egui::accesskit::Rect) -> Pos2 {
+    Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)
 }
 
 #[test]

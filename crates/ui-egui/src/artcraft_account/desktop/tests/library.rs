@@ -91,9 +91,9 @@ impl Rig {
     #[track_caller]
     fn open_show_menu(&mut self) {
         let tree = self.settle();
-        let show = |node: &egui::accesskit::Node| node.role() == egui::accesskit::Role::ComboBox && node.label().is_some_and(|label| label == "Show");
+        let show = |node: &egui::accesskit::Node| node.role() == Role::ComboBox && node.label().is_some_and(|label| label == "Show");
         let bounds = tree.nodes.iter().find(|(_, node)| show(node)).and_then(|(_, node)| node.bounds()).expect("the Show menu");
-        let at = Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
+        let at = center(&bounds);
         for pressed in [true, false] {
             let press = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             self.frame(0.05, true, vec![Event::PointerMoved(at), press]);
@@ -186,6 +186,17 @@ impl Rig {
         (0..6).flat_map(|_| named(&self.frame(0.1, true, vec![]))).map(|(name, _)| name).collect()
     }
 
+    /// Runs the script `source` to its end, as File › Scripts does while the warning about scripts is off.
+    #[track_caller]
+    fn runs_script(&mut self, source: &str) {
+        self.app.session.prefs.show_external_script_warning = false;
+        crate::menus::run_ui_command(&mut self.app, "ui.runScript", &json!({"source": source, "name": "s.js"})).unwrap().unwrap();
+        assert!(self.app.session.script_running(), "{}", self.app.ui.status);
+        while self.app.session.script_running() {
+            crate::script_runs::poll(&mut self.app);
+        }
+    }
+
     /// The library docked at the right edge of the window, in front and in view.
     fn with_docked_library() -> Self {
         let mut rig = Self::with_lakes(1);
@@ -218,11 +229,11 @@ fn a_picture_is_placed_as_one_embedded_image_that_names_nothing_of_the_account()
     for private in ["Lake", "needle", "mira", "user_1", "127.0.0.1", "getartcraft"] {
         assert!(!kept.contains(private) && !journal.contains(private) && !rig.app.ui.status.contains(private), "{private}");
     }
-    // The recorded step places the same without the account.
-    let mut again = VectorcraftApp::new(Engine::new(), Services::default());
-    again.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    again.run(&id, params).unwrap();
-    let st = again.session.active().unwrap();
+    // The recorded step places the same without the account, run in the engine as an action plays it.
+    let mut again = Engine::new();
+    again.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    again.execute(&id, &params).unwrap();
+    let st = again.active().unwrap();
     assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds(), Some(bounds));
 }
 
@@ -277,9 +288,9 @@ fn a_canceled_picture_is_not_placed() {
     assert!(!rig.says("Downloading..."));
     // The connection may be gone already.
     let _ = file.send(Some((200, png(100, 60))));
-    rig.last_job_ends();
     rig.settle();
     assert_eq!(rig.undo_steps(), before);
+    // The one that is placed now is the only one.
     rig.click("Place");
     rig.see("Picture placed.");
     assert_eq!(rig.undo_steps(), before + 1);
@@ -287,20 +298,25 @@ fn a_canceled_picture_is_not_placed() {
 
 #[test]
 fn the_panel_says_why_a_picture_was_not_placed() {
-    let mut rig = Rig::library(1);
-    let before = rig.undo_steps();
-    rig.click("Lake 1");
-    for (reply, says) in [
-        (status(500, json!({})), "The picture could not be downloaded."),
-        (Some((200, b"no picture".to_vec())), "This picture could not be read."),
-        (status(404, json!({})), "This picture is no longer available."),
+    // A picture that another try cannot help keeps Place off.
+    for (reply, says, again) in [
+        (status(500, json!({})), "The picture could not be downloaded.", true),
+        (Some((200, b"no picture".to_vec())), "This picture could not be read.", false),
+        (status(404, json!({})), "This picture is no longer available.", false),
     ] {
+        let mut rig = Rig::library(1);
+        let before = rig.undo_steps();
         rig.service.always(WHOLE, reply);
-        let button = if rig.words().iter().any(|word| word == "Place") { "Place" } else { "Try Again" };
-        rig.click(button);
+        rig.place();
         rig.see(says);
+        assert_eq!(rig.undo_steps(), before);
+        rig.service.always(WHOLE, Some((200, png(100, 60))));
+        assert_eq!(rig.says("Try Again"), again, "{says}");
+        if again {
+            rig.click("Try Again");
+            rig.until(|rig| rig.undo_steps() == before + 1);
+        }
     }
-    assert_eq!(rig.undo_steps(), before);
 }
 
 #[test]
@@ -588,8 +604,9 @@ fn a_renewed_sign_in_of_the_same_account_does_not_stop_a_picture_that_is_being_p
     rig.frame(100.0, true, vec![]);
     rig.until(|rig| rig.service.asked.lock().unwrap().iter().any(|(path, session)| path == ALL && session == "renewed"));
     file.send(Some((200, png(100, 60)))).unwrap();
-    rig.see("Picture placed.");
-    assert_eq!(rig.undo_steps(), before + 1);
+    // The list that is read again replaces the panel's line about the placed picture.
+    rig.until(|rig| rig.undo_steps() == before + 1);
+    assert_eq!(rig.placed().name.as_deref(), Some("Picture"));
 }
 
 #[test]
@@ -701,15 +718,15 @@ fn automation_finds_a_control_elsewhere_that_has_the_account_in_its_name() {
 #[test]
 fn automation_does_not_find_a_tooltip_of_the_panel_with_the_title_of_a_picture() {
     let mut rig = Rig::library(1);
-    let role = |node: &egui::accesskit::Node, role: egui::accesskit::Role| node.role() == role;
+    let role = |node: &egui::accesskit::Node, role: Role| node.role() == role;
     let finds = |rig: &mut Rig, tip: &str| rig.agent_asks_now("ui.find", json!({"name": tip, "role": "Tooltip"}))["ok"] == true;
     let hover = |rig: &mut Rig, at: Pos2| {
         rig.frame(2.0, true, vec![Event::PointerMoved(at)]);
         rig.frame(2.0, true, vec![]);
-        let tips = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, egui::accesskit::Role::Tooltip));
+        let tips = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, Role::Tooltip));
         tips.filter_map(|(_, node)| node.label().map(str::to_owned)).next()
     };
-    let buttons = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, egui::accesskit::Role::Button));
+    let buttons = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, Role::Button));
     let places: Vec<Pos2> =
         buttons.filter_map(|(_, node)| node.bounds()).map(|at| Pos2::new((at.x0 + at.x1) as f32 * 0.5, (at.y0 + at.y1) as f32 * 0.5)).collect();
     let panel = rig.app.artcraft_account.library.stands_at().expect("the panel");
@@ -896,9 +913,9 @@ fn a_menu_item_that_injected_input_picks_does_not_open_the_library() {
         rig.app.frame_input(output);
         rig.settle();
         assert_eq!(rig.library_open(), !injected);
-        // The next one is the person's.
+        // The next one is the person's. It opens a closed library and closes an open one.
         rig.open_library();
-        assert!(rig.library_open());
+        assert_eq!(rig.library_open(), injected);
     }
 }
 
@@ -931,11 +948,7 @@ fn a_script_that_ends_presentation_mode_does_not_bring_the_library() {
     rig.open_library();
     rig.app.run("view.presentation", json!({})).unwrap();
     rig.settle();
-    let source = "app.activeDocument.views[0].screenMode = ScreenMode.DESKTOP;";
-    crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": source, "name": "v.js"})).unwrap().unwrap();
-    while rig.app.session.script_running() {
-        crate::script_runs::poll(&mut rig.app);
-    }
+    rig.runs_script("app.activeDocument.views[0].screenMode = ScreenMode.DESKTOP;");
     rig.settle();
     assert_ne!(rig.app.ui.screen_mode, 3);
     assert!(!rig.library_open());
@@ -997,6 +1010,7 @@ fn automation_does_not_open_the_library_from_its_icon() {
     rig.app.run("window.panel.dock", json!({"panel": ARTCRAFT_LIBRARY_ID, "icon": true})).unwrap();
     rig.settle();
     rig.app.ui.open_panel = None;
+    let icon = |rig: &mut Rig| named(&rig.settle()).into_iter().rfind(|(label, _)| label == "ArtCraft Library").expect("the icon").1;
     rig.agent_clicks_at("ArtCraft Library");
     assert!(rig.library_open() && !rig.library_showing());
     let expand = json!({"action": {"SetIconic": {"panel": ARTCRAFT_LIBRARY_ID, "iconic": false}}});
@@ -1004,7 +1018,8 @@ fn automation_does_not_open_the_library_from_its_icon() {
     assert!(answered.contains("Only the person using the app can open their ArtCraft library."), "{answered}");
     assert!(!rig.library_showing());
     // The person's own click on the icon does.
-    rig.click("ArtCraft Library");
+    let at = icon(&mut rig);
+    rig.click_at(at);
     assert!(rig.library_showing());
 }
 
@@ -1040,10 +1055,7 @@ fn a_workspace_change_of_a_script_does_not_bring_the_panel() {
     rig.app.run("window.workspace", json!({"name": other})).unwrap();
     assert!(!rig.library_open());
     for source in ["app.switchWorkspace('Mine');", "app.resetWorkspace();"] {
-        crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": source, "name": "w.js"})).unwrap().unwrap();
-        while rig.app.session.script_running() {
-            crate::script_runs::poll(&mut rig.app);
-        }
+        rig.runs_script(source);
         assert_eq!(crate::workspaces::current_name(&rig.app.ui), "Mine", "{source}");
         assert!(!rig.library_open(), "{source}");
     }
@@ -1057,10 +1069,7 @@ fn a_workspace_change_of_a_script_does_not_bring_the_panel() {
     rig.app.run("window.dock", json!({})).unwrap();
     rig.settle();
     assert!(rig.library_open() && !rig.library_showing());
-    crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": "app.resetWorkspace();", "name": "w.js"})).unwrap().unwrap();
-    while rig.app.session.script_running() {
-        crate::script_runs::poll(&mut rig.app);
-    }
+    rig.runs_script("app.resetWorkspace();");
     rig.settle();
     assert!(!crate::panel_docking::tab_hidden(&rig.app) && !rig.library_open());
 }
