@@ -20,19 +20,22 @@ const LIMIT: f64 = 200.0;
 /// The first document version whose anchors move their whole Pucker & Bloat amount.
 pub(crate) const FULL_AMOUNT_SINCE: u32 = 4;
 
-/// `e`'s amount, kept within the effect's range, times `k`, kept within it again. An effect without
-/// a readable amount moves nothing and stays as it is.
-fn scale(e: &mut Effect, k: f64) {
-    if let Some(amount) = twist::number(&e.params, AMOUNT)
-        && let Value::Object(m) = &mut e.params
-    {
-        m.insert(AMOUNT.into(), json!((amount.clamp(-LIMIT, LIMIT) * k).clamp(-LIMIT, LIMIT)));
-    }
+/// `e`'s amount, kept within the effect's range, times `k`, kept within it again: `true` when that
+/// last limit changes the amount. An effect without a readable amount moves nothing and stays as
+/// it is.
+fn scale(e: &mut Effect, k: f64) -> bool {
+    let Some(amount) = twist::number(&e.params, AMOUNT) else { return false };
+    let Value::Object(m) = &mut e.params else { return false };
+    let scaled = amount.clamp(-LIMIT, LIMIT) * k;
+    m.insert(AMOUNT.into(), json!(scaled.clamp(-LIMIT, LIMIT)));
+    scaled.abs() > LIMIT
 }
 
 /// Halve every Pucker & Bloat amount of a graphic style library.
 pub(crate) fn halve_library(lib: &mut StyleLibrary) {
-    lib.each_effect(PUCKER_BLOAT, &mut |e| scale(e, 0.5));
+    lib.each_effect(PUCKER_BLOAT, &mut |e| {
+        scale(e, 0.5);
+    });
 }
 
 impl Document {
@@ -41,7 +44,9 @@ impl Document {
     /// today's version; this leaves the version as it is.
     pub fn migrate_pucker_bloat(&mut self) {
         if self.version < FULL_AMOUNT_SINCE {
-            self.each_effect(PUCKER_BLOAT, &mut |e| scale(e, 0.5));
+            self.each_effect(PUCKER_BLOAT, &mut |e| {
+                scale(e, 0.5);
+            });
         }
     }
 
@@ -49,11 +54,14 @@ impl Document {
     /// document version 4: double each Pucker & Bloat amount, within the 200% either way that app
     /// takes (an amount past 100% moves the anchors less there), and mark the document version 3,
     /// so reopening the file here halves them again. A document before version 4 is left as it is.
-    pub fn store_legacy_pucker_bloat(&mut self) {
+    /// Returns `true` when any amount, a hidden effect's too, is past 100% either way.
+    pub fn store_legacy_pucker_bloat(&mut self) -> bool {
+        let mut capped = false;
         if self.version >= FULL_AMOUNT_SINCE {
             self.version = FULL_AMOUNT_SINCE - 1;
-            self.each_effect(PUCKER_BLOAT, &mut |e| scale(e, 2.0));
+            self.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(e, 2.0));
         }
+        capped
     }
 }
 
@@ -116,6 +124,47 @@ mod tests {
         assert_eq!(d, doubled, "doubled once");
         d.migrate_pucker_bloat();
         assert_eq!(amounts(&d), (50.0, 50.0), "halved again when it opens here");
+    }
+
+    /// An amount past 100% either way doesn't fit once doubled, in a style, a symbol, a brush or a
+    /// hidden effect too.
+    #[test]
+    fn amounts_an_earlier_app_cannot_take_are_reported() {
+        let look = |amount: f64, visible: bool| {
+            let mut a = Appearance::default_art();
+            a.effects = vec![Effect { visible, ..effect(json!({"amount": amount})) }];
+            a
+        };
+        let square = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = |look: Appearance| {
+            let mut d = Document::new(100.0, 100.0);
+            let (id, l) = (d.alloc_id(), d.layers[0].id);
+            d.insert(Some(l), 0, Node::path(id, square(), look)).unwrap();
+            d
+        };
+        for (amount, capped) in [(0.0, false), (100.0, false), (-100.0, false), (100.5, true), (-150.0, true), (200.0, true)] {
+            for visible in [true, false] {
+                let mut d = art(look(amount, visible));
+                assert_eq!(d.store_legacy_pucker_bloat(), capped, "{amount}%, visible: {visible}");
+                assert!(!d.store_legacy_pucker_bloat(), "{amount}%: a document of an earlier version is left as it is");
+            }
+        }
+        // One amount past the limit among others that fit, whichever comes last.
+        let mut d = art(look(150.0, true));
+        let (id, l) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(l), 1, Node::path(id, square(), look(50.0, true))).unwrap();
+        assert!(d.store_legacy_pucker_bloat(), "beside an amount that fits");
+        let mut styled = art(Appearance::default_art());
+        styled.graphic_styles.push(GraphicStyle::new("G", look(150.0, true)));
+        assert!(styled.store_legacy_pucker_bloat(), "a graphic style");
+        let mut symbol = art(Appearance::default_art());
+        let id = symbol.alloc_id();
+        let drawn = std::sync::Arc::new(Node::path(id, square(), look(-150.0, true)));
+        symbol.symbols.push(crate::Symbol { name: "S".into(), art: drawn, dynamic: false });
+        assert!(symbol.store_legacy_pucker_bloat(), "a symbol");
+        let mut brush = art(Appearance::default_art());
+        brush.unknown.insert("brushes".into(), json!([{"name": "B", "art": {"id": 99, "appearance": look(150.0, true)}}]));
+        assert!(brush.store_legacy_pucker_bloat(), "a brush");
     }
 
     /// Area type's frame has fills, strokes and effects of its own.

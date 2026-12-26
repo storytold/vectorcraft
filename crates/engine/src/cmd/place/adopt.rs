@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol, name_template_sources};
+use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -325,16 +326,36 @@ fn canon(dst: &Document, n: &Node) -> Node {
     canonical
 }
 
-/// Do symbols `a` and `b` draw the same, whatever ids their art has ([`canon`])?
-fn same_symbol(dst: &Document, a: &Symbol, b: &Symbol) -> bool {
-    let own = |s: &Symbol| Symbol { art: Arc::new(canon(dst, &s.art)), ..s.clone() };
-    own(a) == own(b)
+/// [`canon`] of `dst`'s own art `n`, with the names that art to place has already got for the sources
+/// of its Template Repeaters that draw a variant ([`super::symbols::fit`]).
+fn canon_own(dst: &Document, n: &Node) -> Node {
+    let mut own = canon(dst, n);
+    name_template_sources(&mut own, &|name| dst.variant_base(name));
+    own
 }
 
-/// Do patterns `a` and `b` draw the same, whatever ids their art has ([`canon`])?
-fn same_pattern(dst: &Document, a: &PatternDef, b: &PatternDef) -> bool {
+/// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, whatever ids their art has
+/// ([`canon`])?
+fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
+    let with = |s: &Symbol, art: Node| Symbol { art: Arc::new(art), ..s.clone() };
+    with(ours, canon_own(dst, &ours.art)) == with(theirs, canon(dst, &theirs.art))
+}
+
+/// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, whatever ids their art
+/// has ([`canon`])?
+fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(a) == bare(b) && a.art.len() == b.art.len() && a.art.iter().zip(&b.art).all(|(x, y)| canon(dst, x) == canon(dst, y))
+    bare(ours) == bare(theirs)
+        && ours.art.len() == theirs.art.len()
+        && ours.art.iter().zip(&theirs.art).all(|(x, y)| canon_own(dst, x) == canon(dst, y))
+}
+
+/// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
+/// got ([`canon_own`])?
+fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
+    let mut named = ours.clone();
+    brush_art(&mut named).into_iter().for_each(|n| name_template_sources(n, &|name| dst.variant_base(name)));
+    named == *theirs
 }
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches) gives
@@ -536,7 +557,7 @@ fn reusable_name(
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
                 for art in brush_art(&mut normalized) {
-                    *art = canon(dst, art);
+                    *art = canon_own(dst, art);
                 }
                 normalized == incoming
             })
@@ -1182,8 +1203,9 @@ fn map_renamed_raster_keys(
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
-/// `nodes` at the names they got. → the keys of images and placed documents that changed, each with
-/// its new one.
+/// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
+/// planes ([`leave_planes`]). → the keys of images and placed documents that changed, each with its
+/// new one.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
@@ -1242,7 +1264,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     };
     let dst_brushes = vectorcraft_brush::library(dst);
     let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
-    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
+    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| same_brush(dst, a, b) && !moves_art(b));
     // Likewise a symbol, pattern or brush whose art uses a resource that moves isn't the
     // document's of that name: it is copied under a free name, which can move what uses it in turn.
     loop {
@@ -1336,7 +1358,20 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst.swatches.push(w);
         }
     }
+    leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
+}
+
+/// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as
+/// Release with Perspective does.
+pub(crate) fn leave_planes(nodes: &mut [Node]) {
+    for n in nodes {
+        each_mut(n, &mut |n| {
+            if attachment(n).is_some() {
+                release(n);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,10 @@ mod mask;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use mask::{MaskPixels, hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
+pub(crate) use mask::{
+    MaskPixels, colors_in_numbers_of as mask_colors_in_numbers_of, hides_its_colors, recolored as recolored_color_mask,
+    refresh as refresh_color_masks, set_hidden_colors,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -42,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Remove Background…",
         ["Object", "Plug-ins", "Image Tools"],
         None,
-        "{background?: \"edges\" (default: the most common color along the image's edges; nothing is cleared when the edges hold at least as many clear pixels as pixels of that color) | \"corners\" (the average of the image's four corner pixels that are not clear; nothing is cleared when all four are clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 colors, each a hex color \"#rrggbb\" or \"#rgb\" with or without the # or one of black, white, red, green and blue; needed with background: colors, and checked but not used with edges or corners), contiguous?: bool (true: only background pixels that reach in from an edge are cleared; false: they are cleared wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a background color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (with distance, % of the largest RGB distance; with channels, % of 255 steps on one channel; a pixel this near a background color is cleared; 10), softness?: 0..100 (% past the tolerance over which pixels fade from cleared to kept; 10), ids?: [id…] (default: the selected images)} make the background of each image transparent in its own pixels, as one undo step: the image stays an image, embedded as a PNG with an alpha channel at the depth of its pixels (16-bit images keep 16 bits and grayscale images stay gray) with the source's color profile and resolution, and a linked image is embedded; a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a result with no pixel left, and a grayscale image colorized with a process color (which can't colorize gray pixels with transparency) are refused, and an image whose pixels do not change is left as it is (no undo step when none changes) → {changed: the images changed, ids, cleared: the pixels made fully clear in them}",
+        "{background?: \"edges\" (default: the most common color along the image's edges; nothing is cleared when the edges hold at least as many clear pixels as pixels of that color) | \"corners\" (the average of the image's four corner pixels that are not clear; nothing is cleared when all four are clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 colors, each a hex color \"#rrggbb\" or \"#rgb\" with or without the # or one of black, white, red, green and blue; needed with background: colors, and checked but not used with edges or corners), contiguous?: bool (true: only background pixels that reach in from an edge are cleared; false: they are cleared wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a background color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (with distance, % of the largest RGB distance; with channels, % of 255 steps on one channel; a pixel this near a background color is cleared, and so is, with background: colors, a 16-bit pixel that rounds to one of `colors` at 8 bits; 10), softness?: 0..100 (% past the tolerance over which pixels fade from cleared to kept; 10), ids?: [id…] (default: the selected images)} make the background of each image transparent in its own pixels, as one undo step: the image stays an image, embedded as a PNG with an alpha channel at the depth of its pixels (16-bit images keep 16 bits and grayscale images stay gray) with the source's color profile and resolution, and a linked image is embedded; a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a result with no pixel left, and a grayscale image colorized with a process color (which can't colorize gray pixels with transparency) are refused, and an image whose pixels do not change is left as it is (no undo step when none changes) → {changed: the images changed, ids, cleared: the pixels made fully clear in them}",
         can_remove_background,
         remove_background
     )];
@@ -565,7 +568,8 @@ fn apply(px: &mut Pixels, levels: &[u8]) -> Option<u64> {
 
 /// How much of each of the `w` × `h` pixels `px` gives (row by row, straight RGBA at 16 bits a
 /// sample) stays, from 0 (cleared) to 255 (kept), as `settings` say. Each pixel's distance to the
-/// background is worked out once. A pixel past the first `u32::MAX` is left kept by the edge search.
+/// background is worked out once. A pixel whose 8-bit color is one of [`Background::Colors`] is cleared
+/// at any tolerance. A pixel past the first `u32::MAX` is left kept by the edge search.
 pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], settings: &Settings) -> Vec<u8> {
     let n = w.saturating_mul(h);
     let refs: Vec<[u16; 3]> = match &settings.background {
@@ -579,10 +583,15 @@ pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], setting
             None => return vec![255; n],
         },
     };
+    // A pixel of 16 bits a sample seldom has the exact number of an 8-bit color.
+    let is_listed = |c: [u16; 3]| match &settings.background {
+        Background::Colors(colors) => colors.contains(&c.map(|v| ((u32::from(v) + 128) / 257) as u8)),
+        Background::Edges | Background::Corners => false,
+    };
     let mut out: Vec<u8> = (0..n)
         .map(|i| {
             let [r, g, b, _] = px(i);
-            level([r, g, b], &refs, settings)
+            if is_listed([r, g, b]) { 0 } else { level([r, g, b], &refs, settings) }
         })
         .collect();
     if settings.contiguous {

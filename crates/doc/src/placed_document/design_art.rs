@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 
 use super::{RESOURCE_PREFIX, each_mut, walk_all};
@@ -105,8 +105,8 @@ fn symbols_in(v: &Value, f: &mut impl FnMut(&str)) {
 }
 
 /// Show the art of each placed document of `was` in `n`, the same art with a group in place of each
-/// of them, as an instance of a new symbol of `d` named after `name`. An instance has no shape to
-/// clip with, so with `clips`, where `n` is a clipping path, one becomes the frame it clips to.
+/// of them, as an instance of a new symbol of `d` named after `name`. With `clips`, where `n` is a
+/// clipping path, it holds their frames instead, which stay: an instance has no shape to clip with.
 fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, names: &mut FreeNames, name: &str, clips: bool) {
     // Art without a placed document is shared with `was`.
     if Arc::ptr_eq(n, was) {
@@ -119,16 +119,17 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
         placements_as_symbols(&mut m.art, &w.art, d, names, name, false);
     }
     if let NodeKind::PlacedDocument(p) = &was.kind {
-        if clips {
-            n.appearance.items.clear();
-            n.kind = Node::path(n.id, shapes::rectangle(p.natural()).transformed(p.xf), Appearance::default()).kind;
-        } else if let Some(children) = n.children_mut().filter(|c| !c.is_empty()) {
+        if !clips && let Some(children) = n.children_mut().filter(|c| !c.is_empty()) {
             let mut art = Node::group(d.alloc_id(), std::mem::take(children));
             // A group's own fills and strokes paint its paths but not the instances in it, so they
             // go into the symbol with the art.
             art.appearance = std::mem::take(&mut n.appearance);
             n.kind = symbol_instance(&art, p.bounds(), d, names.take(name));
         }
+        return;
+    }
+    // A blend in a clipping path has its steps as keys, which are not the objects of `was`.
+    if n.children().map(Vec::len) != was.children().map(Vec::len) {
         return;
     }
     let old = was.children().into_iter().flatten();
@@ -168,6 +169,7 @@ fn symbol_instance(art: &Node, b: Rect, d: &mut Document, name: String) -> NodeK
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::shapes;
     use vectorcraft_color::{Color, Paint};
 
     use super::*;
@@ -405,6 +407,43 @@ mod tests {
         assert!(clip.appearance.items.is_empty(), "the placed document's paint did not show there");
         assert_eq!(instance_of(&clip.extras().mask.as_ref().unwrap().art).0, "Coin");
         assert_eq!(instance_of(art).0, "Coin 2");
+    }
+
+    /// A blend of placed documents in a clipping path is saved with its steps as keys, under ids that
+    /// the art of the new symbols does not get, while the design has room for them. Past that it keeps
+    /// its own keys, so the design is not dropped.
+    #[test]
+    fn a_blend_of_placed_clipping_paths_keeps_its_steps_while_the_design_has_room() {
+        for (steps, keys) in [(1, 3), (1000, 2)] {
+            let mut d = Document::new(200.0, 200.0);
+            // Two groups of two placed documents each, the second group 100 pt to the right.
+            let group = |d: &mut Document, id: u64, right: f64| {
+                let mut members = [placement(d, id + 1, 1), placement(d, id + 2, 1)];
+                for n in &mut members {
+                    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+                    p.xf = Affine::translate((right, 0.0)) * p.xf;
+                }
+                Arc::new(Node::group(NodeId(id), members.into_iter().map(Arc::new).collect()))
+            };
+            let children = vec![group(&mut d, 20, 0.0), group(&mut d, 30, 100.0)];
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(steps), ..Default::default() };
+            let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Box::new(spec) });
+            let children = vec![Arc::new(blend), Arc::new(placement(&mut d, 10, GraphDesign::MAX_NODES))];
+            design(&mut d, "Coin", Node::new(NodeId(8), NodeKind::Group { children, clip: true }));
+            d.fix_next_id();
+
+            let older = saved_for_older_apps(&d);
+            assert_eq!(older.graph_designs.len(), 1, "{steps} steps: the design is not dropped");
+            let [clip, art] = &older.graph_designs[0].art.children().unwrap()[..] else { panic!("two objects") };
+            assert_eq!(clip.children().unwrap().len(), keys, "{steps} steps");
+            clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "an instance does not clip"));
+            assert_eq!(clip.clip_shapes(None).len(), 2 * (steps as usize + 2), "{steps} steps: the frames of the keys and steps");
+            let name = instance_of(art).0;
+            let symbol = older.symbols.iter().find(|s| s.name == name).unwrap();
+            let mut ids = vec![];
+            clip.walk(&mut |n| ids.push(n.id));
+            assert!(!ids.contains(&symbol.art.id), "{steps} steps: the symbol's art has an id of its own");
+        }
     }
 
     /// Art that names a symbol that is gone, for example after a rename, keeps showing nothing.

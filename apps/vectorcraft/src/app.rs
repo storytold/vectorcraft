@@ -6,9 +6,10 @@ use super::prefs::{save_at_exit, save_tick};
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
 #[cfg(target_os = "macos")]
-use super::{mac_window, open_documents};
+use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
+use vectorcraft_ui_egui::application_frame::Phase;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 #[cfg(feature = "wgpu")]
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
@@ -47,6 +48,10 @@ impl eframe::App for App {
         if let Some(pen) = self.wayland_pen.as_mut() {
             pen.raw_input_hook(ctx, raw);
         }
+        // A pen whose tablet driver has Windows Ink turned off moves the mouse cursor: its readings
+        // go into the pen source before the frame's moves and presses take them.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::frame(raw);
         // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
         super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
@@ -54,6 +59,8 @@ impl eframe::App for App {
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame(super::window_frame::main_window_fullscreen(raw));
         }
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.raw_input(raw);
         #[cfg(not(windows))]
         self.app.raw_input(ctx, raw);
         #[cfg(windows)]
@@ -90,8 +97,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Interface);
         embed::before_ui(ui.ctx(), frame);
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.before_pass(&mut self.app, ui.ctx(), frame);
+        // Without the Application Frame the window has no buttons.
         #[cfg(target_os = "macos")]
-        {
+        if self.app.frame_phase() != Phase::Off {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
             self.app.titlebar_inset = inset.unwrap_or(0.0);
@@ -103,6 +113,8 @@ impl eframe::App for App {
         }
         file_access::unconfined(|| {
             self.app.ui(ui);
+            #[cfg(all(target_os = "macos", feature = "wgpu"))]
+            self.mac_frame.after_pass(&self.app, ui.ctx());
             if let Some((dir, previous)) = &self.pending_crash_notice {
                 let notice = vectorcraft_ui_egui::troubleshooting::earlier_session_error_drawn();
                 let drawn = ui.ctx().data_mut(|data| data.remove_temp::<bool>(notice)).unwrap_or(false);
@@ -137,6 +149,14 @@ impl eframe::App for App {
         }
         self.end_frame(ui.ctx(), frame);
     }
+    /// Nothing while the Application Frame is off, so the desktop shows; else eframe's own color.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.app.frame_phase() == Phase::Framed {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
+    }
     // eframe passes the OpenGL context when its OpenGL renderer is built in (macOS, #11042).
     #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
@@ -168,6 +188,8 @@ impl App {
         // AppKit's terminate before `run_native` returns: the nightly session record is finished
         // here, and the return path after the event loop is then a no-op.
         nightly_session::finish_once();
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::stop();
         // Dropping the app can wait for the clipboard handles to let go: the windows leave the
         // screen first (`quit_windows`).
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -175,6 +197,10 @@ impl App {
         // Plug-ins still loading end before the launch marker does (the macOS exit below skips
         // dropping the app).
         self.app.session.cancel_plugin_loads();
+        // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
+        if self.app.finish_artcraft(std::time::Duration::from_secs(3)) {
+            file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
+        }
         end_before_teardown(self.frames);
     }
 }
@@ -267,6 +293,8 @@ impl App {
             }
         }
         self.app.tick(ctx);
+        #[cfg(target_os = "macos")]
+        mac_apple_events::answer();
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);
