@@ -536,6 +536,17 @@ fn actual_text_vertical_column_keeps_replacement_once() {
     let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
     let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
     assert_eq!(columns, [("one ".to_string(), true), ("two".to_string(), true)]);
+    // A see-through stroke over an opaque fill is the column's own, at its opacity.
+    let content = "/G gs 1 0 0 rg 0 0 1 RG 2 Tr /Span << /ActualText (AB) >> BDC <00010002> Tj EMC";
+    let bytes = custom_pdf(content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
+    let mut columns = vec![];
+    import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
+        if let NodeKind::Text(text) = &n.kind {
+            let strokes: Vec<f32> = n.appearance.items.iter().map(|item| item.opacity()).collect();
+            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke(), strokes));
+        }
+    });
+    assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
     // Columns as long, of the same letters, are spaced alike: the space the first one ends with,
     // which no glyph draws, takes none of its length.
     let content = "/Span << /ActualText (AB AB) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";
@@ -604,10 +615,10 @@ fn kept_pdf(content: &str) -> Vec<u8> {
 /// Identity-V, glyph ids as CIDs), whose ToUnicode map names the glyphs of `a` and `b` both as `a`.
 fn kept_vertical_pdf(content: &str) -> Vec<u8> {
     let mappings = format!("<{:04X}> <0061> <{:04X}> <0061>", kept_glyph('a').0, kept_glyph('b').0);
-    kept_cid_pdf(content, "Identity-V", 2, &mappings)
+    kept_cid_pdf(content, "", "Identity-V", 2, &mappings)
 }
 
-fn kept_cid_pdf(content: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
+fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
     let font =
         format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
     let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
@@ -616,7 +627,72 @@ fn kept_cid_pdf(content: &str, encoding: &str, mappings_count: usize, mappings: 
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
     );
     let extra = [descendant, descriptor, stream("", &crate::tests::live_text::uninstalled_serif()), stream("", map.as_bytes())];
-    custom_pdf(content, font.as_bytes(), "", &extra)
+    custom_pdf(content, font.as_bytes(), resources, &extra)
+}
+
+/// The space of a font kept with the document may have an outline, here that of a `W`. A see-through
+/// stroke on it stays between the strokes at another opacity before and after it that it touches. In
+/// the substitute font of an import that keeps no fonts, the space shows nothing and touches none. Two
+/// spaces in place of the one the file draws may reach farther than its glyph, so the stroke after them
+/// stays over theirs; one in place of one reaches no farther.
+#[test]
+fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
+    const HALF: f32 = 128.0 / 255.0;
+    const QUARTER: f32 = 64.0 / 255.0;
+    let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
+    let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
+    let states = "/ExtGState << /Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> >>";
+    // Glyphs that touch, and glyphs set apart.
+    let (near, apart) = ([20, 34, 48], [20, 50, 80]);
+    for (at, spaces, embedded_fonts, want) in [
+        (near, " ", true, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
+        (near, " ", false, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (apart, " ", true, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (apart, "  ", true, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1, 2]), (QUARTER, vec![3])]),
+        (apart, "  ", false, vec![(1.0, vec![]), (QUARTER, vec![0, 3]), (HALF, vec![1, 2])]),
+    ] {
+        let glyphs = [("Q", letter, "M"), ("H", space, spaces), ("Q", letter, "M")].into_iter().zip(at);
+        let spans: String = glyphs
+            .map(|((state, glyph, text), x)| format!("/{state} gs 1 0 0 1 {x} 700 Tm /Span << /ActualText ({text}) >> BDC <{glyph:04X}> Tj EMC "))
+            .collect();
+        let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {spans}"), states, "Identity-H", 2, &mappings);
+        let text = format!("M{spaces}M");
+        let want: Vec<(f32, String, Vec<usize>)> = want.into_iter().map(|(opacity, strokes)| (opacity, text.clone(), strokes)).collect();
+        let report = import_with_report(&bytes, &ImportOptions { embedded_fonts, ..Default::default() }).unwrap();
+        let mut stroked: Vec<(f32, String, Vec<usize>)> = vec![];
+        report.document.walk(|node| {
+            if let NodeKind::Text(t) = &node.kind {
+                let strokes = t.runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.has_stroke()));
+                stroked.push((node.opacity, t.plain_text(), strokes.enumerate().filter(|(_, stroke)| *stroke).map(|(i, _)| i).collect()));
+            }
+        });
+        assert_eq!(stroked, want, "{text:?} at {at:?}, fonts kept: {embedded_fonts}, {:?}", report.warnings);
+    }
+}
+
+/// Two filled spaces in place of the one the file draws with an outline may reach farther than its
+/// glyph, but not back over the letters far before them: an opaque stroke there still goes over the
+/// see-through one it touches.
+#[test]
+fn spaces_with_an_outline_far_from_a_stroke_do_not_keep_it_on_the_line() {
+    let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
+    let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
+    let states = "/ExtGState << /H << /CA 0.5 /TK false >> /O << /CA 1 /TK false >> >>";
+    let show = |state: &str, x: usize, glyph: u32| format!("/{state} gs 1 0 0 1 {x} 700 Tm <{glyph:04X}> Tj ");
+    let in_span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown}EMC ");
+    let touching = in_span("M", &show("H", 20, letter)) + &in_span("M", &show("O", 34, letter));
+    let filled = in_span("M", &show("O", 110, letter)) + &in_span("  ", &show("O", 185, space));
+    let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {touching}0 Tr {filled}"), states, "Identity-H", 2, &mappings);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    let mut strokes: Vec<(f32, String)> = vec![];
+    report.document.walk(|node| {
+        if let NodeKind::Text(t) = &node.kind {
+            let stroked: String = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.text.as_str()).collect();
+            // The space read from the gap after a letter goes with it.
+            strokes.extend((!stroked.is_empty()).then(|| (node.opacity, stroked.trim_end().to_string())));
+        }
+    });
+    assert_eq!(strokes, [(128.0 / 255.0, "M".to_string()), (1.0, "M".to_string())], "{:?}", report.warnings);
 }
 
 /// The union of the bounds of the paths `report` imported that draw.
@@ -682,7 +758,7 @@ fn a_tagged_ligature_stays_as_outlines_when_the_kept_font_has_only_its_letters()
     let ligature = kept_glyph('\u{FB01}').0;
     let mappings = format!("<{f:04X}> <0066> <{i:04X}> <0069> <{ligature:04X}> <00660069>");
     let content = format!("<{f:04X}{i:04X}> Tj 0 -60 Td /Span << /ActualText (fi) >> BDC <{ligature:04X}> Tj EMC");
-    let report = import_with_report(&kept_cid_pdf(&content, "Identity-H", 3, &mappings), &ImportOptions::default()).unwrap();
+    let report = import_with_report(&kept_cid_pdf(&content, "", "Identity-H", 3, &mappings), &ImportOptions::default()).unwrap();
     assert_eq!(plain(&report), "fi", "only the separate letters stay editable");
     assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
     assert!(path_ink(&report).is_some(), "the ligature keeps its ink");

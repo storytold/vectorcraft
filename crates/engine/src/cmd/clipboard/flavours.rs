@@ -1108,8 +1108,11 @@ fn read_picture(cmd: &'static str, name: &str, bytes: &[u8]) -> Result<ArtRead> 
     art_of(cmd, load_picture(cmd, name, bytes)?, fonts)
 }
 
-/// `bytes` read as the file `name` is opened, for command `cmd`.
+/// `bytes` read as the file `name` is opened, for command `cmd`. Its type is read in the installed
+/// fonts: only the objects are pasted, without the names of fonts still to be looked up
+/// ([`Document::unresolved_fonts`]).
 fn load_picture(cmd: &str, name: &str, bytes: &[u8]) -> Result<fileio::Loaded> {
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     fileio::load(name, bytes).map_err(|e| match e {
         EngineError::Cancelled => e,
         e => bad(cmd, e.to_string()),

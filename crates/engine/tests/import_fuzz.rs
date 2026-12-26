@@ -4214,10 +4214,16 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         "DIMENSION",
         "VIEWPORT",
         "REGION",
+        "POINT",
+        "LEADER",
+        "MULTILEADER",
+        "MLINE",
+        "HELIX",
+        "ATTDEF",
     ]);
     let code = prop::sample::select(vec![
         1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92,
-        93, 94, 95, 96, 97, 210, 220, 230, 370, 420, 440, 450,
+        93, 94, 95, 96, 97, 170, 171, 172, 210, 211, 220, 221, 230, 300, 301, 302, 303, 304, 305, 330, 341, 342, 344, 345, 370, 420, 440, 450,
     ]);
     let value = prop_oneof![
         arb_num(),
@@ -4226,6 +4232,7 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         Just(r"{\fA;x}\P%%c^".to_string()),
         Just("700 0 1 0".to_string()),
         Just("body $-1 -1 $-1 $0 $-1 $-1 #".to_string()),
+        prop::sample::select(vec!["CONTEXT_DATA{", "LEADER{", "LEADER_LINE{", "}"]).prop_map(str::to_string),
     ];
     (kind, prop::collection::vec((code, value), 0..24)).prop_map(|(k, g)| std::iter::once((0, k.to_string())).chain(g).collect())
 }
