@@ -34,6 +34,7 @@ use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
+use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
@@ -3053,6 +3054,8 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
+    /// The color settings the inks of each file went through, by its path, when some became RGB.
+    pub(crate) inks: BTreeMap<String, InkSource>,
 }
 
 impl Resolved {
@@ -3124,6 +3127,24 @@ pub(crate) fn resolve_in_own_colors(d: &mut Document, base: LinkBase, update: bo
     vectorcraft_color::cms::with_active(own, || resolve(d, base, update, low_res_proxy_eps))
 }
 
+/// Runs `read`, which reads the linked file at `path`, and notes the color settings its inks went through
+/// in `inks` when some became RGB.
+fn noting_inks<R>(inks: &mut BTreeMap<String, InkSource>, path: &str, read: impl FnOnce() -> R) -> R {
+    let (r, noted) = watch_inks_within(read);
+    inks.extend(noted.map(|noted| (absolute_path(path), noted)));
+    r
+}
+
+/// Whether the link has never been read and the objects show a preview.
+fn is_unread(d: &Document, g: &Group) -> bool {
+    g.link.hash.is_none()
+        && g.link.size.is_none()
+        && match g.document {
+            None => previewing(d, &g.key),
+            Some(_) => d.images.get(&g.key).is_some_and(ImageBlob::is_proxy),
+        }
+}
+
 /// [`resolve`] in the art `d` stores.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
     let mut out = Resolved::default();
@@ -3143,17 +3164,14 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         }
         let Some(g) = groups.next() else { break };
         let row = rows(std::iter::once(&g), base.doc);
-        let shows_preview = match g.document {
-            None => previewing(d, &g.key),
-            Some(_) => d.images.get(&g.key).is_some_and(ImageBlob::is_proxy),
-        };
-        let unread = g.link.hash.is_none() && g.link.size.is_none() && shows_preview;
+        let unread = is_unread(d, &g);
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
         match probe(&g, base) {
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads)
+                let path = f.path.clone();
+                match noting_inks(&mut out.inks, &path, || read_for(&mut f, &g, "document.open", &mut image_reads))
                     .and_then(Read::with_plate_names)
                     .and_then(|read| install_read(d, &g.ids, read, force, Some(&g)))
                 {
@@ -3206,7 +3224,11 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // Read when the images show the preview, or when the file's details changed.
                 let bytes = if (preview && !eps_preview) || f.bytes.is_some() { f.read().ok() } else { None };
                 if preview && !eps_preview {
-                    let Some((b, img)) = bytes.as_deref().and_then(|b| Some((b, linked_image(b, Some(&f.path)).ok()?))) else {
+                    let read = bytes.as_deref().and_then(|b| {
+                        let img = noting_inks(&mut out.inks, &f.path, || linked_image(b, Some(&f.path))).ok()?;
+                        Some((b, img))
+                    });
+                    let Some((b, img)) = read else {
                         out.missing.extend(row);
                         continue;
                     };
@@ -3235,8 +3257,14 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Ok, None) => {}
         }
     }
-    // The objects in symbols, graph designs, patterns and opacity masks that show the same file and
-    // content, whatever else their links hold, those whose id an earlier object has included.
+    set_moved_links(d, moved);
+    // Color masks of images whose files were read again are made for the new pixels.
+    super::refresh_color_masks(None, d);
+    out
+}
+
+/// Updates links in symbols, graph designs, patterns and opacity masks by their old path, content key and kind.
+fn set_moved_links(d: &mut Document, moved: Vec<(String, String, bool, LinkInfo)>) {
     if !moved.is_empty() {
         let mut by_path: BTreeMap<String, Vec<(String, bool, LinkInfo)>> = BTreeMap::new();
         for (path, key, document, new) in moved {
@@ -3257,9 +3285,130 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         };
         Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
     }
-    // Color masks of images whose files were read again are made for the new pixels.
-    super::refresh_color_masks(None, d);
-    out
+}
+
+/// The linked files that `d` has only a preview or a placeholder of, as [`resolve`] lists missing ones.
+pub(crate) fn unread(d: &Document) -> Resolved {
+    Resolved { missing: rows(groups(d, None).iter().filter(|g| previewing(d, &g.key)), None), ..Default::default() }
+}
+
+/// The path each linked image of `d` has, by the image's id: before [`resolve`], the one its file stores.
+pub(crate) fn image_paths(d: &Document) -> Vec<(NodeId, String)> {
+    let mut paths = vec![];
+    d.visit_images(|n, im| paths.extend(im.link.as_ref().map(|link| (n.id, link.path.clone()))));
+    paths
+}
+
+/// Restores the first read's content and link for linked files that show a preview in `d` and appear in
+/// `links.missing` or `links.modified`, and for placed documents listed there that the first read gave
+/// other content or another place. `source` gives candidate object IDs in `first` that name the same
+/// file. When `laid_out_again` is true, each restored image fills its box in `d`, and an image is also
+/// restored when its file is gone and `d` shows another file found elsewhere under its name. When a
+/// saved document is read again, changed files use the same placement rule as [`resolve_links`].
+/// Removes only the restored files' missing rows and returns the paths of the restored files.
+pub(crate) fn give_back<I: IntoIterator<Item = NodeId>>(
+    d: &mut Document,
+    first: &Document,
+    source: impl Fn(NodeId) -> I,
+    links: &mut Resolved,
+    laid_out_again: bool,
+) -> Vec<String> {
+    let candidates: std::collections::HashSet<u64> =
+        links.missing.iter().chain(&links.modified).filter_map(|row| row["ids"].as_array()).flatten().filter_map(Value::as_u64).collect();
+    if candidates.is_empty() && !laid_out_again {
+        return vec![];
+    }
+    // Whether `g`, of which `d` has content of its own, goes back to `was` of the first read.
+    let replaced = |g: &Group, was: &Node| {
+        let Some((link, key, _)) = linked(was) else { return false };
+        if laid_out_again {
+            key != g.key && link.path != g.link.path && file_stamp(&absolute_path(&link.path)).is_none()
+        } else {
+            key != g.key || *link != g.link
+        }
+    };
+    editing_brush_art(d, |d| {
+        let listed = |g: &Group| g.ids.iter().any(|id| candidates.contains(&id.0)) && (g.document.is_some() || previewing(d, &g.key));
+        let lost: Vec<Group> = groups(d, None).into_iter().filter(|g| laid_out_again || listed(g)).collect();
+        if lost.is_empty() {
+            return vec![];
+        }
+        let first = &*with_brush_art(first);
+        let mut read: std::collections::HashMap<NodeId, &Node> = Default::default();
+        first.visit_stored(|n, _| {
+            if linked(n).is_some_and(|(_, key, _)| !previewing(first, key)) {
+                read.entry(n.id).or_insert(n);
+            }
+        });
+        let mut given = std::collections::HashSet::new();
+        let mut paths = vec![];
+        let mut moved = vec![];
+        for g in &lost {
+            let was = g.ids.iter().flat_map(|id| source(*id)).find_map(|id| read.get(&id).copied());
+            let was = was.filter(|was| previewing(d, &g.key) || replaced(g, was));
+            if let Some(was) = was.filter(|was| show_again(d, g, first, was, laid_out_again)) {
+                given.extend(g.ids.iter().map(|id| id.0));
+                if let Some((link, key, document)) = linked(was) {
+                    paths.push(absolute_path(&link.path));
+                    if key == g.key && *link != g.link {
+                        set_links(d, &g.ids, link);
+                        moved.push((g.link.path.clone(), g.key.clone(), document.is_some(), link.clone()));
+                    }
+                }
+            }
+        }
+        if !paths.is_empty() {
+            set_moved_links(d, moved);
+            super::refresh_color_masks(None, d);
+            let shown = |row: &Value| row["ids"].as_array().is_some_and(|ids| ids.iter().filter_map(Value::as_u64).any(|id| given.contains(&id)));
+            links.missing.retain(|row| !shown(row));
+        }
+        paths
+    })
+}
+
+/// The objects of group `g` of `d` show the file that object `was` of `first` shows, for
+/// [`give_back`] → whether they do.
+fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_out_again: bool) -> bool {
+    let force = (laid_out_again || is_unread(d, g)).then_some(Preserve::Bounds);
+    match &was.kind {
+        NodeKind::Image(im) if g.document.is_none() => {
+            let (Some(link), Some(blob)) = (im.link.clone(), first.images.get(&im.key).cloned()) else { return false };
+            if im.key == g.key {
+                store_image(d, &g.key, blob, true);
+                return true;
+            }
+            let img = RasterImage {
+                key: im.key.clone(),
+                width: im.width,
+                height: im.height,
+                ppi: fileio::ppi::resolution(&blob.bytes),
+                clip: file_clip(&blob),
+                note: None,
+                icc_left_out: false,
+                blob,
+            };
+            install(d, &g.ids, (link, img), force, Some((&g.link.path, &g.key))).is_ok()
+        }
+        NodeKind::PlacedDocument(p) if g.document.is_some() => {
+            let Some(blob) = first.images.get(&p.key).cloned() else { return false };
+            if p.key == g.key {
+                d.images.insert(p.key.clone(), blob);
+                return true;
+            }
+            let src = super::place::document::Source {
+                blob,
+                key: p.key.clone(),
+                page_box: p.page_box,
+                frame: Rect::new(0.0, 0.0, p.width, p.height),
+                warnings: vec![],
+                color_mode: d.color_mode,
+                editing_data: false,
+            };
+            install_document(d, &g.ids, &p.link, &src, force, Some((&g.link.path, &g.key))).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// The link of linked object `n` (a linked image or a placed document) to change.

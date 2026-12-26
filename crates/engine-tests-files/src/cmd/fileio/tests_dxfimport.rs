@@ -214,6 +214,10 @@ pub(super) struct Linked(std::path::PathBuf);
 
 impl Linked {
     pub(super) fn new(tag: &str) -> Self {
+        Self::with_hidden_copy(tag, false)
+    }
+
+    fn with_hidden_copy(tag: &str, hidden_copy: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("vectorcraft-dxfimage-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("img")).unwrap();
@@ -227,13 +231,20 @@ impl Linked {
         .unwrap();
         let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
         std::fs::write(dir.join("img").join("photo.png"), png).unwrap();
-        let image = |def: &'static str, x: &'static str| {
-            vec![(0, "IMAGE"), (8, "0"), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "20"), (340, def)]
+        let image = |def: &'static str, x: &'static str, layer: &'static str| {
+            [(0, "IMAGE"), (8, layer), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "20"), (340, def)]
         };
         let mut pairs: Vec<(i32, &str)> = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC")];
+        if hidden_copy {
+            pairs.extend([(0, "SECTION"), (2, "TABLES"), (0, "TABLE"), (2, "LAYER")]);
+            pairs.extend([(0, "LAYER"), (2, "Hidden"), (70, "0"), (62, "-1"), (0, "ENDTAB"), (0, "ENDSEC")]);
+        }
         pairs.extend([(0, "SECTION"), (2, "ENTITIES")]);
-        pairs.extend(image("1F", "0"));
-        pairs.extend(image("2A", "100"));
+        pairs.extend(image("1F", "0", "0"));
+        pairs.extend(image("2A", "100", "0"));
+        if hidden_copy {
+            pairs.extend(image("1F", "0", "Hidden"));
+        }
         pairs.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS")]);
         pairs.extend([(0, "IMAGEDEF"), (5, "1F"), (1, r"img\photo.png"), (10, "30"), (20, "20")]);
         pairs.extend([(0, "IMAGEDEF"), (5, "2A"), (1, "gone.png"), (10, "30"), (20, "20")]);
@@ -287,6 +298,84 @@ fn placing_a_drawing_reads_its_images_from_its_folder_and_warns_of_missing_ones(
     assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), false)]);
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.iter().any(|w| w.contains("'gone.png' wasn't found")), "{warnings:?}");
+}
+
+/// A drawing fitted to the artboard is laid out again when the artboard changed since it was read. An
+/// image it links to, or the drawing itself, that is gone by then comes in as it was first read, where a
+/// place on that artboard puts it, and the reply says so once. The image that was missing from the start
+/// keeps its placeholder and its note.
+#[test]
+fn placing_a_drawing_laid_out_again_keeps_the_images_that_are_gone() {
+    let bounds = |s: &Session, r: &Value| {
+        let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+        s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
+    };
+    for gone in [&[][..], &["img/photo.png"], &["plan.dxf"], &["plan.dxf", "img/photo.png"]] {
+        let dir = Linked::new("laid-out-again");
+        let params = json!({"path": dir.drawing(), "dxf": {"fit": true}});
+        let mut large = Session::new();
+        large.execute("file.new", &json!({"width": 1200, "height": 800})).unwrap();
+        let r = large.execute("file.place", &params).unwrap();
+        let want = bounds(&large, &r);
+
+        let mut s = page();
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        for name in gone {
+            std::fs::remove_file(dir.0.join(name)).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), false)], "{gone:?}: {r}");
+        let b = bounds(&s, &r);
+        assert!((b.width() - 1200.0).abs() < 1.0, "{gone:?}: {b:?}");
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        assert!(off < 1e-6, "{gone:?}: {b:?}, not {want:?}");
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.contains("'gone.png' wasn't found")), "{gone:?}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("photo.png")), "{gone:?}: {warnings:?}");
+        let kept = warnings.iter().filter(|w| **w == vectorcraft_engine::cmd::place::KEPT_FILES).count();
+        assert_eq!(kept, usize::from(!gone.is_empty()), "{gone:?}: {warnings:?}");
+    }
+}
+
+/// An image that is gone when its drawing is laid out again isn't replaced by another image of the same
+/// file name beside the drawing.
+#[test]
+fn placing_a_drawing_laid_out_again_takes_no_other_image_of_the_same_name() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let dir = Linked::new("other-image-of-the-name");
+    let other = Image::from_raw(40, 10, ChannelLayout::Rgba, SampleType::U8, [20u8, 20, 230, 255].repeat(400)).unwrap();
+    std::fs::write(dir.0.join("photo.png"), encode(&other, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+    let mut s = page();
+    let read = s.prepare_place(&json!({"path": dir.drawing(), "dxf": {"fit": true}})).unwrap().read().unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    std::fs::remove_file(dir.0.join("img/photo.png")).unwrap();
+    let r = s.place_read(read).unwrap();
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), false)], "{r}");
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(warnings.iter().filter(|w| **w == vectorcraft_engine::cmd::place::KEPT_FILES).count(), 1, "{warnings:?}");
+}
+
+/// A drawing that names another file for its image when it is laid out again, one of the same name in a
+/// folder where it isn't, shows a placeholder for that file, not the image of the file it named before.
+/// Another spelling of the same path names the same file. A hidden copy does not block the visible image.
+#[test]
+fn placing_a_drawing_laid_out_again_gives_an_image_only_to_the_file_it_was_read_from() {
+    for (named, kept) in [(r"other\photo.png", false), ("img/photo.png", true), (r".\img\photo.png", true)] {
+        let dir = Linked::with_hidden_copy("names-another-file", true);
+        let mut s = page();
+        let read = s.prepare_place(&json!({"path": dir.drawing(), "dxf": {"fit": true}})).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        let text = std::fs::read_to_string(dir.0.join("plan.dxf")).unwrap();
+        assert!(text.contains(r"img\photo.png"));
+        std::fs::write(dir.0.join("plan.dxf"), text.replace(r"img\photo.png", named)).unwrap();
+        std::fs::remove_file(dir.0.join("img/photo.png")).unwrap();
+        let r = s.place_read(read).unwrap();
+        assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), kept), ("gone.png".to_string(), (30, 20), false)], "{named}: {r}");
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(warnings.iter().any(|w| w.contains("'photo.png' wasn't found")), !kept, "{named}: {warnings:?}");
+        assert_eq!(warnings.contains(&vectorcraft_engine::cmd::place::KEPT_FILES), kept, "{named}: {warnings:?}");
+    }
 }
 
 #[test]

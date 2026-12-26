@@ -116,6 +116,16 @@ pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     (r, noted)
 }
 
+/// [`watch_inks`] for one file of a larger read: what it notes counts for a [`watch_inks`] around this
+/// call too.
+pub fn watch_inks_within<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    let (r, noted) = watch_inks(read);
+    if let Some(inks) = &noted {
+        note(inks.clone());
+    }
+    (r, noted)
+}
+
 /// The color settings in effect on a thread that hands work over to another one
 /// ([`crate::depth::with_deep_stack`]), and whether it watches the inks that become RGB.
 #[cfg(not(target_arch = "wasm32"))]

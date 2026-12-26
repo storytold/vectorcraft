@@ -1359,7 +1359,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
         // A DWG drawing (or template) is read as the DXF craft-dwg converts it to. External
         // references are found from the drawing's folder (when it has a path).
         "dxf" | "dwg" | "dwt" => {
-            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref())?;
+            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref(), opts.xrefs.as_ref())?;
             (doc, warnings, false)
         }
         "emf" | "wmf" => {
@@ -1633,6 +1633,9 @@ pub struct ReadFile {
     /// The file as it was before it was decoded again, while images it had are missing until the linked
     /// files are read ([`ReadFile::keep_first_read`]).
     first: Option<Box<FirstRead>>,
+    /// The document with its linked files, while it is put back as it was before the policies and its linked
+    /// files are still to be read again ([`ReadFile::apply_policies_again`]).
+    before: Option<Box<BeforePolicies>>,
     /// The document before its dimensions were redrawn in its color mode, when some were. Boxed, as
     /// `taken` is.
     redrawn: Option<Box<RedrawnDimensions>>,
@@ -1653,6 +1656,16 @@ struct FirstRead {
     taken: Option<Box<TakenImages>>,
     tagged: Option<Box<TaggedDocument>>,
     decoded: Option<Box<DecodedImages>>,
+}
+
+/// A document tagged with a profile as it was, linked files included, when it was put back as it was before
+/// the policies. A linked file that is gone when they are read again keeps the image it has here.
+struct BeforePolicies {
+    doc: Document,
+    /// The color settings the inks of each linked file went through ([`Resolved::inks`]).
+    inks: std::collections::BTreeMap<String, InkSource>,
+    /// The linked files that had changed and were read again ([`Resolved::updated`]).
+    updated: Vec<Value>,
 }
 
 /// A document whose dimensions were redrawn in its color mode as it was read, to redraw them again when
@@ -2086,6 +2099,7 @@ pub fn read_for_open_asking(
         source,
         linked: None,
         first: None,
+        before: None,
         redrawn: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
@@ -2157,6 +2171,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         source,
         linked: None,
         first: None,
+        before: None,
         redrawn: None,
     };
     file.finish_read()?;
@@ -2310,6 +2325,7 @@ impl ReadFile {
             self.redraw_dimensions_again()?;
         }
         vectorcraft_doc::cancel::check()?;
+        self.before = None;
         Ok(())
     }
 
@@ -2487,7 +2503,9 @@ impl ReadFile {
 
     /// Take in the images of a raster image file by Color Settings' policies and read the linked
     /// files of a file whose profile answer is applied ([`Self::answer`]), once. A file still waiting
-    /// for its answer is left as it is, and so is one whose work is canceled, which is an error.
+    /// for its answer is left as it is, and so is one whose work is canceled, which is an error. A linked
+    /// file that is gone, or can't be read, since an earlier read ([`BeforePolicies`]) keeps the image it
+    /// had then, with a note ([`OLD_INK_COLORS`]) when its inks would become other colors now.
     fn finish_left(&mut self) -> Result<()> {
         let Some(left) = self.left.take() else { return Ok(()) };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
@@ -2500,10 +2518,30 @@ impl ReadFile {
                 return Err(e);
             }
         };
-        let (links, inks) = vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, left.update_links, left.low_res_proxy_eps));
+        let (mut links, mut inks) = vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, left.update_links, left.low_res_proxy_eps));
         if let Err(e) = vectorcraft_doc::cancel::check() {
             self.left = Some(left);
             return Err(e.into());
+        }
+        let mut old_inks = false;
+        if let Some(before) = self.before.as_deref() {
+            let first_id = |row: &Value| row["ids"][0].as_u64();
+            let mut back: HashSet<Option<u64>> = links.missing.iter().map(first_id).collect();
+            let given = crate::cmd::links::give_back(&mut doc, &before.doc, std::iter::once, &mut links, false);
+            for row in &links.missing {
+                back.remove(&first_id(row));
+            }
+            links.updated.extend(before.updated.iter().filter(|row| back.contains(&first_id(row))).cloned());
+            let through = crate::cmd::colormgmt::doc_cms(&doc);
+            for path in given {
+                let Some(source) = before.inks.get(&path).cloned() else { continue };
+                if source.changed(&through) {
+                    old_inks = true;
+                } else {
+                    inks = inks.or_else(|| Some(source.clone()));
+                }
+                links.inks.insert(path, source);
+            }
         }
         let read = std::mem::replace(&mut self.loaded.doc, doc);
         self.linked = inks.filter(|_| left.images.is_none()).map(|inks| {
@@ -2523,6 +2561,9 @@ impl ReadFile {
         self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
+        }
+        if old_inks && !self.loaded.warnings.iter().any(|w| w == OLD_INK_COLORS) {
+            self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
         }
         self.type_left = true;
         Ok(())
@@ -2552,12 +2593,20 @@ impl ReadFile {
     }
 
     /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
-    /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
+    /// the rest, when Color Settings changed since so that its policies can do otherwise with it. When its
+    /// linked files were read, the document with their images is kept until they are read again
+    /// ([`Self::finish_left`]).
     fn apply_policies_again(&mut self) {
-        if let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) {
-            let TaggedDocument { doc, warnings, rest, .. } = *tagged;
-            (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
+        let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) else { return };
+        let TaggedDocument { doc, warnings, rest, .. } = *tagged;
+        let was = std::mem::replace(&mut self.loaded.doc, doc);
+        self.loaded.warnings = warnings;
+        if self.rest.is_none() && self.left.is_none() {
+            self.linked = None;
+            let links = std::mem::take(&mut self.links);
+            self.before = Some(Box::new(BeforePolicies { doc: was, inks: links.inks, updated: links.updated }));
         }
+        self.rest = Some(rest);
     }
 
     /// Put a raster image file back as it was decoded, waiting for its profile answer, when Color
