@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted and report skipped black-point compensation. A document a policy changed opens with unsaved changes. A raster image file opened, or used as a template, whose RGB or CMYK image embeds a profile other than the document's follows the policies as an embedded image does, and the document is not tagged with the image's profile. The policies also decide what embedding an RGB or CMYK image (file.place, clipboard.importImage, links.replaceEmbedded, links.embed) does with a profile its file embeds that is not the document's (see file.place). The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none, and asks the same about the profile an image file embeds for its RGB or CMYK image (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted and report skipped black-point compensation. A document a policy changed opens with unsaved changes. A raster image file opened, or used as a template, whose RGB or CMYK image embeds a profile other than the document's follows the policies as an embedded image does, and the document is not tagged with the image's profile. The policies also decide what embedding an RGB or CMYK image (file.place, clipboard.importImage, links.replaceEmbedded, links.embed) does with a profile its file embeds that is not the document's (see file.place). The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
             always,
             color_settings
         ),
@@ -808,11 +808,12 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
 /// from. → a note for each profile, and whether `d` changed.
 pub(crate) fn apply_open_policies(d: &mut vectorcraft_doc::Document) -> (Vec<String>, bool) {
     // Without a choice nothing can fail.
-    apply_open_policies_choosing(d, None, &cms::working_settings()).unwrap_or_default()
+    apply_open_policies_choosing(d, None, None, &cms::working_settings()).unwrap_or_default()
 }
 
-/// What opening a document can ask about its profile (Edit › Color Settings' Ask When Opening
-/// boxes): the profile of its color mode differs from the working space, or it has none.
+/// What opening a file can ask about its profile (Edit › Color Settings' Ask When Opening boxes):
+/// the profile of the document's color mode, or the one an image file embeds, differs from the
+/// working space, or there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileIssue {
     /// Profile Mismatches: tagged with a profile other than the working space.
@@ -871,6 +872,16 @@ impl ProfileChoice {
         }
     }
 
+    /// The policy a mismatch choice stands for; none for a missing choice.
+    pub(crate) fn policy(&self) -> Option<Policy> {
+        match self {
+            ProfileChoice::UseEmbedded => Some(Policy::PreserveEmbedded),
+            ProfileChoice::Convert => Some(Policy::Convert),
+            ProfileChoice::Discard => Some(Policy::Off),
+            _ => None,
+        }
+    }
+
     /// The choice `id` (`profile`, which only `assign` takes, for `assign`), or an error naming
     /// `cmd`.
     pub fn parse(id: &str, profile: Option<&str>, cmd: &str) -> Result<Self> {
@@ -912,14 +923,47 @@ impl ProfileChoice {
     }
 }
 
-/// What opening document `d` could ask about the profile of its color mode, with the working
-/// settings `st`: none when it is tagged with the working space.
+/// The most characters of a profile's name a [`ProfileQuestion`] shows.
+const MAX_SHOWN_PROFILE_NAME: usize = 120;
+
+/// Profile name `name`, which a file gives, as a prompt shows it: on one line, without control
+/// characters and marks that change the direction of text, and at most
+/// [`MAX_SHOWN_PROFILE_NAME`] characters long.
+fn shown_profile_name(name: &str) -> String {
+    let mark =
+        |c: &char| matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    let mut shown = String::new();
+    let mut count = 0_usize;
+    for c in name.chars().filter(|c| !mark(c)) {
+        let c = if c.is_control() || c.is_whitespace() { ' ' } else { c };
+        // One space for a run of them, and none in front or at the limit.
+        if c == ' ' && (count == MAX_SHOWN_PROFILE_NAME || shown.is_empty() || shown.ends_with(' ')) {
+            continue;
+        }
+        if count == MAX_SHOWN_PROFILE_NAME {
+            // The ellipsis takes the place of the last character.
+            shown.pop();
+            shown.truncate(shown.trim_end().len());
+            shown.push('…');
+            return shown;
+        }
+        shown.push(c);
+        count += 1;
+    }
+    shown.truncate(shown.trim_end().len());
+    if shown.is_empty() { "Untitled profile".into() } else { shown }
+}
+
+/// What opening a file could ask about its profile, with the working settings `st`: the profile of
+/// a document's color mode ([`Self::of`]), or the one a raster image file embeds
+/// (`ReadFile::question`). There is none about a profile that is the working space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileQuestion {
     pub issue: ProfileIssue,
-    /// The model of the document's color mode.
+    /// The model of the document's color mode, or of the image's colors.
     pub model: ColorMode,
-    /// The profile the document is tagged with (none when it is missing).
+    /// The name of the profile the document is tagged with or the image embeds, as a prompt shows it
+    /// (none when it is missing).
     pub profile: Option<String>,
     /// The working space of that model.
     pub working: String,
@@ -931,12 +975,24 @@ impl ProfileQuestion {
     /// The question for document `d` under the working settings `st` (whether or not they ask it).
     pub fn of(d: &vectorcraft_doc::Document, st: &ColorSettings) -> Option<Self> {
         let (rgb, cmyk) = doc_profiles(d);
-        let (tag, working, policy) = match d.color_mode {
-            ColorMode::Rgb => (rgb, cms::canonical_name(&st.rgb).to_string(), st.rgb_policy),
-            ColorMode::Cmyk => (cmyk, cms::canonical_name(&st.cmyk).to_string(), st.cmyk_policy),
+        let (tag, working) = match d.color_mode {
+            ColorMode::Rgb => (rgb, &st.rgb),
+            ColorMode::Cmyk => (cmyk, &st.cmyk),
         };
-        let (issue, default) = match &tag {
-            Some(t) if *t == working => return None,
+        if tag.as_deref() == Some(cms::canonical_name(working)) {
+            return None;
+        }
+        Some(Self::about(d.color_mode, tag.as_deref(), st))
+    }
+
+    /// The question for colors of `model` in the profile named `profile`, which is not the working
+    /// space of `st`, or in no profile.
+    pub(crate) fn about(model: ColorMode, profile: Option<&str>, st: &ColorSettings) -> Self {
+        let (working, policy) = match model {
+            ColorMode::Rgb => (cms::canonical_name(&st.rgb).to_string(), st.rgb_policy),
+            ColorMode::Cmyk => (cms::canonical_name(&st.cmyk).to_string(), st.cmyk_policy),
+        };
+        let (issue, default) = match profile {
             Some(_) => (
                 ProfileIssue::Mismatch,
                 match policy {
@@ -949,7 +1005,7 @@ impl ProfileQuestion {
             // space, the other policies on leaving the document as it is.
             None => (ProfileIssue::Missing, if policy == Policy::Convert { ProfileChoice::AssignWorking } else { ProfileChoice::Leave }),
         };
-        Some(Self { issue, model: d.color_mode, profile: tag, working, default })
+        Self { issue, model, profile: profile.map(shown_profile_name), working, default }
     }
 
     /// Do the settings `st` ask it (the Ask When Opening box of its kind is on)?
@@ -979,35 +1035,28 @@ impl ProfileQuestion {
     }
 }
 
-/// [`apply_open_policies`] with the answer `choice` to the document's [`ProfileQuestion`]: a
-/// mismatch choice takes the place of the policy of the document's color mode, and a missing
-/// choice tags the document after the policies ran. A choice for the other kind of question, or
-/// for a document with none, is not used. → as [`apply_open_policies`]; an error when the profile
-/// to assign is not a profile of that model. `working` is the settings snapshot the question is
-/// built from and the policies are read from.
+/// [`apply_open_policies`] with the answer `choice` to `question`, the one the file opens with: a
+/// mismatch choice takes the place of the policy of the question's model, and a missing choice tags
+/// the document after the policies ran. A choice for the other kind of question, or without a
+/// question, is not used. → as [`apply_open_policies`]; an error when the profile to assign is not a
+/// profile of that model. `working` is the settings snapshot the question is built from and the
+/// policies are read from.
 pub(crate) fn apply_open_policies_choosing(
     d: &mut vectorcraft_doc::Document,
+    question: Option<&ProfileQuestion>,
     choice: Option<&ProfileChoice>,
     working: &ColorSettings,
 ) -> Result<(Vec<String>, bool)> {
-    let question = ProfileQuestion::of(d, working);
-    let choice = choice.filter(|c| question.as_ref().is_some_and(|q| q.issue == c.issue()));
-    // A mismatch answer stands in for the policy of the document's color mode.
+    let choice = choice.filter(|c| question.is_some_and(|q| q.issue == c.issue()));
+    // A mismatch answer stands in for the policy of the question's model.
     let chosen = |model: ColorMode, policy: Policy| -> (Policy, bool) {
-        match choice {
-            Some(c) if d.color_mode == model => match c {
-                ProfileChoice::UseEmbedded => (Policy::PreserveEmbedded, true),
-                ProfileChoice::Convert => (Policy::Convert, true),
-                ProfileChoice::Discard => (Policy::Off, true),
-                _ => (policy, false),
-            },
-            _ => (policy, false),
-        }
+        let answer = choice.filter(|_| question.is_some_and(|q| q.model == model)).and_then(ProfileChoice::policy);
+        (answer.unwrap_or(policy), answer.is_some())
     };
     let (rgb_policy, rgb_chosen) = chosen(ColorMode::Rgb, working.rgb_policy);
     let (cmyk_policy, cmyk_chosen) = chosen(ColorMode::Cmyk, working.cmyk_policy);
     // The profile a missing answer assigns, checked before anything changes.
-    let assign = match (choice, &question) {
+    let assign = match (choice, question) {
         (Some(ProfileChoice::AssignWorking), Some(q)) => Some(q.working.clone()),
         (Some(ProfileChoice::Assign(name)), Some(q)) => {
             let kind = if q.model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
@@ -1053,7 +1102,7 @@ pub(crate) fn apply_open_policies_choosing(
     let rgb_do = decide("RGB", rgb, &working.rgb, rgb_policy, rgb_chosen, cms::ProfileKind::Rgb);
     let cmyk_do = decide("CMYK", cmyk, &working.cmyk, cmyk_policy, cmyk_chosen, cms::ProfileKind::Cmyk);
     let mut changed = false;
-    if let (Some(name), Some(q)) = (assign, &question) {
+    if let (Some(name), Some(q)) = (assign, question) {
         let label = q.model_label();
         notes.push(format!("the document was assigned the {label} profile “{name}”, as chosen when it was opened"));
         d.profile_owners.extend(carried_owners([Some(name.as_str())]));
@@ -1862,9 +1911,26 @@ mod tests {
         let snapshot = ColorSettings { rgb_policy: Policy::Off, ..ColorSettings::default() };
         let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
         tagged(&mut d);
-        let (notes, changed) = apply_open_policies_choosing(&mut d, None, &snapshot).unwrap();
+        let (notes, changed) = apply_open_policies_choosing(&mut d, None, None, &snapshot).unwrap();
         assert!(changed, "the Off policy of the snapshot takes the profile off");
         assert_eq!(d.color_profiles.rgb, None);
         assert!(notes.iter().any(|n| n.contains("policy is")), "{notes:?}");
+    }
+
+    /// The name of a profile comes from a file: a question shows it on one line, without characters
+    /// that can't be seen or that turn text around, and cut at the limit.
+    #[test]
+    fn a_question_shows_a_profile_name_on_one_short_line() {
+        let shown = |name: &str| ProfileQuestion::about(ColorMode::Rgb, Some(name), &ColorSettings::default()).profile.unwrap();
+        assert_eq!(shown("Display P3"), "Display P3");
+        assert_eq!(shown(" My\r\n\tprofile\u{0} \u{202E}2\u{2069} "), "My profile 2");
+        assert_eq!(shown("\u{7}\u{200F}\u{2028}"), "Untitled profile", "a name with nothing to show");
+        assert_eq!(shown(""), "Untitled profile");
+        let long = "é".repeat(MAX_SHOWN_PROFILE_NAME);
+        assert_eq!(shown(&long), long, "a name of the limit is whole");
+        let cut = shown(&format!("{long}é"));
+        assert_eq!(cut, format!("{}…", "é".repeat(MAX_SHOWN_PROFILE_NAME - 1)), "a longer name is cut");
+        assert_eq!(cut.chars().count(), MAX_SHOWN_PROFILE_NAME, "the ellipsis counts");
+        assert_eq!(shown(&format!("{long}  \n")), long, "nothing is cut but spaces");
     }
 }
