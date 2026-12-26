@@ -2581,6 +2581,37 @@ fn crop_marks_on_an_unpainted_type_frame_leave_the_exported_region_as_it_is() {
     }
 }
 
+#[test]
+fn a_clip_groups_own_fill_keeps_type_frame_crop_marks_outside_the_glyph_clip() {
+    let mut group = clip_group(2, area_type(true));
+    group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    let mut doc = Document::new(200.0, 200.0);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, group).unwrap();
+
+    let baked = bake_document(&doc).unwrap();
+    let art = &baked.layers[0].children().unwrap()[0];
+    let children = art.children().unwrap();
+    let clip = if art.clips() { art } else { children.iter().find(|c| c.clips()).unwrap() };
+    let region = clip_outline(&clip.children().unwrap()[0]).unwrap().0.bounding_box();
+    let letters = bounds(&area_type(false));
+    assert!(near_rect(region, letters), "baked region {region:?}, letter bounds {letters:?}");
+
+    assert!(!art.clips(), "the marks draw beside the glyph clip");
+    let mut marks = vec![];
+    for sibling in children.iter().filter(|c| !c.clips()) {
+        sibling.walk(&mut |n| {
+            if !n.appearance.stroke_paint().is_none() {
+                marks.extend(n.path_data().and_then(|path| path.bounds()));
+            }
+        });
+    }
+    assert!(!marks.is_empty(), "the frame draws Crop Marks");
+    for mark in marks {
+        assert!(mark.x1 < TYPE_FRAME.x0 || mark.x0 > TYPE_FRAME.x1 || mark.y1 < TYPE_FRAME.y0 || mark.y0 > TYPE_FRAME.y1, "{mark:?}");
+    }
+}
+
 /// The art a group used as a clipping path would draw for a fill of its own with a geometry effect,
 /// or for a Trap effect, is not part of the region.
 #[test]

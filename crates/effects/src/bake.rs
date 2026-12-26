@@ -1806,10 +1806,22 @@ fn clip_paints_copies(clip: &Node) -> bool {
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
-/// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`bake_clip`]), and one that draws art outside its region is separated from
-/// that art ([`region_and_paint`]). The symbol instances in a clipping path stay as they are.
+/// `m` clips by type whose frame needs baking, the glyph region clips and the frame artwork draws
+/// beside the clip ([`clip_group_with_type_clip`]). Other clipping paths that draw art outside their
+/// region are separated from that art ([`region_and_paint`]). Non-type clipping paths take their
+/// geometry effects as the canvas clips by them ([`bake_clip`]). Symbol instances in a clipping path
+/// stay as they are.
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
+    if m.clips()
+        && m.children().and_then(|ch| ch.first()).and_then(|first| first.type_path_shape()).is_some_and(|frame| needs_bake(&frame))
+        && let Some(mut baked) = clip_group_with_type_clip(d, &m)
+    {
+        let mut seen = std::collections::HashSet::from([baked.id]);
+        for c in baked.children_mut().into_iter().flatten() {
+            fresh_ids(d, Arc::make_mut(c), &mut seen);
+        }
+        return baked;
+    }
     if let Some(separated) = region_and_paint(d, &m) {
         m = separated;
     }
