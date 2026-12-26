@@ -639,17 +639,20 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
     assert!(r.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "RGB destination: {:?}", r.warnings);
 }
 
+/// A spot gradient that has no shading in its inks (a dithered fill, a conic one with too many
+/// stops, a diamond with a translucent stop, a Perceptual one with a long curve) is an image in
+/// them, without the warning that its spot colors are written in process colors.
 #[test]
-fn spot_gradients_drawn_as_images_warn() {
+fn spot_gradients_drawn_as_images_keep_the_ink() {
     let (mut s, _) = setup();
     let spot_warning = |w: &[String]| w.iter().any(|w| w.contains("spot colors in gradients exported as images"));
     let ink_to_green = json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]});
-    // More stops than the export finds tints for: an image, as before.
+    // More stops than a Perceptual shading holds.
     let n = 4097;
     let stops: Vec<Value> = (0..n)
         .map(|i| {
-            let offset = i as f64 / (n - 1) as f64;
-            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#ffffff"}) }
+            let offset = f64::from(i) / f64::from(n - 1);
+            json!({"offset": offset, "swatch": "Ink", "tint": 100.0 - 100.0 * offset})
         })
         .collect();
     let conic_stops: Vec<Value> = (0..98)
@@ -665,12 +668,13 @@ fn spot_gradients_drawn_as_images_warn() {
         ("dithered Perceptual Ink → RGB green", with(ink_to_green, json!({"kind": "linear", "dither": true, "method": "perceptual"}))),
         ("dithered Classic Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "classic"}))),
         ("dithered Perceptual Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "perceptual"}))),
-        ("Perceptual Ink and paper, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
+        ("Perceptual tints of Ink, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
     ] {
         run(&mut s, "paint.editGradient", edit);
         let (pdf, warnings) = pdf_of(&s);
-        assert!(pdf.contains("/Subtype/Image"), "{what}: an image");
-        assert!(spot_warning(&warnings), "{what}: {warnings:?}");
+        assert!(pdf.contains("/Subtype/Image") && !pdf.contains("/ShadingType"), "{what}: an image");
+        assert!(pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN space with Ink");
+        assert!(!spot_warning(&warnings), "{what}: {warnings:?}");
     }
     // A Perceptual gradient without spot inks is an image, without the warning.
     let blue_yellow = json!({"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]});

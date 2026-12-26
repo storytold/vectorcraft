@@ -2058,8 +2058,9 @@ fn dithered_and_perceptual_gradients_of_cmyk_stops_are_written_as_cmyk_images() 
     assert_ne!(w[0].space, "DeviceCMYK", "converted to RGB");
 }
 
-/// The image of a dithered or contour gradient between two spot inks shows them printed over each
-/// other, as the canvas draws it; with a process color at one end the two mix evenly.
+/// The image in process colors of a gradient between two spot inks (a dithered one in a PDF/A file,
+/// a contour one in any) shows them printed over each other, as the canvas draws it; with a process
+/// color at one end the two mix evenly.
 #[test]
 fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
     let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
@@ -2070,7 +2071,8 @@ fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
         for (name, color) in colors {
             d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
         }
-        let back = import(&export_with_report(&d, &opts(json!({}))).unwrap().bytes).unwrap();
+        let settings = if kind == GradientKind::Contour { json!({}) } else { json!({"standard": "pdfA2b"}) };
+        let back = import(&export_with_report(&d, &opts(settings)).unwrap().bytes).unwrap();
         let image = craft_image_codecs::decode(&all_images(&back)[0].bytes).unwrap();
         let (w, h) = (image.width() as usize, image.height() as usize);
         assert_eq!((w, h), (200, 200), "{kind:?}");
@@ -2107,9 +2109,10 @@ fn hue_wheel_gradients_of_cmyk_stops_are_written_as_rgb_images() {
     }
 }
 
-/// A stop in another model, or linked to a spot swatch, keeps the RGB image.
+/// A stop in another model keeps the RGB image, and one linked to a spot swatch makes it an image
+/// in the inks.
 #[test]
-fn gradients_with_a_stop_that_is_not_process_cmyk_stay_rgb_images() {
+fn gradients_with_a_stop_that_is_not_process_cmyk_are_not_cmyk_images() {
     let cyan = || GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0));
     let others = [Color::rgb(1.0, 0.0, 0.0), Color::gray(0.5), Color::lab(50.0, 10.0, 10.0)];
     for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
@@ -2122,7 +2125,7 @@ fn gradients_with_a_stop_that_is_not_process_cmyk_stay_rgb_images() {
             }
         }
     }
-    // A stop of a spot swatch whose color is CMYK: a dithered fill is an RGB image with a warning.
+    // A stop of a spot swatch: a dithered fill is an image in the inks, without a warning.
     let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
     let mut stop = GradientStop::new(1.0, gold);
     stop.swatch = Some("Gold".into());
@@ -2131,8 +2134,8 @@ fn gradients_with_a_stop_that_is_not_process_cmyk_stay_rgb_images() {
     let out = export_with_report(&d, &opts(json!({}))).unwrap();
     let w = written(&out.bytes);
     assert_eq!(w.len(), 1, "{w:?}");
-    assert_eq!(w[0].space, "DeviceRGB");
-    assert!(out.warnings.iter().any(|m| m.contains("written in process colors")), "{:?}", out.warnings);
+    assert_eq!(w[0].space, "DeviceN");
+    assert!(!out.warnings.iter().any(|m| m.contains("written in process colors")), "{:?}", out.warnings);
     // A stop of a global process swatch is written as its CMYK color.
     let mut d = gradient_doc(ColorMode::Cmyk, drawn_as_pixels(GradientKind::Linear, vec![cyan(), stop], true));
     d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: false });
@@ -2142,8 +2145,8 @@ fn gradients_with_a_stop_that_is_not_process_cmyk_stay_rgb_images() {
 
 /// A stop linked to a spot swatch that prints no ink (it colors only clear stretches, sits out of
 /// order where it colors nothing, or has a tint of 0 and no process plates) leaves a dithered
-/// gradient of CMYK stops a CMYK image without the spot warning; a drawn stop with process plates
-/// at a tint of 0 still prints, so its gradient stays an RGB image with the warning.
+/// gradient of CMYK stops a CMYK image; a drawn stop with process plates at a tint of 0 still
+/// prints, so its gradient is an image in its inks. Neither gets the spot warning.
 #[test]
 fn gradients_whose_spot_stops_print_nothing_stay_cmyk_images() {
     let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
@@ -2162,10 +2165,10 @@ fn gradients_whose_spot_stops_print_nothing_stay_cmyk_images() {
         let out = export_with_report(&d, &opts(json!({}))).unwrap();
         let w = written(&out.bytes);
         let warned = out.warnings.iter().any(|m| m.contains("written in process colors"));
-        let space = if prints { "DeviceRGB" } else { "DeviceCMYK" };
+        let (space, other) = if prints { ("DeviceN", "DeviceCMYK") } else { ("DeviceCMYK", "DeviceN") };
         assert!(w.iter().any(|i| i.space == space), "{name}: {w:?}");
-        assert!(!w.iter().any(|i| i.space == if prints { "DeviceCMYK" } else { "DeviceRGB" }), "{name}: {w:?}");
-        assert_eq!(warned, prints, "{name}: {:?}", out.warnings);
+        assert!(!w.iter().any(|i| i.space == other || i.space == "DeviceRGB"), "{name}: {w:?}");
+        assert!(!warned, "{name}: {:?}", out.warnings);
     }
 }
 

@@ -70,6 +70,10 @@ impl<'a> Exporter<'a> {
             shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
+            most_colorants: match set.compatibility {
+                Compatibility::Pdf13 | Compatibility::Pdf14 => 8,
+                _ => krilla::color::device_n::DeviceNSpace::MAX_COLORANTS,
+            },
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,

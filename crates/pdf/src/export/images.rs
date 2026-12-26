@@ -5,15 +5,16 @@ use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
 use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 
-/// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
-fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
+/// The byte count of `samples` color channels of `pixels` pixels, within
+/// [`vectorcraft_doc::MAX_RASTER_ALLOC`].
+pub(super) fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
     (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
 }
 
 /// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
 /// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
-/// they have one.
+/// they have one. Also a gradient's pixels in the inks it prints ([`tints_image`]).
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
@@ -52,6 +53,15 @@ impl CustomImage for Tinted {
     fn device_n_space(&self) -> Option<DeviceNSpace> {
         self.device_n.clone()
     }
+}
+
+/// An image of `width` × `height` pixels in the inks of `space`: `tints` holds a byte for each ink of
+/// each pixel, and `alpha` a byte for each pixel, which is its soft mask when some pixel isn't
+/// opaque. `None` when they hold another number of bytes.
+pub(super) fn tints_image(space: DeviceNSpace, tints: Vec<u8>, alpha: Vec<u8>, (width, height): (u32, u32), interpolate: bool) -> Option<Image> {
+    let alpha = alpha.iter().any(|a| *a < 255).then(|| Arc::new(alpha));
+    let image = Tinted { color: Arc::new(tints), alpha, width, height, space: ImageColorspace::DeviceN, device_n: Some(space) };
+    Image::from_custom(image, interpolate).ok()
 }
 
 impl Exporter<'_> {

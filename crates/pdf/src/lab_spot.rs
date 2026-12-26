@@ -4,12 +4,15 @@
 //! Lab spot colours with their CMYK equivalent and [`lab_alternates`] then rewrites those spaces
 //! to `[/Separation /Name [/Lab …] <tint function>]`, the tint function running from paper white
 //! (L 100, a = b = 0) to the colour's Lab values, and moves the cross-reference offsets after the
-//! rewritten bytes.
+//! rewritten bytes. The DeviceN space of an image in such an ink alone gets the same alternate.
 
-use vectorcraft_color::cms::Lab;
 use vectorcraft_color::cms::lab::D50;
+use vectorcraft_color::cms::{Lab, PROCESS_PLATES};
 
+use crate::encrypt::Obj;
 use crate::patch::{Patch, Xref};
+use crate::rgb_spot::ink_spaces;
+use crate::syntax::Indirect;
 
 /// `name` as the PDF writer writes a name object (`/` then the bytes, irregular ones as `#XX`).
 pub(crate) fn pdf_name(name: &str) -> Vec<u8> {
@@ -32,42 +35,59 @@ fn num(v: f32) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
-/// The Separation array of spot colour `name` with a Lab alternate.
-fn lab_separation(name: &str, lab: Lab) -> Vec<u8> {
-    let mut out = b"[/Separation".to_vec();
-    out.extend(pdf_name(name));
+/// The Lab alternate space of a spot color of `lab`, and the tint function to it.
+fn lab_alternate(lab: Lab) -> String {
     let [x, y, z] = D50.map(num);
     let (l, a, b) = (num(lab.l.clamp(0.0, 100.0)), num(lab.a.clamp(-128.0, 127.0)), num(lab.b.clamp(-128.0, 127.0)));
-    out.extend(
-        format!(
-            "[/Lab<</WhitePoint[{x} {y} {z}]/Range[-128 127 -128 127]>>]<</FunctionType 2/Domain[0 1]/Range[0 100 -128 127 -128 127]/C0[100 0 0]/C1[{l} {a} {b}]/N 1>>]"
-        )
-        .bytes(),
-    );
-    out
+    format!(
+        "[/Lab<</WhitePoint[{x} {y} {z}]/Range[-128 127 -128 127]>>]\
+         <</FunctionType 2/Domain[0 1]/Range[0 100 -128 127 -128 127]/C0[100 0 0]/C1[{l} {a} {b}]/N 1>>"
+    )
+}
+
+/// The color space array of `o` with a Lab alternate for a matching Separation or one-ink DeviceN
+/// space, unless the DeviceN colorant has a process plate name.
+fn lab_space(pdf: &[u8], o: &Indirect, spots: &[(String, Lab)]) -> Option<Vec<u8>> {
+    let Obj::Array(items) = &o.value else { return None };
+    let (separation, name, attributes) = match items.as_slice() {
+        [Obj::Name(b"Separation"), Obj::Name(name), _, _] => (true, *name, None),
+        [Obj::Name(b"DeviceN"), Obj::Array(names), _, _, rest @ ..] => match (names.as_slice(), rest.first()) {
+            ([Obj::Name(name)], Some(Obj::Dict { start, end, .. })) => (false, *name, pdf.get(*start..*end)),
+            ([Obj::Name(name)], _) => (false, *name, None),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !separation && PROCESS_PLATES.iter().any(|plate| plate.as_bytes() == name) {
+        return None;
+    }
+    let (ink, lab) = spots.iter().map(|(ink, lab)| (pdf_name(ink), *lab)).find(|(ink, _)| ink.get(1..) == Some(name))?;
+    let mut out = if separation { b"[/Separation".to_vec() } else { b"[/DeviceN[".to_vec() };
+    out.extend(ink);
+    if !separation {
+        out.push(b']');
+    }
+    out.extend(lab_alternate(lab).bytes());
+    out.extend(attributes.unwrap_or_default());
+    out.push(b']');
+    Some(out)
 }
 
 pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|i| i + from)
 }
 
-/// Rewrite the DeviceCMYK Separation spaces of `spots` (colorant name, Lab values) in `pdf` (as
-/// written by the export: uncompressed objects, a cross-reference table) to Lab alternates.
-/// Spaces written another way are left as they are.
+/// Rewrite the Separation spaces of `spots` (colorant name, Lab values) in `pdf` (as written by the
+/// export: uncompressed objects, a cross-reference table), whose alternate is DeviceCMYK or a CMYK
+/// profile's space, to Lab alternates, along with single-spot DeviceN spaces for images.
 pub(crate) fn lab_alternates(pdf: Vec<u8>, spots: &[(String, Lab)]) -> Vec<u8> {
     let Some(xref) = Xref::read(&pdf) else { return pdf };
     let mut patch = Patch::new(&xref);
     let mut any = false;
-    for (name, lab) in spots {
-        let mut head = b"[/Separation".to_vec();
-        head.extend(pdf_name(name));
-        head.extend(b"/DeviceCMYK<<");
-        let mut from = 0;
-        while let Some(start) = find(&pdf, &head, from) {
-            let Some(end) = find(&pdf, b">>]", start).map(|e| e + 3) else { break };
-            patch.replace(start, end, lab_separation(name, *lab));
+    for o in ink_spaces(&pdf, &xref).flatten() {
+        if let Some(space) = lab_space(&pdf, &o, spots) {
+            patch.replace(o.value_span.0, o.value_span.1, space);
             any = true;
-            from = end;
         }
     }
     if !any {
@@ -100,5 +120,18 @@ mod tests {
         assert_eq!(pdf_name("PMSish 123"), b"/PMSish#20123");
         assert_eq!(pdf_name("A#(b)"), b"/A#23#28b#29");
         assert_eq!((num(0.5), num(-0.0), num(100.0), num(-12.34567)), ("0.5".into(), "0".into(), "100".into(), "-12.3457".into()));
+    }
+
+    #[test]
+    fn lab_alternates_skip_process_devicen_colorants() {
+        let lab = Lab::new(50.0, 20.0, -30.0);
+        let spots = [("Cyan".into(), lab), ("Ink".into(), lab)];
+        let process = b"4 0 obj\n[/DeviceN[/Cyan]/DeviceCMYK 5 0 R]\nendobj\n";
+        let spot = b"4 0 obj\n[/DeviceN[/Ink]/DeviceCMYK 5 0 R]\nendobj\n";
+        let separation = b"4 0 obj\n[/Separation/Cyan/DeviceCMYK 5 0 R]\nendobj\n";
+
+        assert!(lab_space(process, &crate::syntax::indirect(process, 0).unwrap(), &spots).is_none());
+        assert!(lab_space(spot, &crate::syntax::indirect(spot, 0).unwrap(), &spots).is_some());
+        assert!(lab_space(separation, &crate::syntax::indirect(separation, 0).unwrap(), &spots).is_some());
     }
 }

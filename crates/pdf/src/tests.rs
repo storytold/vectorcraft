@@ -49,6 +49,7 @@ mod realtext;
 mod reshaped;
 mod rgb_spot;
 mod settings;
+mod spot_gradient_images;
 mod spread;
 pub(super) mod stroke;
 mod strokeout;

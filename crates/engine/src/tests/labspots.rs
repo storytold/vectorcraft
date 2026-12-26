@@ -203,6 +203,42 @@ fn lab_spots_export_with_a_lab_alternate() {
     assert_xref_valid(&pdf);
 }
 
+/// An image of a gradient of the ink alone (a dithered fill) has the Lab alternate its flat fills and
+/// its shadings have.
+#[test]
+fn lab_spots_in_gradient_images_keep_the_lab_alternate() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, id) = lab_ink();
+    let stops = json!([{"offset": 0, "swatch": "Lab Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"stops": stops, "dither": true}}));
+    let pdf = pdf_bytes(&s);
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Subtype/Image"), "an image");
+    assert!(text.contains("[/DeviceN[/Lab#20Ink][/Lab<</WhitePoint[0.9642 1 0.8252]"), "a Lab alternate");
+    assert!(!text.contains("/DeviceN[/Lab#20Ink]/DeviceCMYK") && text.contains("/C0[100 0 0]/C1[55 60 40]/N 1>>"), "the function to it");
+    assert_xref_valid(&pdf);
+    let back = vectorcraft_pdf::import(&pdf).unwrap();
+    assert_eq!(back.swatch("Lab Ink").and_then(|s| s.paint.color()), Some(LAB), "the ink reads back as Lab");
+    // The same where a profile tags CMYK colors, beside a flat fill of the ink; a title that looks
+    // like the space stays as it is.
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 30}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Lab Ink", "tint": 40}));
+    let title = "[/DeviceN[/Lab#20Ink]/DeviceCMYK 1 0 R]";
+    let mut opts = vectorcraft_pdf::PdfOptions { created: Some(0), title: Some(title.into()), ..vectorcraft_pdf::PdfOptions::uncompressed() };
+    opts.settings.output.profiles = Some(vectorcraft_pdf::ProfileInclusion::All);
+    let pdf = vectorcraft_pdf::export(doc(&s), &opts).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains(title), "the title");
+    for space in ["[/DeviceN[/Lab#20Ink]", "[/Separation/Lab#20Ink"] {
+        let alternates: Vec<&str> = text.split(space).skip(1).filter(|t| !t.starts_with("/DeviceCMYK 1 0 R]")).collect();
+        assert!(!alternates.is_empty(), "{space}");
+        assert!(alternates.iter().all(|t| t.starts_with("[/Lab<<")), "{space}: a Lab alternate");
+    }
+    assert_xref_valid(&pdf);
+    run(&mut s, "swatch.spotOptions", json!({"useLab": false}));
+    assert!(String::from_utf8_lossy(&pdf_bytes(&s)).contains("/DeviceN[/Lab#20Ink]/DeviceCMYK"), "CMYK values: a CMYK alternate");
+}
+
 #[test]
 fn lab_spots_in_device_n_gradients_keep_one_alternate() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

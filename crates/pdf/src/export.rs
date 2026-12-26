@@ -122,6 +122,8 @@ pub(crate) struct Exporter<'a> {
     /// Images may have 16 bits a sample (PDF 1.5 and later); in earlier files they are written at
     /// 8 bits ([`embed`]).
     sixteen_bit: bool,
+    /// Most colorants of a gradient's DeviceN space: 8 in a PDF 1.3 or 1.4 file, 32 later.
+    most_colorants: usize,
     /// How images are resampled and compressed.
     compression: &'a crate::CompressionSettings,
     /// Layers whose Print option is off are written too.
