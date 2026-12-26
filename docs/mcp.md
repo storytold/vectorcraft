@@ -22977,9 +22977,11 @@ For other unusually complex groups, the layout can leave less room for text to s
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
-wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance that has wrap objects with different options inside it, or one beside objects without any, but no text wrap
-itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. When the
+art of a symbol instance has no text wrap itself but holds wrap objects, these keep their options and the instance's
+are dropped. When every shown object in that art has the same options, Break Link to Symbol and Expand replace them with
+the instance's instead, if the instance has some and the objects are not too large for them (see below). Hidden objects
+do not count for this, and keep their own. When the art itself has a text wrap in the symbol, Break Link to
 Symbol and Expand replace it with the instance's, and wrap objects inside the art keep their own. When Expand Appearance
 turns an instance into the art of its symbol, art that has a text wrap, or wrap objects inside it, keeps those and the
 instance's options are dropped. Art without any gets the instance's options. When a raster effect other than a drop
@@ -23021,10 +23023,10 @@ without its own that is moved out in the Layers panel. The group keeps them.
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
-Link to Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has
-none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
+Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
+when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
 does not count, so the result can have the options of the clipped objects when the clipping path has none or different
-ones, and Break Link to Symbol leaves the clipping path its own. Make Compound Path looks in such groups too, and counts
+ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
 the clipping path like the other paths.
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
@@ -23034,10 +23036,10 @@ Release counts the outlines of all the shown objects it gives back together: whe
 than that of the object it releases, none of them gets its options, however small each one is. When a clip group
 is taken apart, only its clipping path counts, and the art it clipped does not. A Pathfinder result,
 expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
-is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol when their
+is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol and Expand when their
 outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
 its own outline against that of the live object it was in, and the pieces of a path copied out of one count by theirs
-together. A path without options of its own that leaves a compound path takes its options however large the path is.
+together. A whole path without options of its own that leaves a compound path takes its options however large the path is.
 These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
