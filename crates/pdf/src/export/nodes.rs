@@ -1471,6 +1471,13 @@ impl Exporter<'_> {
                             let mut n = n.clone();
                             // The placement scales strokes and effects, as in the space of the tile. An
                             // uneven one scales them by its mean scale, as it scales any art.
+                            let shows = |st: &StrokeLayer| st.visible && st.width > 0.0 && !st.paint.is_none();
+                            let strokes_shown = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if shows(st));
+                            let mut strokes = false;
+                            vectorcraft_doc::swatches::walk_with_masks(&n, &mut |n| strokes |= n.appearance.items.iter().any(strokes_shown));
+                            if strokes && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() {
+                                self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
+                            }
                             let scaling = vectorcraft_doc::Scaling {
                                 strokes: true,
                                 effects: Some(vectorcraft_effects::scale_effect),

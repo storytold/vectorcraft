@@ -211,7 +211,8 @@ fn tiles_past_the_number_limits_are_drawn_already_placed() {
     }
 }
 
-/// The strokes of tiles drawn already placed take the scale of the pattern, as in other tiles.
+/// The strokes of tiles drawn already placed take the scale of the pattern, as in other tiles. One
+/// that stretches them gives them its mean scale, and the export warns of it.
 #[test]
 fn a_stroke_in_a_tile_drawn_already_placed_is_scaled_with_it() {
     let mut line = craft_geom::BezPath::new();
@@ -222,10 +223,18 @@ fn a_stroke_in_a_tile_drawn_already_placed_is_scaled_with_it() {
     let mut def = PatternDef::new("Tile", vec![Arc::new(Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line), look))]);
     def.tile = Rect::new(0.0, 0.0, 4e9, 4e9);
     d.patterns.push(def);
-    add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e-8) }));
+    let written = |xf| {
+        let mut d = d.clone();
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
+        let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+        (render_artboard(&crate::import(&report.bytes).unwrap()), report.warnings)
+    };
     // The line is 10 pt wide on the page, down the middle of the tile.
-    let image = render_artboard(&roundtrip(&d));
+    let (image, warnings) = written(Affine::scale(1e-8));
     assert_eq!([10, 17, 22, 30].map(|x| red(&image, x, 20)), [false, true, true, false]);
+    assert!(!warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
+    let (_, warnings) = written(Affine::scale_non_uniform(1e-8, 4e-8));
+    assert!(warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
 }
 
 /// Art that reaches past a PDF's number limits where it is stored, but not where one of the tiles in

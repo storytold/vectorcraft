@@ -775,7 +775,7 @@ impl Writer<'_> {
             None
         } else {
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover, self.drawn_scale());
+                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover, self.drawn_axis_scales());
                 cover = covered;
                 (rgba, cols, rows)
             } else {
@@ -1264,11 +1264,12 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// of the grid the canvas samples on `b` at two pixels a point, and whole cells of that size past
 /// `b`, where the edge cells' colors run on as the canvas pads them: the box they cover can reach
 /// up to a cell past `cover` on each side. Along a side that would take more than
-/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself. A gradient drawn at `scale`
-/// times its size, where that is more than 1, takes the grid of that size.
-fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect, scale: f64) -> (Vec<u8>, u16, u16, Rect) {
+/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself. A gradient drawn at `scales`
+/// times its width and height, where those are more than 1, takes the grid of that size.
+fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect, scales: [f64; 2]) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{grid_size, spread_scale};
-    let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()) * scale.max(1.0));
+    let drawn = Rect::new(0.0, 0.0, b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
+    let (cols, rows) = grid_size(drawn, 2.0 * drawn.width().max(drawn.height()));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The centers of the box's edge cells.
     let edge = b.inflate(-cell_w / 2.0, -cell_h / 2.0);
@@ -1589,12 +1590,12 @@ mod freeform_pixel_tests {
     fn a_larger_cover_adds_cells_of_the_edge_colors() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let (own, cols, rows, covered) = freeform_pixels(&g, b, b, 1.0);
+        let (own, cols, rows, covered) = freeform_pixels(&g, b, b, [1.0; 2]);
         assert_eq!((cols, rows, covered), (64, 32, b));
         assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
         // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
         let double = Rect::new(0.0, 0.0, 200.0, 50.0);
-        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double, 1.0);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double, [1.0; 2]);
         assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
         let row = 64 * 4;
         assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
@@ -1603,8 +1604,23 @@ mod freeform_pixel_tests {
             assert_eq!(inside, own);
             assert_eq!(past, own[row - 4..].repeat(64));
         }
-        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0), 1.0);
+        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0), [1.0; 2]);
         assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
+    }
+
+    /// A gradient that is drawn stretched in one direction takes the grid of the stretched box.
+    #[test]
+    fn a_stretched_gradient_takes_the_cells_of_its_drawn_size() {
+        let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let b = Rect::new(0.0, 0.0, 100.0, 1.0);
+        let cells = |scales| {
+            let (_, cols, rows, covered) = freeform_pixels(&g, b, b, scales);
+            assert_eq!(covered, b);
+            (cols, rows)
+        };
+        assert_eq!(cells([1.0, 1.0]), (64, 2));
+        assert_eq!(cells([1.0, 100.0]), (64, 64));
+        assert_eq!(cells([4.0, 100.0]), (256, 64));
     }
 
     /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
@@ -1614,9 +1630,9 @@ mod freeform_pixel_tests {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         // 64 × 32 cells of 1.5625 points.
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let (own, ..) = freeform_pixels(&g, b, b, 1.0);
+        let (own, ..) = freeform_pixels(&g, b, b, [1.0; 2]);
         // 1.28 cells to the left, 0.64 above and 0.32 to the right.
-        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0), 1.0);
+        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0), [1.0; 2]);
         assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
         assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
         let (row, wide_row) = (64 * 4, 67 * 4);
