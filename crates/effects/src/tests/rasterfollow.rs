@@ -3771,6 +3771,31 @@ fn a_groups_effect_leaves_the_crop_marks_on_a_warped_images_copies_as_lines() {
     assert!(beside.width() > 50.0, "the square takes the effect: {beside:?}");
 }
 
+/// A live-effect plug-in that paints what it returns, on a group, gives a square in the group its 20 pt
+/// piece and leaves the crop marks that the copies of the other members carry as lines where they are.
+/// It also leaves a warped image whole, whose paths do not take the places of the marks.
+#[test]
+fn a_groups_painted_effect_leaves_the_crop_marks_on_its_members_copies_as_lines() {
+    let id = "test.effects.markedcopies";
+    let piece = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    super::painted::install_painting(id, &json!({"objects": [{"path": piece, "fills": [black]}]}));
+    let d = Document::new(800.0, 800.0);
+    let copied = || vec![crop_marks(), transform(json!({"moveH": 200, "copies": 1}))];
+    let warped = image(382, [vec![fx("warp.arc", json!({"bend": 50}))], copied()].concat());
+    let marked = square(383, copied());
+    let mut want = marks_in(&crate::reshape::own_effects_art(Some(&d), &warped).unwrap());
+    want.extend(marks_in(&evaluated(&marked)));
+    assert_eq!(want.len(), 4);
+    let n = group(380, vec![warped, marked, square(381, vec![])], vec![fx(&format!("plugin.{id}"), json!({}))]);
+    let art = crate::evaluate_container(Some(&d), &n).unwrap();
+    vectorcraft_plugins::registry::remove(id);
+    let marks = marks_in(&art);
+    assert!(rects_near(&marks, &want), "{marks:?}, not {want:?}");
+    let beside = node_in(&art, 381).geometric_bounds().unwrap();
+    assert!((beside.width() - 20.0).abs() < 1e-6, "the square takes the piece: {beside:?}");
+}
+
 /// A color adjustment listed before a Transform effect that makes copies recolors all the copies
 /// once: each copy carries its marks and shadow, and the adjustment is on the group of the copies.
 #[test]

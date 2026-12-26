@@ -6099,7 +6099,15 @@ impl Step<'_> {
             }
             let at = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let mut kept = false;
+            // The crop marks on copies stay lines, as under the other effects.
+            let marks = crate::marks::mark_lines(art, stays_unpainted);
+            let mut leaf_at = 0usize;
             for_each_leaf_outside(art, Outside { objects: false, pieces: true, images: true }, &mut |leaf| {
+                let place = leaf_at;
+                leaf_at += 1;
+                if marks.contains(&place) {
+                    return;
+                }
                 let Some((path, _)) = leaf_geometry(leaf) else { return };
                 let before = Budget::of(&path);
                 let room = max.minus(used.minus(before));
@@ -6191,7 +6199,7 @@ impl Step<'_> {
         let mut kept_leaves = HashSet::new();
         let mut leaf_at = 0usize;
         // The crop marks on copies stay lines: only a Transform effect changes them.
-        let marks = if e.id == "distort.transform" { HashSet::new() } else { crate::marks::mark_lines(art) };
+        let marks = if e.id == "distort.transform" { HashSet::new() } else { crate::marks::mark_lines(art, |_| false) };
         let mut moved_ids = HashSet::new();
         let transform = (e.id == "distort.transform").then(|| {
             let (m, copies) = crate::distort::transform_map(bounds, params, seed);

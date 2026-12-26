@@ -198,9 +198,10 @@ fn holds_marked_copy(n: &Node) -> bool {
 /// Which paths of `art` are lines of the marks that copies carry: their places among its paths and
 /// compound paths in paint order, without guides and the triangles that clip the pieces of a warped
 /// image ([`crate::reshape::is_drawn_piece`]), which the effects that leave those lines alone do not
-/// count either. Only Transform effects change the lines.
-pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
-    fn find(n: &Node, in_marks: bool, drawn: bool, at: &mut usize, out: &mut HashSet<usize>) {
+/// count either, nor the paths of the members that the effect leaves whole, which `whole` tells. Only
+/// Transform effects change the lines.
+pub(crate) fn mark_lines(art: &Node, whole: fn(&Node) -> bool) -> HashSet<usize> {
+    fn find(n: &Node, whole: fn(&Node) -> bool, in_marks: bool, drawn: bool, at: &mut usize, out: &mut HashSet<usize>) {
         let drawn = drawn || n.extras().drawn_object;
         match &n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
@@ -212,8 +213,8 @@ pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let marked = is_marked_copy(n);
                 for (i, c) in children.iter().enumerate() {
-                    if !(drawn && crate::reshape::is_drawn_piece(c)) {
-                        find(c, in_marks || (marked && i == 1), drawn, at, out);
+                    if !(whole(c) || drawn && crate::reshape::is_drawn_piece(c)) {
+                        find(c, whole, in_marks || (marked && i == 1), drawn, at, out);
                     }
                 }
             }
@@ -221,7 +222,7 @@ pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
         }
     }
     let mut out = HashSet::new();
-    find(art, false, false, &mut 0, &mut out);
+    find(art, whole, false, false, &mut 0, &mut out);
     out
 }
 
