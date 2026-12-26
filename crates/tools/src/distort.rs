@@ -276,30 +276,27 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// object is left out, because it places no steps. The objects it moves as a whole count by what they
 /// draw: a symbol instance by the corners of the box of its art
 /// ([`Node::projected_corners`]), or of its [`Node::geometric_bounds`] when its projection puts part of
-/// that box behind the viewer, and other objects by the corners of [`bounds_in_perspective`]. What an
-/// envelope or a repeat is made from is left out.
+/// that box behind the viewer, and other objects by the four corners of [`bounds_in_perspective`]. What
+/// an envelope, a repeat or an Intertwine group is made from is left out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
     if let Some((spine, _)) = blend_spine(n) {
         collect_path(&spine, out);
     }
-    let opposite = |b: Rect| [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)];
     match &n.kind {
         NodeKind::Path { path, .. } => collect_path(path, out),
         NodeKind::Layer { children, .. }
         | NodeKind::Group { children, .. }
         | NodeKind::Compound { children, .. }
-        | NodeKind::Blend { children, .. }
-        | NodeKind::Intertwine { children } => {
+        | NodeKind::Blend { children, .. } => {
             for c in children {
                 collect_points_with(c, symbols, out);
             }
         }
         NodeKind::SymbolInstance { .. } => match n.projected_corners(symbols) {
             Some(corners) => out.extend(corners),
-            None => out.extend(n.geometric_bounds().into_iter().flat_map(opposite)),
+            None => out.extend(n.geometric_bounds().into_iter().flat_map(rect_corners)),
         },
-        NodeKind::Envelope { .. } | NodeKind::Repeat(_) => out.extend(bounds_in_perspective(n, symbols).into_iter().flat_map(rect_corners)),
-        _ => out.extend(bounds_in_perspective(n, symbols).into_iter().flat_map(opposite)),
+        _ => out.extend(bounds_in_perspective(n, symbols).into_iter().flat_map(rect_corners)),
     }
 }
 
