@@ -471,8 +471,8 @@ solids are ([Groups](#groups)), turned about one shared axis.
   refused by name: relink or update it in the Links panel. So is one nested in more files than drawing reads: place
   fewer files inside one another. So is a group or an envelope that holds one, also where a clipping path hides it,
   unless it is hidden itself or is the clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
-  read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which a
-  zoom past the preview's resolution or an export does. In Outline mode it shows its crossed box.
+  read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which an
+  export does. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
   counts before it is copied.
