@@ -3936,6 +3936,150 @@ fn a_masked_layer_with_a_look_of_its_own_draws_through_its_mask() {
     }
 }
 
+/// [`masked_layer`] with Crop Marks on the layer.
+fn masked_layer_with_marks(clip: bool) -> Document {
+    let mut doc = masked_layer(clip);
+    Arc::make_mut(&mut doc.layers[0]).appearance.effects.push(fx(vectorcraft_effects::CROP_MARKS, serde_json::json!({})));
+    doc
+}
+
+/// Fails unless `layer` holds the two squares of [`masked_layer`], in a clipping group when `clip`, and
+/// the eight lines of its Crop Marks in a group over them.
+#[track_caller]
+fn holds_squares_and_marks(layer: &Node, clip: bool, what: &str) {
+    let members = layer.children().unwrap().as_slice();
+    let [art @ .., marks] = members else { panic!("{what}: the layer is empty") };
+    assert!(matches!(&marks.kind, NodeKind::Group { children, clip: false } if children.len() == 8), "{what}: {marks:?}");
+    assert!(matches!(layer.kind, NodeKind::Layer { clip: false, .. }), "{what}: the marks are outside the clipping path");
+    if clip {
+        let [group] = art else { panic!("{what}: {} objects under the marks", art.len()) };
+        assert!(matches!(&group.kind, NodeKind::Group { children, clip: true } if children.len() == 3), "{what}: {group:?}");
+    } else {
+        assert_eq!(art.len(), 2, "{what}");
+    }
+}
+
+/// A layer with Crop Marks keeps its opacity, blending mode, isolation and knockout, and draws as it did
+/// over the layer beneath it. Its marks open as lines in the layer.
+#[test]
+fn a_layer_with_crop_marks_keeps_its_transparency() {
+    type Look = (&'static str, fn(&mut Node));
+    let looks: [Look; 6] = [
+        ("50%", |l| l.opacity = 0.5),
+        ("Multiply", |l| l.blend = BlendMode::Multiply),
+        ("isolated", |l| l.isolate = true),
+        ("knockout", |l| l.knockout = Knockout::On),
+        ("see-through knockout", |l| (l.opacity, l.knockout, l.knockout_shape) = (0.5, Knockout::On, true)),
+        ("all", |l| (l.opacity, l.blend, l.isolate, l.knockout) = (0.6, BlendMode::Multiply, true, Knockout::Off)),
+    ];
+    for clip in [false, true] {
+        for (what, set) in looks {
+            let what = format!("{what}, clip {clip}");
+            let mut doc = masked_layer_with_marks(clip);
+            let under = doc.add_layer(Some("Under"));
+            let cyan = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(0.0, 1.0, 1.0));
+            doc.insert(Some(under), usize::MAX, cyan).unwrap();
+            doc.layers.swap(0, 1);
+            Arc::make_mut(&mut doc.layers[1]).extras_mut().mask = None;
+            let plain = export_ai_editing(&doc, &opts()).unwrap();
+            set(Arc::make_mut(&mut doc.layers[1]));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings, plain.warnings, "{what}");
+            let back = read_back(&doc);
+            assert_eq!(back.layers.len(), 2, "{what}");
+            let (read, layer) = (&back.layers[1], &doc.layers[1]);
+            assert_eq!(
+                (read.opacity, read.blend, read.isolate, read.knockout, read.knockout_shape),
+                (layer.opacity, layer.blend, layer.isolate, layer.knockout, layer.knockout_shape),
+                "{what}"
+            );
+            holds_squares_and_marks(read, clip, &what);
+            same_picture(&back, &doc, &what);
+        }
+    }
+}
+
+/// A layer with Crop Marks and an opacity mask keeps the mask, which covers the marks too, with its
+/// settings and its art, beside the layer's own transparency. An app that knows masks on groups only
+/// opens the layer with one masked group, which draws the same.
+#[test]
+fn a_masked_layer_with_crop_marks_keeps_its_mask() {
+    // Clip, Invert Mask, disabled, linked.
+    let settings = [(true, false, false, true), (false, false, false, true), (true, true, false, false), (true, false, true, true)];
+    for clip in [false, true] {
+        for (shows, invert, disabled, linked) in settings {
+            let what = format!("clipping layer {clip}, clip {shows}, invert {invert}, disabled {disabled}, linked {linked}");
+            let mut doc = masked_layer_with_marks(clip);
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            (layer.opacity, layer.blend) = (0.5, BlendMode::Multiply);
+            if let Some(m) = layer.extras_mut().mask.as_mut() {
+                (m.clip, m.invert, m.disabled, m.linked) = (shows, invert, disabled, linked);
+            }
+            let back = read_back(&doc);
+            assert_eq!(back.layers.len(), 1, "{what}");
+            let read = &back.layers[0];
+            assert_eq!((read.opacity, read.blend), (0.5, BlendMode::Multiply), "{what}");
+            let mask = read.extras().mask.as_ref().unwrap();
+            assert_eq!((mask.clip, mask.invert, mask.disabled, mask.linked), (shows, invert, disabled, linked), "{what}");
+            let (mut got, mut want) = (vec![], vec![]);
+            looks(std::slice::from_ref(&mask.art), 0, &mut got);
+            looks(std::slice::from_ref(&doc.layers[0].extras().mask.as_ref().unwrap().art), 0, &mut want);
+            same_lines(&got, &want);
+            holds_squares_and_marks(read, clip, &what);
+            same_picture(&back, &doc, &what);
+
+            let elsewhere = read_without_layer_marks(&doc);
+            let [group] = elsewhere.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:?}", all_looks(&elsewhere)) };
+            assert!(elsewhere.layers[0].extras().mask.is_none() && group.extras().mask.is_some(), "{what}");
+            same_picture(&elsewhere, &doc, &what);
+        }
+    }
+}
+
+/// The sublayer of a masked layer with Crop Marks comes back as a sublayer, also in a clipping layer.
+#[test]
+fn a_masked_layer_with_crop_marks_keeps_its_sublayer() {
+    for clip in [false, true] {
+        let mut doc = masked_layer_with_marks(clip);
+        let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(4));
+        let green = square(&mut doc, Rect::new(35.0, 25.0, 80.0, 65.0), Color::rgb(0.0, 1.0, 0.0));
+        *sub.children_mut().unwrap() = vec![Arc::new(green)];
+        put(&mut doc, sub);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::MASKED_SUBLAYERS], "clip {clip}");
+        let back = read_back(&doc);
+        assert!(back.layers[0].extras().mask.is_some(), "clip {clip}: {:?}", all_looks(&back));
+        let mut colors = vec![];
+        back.walk(|n| {
+            if let NodeKind::Layer { color, .. } = n.kind {
+                colors.push((n.name.clone(), color));
+            }
+        });
+        assert_eq!(colors.len(), 2, "clip {clip}: {colors:?}");
+        assert_eq!(colors[1], (Some("Sub".into()), LayerColor::Preset(4)), "clip {clip}");
+        same_picture(&back, &doc, "a sublayer under the marks");
+    }
+}
+
+/// A group at the top level that holds layers is written whole, in a layer of its own, with its opacity.
+#[test]
+fn a_group_of_layers_at_the_top_level_keeps_them_all() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut members = vec![];
+    for (name, x, c) in [("Left", 10.0, Color::rgb(1.0, 0.0, 0.0)), ("Right", 70.0, Color::rgb(0.0, 0.0, 1.0))] {
+        let mut layer = Node::layer(doc.alloc_id(), name, LayerColor::Preset(1));
+        *layer.children_mut().unwrap() = vec![Arc::new(square(&mut doc, Rect::new(x, 20.0, x + 80.0, 80.0), c))];
+        members.push(layer);
+    }
+    let both = see_through(group(&mut doc, members, false), 0.5, BlendMode::Normal);
+    doc.layers = vec![Arc::new(both)];
+    let back = read_back(&doc);
+    let mut names = vec![];
+    back.walk(|n| names.extend(n.name.clone().filter(|_| n.is_layer())));
+    assert_eq!(names, ["Layer", "Left", "Right"]);
+    same_picture(&back, &doc, "a group of two layers");
+}
+
 /// A layer without an opacity mask, and a sublayer in it, are written without a group around their art.
 #[test]
 fn a_layer_without_an_opacity_mask_has_no_group_around_its_art() {
