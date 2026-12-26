@@ -1376,6 +1376,22 @@ fn a_close_all_that_waits_lists_the_front_document_first() {
     assert_eq!(listed, [front, behind]);
 }
 
+/// The document in front that the person closes on its own while their Close All waits is listed first too.
+#[test]
+fn a_close_beside_a_waiting_close_all_keeps_its_place() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.close", json!({"index": 1})).unwrap();
+    assert_eq!(uids(&app), [saving]);
+    release(&mut app, &gate);
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, saving]);
+}
+
 /// A document opened while a Close All waits counts as in front of the others, and each goes back to the place its tab
 /// had when they closed.
 #[test]
@@ -1388,8 +1404,8 @@ fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
     assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let opened = app.session.active().unwrap().uid;
-    app.run("document.move", json!({"from": 2, "to": 0})).unwrap();
-    assert_eq!(uids(&app), [opened, first, saving]);
+    app.run("document.move", json!({"from": 0, "to": 1})).unwrap();
+    assert_eq!(uids(&app), [saving, first, opened]);
     release(&mut app, &gate);
     assert!(uids(&app).is_empty());
     let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
@@ -1397,7 +1413,7 @@ fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
     for _ in 0..3 {
         app.run("file.reopenClosed", json!({})).unwrap();
     }
-    assert_eq!(uids(&app), [opened, first, saving]);
+    assert_eq!(uids(&app), [saving, first, opened]);
 }
 
 /// Cancel Save drops the save that waits, too, and the document can be saved again.

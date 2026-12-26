@@ -559,9 +559,9 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
 }
 
 /// Who closes documents when `by` asks for it and nothing holds them: the person, while their Close All or Quit waits,
-/// which closes them too.
+/// which closes them too. A close of one document that the person asks for then belongs to it as well.
 fn closes_now(app: &mut VectorcraftApp, by: By) -> By {
-    let waits = matches!(by, By::Other) && app.close_waits.all_by_person();
+    let waits = !matches!(by, By::Person(Some(_))) && app.close_waits.all_by_person();
     let Some(began) = app.close_waits.began.as_mut().filter(|_| waits) else { return by };
     app.session.closing_all_goes_on(began);
     By::Person(Some(began.before_step()))
