@@ -131,6 +131,31 @@ fn a_gradient_swatch_fits_the_face_or_edge_and_keeps_its_focal_point() {
 }
 
 #[test]
+fn a_gradient_swatch_keeps_its_turned_direction_on_the_face_or_edge() {
+    let (mut s, g) = live();
+    run(&mut s, "swatch.new", json!({"name": "Turned", "gradient": {"kind": "linear", "start": [0, 0], "end": [20, 0]}}));
+    s.edit("Turn gradient", |d, _| {
+        let Paint::Gradient(gradient) = &mut d.swatch_mut("Turned").unwrap().paint else { panic!("a gradient swatch") };
+        gradient.transform(Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, 0.0]));
+        Ok(())
+    })
+    .unwrap();
+    let paint = json!({"swatch": "Turned"});
+    for (cmd, part, target) in commands(g) {
+        let id = NodeId(run(&mut s, cmd, with(&target, &paint))[part].as_u64().unwrap());
+        let painted = paint_of(&s, part, id);
+        let Paint::Gradient(gradient) = &painted else { panic!("{cmd}: {painted:?}") };
+        let angle = gradient.geom.map_or(gradient.angle, |geom| geom.angle_deg());
+        assert!((angle - 90.0).abs() < 1e-6, "{cmd}: {angle}");
+
+        let set = if part == "face" { "paint.setFill" } else { "paint.setStroke" };
+        run(&mut s, set, json!({"ids": [id.0], "color": "#ff0000"}));
+        run(&mut s, set, with(&json!({"ids": [id.0]}), &paint));
+        assert_eq!(paint_of(&s, part, id), painted, "{cmd} and {set}");
+    }
+}
+
+#[test]
 fn a_pattern_swatch_keeps_the_placement_of_the_pattern_it_replaces() {
     let (mut s, g) = live();
     for (cmd, part, target) in commands(g) {

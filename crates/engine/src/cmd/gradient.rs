@@ -1022,8 +1022,25 @@ fn applies_swatch(p: &Value) -> bool {
     super::paint::names_swatch(p)
 }
 
+/// The angle at which gradient swatch `g` fits an object: its `angle`, or the direction of its
+/// vector when the two differ (a gradient turned with its art).
+fn swatch_fit_angle(g: &GradientPaint) -> f64 {
+    let Some(geom) = g.geom else { return g.angle };
+    if matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour) {
+        return g.angle;
+    }
+    let vector = geom.end - geom.start;
+    if !vector.x.is_finite() || !vector.y.is_finite() || (vector.x == 0.0 && vector.y == 0.0) {
+        return g.angle;
+    }
+    let angle = geom.angle_deg();
+    let delta = (angle - g.angle % 360.0).abs().rem_euclid(360.0);
+    if delta.min(360.0 - delta) > 1e-6 { angle } else { g.angle }
+}
+
 /// Fit a gradient with an `aspect` and no vector to the object's bounds. A gradient swatch fits
-/// those bounds and keeps its aspect and its focal point's relative position in the ellipse.
+/// those bounds and keeps its vector direction, aspect, and focal point's relative position in
+/// the ellipse.
 pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Paint {
     let Paint::Gradient(g) = paint else { return paint.clone() };
     let swatch = applies_swatch(p);
@@ -1034,7 +1051,10 @@ pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Pai
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
-    let fitted = unplaced(paint);
+    let mut fitted = unplaced(paint);
+    if swatch && let Paint::Gradient(gradient) = &mut fitted {
+        gradient.angle = swatch_fit_angle(g);
+    }
     let mut fitted = match aspect {
         Some(a) => apply_gradient_edit(&fitted, &json!({ "aspect": a }), bounds).unwrap_or(fitted),
         None => fitted,
