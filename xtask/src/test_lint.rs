@@ -173,6 +173,8 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
 //!   a mix of two others ([`exact_rounding`]).
+//! - `unseen-move`: a command that moves an object, when the test then only compares what it reads after
+//!   the command, which also agrees when nothing moves ([`unseen_move`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
@@ -322,6 +324,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseen_move;
 mod value_skip;
 mod written_id;
 
@@ -408,6 +411,7 @@ pub enum Rule {
     ValueSkip,
     FittedBounds,
     ExactRounding,
+    UnseenMove,
     CacheKey,
     UnlistedParam,
     UnknownCommand,
@@ -480,6 +484,7 @@ impl Rule {
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::ExactRounding,
+        Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::UnknownCommand,
@@ -552,6 +557,7 @@ impl Rule {
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::ExactRounding => "exact-rounding",
+            Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::UnknownCommand => "unknown-command",
@@ -657,6 +663,9 @@ impl Rule {
             }
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::UnseenMove => {
+                "also compare with a value that the test reads before the command, such as `let before = bounds(&s, id);` and then the place that it has to have, or with the place in numbers"
             }
             Rule::ExactRounding => {
                 "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
@@ -3252,6 +3261,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(exact_rounding::hits(&file));
+    hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
