@@ -121,6 +121,7 @@ pub use raster::{
     item_effects_in, members_outline, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
     raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
+pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,

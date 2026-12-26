@@ -248,6 +248,8 @@ impl Node {
         };
         let live = Hooks {
             outline: Some(&text),
+            // The shapes that type clips to are on the plane of type in perspective already.
+            on_plane: Some(&|_, _| true),
             clipping: true,
             appearance: hooks.bent_effects,
             clip_appearance: hooks.bent_effects,

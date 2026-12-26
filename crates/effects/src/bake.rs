@@ -2663,9 +2663,20 @@ pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// ([`expand_with_undistorted_copies`]). Envelopes among the members bend what they bend on their
 /// own, and hidden live objects keep the effects of their own
 /// ([`crate::reshape::container_members_as_art`]). With `visible_only`, for art that is only drawn,
-/// what does not draw is left out of that.
+/// what does not draw is left out of that. The art of flat art marked for a plane
+/// ([`vectorcraft_doc::NodeExtras::flat_of`]) is flat and has the mark once, on its root.
 pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
+
+    if n.extras().flat_of.is_some() {
+        let mut flat = n.clone();
+        let plane = flat.extras_mut().flat_of.take();
+        let art = bake_container_appearance(doc, &flat, visible_only)?;
+        // The evaluated art can carry the marks of the instances in it, so it gets a group of its own.
+        let mut root = if art.extras().flat_of.is_some() { Node::group(n.id, vec![Arc::new(art)]) } else { art };
+        root.extras_mut().flat_of = plane;
+        return Some(root);
+    }
 
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if !container || is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || !reserve_placement_work(|| 0) {
@@ -2691,15 +2702,25 @@ type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<Path
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
 /// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
 /// `Ok(None)` as well when the placement work limit refuses the art, and for a path whose only paint
-/// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already.
+/// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already. When a
+/// limit leaves out flat art that a 3D effect would make a solid of ([`crate::reshape::flat_art_drawn`])
+/// and the rest gives no solid, the art without it.
 fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
-    use vectorcraft_doc::live::reserve_placement_work;
+    use vectorcraft_doc::live::{generation_refusals, reserve_placement_work};
 
     if !reserve_placement_work(|| 0) {
         return Ok(None);
     }
+    let refusals = generation_refusals();
+    let flat = (crate::has_revolve(n) || crate::has_solid(n)).then(|| crate::reshape::flat_art_drawn(doc, n)).flatten();
+    let left_out = generation_refusals() != refusals;
+    let n = flat.as_ref().unwrap_or(n);
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Ok(Some(solids_as_drawn(n, m)));
+    }
+    if left_out {
+        // Without this the caller would draw the art that the limit refused.
+        return Ok(flat);
     }
     if matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) {
         let art = crate::reshape::art_to_bend(doc, n);
