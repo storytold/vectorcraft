@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
+use vectorcraft_engine::cmd::webexport::{self, Optimized, PageView, WebOutput, WebRender, WebSettings};
 use vectorcraft_engine::file_access::{ScopeHandle, check_write};
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
@@ -64,6 +64,8 @@ pub(crate) struct WebExport {
     render: Option<(String, Result<Arc<WebRender>, String>)>,
     /// The preferences last used to refresh the dialog's panes.
     look: Look,
+    /// The Page View the dialog's panes were last refreshed for: a page's repeated background leaves the slices out.
+    page_view: PageView,
     /// The dialog's options the Original pane's picture was last made for.
     options: Option<SaveForWebOptions>,
     /// The last pane requests, used to refresh the pictures when those preferences change.
@@ -204,7 +206,7 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
     v
 }
 
-/// [`settings_of`] with the output settings Output Settings… remembers, for what writes or measures the files.
+/// [`settings_of`] with the output settings Output Settings… remembers, for what writes, measures or shows the files.
 fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -> Value {
     let mut v = settings_of(options, table, None);
     if let Some(o) = v.as_object_mut() {
@@ -666,7 +668,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
     let look = Look::of(app);
-    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look;
+    let page_view = app.session.last_web_settings().output_settings.page_view;
+    let page_changed = std::mem::replace(&mut app.web_export.page_view, page_view) != page_view;
+    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed;
     let has_requests = !wanted.is_empty();
     if has_requests {
         answer_variants(app, ctx, &host, &wanted);
@@ -684,7 +688,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // The Original view asks for no encodes, so its picture follows the options themselves.
     let options_changed = app.web_export.options.as_ref() != Some(&asked.options);
     if look_changed || options_changed {
-        let p = settings_of(&asked.options, &app.web_export.table, None);
+        let p = export_of(app, &asked.options, &app.web_export.table);
         if let Ok(s) = app.session.web_settings(&p) {
             let _ = render_for(app, &s);
         }
@@ -701,7 +705,7 @@ fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
     let mut answers = Vec::with_capacity(wanted.len());
     for w in wanted {
         let (index, revision) = (w.index, w.request.revision);
-        let settings = app.session.web_settings(&settings_of(&w.request.options, &table, None));
+        let settings = app.session.web_settings(&export_of(app, &w.request.options, &table));
         let rendered = settings.and_then(|s| render_for(app, &s).map(|(key, r)| (s, key, r)));
         answers.push(match (rendered, app.session.active()) {
             (Ok((s, key, r)), Some(st)) => optimise(ctx, &st.doc, &r, &key, &s, w),
@@ -745,7 +749,7 @@ fn edit_table(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::s
 
 /// The source colours of the palette the dialog's settings `options` show, with the table as it stands.
 fn shown_colors(app: &mut VectorcraftApp, options: &SaveForWebOptions) -> Result<Vec<[u8; 3]>, String> {
-    let settings = app.session.web_settings(&settings_of(options, &app.web_export.table, None))?;
+    let settings = app.session.web_settings(&export_of(app, options, &app.web_export.table))?;
     Ok(encoded(app, &settings)?.colors.iter().map(|c| c.source).collect())
 }
 
@@ -839,7 +843,7 @@ fn optimize_start(app: &mut VectorcraftApp, options: &SaveForWebOptions) -> Opti
         let r = app.run("webExport.optimizeToFileSize", p).ok()?;
         return r["achieved"].as_bool().filter(|a| *a).and_then(|_| r["bytes"].as_u64());
     }
-    let s = app.session.web_settings(&settings_of(options, &app.web_export.table, None)).ok()?;
+    let s = app.session.web_settings(&export_of(app, options, &app.web_export.table)).ok()?;
     encoded(app, &s).ok().map(|o| o.bytes.len() as u64)
 }
 

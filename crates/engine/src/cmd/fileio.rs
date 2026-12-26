@@ -154,7 +154,7 @@ pub use save::{
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
     UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
-    file_names_of as screen_file_names_of, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
+    file_names_of as screen_file_names_of, fold, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
     with_export_preset as with_screen_export_preset,
 };
 pub use screens::{

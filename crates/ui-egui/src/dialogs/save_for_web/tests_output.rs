@@ -354,6 +354,26 @@ fn a_browser_preview_warns_about_a_background_beside_the_page() {
     }
 }
 
+/// The panes show the image Save writes: a page's repeated background leaves out a slice that reaches past the art.
+#[test]
+fn the_panes_follow_the_page_view() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-output-panes");
+    let (mut app, _) = app(&dir, false);
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 200, "height": 40})).unwrap();
+    app.run("webExport.settings", json!({"output": "html", "clipToArtboard": false})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    settle(&mut app);
+    let width = |app: &VectorcraftApp| app.web_export.render.as_ref().unwrap().1.as_ref().unwrap().width;
+    let whole = width(&app);
+    set(&mut app, "outputSettingsOpen", json!(true));
+    settle(&mut app);
+    edit(&mut app, "pageView", json!("background"));
+    confirm(&mut app);
+    assert!(fields(&app).is_none(), "OK closes Output Settings");
+    assert!(width(&app) < whole, "{} of {whole}", width(&app));
+}
+
 /// The web build has no file to copy: a background given by path is one the page refers to.
 #[test]
 fn the_web_build_refers_to_the_background_image() {

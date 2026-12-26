@@ -12,7 +12,7 @@ use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeKind, SliceKind};
 
 use super::{Cell, WebSettings, hex};
 use crate::cmd::fileio::imagemap::attr;
-use crate::cmd::fileio::{self, FileNameParts, render_file_name, safe_file_name};
+use crate::cmd::fileio::{self, FileNameParts, fold, render_file_name, safe_file_name};
 use crate::cmd::unique_name_from;
 use crate::cmd::variablecmds::percent_decoded;
 
@@ -210,8 +210,8 @@ impl OutputSettings {
             if background_type(path).is_none() {
                 return Err(format!("outputSettings.backgroundImage `{shown}`: a {} file, or a URL", BACKGROUND_TYPES.join(", ")));
             }
-            // A page reads a relative path from its own folder, a copy from the app's.
-            if !is_whole(path) {
+            // A page reads a relative path from its own folder, a copy from the app's. `C:tile.png` is relative too.
+            if !is_whole(path) || (has_drive(path) && !path[2..].starts_with(['/', '\\'])) {
                 return Err(format!("outputSettings.backgroundImage `{shown}`: give the whole path of a file to copy, or turn copyBackground off"));
             }
         }
@@ -660,9 +660,9 @@ impl<'a> Names<'a> {
         // A name of a Windows device (`aux`, `NUL`…) gets a `-` after the device name.
         let file = |base: &str| safe_file_name(&format!("{base}.{ext}"));
         let taken = &self.taken;
-        let base = unique_name_from(base, &mut self.next, |n| taken.contains(&file(n).to_lowercase()));
+        let base = unique_name_from(base, &mut self.next, |n| taken.contains(&fold(&file(n))));
         let name = file(&base);
-        self.taken.insert(name.to_lowercase());
+        self.taken.insert(fold(&name));
         self.placed(&name)
     }
 
@@ -674,7 +674,7 @@ impl<'a> Names<'a> {
             // The page's own name, as it is.
             None => {
                 let file = format!("{stem}.{}", self.ext);
-                self.taken.insert(file.to_lowercase());
+                self.taken.insert(fold(&file));
                 self.placed(&file)
             }
         }

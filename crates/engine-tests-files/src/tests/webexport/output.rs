@@ -610,6 +610,7 @@ fn bad_output_settings_are_refused() {
         (json!({"backgroundImage": "/art/tile.psd"}), "backgroundImage `/art/tile.psd`"),
         // A page reads it from its own folder; a copy has no folder to read it from.
         (json!({"backgroundImage": "art/tile.png"}), "backgroundImage `art/tile.png`: give the whole path"),
+        (json!({"backgroundImage": "C:tile.png"}), "give the whole path"),
     ] {
         let e = refused(&mut s, o.clone());
         assert!(e.contains(says), "{o}: {e}");
