@@ -50,7 +50,7 @@ pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use brush::{PAINTED_VISITS, use_test_look_comparisons};
+pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;

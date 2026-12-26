@@ -5,6 +5,7 @@
 //! to the bent art, so curves stay curves and long straight edges bend with the path (#3926);
 //! where that would take more anchors than chords, they are flattened and subdivided instead.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
@@ -17,7 +18,7 @@ use vectorcraft_doc::{
 };
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
-use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
+use crate::{ArtBrush, ArtScale, CornerSource, CountStopped, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
 const MAX_SEG: f64 = 1.5;
@@ -232,7 +233,7 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
     let segs = if sp.closed { pts.len() } else { pts.len() - 1 };
     let mut dense = vec![*pts.first()?];
     for (i, (&a, &b)) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs).enumerate() {
-        let k = (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB);
+        let k = chord_steps(a, b, max_du);
         // The breaks the chord crosses, as parameters along it in order, go in among the even ones.
         let mut cuts: Vec<f64> = crossed(breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
         cuts.sort_by(f64::total_cmp);
@@ -248,7 +249,46 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
             dense.push(a.lerp(b, even));
         }
     }
+    #[cfg(test)]
+    DENSE_POINTS.set(DENSE_POINTS.get() + dense.len());
     Some(dense)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many points [`densified`] has made on this thread.
+    pub(crate) static DENSE_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The even steps [`densified`] takes along the chord from `a` to `b`.
+fn chord_steps(a: Point, b: Point, max_du: f64) -> usize {
+    (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB)
+}
+
+/// At least as many points as [`densified`] makes of `sp` with the same settings, none of them made.
+/// The counting ends with the segment that takes it past `most`. Part steps count too, one more than
+/// the length gives, so the same art a little longer or shorter counts for little more or less. The
+/// subpaths, segments and flattened points the counting goes through are added to `used`.
+fn dense_count(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64], most: usize, used: &mut usize) -> usize {
+    let mut count = 1.0f64;
+    *used = used.saturating_add(1);
+    for i in 0..sp.segment_count() {
+        *used = used.saturating_add(1);
+        let c = sp.segment(i);
+        let el = if sp.segment_is_line(i) { PathEl::LineTo(c.p3) } else { PathEl::CurveTo(c.p1, c.p2, c.p3) };
+        let mut from = c.p0;
+        craft_geom::flatten([PathEl::MoveTo(c.p0), el], flat_tol.max(1e-4), |e| {
+            if let PathEl::LineTo(to) = e {
+                count += ((to.x - from.x).abs() / max_du + 1.0).min(MAX_SUB as f64) + crossed(breaks, from.x, to.x).len() as f64;
+                *used = used.saturating_add(1);
+                from = to;
+            }
+        });
+        if count > most as f64 {
+            break;
+        }
+    }
+    count.ceil() as usize
 }
 
 /// The values of `breaks` (in order) strictly between `a` and `b`, either way round.
@@ -294,7 +334,7 @@ const FIT_CHECKS: usize = 8;
 /// points and a few hundredths off between them, so a straight edge bends about as closely.
 const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
-const TRACK_TOL: f64 = 0.05;
+pub(crate) const TRACK_TOL: f64 = 0.05;
 
 pub(crate) fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     tracks(bp, TRACK_TOL).iter().any(|track| !track.closed)
@@ -1133,24 +1173,13 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             s
         })
     };
-    let scale = along.max_scale().max(cross.abs()).max(1e-6);
-    let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
-    let marks = if width.profile {
-        width_marks_in_span(width.marks, span).collect()
-    } else {
-        pen_breaks(width.marks, span, &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
-    };
-    let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
-    breaks.extend(width.seam_marks.iter().flatten().filter_map(|at| along.x_at(*at)).map(|x| x + x0));
-    breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + x0));
-    breaks.sort_by(f64::total_cmp);
-    breaks.dedup();
+    let Steps { scale, flat_tol, max_du, breaks } = Steps::new(b, along, cross, reach, width);
     warp_node(
         &art,
         &f,
         Warp {
             flat_tol,
-            max_du: MAX_SEG / along.max_scale(),
+            max_du,
             doc_tol: flat_tol * scale,
             width_scale: cross.abs(),
             breaks: &breaks,
@@ -1161,6 +1190,33 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             taper: width.outlines.is_some().then_some(&taper),
         },
     )
+}
+
+/// How finely [`bend_widened`] cuts art into chords, as [`densified`] takes it.
+struct Steps {
+    scale: f64,
+    flat_tol: f64,
+    max_du: f64,
+    breaks: Vec<f64>,
+}
+
+impl Steps {
+    /// `reach`: how far the art lies from the path at a width factor of 1.
+    fn new(b: Rect, along: AlongMap, cross: f64, reach: f64, width: &WidthVariation<'_>) -> Self {
+        let scale = along.max_scale().max(cross.abs()).max(1e-6);
+        let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
+        let marks = if width.profile {
+            width_marks_in_span(width.marks, along.span()).collect()
+        } else {
+            pen_breaks(width.marks, along.span(), &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
+        };
+        let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + b.x0).collect();
+        breaks.extend(width.seam_marks.iter().flatten().filter_map(|at| along.x_at(*at)).map(|x| x + b.x0));
+        breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + b.x0));
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        Self { scale, flat_tol, max_du: MAX_SEG / along.max_scale(), breaks }
+    }
 }
 
 /// At most `MAX_WIDTH_BREAKS` authored marks strictly inside a span.
@@ -1247,14 +1303,14 @@ fn art_runs(t: &Track) -> Vec<(f64, f64)> {
     bounds.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-/// The art on [s0, s1] of `t`, with the given cross scale and width variation.
-fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, Rect), cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
+/// Where art `w` long goes on [s0, s1] of a track and its cross scale there, for the given cross
+/// scale and width variation. `None` for a run of no length.
+fn run_map(a: &ArtBrush, (s0, s1): (f64, f64), w: f64, cross: f64, width: &WidthVariation<'_>) -> Option<(AlongMap, f64)> {
     let l = s1 - s0;
     if l <= 1e-9 {
         return None;
     }
-    let w = b.width();
-    let (along, cross) = match a.scale {
+    Some(match a.scale {
         ArtScale::Stretch => (AlongMap::linear(w, s0, s1), cross),
         // Scaled across as much as along, times the stroke weight and the width, as the other modes are.
         ArtScale::Proportional => (AlongMap::linear(w, s0, s1), l / w * cross),
@@ -1270,21 +1326,103 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
                 (AlongMap { xs: [0.0, g0, g1, w], ss: [s0, s0 + g0 * c0, s1 - (w - g1) * c1, s1] }, cross)
             }
         }
-    };
-    bend_widened(t, art, b, along, cross, width)
+    })
 }
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
 /// without a recording). The copies come off `room`.
 pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
-    let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
+    let mut out = vec![];
+    each_run(a, bp, weight, stroke, origin, &mut |t, run, (art, b), cross, width| {
+        if !room.start(art) {
+            return ControlFlow::Break(());
+        }
+        let piece = run_map(a, run, b.width(), cross, width).and_then(|(along, cross)| bend_widened(t, art, b, along, cross, width));
+        if let Some(n) = piece {
+            room.charge(&n, || anchors_of(&n));
+            out.push(n);
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// At least as many objects and points as [`art`] works out for `bp`, counted before any is made: each
+/// art segment takes steps by the length of its run, up to [`MAX_SUB`] for a chord, whatever anchors
+/// the pieces end up with. [`CountStopped`] when it is more than `most`, which ends the counting, and
+/// for art with a stroke that may draw ([`crate::strokes_draw`]), an opacity mask or an object other
+/// than a path, compound path or group, which can take more.
+pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, most: usize) -> Result<usize, CountStopped> {
+    let mut counted = true;
+    // The objects of the art, those of each run, and what the counting goes through on each run.
+    let mut used = 0usize;
+    a.art.walk(&mut |n| {
+        used += 1;
+        counted &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+            && n.extras().mask.is_none()
+            && !crate::strokes_draw(n);
+    });
+    if !counted {
+        return Err(CountStopped { used });
+    }
+    let objects = a.art.count_with_masks();
+    let mut count = 0usize;
+    each_run(a, bp, weight, stroke, Vec2::ZERO, &mut |_, run, (art, b), cross, width| {
+        let Some((along, cross)) = run_map(a, run, b.width(), cross, width) else { return ControlFlow::Continue(()) };
+        count = count.saturating_add(objects);
+        let steps = Steps::new(b, along, cross, profile_height(art, b, width.profile) / 2.0 * cross, width);
+        used = used.saturating_add(objects).saturating_add(steps.breaks.len());
+        let add = |path: &PathData, times: usize, (count, used): (&mut usize, &mut usize)| {
+            for sp in &path.subpaths {
+                if *count > most {
+                    return;
+                }
+                let dense = dense_count(sp, steps.flat_tol, steps.max_du, &steps.breaks, most - *count, used);
+                *count = count.saturating_add(dense.saturating_mul(times));
+            }
+        };
+        art.walk(&mut |n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                add(path, 1, (&mut count, &mut used));
+            }
+            // At an uneven width, a stroke that draws nothing is still worked out: the object is split
+            // into a path for each fill and stroke ([`outline_profile_art`]), and each path is bent and
+            // read again for the width there ([`taper_rows`]), with the points of the stroke's profile.
+            if width.outlines.is_none() || n.appearance.painted_strokes().next().is_none() {
+                return;
+            }
+            let split = n.appearance.items.len();
+            let profiles = n.appearance.painted_strokes().fold(0usize, |sum, s| {
+                let own = s.profile.as_ref().map_or(0, |p| p.points.len());
+                sum.saturating_add(own.saturating_add(TAPER_STEPS))
+            });
+            count = count.saturating_add(split).saturating_add(profiles);
+            match &n.kind {
+                NodeKind::Path { path, .. } => add(path, 2 * split, (&mut count, &mut used)),
+                NodeKind::Compound { children, .. } => {
+                    children.iter().filter_map(|c| c.path_data()).for_each(|p| add(p, 2 * split, (&mut count, &mut used)));
+                }
+                _ => {}
+            }
+        });
+        if count > most { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    if count > most { Err(CountStopped { used }) } else { Ok(count) }
+}
+
+/// What [`each_run`] calls for a run: the track, the run's ends on it, the oriented art and its
+/// bounds, the cross scale and the width variation.
+type VisitRun<'a> = dyn FnMut(&Track, (f64, f64), (&Node, Rect), f64, &WidthVariation<'_>) -> ControlFlow<()> + 'a;
+
+/// Call `visit` for each run of `bp` that art brush `a` places its art on, in order, until it breaks.
+fn each_run(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, visit: &mut VisitRun<'_>) {
+    let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return };
     let profile = active_profile(stroke);
     let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
     let (light, heavy) = a.width_range();
     let width = light.max(heavy);
     let cross = weight * if profile.is_some() { a.width } else { width } / 100.0;
-    let mut out = vec![];
     for t in tracks_at(bp, TRACK_TOL, origin) {
         let l = t.len();
         if l <= 1e-9 {
@@ -1319,16 +1457,11 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if !room.start(&art) {
-                return out;
-            }
-            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
-                room.charge(&n, || anchors_of(&n));
-                out.push(n);
+            if visit(&t, run, (&art, b), cross, &variation).is_break() {
+                return;
             }
         }
     }
-    out
 }
 
 /// One of a scatter brush's values for the next copy: Fixed takes the first of `(a, b)`, Random a

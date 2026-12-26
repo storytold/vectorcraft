@@ -147,7 +147,9 @@ pub struct StrokeLayer {
     pub brush: Option<String>,
     /// This stroke's own brush settings (the Brushes panel's Options of Selected Object): brush
     /// definition fields, by their `brush.options` names, that replace the brush's values on this
-    /// stroke only. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads them.
+    /// stroke only, and an Art brush's `art_scale`, the scale and guides a path of a `.ai` file has
+    /// apart from its brush's. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads
+    /// them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub brush_options: serde_json::Map<String, serde_json::Value>,
     /// Whether a supporting brush uses the stroke's width profile as its size source.
