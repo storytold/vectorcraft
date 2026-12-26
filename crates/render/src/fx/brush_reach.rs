@@ -58,8 +58,9 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
-/// [`brush_art_bounds`] of `n`, its placements and live objects taken from `left`. `None` when some
-/// of its brush art is estimated instead of made: past `left`, or where a live object is not evaluated.
+/// [`brush_art_bounds`] of `n`, with its placements and live objects and the objects made for them taken
+/// from `left`. `None` when some of its brush art is estimated instead of made: past `left`, or where a
+/// live object is not evaluated.
 pub(super) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
     let estimated = Cell::new(false);
     let b = measured_with(symbols, left, Some(&estimated), |m| m.object(n));

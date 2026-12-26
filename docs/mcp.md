@@ -3054,11 +3054,13 @@ keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
 and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size.
 `artboard.fitToArt` measures the art on its artboard the same way, except that it measures a brushed stroke by the
-stroke's width. It holds the brush art of the brushed strokes in a blend, envelope or repeat. When a group, layer or
-symbol instance with effects holds one of those, it holds the brush art of every brushed stroke in that object. It
-leaves more room for that art when the object holds a placed file, or an object with Rasterize, an SVG filter, Radial
-Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 copies and other placements that one
-measurement evaluates.
+stroke's width. It holds the brush art of the brushed strokes in a blend, envelope or repeat. When an Intertwine group,
+or a group, layer or symbol instance with effects, holds one of those, it holds the brush art of every brushed stroke
+in that object. It leaves more room for that art when the object holds a placed file, or an object with Rasterize, an
+SVG filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one
+measurement makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the
+objects in it. Each symbol instance, blend, envelope and repeat counts too. A repeat of one path reaches the limit at
+about 2,000 copies.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the

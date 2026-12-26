@@ -1525,13 +1525,14 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 }
 
 thread_local! {
-    /// How many placements and live objects the measure under way can still make brush art of
-    /// ([`PLACEMENTS`]), or `None` outside one.
+    /// How many objects the measure under way can still make to find the brush art in live objects, or
+    /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
+    /// in it, a step of a blend the objects in it, and each symbol instance and live object takes one.
     static LIVE_BRUSHES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// `measure`, in which every [`live_brush_bounds`] takes from one count of [`PLACEMENTS`]: that of the
-/// measure around it, when there is one.
+/// `measure`, in which every [`live_brush_bounds`] takes the objects it makes from one count of
+/// [`PLACEMENTS`] ([`LIVE_BRUSHES_LEFT`]): that of the measure around it, when there is one.
 pub(crate) fn sharing_live_brushes<T>(measure: impl FnOnce() -> T) -> T {
     struct Around(Option<usize>);
     impl Drop for Around {

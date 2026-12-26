@@ -886,12 +886,13 @@ fn drawn_bounds_of_live_objects_end_with_their_brush_art() {
 /// Rasterize paints a background over a box that has that room.
 #[test]
 fn drawn_bounds_of_live_objects_keep_the_room_of_brush_art_they_do_not_measure() {
-    // A copy is a group of its line. One grid of 40 × 40 copies is below the limit and two are past it.
-    // The brush art starts at x 40, and at 70 in the grid moved by 30 pt.
+    // A copy counts twice, as a group and its line. One grid of 40 × 40 copies is below the limit of
+    // 4,096 objects, and two of them or one of 46 × 46 copies are past it. The brush art starts at x 40,
+    // and at 70 in the grid moved by 30 pt.
     for (what, side, grids, moved, left) in [
         ("below the limit", 40, 1, false, 39.5..40.5),
         ("two grids past the limit", 40, 2, false, 24.5..26.5),
-        ("a grid past the limit", 65, 1, false, 24.5..26.5),
+        ("a grid past the limit", 46, 1, false, 24.5..26.5),
         ("a moved grid past the limit", 65, 1, true, 20.0..60.0),
     ] {
         let mut d = nib_doc();
