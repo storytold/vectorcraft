@@ -3359,7 +3359,8 @@ opens that group as the layer's mask and art again; other apps open the masked g
 written as groups, with a warning. VectorCraft opens them as sublayers, and other apps open them as groups without their
 color and their Template, Print, Preview and Dim Images settings. A layer with Crop Marks loses its opacity mask in the
 editing data, with a warning. So does a layer that is itself 8 or more levels deep in opacity masks, symbols, live objects
-and pattern tiles: opacity masks on objects and on layers are kept 8 deep.
+and pattern tiles: opacity masks on objects and on layers are kept 8 deep. Layers in the art of an opacity mask open as
+layers.
 
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,

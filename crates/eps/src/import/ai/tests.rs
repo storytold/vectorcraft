@@ -2817,6 +2817,39 @@ fn several_clipping_paths_clip_to_their_intersection() {
     assert_eq!(in_mask[1].len(), 2, "{in_mask:?}");
 }
 
+/// Layers in an opacity mask's art, on `%_` lines, open and close as those of the page do: a layer keeps its
+/// name, its options, its objects and the layer in it, and the layer around the masked object goes on after
+/// the mask. A `%AI5_BeginLayer` without its `%_` opens the same layer once.
+#[test]
+fn layers_in_an_opacity_masks_art_are_read() {
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let part =
+        |name: &str, art: &str| format!("%AI5_BeginLayer\n1 1 0 0 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n0 A\n0 Xw\n{art}LB\n%AI5_EndLayer--\n");
+    let mask_art = part("Shade", &format!("0.5 g\n{square}f\n{}", part("Low", &format!("1 g\n{square}f\n"))));
+    let hidden: String = mask_art.lines().map(|l| format!("%_{l}\n")).collect();
+    let printed_start = hidden.replace("%_%AI5_BeginLayer", "%AI5_BeginLayer");
+    for mask_art in [hidden, printed_start] {
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let doc = read_ok(&layer(&format!("{RED}{square}f\n{mask}{square}f\n"))).doc;
+        assert_eq!((doc.layers.len(), art(&doc).len()), (1, 2), "{mask}");
+        let shade = art(&doc)[0].extras().mask.clone().unwrap().art;
+        let low = &shade.children().unwrap()[1];
+        for (n, name, objects) in [(&shade, "Shade", 2), (low, "Low", 1)] {
+            assert!(matches!(n.kind, NodeKind::Layer { printable: false, .. }), "{name}: {:?}", n.kind);
+            assert_eq!((n.name.as_deref(), n.locked, n.children().unwrap().len()), (Some(name), true, objects), "{mask}");
+        }
+        // A multi-layer mask around the masked object covers both objects of the page, and none of the layers in the art.
+        let doc = read_ok(&layer(&format!("0 Ae\nMb\n{square}h\nW\nn\nMd\n{RED}{square}f\n{mask}{square}f\nMB\n"))).doc;
+        let mut found = (0, 0);
+        doc.layers[0].walk(&mut |n| {
+            let Some(m) = &n.extras().mask else { return };
+            found.0 += 1;
+            m.art.walk(&mut |n| found.1 += usize::from(matches!(n.kind, NodeKind::Layer { .. })));
+        });
+        assert_eq!(found, (1, 2), "{mask}");
+    }
+}
+
 /// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity
 /// mask's art. Past it, eligible plain clipping paths are read as one path for their common area, with a note.
 /// Unsupported clips and output that still exceeds the limit keep the refusal path.
