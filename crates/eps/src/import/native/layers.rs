@@ -87,15 +87,13 @@ pub(in super::super) fn layered(
 const MAX_RESTORED_NAMES: usize = 256 << 20;
 
 /// Give the spot inks of `page` the full names the private data `data` has for them
-/// ([`restore_ink_names`]). When its header lists more custom colors than are read, which name is
-/// short for which ink isn't certain: the inks keep their names, and a warning appears if a spot
-/// ink's name may be shortened.
+/// ([`restore_ink_names`]). If the custom color list fills up or a name cannot be read, the inks
+/// keep their names and a warning appears if a spot ink's name may be shortened.
 fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding) {
     if let Some(inks) = ai::shortened_inks(data, names) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
     } else if page.document.swatches_iter().any(|s| s.spot && may_be_shortened(&s.name)) {
-        let limit = ai::MAX_CUSTOM_COLORS;
-        page.warnings.push(format!("some spot inks may keep their shortened names: the file lists more than {limit} custom colors"));
+        page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
     }
 }
 
@@ -1429,13 +1427,13 @@ mod ink_name_tests {
         let full = "v".repeat(128);
         let short = &full[..127];
         let creator = crate::ai_editing::CREATOR_TEXT;
-        let limit = ai::MAX_CUSTOM_COLORS;
+        let limit = 1000;
         let mut data = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 (Ink 0)\n");
         for index in 1..limit {
             data.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
         }
         data.push_str(&format!("%%+ 1 0 0 0 ({full})\n%%EndComments\n"));
-        let warning = format!("some spot inks may keep their shortened names: the file lists more than {limit} custom colors");
+        let warning = "some spot inks may keep their shortened names: not all custom colors of the file could be read";
 
         for spot in [true, false] {
             let (mut page, _) = page();
@@ -1443,7 +1441,7 @@ mod ink_name_tests {
             restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default());
             assert_eq!(swatches(&page), ["Cut", "Plain", short]);
             if spot {
-                assert_eq!(page.warnings, [warning.as_str()]);
+                assert_eq!(page.warnings, [warning]);
             } else {
                 assert!(page.warnings.is_empty());
             }

@@ -1117,7 +1117,7 @@ fn read_beside_keeps_distinct_inks_with_a_shared_prefix_for_another_creator() {
 fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
     let full = "v".repeat(128);
     let creator = crate::ai_editing::CREATOR_TEXT;
-    let limit = super::MAX_CUSTOM_COLORS;
+    let limit = 1000;
     let mut header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({full})\n");
     for index in 1..limit {
         header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
@@ -1132,6 +1132,15 @@ fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
 
     let other = header.replacen(creator, "Another Program", 1);
     assert_eq!(super::shortened_inks(other.as_bytes(), NameEncoding::default()), Some(std::collections::HashMap::new()));
+}
+
+#[test]
+fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_name() {
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let unreadable = "v".repeat(5000);
+    let full = "v".repeat(128);
+    let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_none());
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the

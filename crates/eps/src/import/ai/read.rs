@@ -223,7 +223,6 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-pub(crate) use directives::MAX_CUSTOM_COLORS;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
@@ -554,7 +553,8 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 }
 
 /// Returns a map from shortened PostScript spot ink names to full names. Returns an empty map for
-/// another program's data and `None` when our editing data lists more custom colors than we read.
+/// another program's data and `None` when we leave out custom colors because the list fills up or
+/// we cannot read a name.
 #[inline(never)]
 pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap<String, String>> {
     let header = Reader::header_of(data, names);
@@ -881,7 +881,7 @@ struct Reader<'a> {
     author: Option<String>,
     /// The custom colors the header's `%%CMYKCustomColor` and `%%RGBCustomColor` define.
     custom_colors: Vec<Named>,
-    /// The reader skipped a header custom color because the list was full.
+    /// The reader leaves out a header custom color because the list fills up or it cannot read a name.
     custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
     custom_more: Option<bool>,

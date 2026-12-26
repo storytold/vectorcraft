@@ -366,7 +366,10 @@ impl<'a> Reader<'a> {
             return;
         }
         let Some(open) = v.iter().position(|&b| b == b'(') else { return };
-        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else { return };
+        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else {
+            self.custom_colors_left_out = true;
+            return;
+        };
         // One more than a color has, so that too many are seen.
         let parts: Vec<Option<f32>> = head
             .split(u8::is_ascii_whitespace)
@@ -1243,7 +1246,7 @@ fn legacy_pattern(section: &[u8]) -> Legacy {
 }
 
 /// How many custom colors the header may define.
-pub(crate) const MAX_CUSTOM_COLORS: usize = 1000;
+pub(super) const MAX_CUSTOM_COLORS: usize = 1000;
 
 /// The longest string the header's comments may give, in bytes.
 const MAX_STRING: usize = 4096;
