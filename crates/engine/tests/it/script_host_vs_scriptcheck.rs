@@ -508,8 +508,8 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "",
         "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
-         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
-         TextFrames TextOrientation TextRange TextType Words",
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
+         TextFrame TextFrames TextOrientation TextPath TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -518,9 +518,19 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
+         insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
+         rowGutter= startTValue startTValue= story textPath textRange textRanges textSelection words",
+    ),
+    ("TextPath.", "prototype"),
+    (
+        "TextPath.prototype.",
+        "area blendingMode blendingMode= clipping clipping= closed closed= constructor editable evenodd evenodd= fillColor \
+         fillColor= fillOverprint fillOverprint= filled filled= guides guides= height height= left left= note note= opacity \
+         opacity= parent pathPoints polarity polarity= position position= resolution resolution= selectedPathPoints \
+         setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
+         strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
+         strokeWidth strokeWidth= stroked stroked= toString top top= typename width width=",
     ),
     ("TextRange.", "prototype"),
     (
@@ -593,6 +603,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFont.prototype.", "constructor family name parent style typename"),
     ("CaseChangeType.", "LOWERCASE SENTENCECASE TITLECASE UPPERCASE"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextAntialias.", "CRISP NONE SHARP STRONG"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
     ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),

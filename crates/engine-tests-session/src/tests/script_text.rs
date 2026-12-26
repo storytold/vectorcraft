@@ -66,10 +66,9 @@ fn text_frames_add_point_area_and_path_type() {
     assert!(failure(&mut s, "app.activeDocument.textFrames.pointText([1]);").contains("anchor"));
     assert!(failure(&mut s, "app.activeDocument.textFrames.pointText([1, 2], 'up');").contains("TextOrientation"));
     assert_eq!(undo_steps(&s), before + 1);
-    // pathText takes its orientation fourth, after the start and end positions it does not take yet.
+    // pathText takes its orientation fourth, after the start and end positions.
     s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 250}, {"x": 300, "y": 260}], "closed": false})).unwrap();
     let find = "var d = app.activeDocument, p = d.pageItems, q; for (var i = 0; i < p.length; i++) if (p[i].typename == 'PathItem') q = p[i];";
-    assert!(failure(&mut s, &format!("{find} d.textFrames.pathText(q, 0.5);")).contains("not available yet"));
     let out = log(&mut s, &format!("{find} vc.log(d.textFrames.pathText(q, undefined, undefined, TextOrientation.VERTICAL).orientation);"));
     assert_eq!(out, vec![json!("TextOrientation.VERTICAL")]);
 }
@@ -617,8 +616,6 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
-    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
     let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
