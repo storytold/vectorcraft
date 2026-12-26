@@ -21209,8 +21209,10 @@ fn brushes_in_tints_and_shades_are_read_back_in_them() {
 }
 
 /// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
+/// The test's thread then makes only so many comparisons an import that a few paths reach them.
 fn many_shades(name: &str) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    crate::import::use_test_look_comparisons();
     let block = |i: u16| {
         let v = f32::from(i) / 255.0;
         let r = Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 8.0);

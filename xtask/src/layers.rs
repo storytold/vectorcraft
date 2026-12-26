@@ -77,6 +77,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-tests-paint", Class::Testkit),
     ("engine-tests-files", Class::Testkit),
     ("engine-tests-session", Class::Testkit),
+    ("eps-read", Class::Layer(3)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -89,12 +90,13 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["pathops", "effects"],
     &["pathops", "trace"],
     &["text", "effects"],
-    &["render", "eps"],
+    // The EPS writer checks what it writes against the reader, and exports the reader's functions.
+    &["render", "eps-read", "eps"],
     // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
     &["render", "svg"],
-    &["metafile", "eps"],
+    &["metafile", "eps-read"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
-    &["pdf", "eps"],
+    &["pdf", "eps-read", "eps"],
     &["plugins", "effects"],
     &["three-d", "effects"],
     // Inflate cuts its surface's grid cells to the shape with Pathfinder's booleans.

@@ -114,6 +114,7 @@ vectorcraft-testkit = { path = "crates/testkit" }
 vectorcraft-cad = { path = "crates/cad" }
 vectorcraft-cut = { path = "crates/cut" }
 vectorcraft-eps = { path = "crates/eps" }
+vectorcraft-eps-read = { path = "crates/eps-read" }
 vectorcraft-metafile = { path = "crates/metafile" }
 vectorcraft-plugins = { path = "crates/plugins" }
 vectorcraft-affinity = { path = "crates/affinity" }
