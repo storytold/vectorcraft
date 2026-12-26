@@ -1886,13 +1886,7 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
-#[cfg(test)]
 impl ReadFile {
-    /// The document as it was read, before it opens.
-    pub(crate) fn document(&self) -> &Document {
-        &self.loaded.doc
-    }
-
     /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken as its bytes were read, for one
     /// that is decoded later: a file replaced in between then counts as changed.
     pub fn read_when(mut self, stamp: Option<(u64, Option<u64>)>) -> Self {
@@ -1900,6 +1894,14 @@ impl ReadFile {
             source.stamp = stamp;
         }
         self
+    }
+}
+
+#[cfg(test)]
+impl ReadFile {
+    /// The document as it was read, before it opens.
+    pub(crate) fn document(&self) -> &Document {
+        &self.loaded.doc
     }
 
     /// Put `bytes` in place of those kept to decode the file again.
