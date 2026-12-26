@@ -2831,9 +2831,36 @@ identify it, and a style that isn't installed whose name says more than a weight
 `embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
 warning. Import reads these names back to the face's family and style. When the face isn't installed, the
 `data-vc-face` attribute that export writes next to the names gives them while the list's first name, weight and slant
-are the ones written and the family is still one of the list's first three names, unless the first name is another
+are the ones written and the family is still one of the list's first four names, unless the first name is another
 installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
 import would read another installed style of the family from the weight and slant.
+With `embedFonts: true`, two fonts whose first listed names match (in any case) and whose weight, slant and width are
+the same each get a rule. The first one keeps its name. The second one's rule goes by a name made of its family and
+style (and a number when that name is taken), which its type lists before the other names. Another font that draws the
+characters a run's own font lacks goes by the run's names, weight, slant and width, with a `unicode-range` of its
+characters. When two fonts that go by the same ones draw some of the same characters, a warning says that browsers draw
+those characters in one of the fonts.
+Live type says what a viewer would otherwise draw differently from the canvas, when it differs: `font-feature-settings`
+has the capital forms of All Caps (`"case" 1`), and the font's standard ligatures and contextual alternates
+(`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` keeps the
+optical size that the canvas draws, with an `opsz` setting in `font-variation-settings` when the font's style has a size
+other than the font's default; `text-decoration-skip-ink: none`
+keeps underlines unbroken; `text-decoration-thickness` and `text-underline-offset` give an underline the thickness and
+distance from the baseline that the canvas draws, as percentages of the font size, and a strikethrough its thickness
+(at least 0.5 px, since browsers can drop a thinner line; type with both has no thickness when the font's two lines
+differ in it; no property gives the height of a strikethrough, and some browsers ignore the distance in SVG text); and `dy` moves
+characters that Character Alignment takes off the baseline. All but `dy` are CSS, which SVG Tiny 1.2 doesn't have, so
+`profile: "tiny12"` leaves them out, with a warning. Import ignores the thickness and distance of lines. It reads
+`font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
+characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
+valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
+not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
+A type property or a color that a `style` attribute sets to `revert-layer` keeps the value that the style sheets or its
+presentation attribute give it.
+`font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
+`font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
+Shapes sized in `em` follow it too. An `opsz` setting beside `font-optical-sizing: none` is left out when the installed
+font has that size by itself, and any other `opsz` setting is kept.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
@@ -24763,9 +24790,8 @@ axis, and `null` sets it back to the style's setting. The other axes keep their 
 left out, and a value equal to the style's setting is not kept; for a font that isn't installed the values are kept as
 given. Layout, outlines, the substituted-glyph highlight and PDF export use the font instanced at the settings; SVG export
 writes them as `font-variation-settings` (and the `wght` setting as the weight, the `wdth` setting as `font-stretch`) and
-embeds the font instanced there, with a warning when embedded faces of one weight, style and width share characters; SVG
-import reads `font-variation-settings` back. Another font or style (`text.setStyle {font, style}`, `text.setRangeStyle
-{font, style}`, `text.replaceFont`, and a character style applied or redefined with another font unless it sets them)
+embeds the font instanced there; SVG import reads `font-variation-settings` back. Another font or style
+(`text.setStyle {font, style}`, `text.setRangeStyle {font, style}`, `text.replaceFont`, and a character style applied or redefined with another font unless it sets them)
 clears the settings, and Missing Glyph Protection keeps them on the characters that keep their font. They are saved as
 `fontAxes` only when set, and a character style captured from type (`charStyle.new`, `charStyle.redefine`) sets them
 explicitly, `{}` for none. Each command is one undo step.

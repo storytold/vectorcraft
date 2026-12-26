@@ -22,6 +22,63 @@ fn names_full_of_hyphens_are_read_a_few_times() {
     assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
 }
 
+/// `font-feature-settings` values as CSS reads them: the last setting of a tag, and none of a value
+/// with an item that isn't one, or of one too long to read again for each element that inherits it.
+#[test]
+fn font_feature_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| feature_settings(v).map(|s| s.into_iter().map(|(tag, value)| format!("{tag}={value}")).collect::<Vec<_>>().join(" "));
+    for (value, settings) in [
+        ("normal", Some("")),
+        (" Initial ", Some("")),
+        (r#""liga" 0, 'salt' 2"#, Some("liga=0 salt=2")),
+        ("'case'", Some("case=1")),
+        ("'case' ON, 'ss01' off", Some("case=1 ss01=0")),
+        ("'liga' 1, 'liga' 0", Some("liga=0")),
+        // A comma in a tag, and an escaped letter: `\69` is `i`.
+        ("'a,bc' 1, 'liga' 0", Some("a,bc=1 liga=0")),
+        (r"'l\69ga' 0, 'sa\lt' 2", Some("liga=0 salt=2")),
+        ("", None),
+        ("'liga' 0,", None),
+        ("liga 0", None),
+        ("'ligature' 0", None),
+        ("'liga", None),
+        ("'lig\u{e9}' 1", None),
+        ("'salt' -1", None),
+        ("'salt' 1.5", None),
+        ("'salt' 1 2", None),
+        ("'salt' 4294967296", None),
+    ] {
+        assert_eq!(read(value).as_deref(), settings, "{value}");
+    }
+    let long = |spaces: usize| format!("'case'{}", " ".repeat(spaces));
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 6)).as_deref(), Some("case=1"));
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 5)), None);
+}
+
+/// `font-variation-settings` values are read by the same rules, each with a number after its tag.
+#[test]
+fn font_variation_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| variation_settings(v).map(|s| s.into_iter().collect::<Vec<_>>());
+    let set = |axes: &[(&str, f64)]| Some(axes.iter().map(|(tag, value)| (tag.to_string(), *value)).collect::<Vec<_>>());
+    assert_eq!(read("normal"), set(&[]));
+    assert_eq!(read(r"'A,B ' 1, 'w\67ht' 650.5"), set(&[("A,B ", 1.0), ("wght", 650.5)]));
+    for value in ["'wght'", "'wght' heavy", "'wght' inf", "'wght' 1,", "'weight' 1"] {
+        assert_eq!(read(value), None, "{value}");
+    }
+    assert_eq!(read(&format!("'wght' 1{}", " ".repeat(MAX_SETTINGS_LEN))), None);
+}
+
+/// A size has a unit that CSS knows, one that import doesn't read among them.
+#[test]
+fn a_font_size_is_a_number_with_a_css_unit() {
+    for v in ["0", "12", ".5em", "1e1px", "+12PX", "150%", "2rem", "3cqmin", "4Q", "calc(1px + 1em)", "X-Large", "INHERIT"] {
+        assert!(is_value("font-size", v), "{v}");
+    }
+    for v in ["", "1bogus", "1e", "1 px", "px", "%", "-1px", "1px%", "inf", "+inf%", "nan%", "12deg", "1px 2px"] {
+        assert!(!is_value("font-size", v), "{v}");
+    }
+}
+
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,
 /// those a `<use>` shows in another font size, which makes a text of its own, included.
 #[test]

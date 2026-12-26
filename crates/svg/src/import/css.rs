@@ -13,8 +13,9 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::colors::is_color;
 use super::scan::find_any;
-use super::variables;
+use super::{DEFAULT_FONT_SIZE, text, variables};
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -44,6 +45,7 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
             // Its longhands are known once the variable is: each keeps the place of the shorthand.
             "font" if variables::has_var(&v) => FONT.map(|k| (k.to_string(), format!("{UNSPLIT_FONT}{v}"), important)).to_vec(),
             "marker" => ["marker-start", "marker-mid", "marker-end"].map(|k| (k.to_string(), v.clone(), important)).to_vec(),
+            "font" if reverts_layer(&v) => FONT.map(|k| (k.to_string(), v.clone(), important)).to_vec(),
             "font" => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
             _ => vec![(k, v, important)],
         })
@@ -86,15 +88,119 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
 }
 
 /// The properties [`font_longhands`] gives.
-const FONT: [&str; 6] = ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family"];
+const FONT: [&str; 9] = [
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "font-stretch",
+    "font-size",
+    "font-family",
+    "font-feature-settings",
+    "font-optical-sizing",
+    "font-variation-settings",
+];
 
 /// What the value of each of [`FONT`] starts with when it is a whole `font` shorthand with a `var()`: a
 /// private use character.
 pub(super) const UNSPLIT_FONT: char = '\u{F8FF}';
 
-/// The longhands of a `font` shorthand: those it leaves out back to their initial values. None
-/// when it doesn't parse (it is then ignored, as in CSS).
+/// The initial `font-size` as a length: usvg takes `medium` for the size of the element around.
+pub(super) fn initial_font_size() -> String {
+    format!("{DEFAULT_FONT_SIZE}px")
+}
+
+/// The `font-size` of the element around, as usvg reads it: it takes `inherit` for that size as it is
+/// written, so that one in `em` counts twice.
+pub(super) const INHERITED_FONT_SIZE: &str = "1em";
+
+/// Whether `v` is a keyword that sets every longhand of `font`
+/// (<https://www.w3.org/TR/css-cascade-4/#defaulting-keywords>). `revert-layer` isn't one: in a `style`
+/// attribute it brings back what the style sheets set.
+pub(super) fn is_font_keyword(v: &str) -> bool {
+    ["initial", "inherit", "unset", "revert"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
+/// Whether `v` is the keyword `revert-layer`.
+fn reverts_layer(v: &str) -> bool {
+    v.trim().eq_ignore_ascii_case("revert-layer")
+}
+
+/// The properties that `decls`, the declarations of a `style` attribute, set to `revert-layer` in the
+/// end: none of `decls` sets them then, important or not
+/// (<https://www.w3.org/TR/css-cascade-5/#revert-layer>). `counts` says whether a value of a property
+/// is one.
+fn rolled_back(decls: &[(String, String, bool)], counts: impl Fn(&str, &str) -> bool) -> HashSet<&str> {
+    let mut last: HashMap<&str, (bool, bool)> = HashMap::new();
+    if decls.iter().any(|(_, v, _)| reverts_layer(v)) {
+        for (k, v, important) in decls.iter().filter(|(k, v, _)| reverts_layer(v) || counts(k, v)) {
+            if last.get(k.as_str()).is_none_or(|(was, _)| important >= was) {
+                last.insert(k, (*important, reverts_layer(v)));
+            }
+        }
+    }
+    last.into_iter().filter(|(_, (_, reverts))| *reverts).map(|(k, _)| k).collect()
+}
+
+/// `style`, the text of a `style` attribute, without its `revert-layer`s and the declarations they roll
+/// back ([`rolled_back`]): what is left means the same to a cascade that doesn't know the keyword. None
+/// when it has none. A `font` with a `var()` stays whole unless each of its longhands is rolled back, and
+/// a `revert-layer` that rolls back some of them stays beside it.
+pub(super) fn without_rolled_back(style: &str, counts: impl Fn(&str, &str) -> bool) -> Option<String> {
+    if !style.to_ascii_lowercase().contains("revert-layer") {
+        return None;
+    }
+    let decls = parse_decls(style);
+    if !decls.iter().any(|(_, v, _)| reverts_layer(v)) {
+        return None;
+    }
+    let rolled = rolled_back(&decls, counts);
+    let goes = |(k, v, _): &(String, String, bool)| reverts_layer(v) || rolled.contains(k.as_str());
+    let unsplit = decls.iter().any(|d| d.1.starts_with(UNSPLIT_FONT) && !goes(d));
+    let mut kept: Vec<String> = vec![];
+    let text = strip_comments(style);
+    for decl in split_decls(&text).into_iter().filter(|d| !d.trim().is_empty()) {
+        let own = parse_decls(decl);
+        if !own.is_empty() && own.iter().all(goes) {
+            // The cascade that splits the `font` rolls back its part.
+            if unsplit && own.iter().all(|(k, v, _)| reverts_layer(v) && FONT.contains(&k.as_str())) {
+                kept.push(decl.to_string());
+            }
+            continue;
+        }
+        if !own.iter().any(goes) || own.iter().any(|(_, v, _)| v.starts_with(UNSPLIT_FONT)) {
+            kept.push(decl.to_string());
+            continue;
+        }
+        for (k, v, important) in own.iter().filter(|d| !goes(d)) {
+            let v = if k == "font-size" && v == "inherit" { INHERITED_FONT_SIZE } else { v.as_str() };
+            kept.push(format!("{k}:{v}{}", if *important { "!important" } else { "" }));
+        }
+    }
+    Some(kept.join(";"))
+}
+
+/// Whether CSS may take `value` for a value of property `name`: whether one with a `var()` is one is
+/// known once the variable is.
+pub(super) fn may_be_value(name: &str, value: &str) -> bool {
+    value.starts_with(UNSPLIT_FONT) || text::is_value(name, value) || variables::has_reference(value)
+}
+
+/// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
+/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword
+/// ([`is_font_keyword`]) sets each of them, with `initial` the family to the one inherited, as its
+/// initial value depends on the viewer. None when it doesn't parse: it is then ignored, as in CSS.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
+    if is_font_keyword(v) {
+        let initial = v.trim().eq_ignore_ascii_case("initial");
+        let value = |k: &str| match k {
+            _ if !initial => "inherit".to_string(),
+            "font-family" => "inherit".to_string(),
+            "font-size" => initial_font_size(),
+            "font-optical-sizing" => "auto".to_string(),
+            _ => "normal".to_string(),
+        };
+        return FONT.map(|k| (k, value(k))).to_vec();
+    }
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
@@ -104,6 +210,9 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         ("font-stretch", or(f.font_stretch)),
         ("font-size", f.font_size.to_string()),
         ("font-family", f.font_family.to_string()),
+        ("font-feature-settings", or(None)),
+        ("font-optical-sizing", "auto".to_string()),
+        ("font-variation-settings", or(None)),
     ]
 }
 
@@ -366,6 +475,19 @@ struct Rule {
     decls: Decls,
 }
 
+/// A rule whose selector [`Selector`] doesn't support.
+struct Unsupported {
+    /// The selector as it is written, without comments.
+    selector: String,
+    /// How many supported rules come before it.
+    after: usize,
+    decls: Decls,
+}
+
+/// The place of a rule in the cascade, past the importance of its declarations: its specificity, then its
+/// place in the source.
+pub(super) type Place = ((u32, u32, u32), (usize, usize));
+
 /// The rules filed under the id of their selector's rightmost compound, else under its first
 /// class, else under its type. Rules whose rightmost compound has none of these (`*`, `[x]`) are
 /// in `any`. Each list holds positions in the rule list, in source order.
@@ -462,9 +584,9 @@ pub(super) fn strip_comments(css: &str) -> String {
 /// `name: value` declarations, as [`parse_decls`] gives them.
 type Decls = Rc<Vec<(String, String, bool)>>;
 
-/// Rules from every `<style>` element, in source order; the declarations of those with a selector
-/// this cascade doesn't support go in `unsupported`.
-fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
+/// Rules from every `<style>` element, in source order; those with a selector this cascade doesn't
+/// support go in `unsupported`.
+fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Unsupported>) {
     let text = strip_comments(css);
     let mut s = text.as_str();
     loop {
@@ -506,7 +628,7 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
         for sel in top_level_commas(head) {
             match Selector::parse(sel) {
                 Some(selector) => out.push(Rule { selector, decls: decls.clone() }),
-                None => unsupported.push(decls.clone()),
+                None => unsupported.push(Unsupported { selector: sel.trim().to_string(), after: out.len(), decls: decls.clone() }),
             }
         }
         s = s.get(close + 1..).unwrap_or("");
@@ -570,8 +692,8 @@ pub(super) struct Styles {
     /// The [`Size`] of each of `rules`.
     sizes: Vec<Size>,
     index: Index,
-    /// The declarations of the rules whose selectors aren't supported.
-    unsupported: Vec<Decls>,
+    /// The rules whose selectors aren't supported.
+    unsupported: Vec<Unsupported>,
     /// Does [`Self::declared`] give the longhands of a `font` with a `var()` ([`UNSPLIT_FONT`])? When not,
     /// it leaves that declaration out, as one that can't be read.
     unsplit_fonts: bool,
@@ -605,7 +727,10 @@ impl Styles {
         !self.rules.is_empty()
     }
 
-    /// Properties set on `n` by rules and its `style` attribute, after the cascade.
+    /// Properties set on `n` by rules and its `style` attribute, after the cascade. A value that CSS
+    /// ignores ([`text::is_value`]) overrides none. `revert-layer` ([`rolled_back`]) in the `style`
+    /// leaves what the rules set, and in a rule what the presentation attribute does, as cascade layers
+    /// aren't read. A color that a rule reverts keeps the keyword, which [`super::colors`] reads as `unset`.
     pub(super) fn declared(&self, n: XNode) -> Rc<HashMap<String, String>> {
         if let Some(m) = self.cache.borrow().get(&n.id()) {
             return m.clone();
@@ -613,8 +738,9 @@ impl Styles {
         // (important, inline, specificity, order) → highest wins.
         type Key = (bool, bool, (u32, u32, u32), usize);
         let mut best: HashMap<String, (Key, String)> = HashMap::new();
+        let counts = |name: &str, value: &str| (self.unsplit_fonts || !value.starts_with(UNSPLIT_FONT)) && may_be_value(name, value);
         let mut put = |name: &str, value: &str, key: Key| {
-            if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
+            if !counts(name, value) {
                 return;
             }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {
@@ -637,12 +763,15 @@ impl Styles {
             }
         }
         if let Some(st) = style(n) {
-            for (k, v, imp) in parse_decls(st) {
+            let decls = parse_decls(st);
+            let rolled = rolled_back(&decls, counts);
+            for (k, v, imp) in decls.iter().filter(|(k, ..)| !rolled.contains(k.as_str())) {
                 order += 1;
-                put(&k, &v, (imp, true, (0, 0, 0), order));
+                put(k, v, (*imp, true, (0, 0, 0), order));
             }
         }
-        let m: Rc<HashMap<String, String>> = Rc::new(best.into_iter().map(|(k, (_, v))| (k, v)).collect());
+        let set = best.into_iter().filter(|(k, (_, v))| !reverts_layer(v) || is_color(k));
+        let m: Rc<HashMap<String, String>> = Rc::new(set.map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
     }
@@ -650,12 +779,40 @@ impl Styles {
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the
     /// rules, and of those of each rule whose selector isn't supported, which may match any element.
     pub(super) fn of_rules<T: Clone>(&self, of: impl Fn(&[(String, String, bool)]) -> T) -> (Vec<T>, Vec<T>) {
-        (per_block(self.rules.iter().map(|r| &r.decls), &of), per_block(self.unsupported.iter(), &of))
+        (per_block(self.rules.iter().map(|r| &r.decls), &of), per_block(self.unsupported.iter().map(|r| &r.decls), &of))
+    }
+
+    /// The [`Place`] of rule number `i`.
+    pub(super) fn place(&self, i: usize) -> Option<Place> {
+        // After the unsupported rules between it and the one before.
+        self.rules.get(i).map(|r| (r.selector.specificity, (i, usize::MAX)))
+    }
+
+    /// The selectors of the rules that aren't supported, in the order of [`Styles::of_rules`], each with its
+    /// rule's place in the source as [`Place`] has it.
+    pub(super) fn unsupported(&self) -> impl Iterator<Item = (&str, (usize, usize))> {
+        self.unsupported.iter().enumerate().map(|(i, r)| (r.selector.as_str(), (r.after, i)))
     }
 
     /// Does one of the rules that `picked` picks by number match `n`, whether or not another wins?
     pub(super) fn matches_any(&self, n: XNode, picked: impl Fn(usize) -> bool) -> bool {
         self.index.candidates(n).into_iter().filter(|i| picked(*i)).filter_map(|i| self.rules.get(i)).any(|r| r.selector.matches(n))
+    }
+
+    /// The numbers of the rules that `picked` picks by number and that match `n`. `steps` counts as in
+    /// [`Styles::matched_bytes`]; `None` once it passes `most`.
+    pub(super) fn matching(&self, n: XNode, picked: impl Fn(usize) -> bool, steps: &mut u64, most: u64) -> Option<Vec<usize>> {
+        let mut found = vec![];
+        for (i, r) in self.index.candidates(n).into_iter().filter_map(|i| Some((i, self.rules.get(i)?))) {
+            *steps = steps.saturating_add(1);
+            if picked(i) && r.selector.matches_within(n, steps, most) {
+                found.push(i);
+            }
+            if *steps > most {
+                return None;
+            }
+        }
+        Some(found)
     }
 
     /// The bytes the declarations of the rules that match `n` take, names and values, each with
@@ -707,6 +864,15 @@ impl Styles {
     /// A property specified on this element (rules and `style` beat the presentation attribute).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
         self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+    }
+
+    /// What `read` makes of a property specified on this element ([`Self::own`]). The value is not
+    /// copied, as a long one that `read` turns down would be for each element that inherits it.
+    pub(super) fn own_as<T>(&self, n: XNode, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+        match self.declared(n).get(name) {
+            Some(v) => read(v),
+            None => read(n.attribute(name)?),
+        }
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

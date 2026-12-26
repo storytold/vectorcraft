@@ -7,6 +7,7 @@ use super::{
 };
 
 use crate::import::FACE;
+use vectorcraft_text::DecorationMetrics;
 
 mod own_paint;
 
@@ -23,8 +24,27 @@ fn unicode_range(chars: &BTreeSet<char>) -> String {
     runs.into_iter().map(one).collect::<Vec<_>>().join(",")
 }
 
-/// A font type names: its family, style, version and Variable Font settings, their values as bits.
-pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>);
+/// A font type names: its family, style, version and Variable Font settings, their values as bits, and
+/// the id of the font only the document carries that draws it ([`CarriedFace`]).
+pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>, Option<u32>);
+
+/// A family and style of a type object, and the font only the document carries that draws them
+/// ([`vectorcraft_doc::FileFonts`]).
+pub(super) type CarriedFace = (String, String, Arc<FontFace>);
+
+/// The families and styles of `t` that fonts only the document carries draw.
+fn carried_faces(db: &FontDb, t: &TextObject) -> Vec<CarriedFace> {
+    let mut out: Vec<CarriedFace> = Vec::new();
+    for (r, face) in t.runs.iter().zip(db.file_faces(t)) {
+        let (family, style) = (&r.style.font_family, &r.style.font_style);
+        if let Some(face) = face
+            && !out.iter().any(|(f, s, _)| f == family && s == style)
+        {
+            out.push((family.clone(), style.clone(), face));
+        }
+    }
+    out
+}
 
 /// Why the fonts embedded in a file don't hold one its type uses.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,27 +67,67 @@ pub(super) struct FontUse {
     chars: BTreeSet<char>,
 }
 
+/// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
+/// the family's case ([`css::folded_family`]).
+pub(super) type FontPlace = (u32, u16, bool, Option<u64>, String);
+
 impl Writer<'_> {
     /// How the face of character style `st` is named, looked up once for each font. The warning
     /// for a face that viewers can take another for is given unless the file embeds the fonts, whose
-    /// `@font-face` rules then name the faces ([`Self::font_faces`] warns about those that clash).
+    /// `@font-face` rules then name each face apart from the others ([`Self::name_apart`]).
     fn face_names(&mut self, st: &CharStyle) -> Arc<css::FaceNames> {
         let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
-        let names = self
-            .face_names
-            .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), axes))
-            .or_insert_with(|| Arc::new(css::FaceNames::of(st)))
-            .clone();
+        let carried =
+            self.carried.iter().find(|(family, style, _)| *family == st.font_family && *style == st.font_style).map(|(.., face)| face.clone());
+        let id = carried.as_ref().map(|face| face.id());
+        let key: FaceKey = (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), axes, id);
+        let names = match self.face_names.get(&key) {
+            Some(names) => names.clone(),
+            None => {
+                let mut names = carried.map_or_else(|| css::FaceNames::of(st), |face| css::FaceNames::drawn_in(st, Some(face)));
+                if self.opts.embed_fonts && !self.tiny() {
+                    self.name_apart(&mut names, st);
+                }
+                let names = Arc::new(names);
+                self.face_names.insert(key, names.clone());
+                names
+            }
+        };
         if let Some(warning) = names.warning.as_deref().filter(|_| !self.opts.embed_fonts || self.tiny()) {
             self.warn(warning);
         }
         names
     }
 
+    /// Give `names`, the names of the face of style `st`, a family of its own in the file when
+    /// another embedded font already has its family, weight, slant and width: a reader draws type
+    /// in the font of the one `@font-face` rule that fits
+    /// (<https://www.w3.org/TR/css-fonts-4/#font-style-matching>).
+    ///
+    /// The name leads to no installed font of another family, which a reader would take the type for where
+    /// the file's font isn't used. A face's own full name can read the same.
+    fn name_apart(&self, names: &mut css::FaceNames, st: &CharStyle) {
+        let taken = |first: &str| self.face_names.values().any(|other| other.clashes(names, first));
+        if !taken(names.first()) {
+            return;
+        }
+        let db = FontDb::global();
+        let family = db.canonical(&st.font_family, "").0;
+        let elsewhere = |name: &str| db.has_family(name) && !db.canonical(name, "").0.eq_ignore_ascii_case(&family);
+        let named = format!("{} {}", st.font_family, st.font_style);
+        let mut own = named.clone();
+        let mut n = self.face_names.len();
+        while taken(&own) || elsewhere(&own) {
+            n += 1;
+            own = format!("{named} {n}");
+        }
+        names.go_by(own);
+    }
+
     /// The `<text>`/`<tspan>` properties of a character style. `space`: the text's layout bounds
     /// and the map from text space to user space, which character gradients resolve against
-    /// (as on the canvas).
-    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine)) -> Props {
+    /// (as on the canvas). `lines`: how the canvas draws the underline and strikethrough.
+    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine), lines: Option<DecorationMetrics>) -> Props {
         let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
@@ -106,7 +166,7 @@ impl Writer<'_> {
             self.stroke_props(&layer, layer.width, Some(layer.paint_bounds(bounds)), &mut p);
         }
         self.xf = saved;
-        p.extend(css::type_props(st, &len));
+        p.extend(css::type_props(st, &face, lines, &len));
         p
     }
 
@@ -179,7 +239,7 @@ impl Writer<'_> {
         let to_user = self.xf * t.xf;
         let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
             if self.opts.embed_fonts {
-                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay)
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
             } else {
                 own_paint::named_fonts_draw(t, &lay)
             }
@@ -199,11 +259,13 @@ impl Writer<'_> {
             let saved = (w.stroke_first, w.exact_type, w.decimals);
             (w.stroke_first, w.exact_type) = (stroke_first, exact);
             w.decimals = w.decimals.saturating_add(extra_decimals);
+            let carried = std::mem::replace(&mut w.carried, carried_faces(db, t));
             if outlined {
                 w.text_outlines(n, t, &lay);
             } else {
                 w.text(n, t, &lay);
             }
+            w.carried = carried;
             (w.stroke_first, w.exact_type, w.decimals) = saved;
         };
         let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
@@ -586,10 +648,10 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         // The base paint belongs to a written segment, not an inline placeholder or empty run.
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space);
+        let mut base_props = self.char_props(&first.style, space, None);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
-        base_props.retain(|(k, _)| *k != "text-decoration");
+        base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
         let base = TextBase { props: base_props, space, anchored: uniform.is_some() };
         let mut props = base.props.clone();
         if let Some((a, _)) = uniform {
@@ -655,8 +717,8 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         let Some(first_line) = lines.first() else { return };
         let Some(first) = first_line.segs.first().and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space);
-        base_props.retain(|(k, _)| *k != "text-decoration");
+        let mut base_props = self.char_props(&first.style, space, None);
+        base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base_props.clone();
         if rtl {
             props.push(("direction", "rtl".into()));
@@ -745,7 +807,8 @@ impl Writer<'_> {
     /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment with
     /// characters in the file (only the first such segment of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
     /// the style changes nested in it, positioned again only after tabs and inline graphics.
-    /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted.
+    /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted. So is how
+    /// far Character Alignment moves characters from the baseline of the last position given.
     /// `positioned`: false when the caller already positioned the line (an outer `<tspan>`).
     fn text_line(&mut self, s: &mut String, t: &TextObject, line: &[Segment], start: (f64, f64), base: &TextBase, positioned: bool) {
         let fewer = self.opts.fewer_tspans && positioned;
@@ -753,8 +816,8 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan x=\"{}\" y=\"{}\">", self.num(start.0), self.num(start.1)));
         }
         let mut place = !fewer && positioned;
-        // The baseline shift the current text position carries.
-        let mut shift = 0.0;
+        // The last position's `y`, and how far above it the current text position is.
+        let (mut placed_y, mut shift) = (start.1, 0.0);
         for seg in line {
             let Some(run_style) = t.runs.get(seg.run).map(|r| &r.style) else { continue };
             let marker_style;
@@ -772,10 +835,10 @@ impl Writer<'_> {
                 if place {
                     let (x, y) = if base.anchored { start } else { (seg.x, seg.y) };
                     attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
-                    shift = 0.0;
+                    (placed_y, shift) = (y, 0.0);
                     place = false;
                 }
-                attrs.push_str(&self.shift_dy(&mut shift, st));
+                attrs.push_str(&self.shift_dy(&mut shift, st.baseline_shift + (placed_y - seg.y)));
             }
             // After a tab, an inline graphic or a justified word space, and before a character that a
             // reader would draw elsewhere, the next segment is placed.
@@ -788,7 +851,7 @@ impl Writer<'_> {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
             self.note_sources(&st.fill, &st.fill_source_inks);
-            let mut diff = run_diff(&base.props, self.char_props(st, base.space));
+            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st)));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
@@ -803,16 +866,26 @@ impl Writer<'_> {
         }
     }
 
-    /// The `dy` that takes text from baseline shift `shift` to that of `st`; empty where they are the
-    /// same at the file's precision. On a path, `dy` moves the text off the path. `shift` becomes
+    /// The `dy` that takes text from `shift` above its baseline to `to` above it; empty where they are
+    /// the same at the file's precision. On a path, `dy` moves the text off the path. `shift` becomes
     /// what the file has written, so rounding doesn't add up over many changes.
-    fn shift_dy(&self, shift: &mut f64, st: &CharStyle) -> String {
-        let dy = self.num(*shift - st.baseline_shift);
+    fn shift_dy(&self, shift: &mut f64, to: f64) -> String {
+        let dy = self.num(*shift - to);
         if dy == "0" {
             return String::new();
         }
         *shift -= dy.parse::<f64>().unwrap_or(0.0);
         format!(" dy=\"{dy}\"")
+    }
+
+    /// The place in [`Self::fonts`] of `face` as `names` describes it, added when it isn't there yet.
+    fn font_place(&mut self, face: &Arc<FontFace>, names: &css::FaceNames) -> usize {
+        let (family, weight, italic, stretch) = names.description();
+        let place: FontPlace = (face.id(), weight, italic, stretch, css::folded_family(family).collect());
+        *self.font_places.entry(place).or_insert_with(|| {
+            self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: face.clone(), chars: BTreeSet::new() });
+            self.fonts.len() - 1
+        })
     }
 
     /// Record the characters of laid-out type `t` under the faces that supply them, for
@@ -829,6 +902,8 @@ impl Writer<'_> {
         let mut face: Option<Arc<FontFace>> = None;
         // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
         let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
+        // The run and font of the last glyph, and their place in `self.fonts`.
+        let mut last: Option<(usize, u32, usize)> = None;
         for (i, g) in lay.glyphs.iter().enumerate() {
             let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { continue };
             // A colour font's subset would hold no bitmaps or COLR layers: its emoji are left to the
@@ -849,16 +924,14 @@ impl Writer<'_> {
                     names
                 }
             };
-            let (family, weight, italic) = (names.first(), names.weight, names.italic);
-            let stretch = css::font_stretch(st).map(f64::to_bits);
-            let at = self
-                .fonts
-                .iter()
-                .position(|u| u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && u.family == family);
-            let at = at.unwrap_or_else(|| {
-                self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
-                self.fonts.len() - 1
-            });
+            let at = match last {
+                Some((run, id, at)) if (run, id) == (g.run, f.id()) => at,
+                _ => {
+                    let at = self.font_place(f, &names);
+                    last = Some((g.run, f.id(), at));
+                    at
+                }
+            };
             let Some(chars) = self.fonts.get_mut(at).map(|u| &mut u.chars) else { continue };
             // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
             // Caps, the style's Digits, the character a repeat mark is drawn as.
@@ -880,13 +953,15 @@ impl Writer<'_> {
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
     /// subset to its characters (whole when its licence forbids subsetting, left out with a
     /// warning when it forbids embedding or [`ExportOptions::may_embed_whole`] refuses it). Faces
-    /// sharing a description cover their own characters (`unicode-range`); where two of them share
-    /// characters as well, a warning says that browsers draw those in one of the faces.
+    /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
+    /// own characters (`unicode-range`); where two of them share characters as well, a warning says
+    /// that browsers draw those in one of the faces.
     pub(super) fn font_faces(&mut self) -> Vec<String> {
         let uses = std::mem::take(&mut self.fonts);
+        self.font_places.clear();
         let mut rules = Vec::new();
-        fn described(u: &FontUse) -> (&str, u16, bool, Option<u64>) {
-            (&u.family, u.weight, u.italic, u.stretch)
+        fn described_alike(a: &FontUse, b: &FontUse) -> bool {
+            (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
         }
         let mut clashing: Vec<&String> = vec![];
         for (i, u) in uses.iter().enumerate() {
@@ -894,8 +969,8 @@ impl Writer<'_> {
                 .get(..i)
                 .unwrap_or_default()
                 .iter()
-                .any(|o| described(o) == described(u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
-            if clash && !clashing.contains(&&u.family) {
+                .any(|o| described_alike(o, u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
+            if clash && !clashing.iter().any(|f| css::same_family(f, &u.family)) {
                 clashing.push(&u.family);
             }
         }
@@ -920,7 +995,7 @@ impl Writer<'_> {
                 }
                 self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
             }
-            let shared = uses.iter().filter(|o| described(o) == described(u)).count() > 1;
+            let shared = uses.iter().filter(|o| described_alike(o, u)).count() > 1;
             let range = if shared { format!(";unicode-range:{}", unicode_range(&u.chars)) } else { String::new() };
             let stretch = u.stretch.map(|w| format!(";font-stretch:{}%", fmt_num(f64::from_bits(w), 3))).unwrap_or_default();
             let (mime, format) = if font.cff { ("font/otf", "opentype") } else { ("font/ttf", "truetype") };
@@ -965,9 +1040,10 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
-        let mut base = self.char_props(&first_run.style, space);
+        // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
+        let mut base = self.char_props(&first_run.style, space, None);
         // As for straight text, decorations belong to individual runs, not their ancestor.
-        base.retain(|(k, _)| *k != "text-decoration");
+        base.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base.clone();
         self.paint_order(&mut props);
         let (from, to) = t.kind.path_span().unwrap_or((start, 1.0));
@@ -1011,7 +1087,7 @@ impl Writer<'_> {
         let mut shift = 0.0;
         for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
-            let mut diff = run_diff(&base, self.char_props(&run.style, space));
+            let mut diff = run_diff(&base, self.char_props(&run.style, space, None));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
@@ -1022,7 +1098,7 @@ impl Writer<'_> {
                 if before != 0.0 && before.is_finite() {
                     a.push_str(&format!(" dx=\"{}\"", self.num(before)));
                 }
-                a.push_str(&self.shift_dy(&mut shift, &run.style));
+                a.push_str(&self.shift_dy(&mut shift, run.style.baseline_shift));
             }
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
@@ -1176,7 +1252,7 @@ fn initial_value(k: &str) -> Option<&'static str> {
         "stroke-linejoin" => "miter",
         "stroke-miterlimit" => "4",
         "stroke-dashoffset" | "letter-spacing" => "0",
-        "font-kerning" => "auto",
+        "font-kerning" | "font-optical-sizing" => "auto",
         _ => return None,
     })
 }
@@ -1226,6 +1302,43 @@ struct Segment {
     /// A list marker's characters and tab, written in
     /// [`vectorcraft_doc::text::ParaList::marker_style`] of the run's style.
     marker: bool,
+    /// What the canvas draws the run's underline and strikethrough on the line by.
+    lines: Option<LinesBy>,
+}
+
+/// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
+/// run's first glyph there, and the height the glyph stands at. That has its Baseline Shift, and how
+/// far the font moves it from its letter when it is a mark.
+type LinesBy = (u32, f64);
+
+impl Segment {
+    /// The underline and strikethrough of the segment in style `st`, from the segment's own baseline.
+    /// `None` when it has neither, and for turned characters, whose lines the canvas draws as thick and
+    /// as far off as the first one's turn makes them.
+    fn decoration_metrics(&self, st: &CharStyle) -> Option<DecorationMetrics> {
+        let (font, height) = self.lines.filter(|_| (st.underline || st.strikethrough) && st.rotation == 0.0)?;
+        let mut lines = FontDb::global().face_by_id(font)?.decoration_metrics();
+        let em = st.size * st.v_scale / 100.0;
+        if em > 0.0 {
+            lines.underline_offset += (height - (self.y - st.baseline_shift)) / em;
+        }
+        Some(lines)
+    }
+}
+
+/// For each glyph of line `line` of `lay`, what its underline and strikethrough are drawn by.
+/// [`vectorcraft_text::decorations`] draws one of each for the glyphs of one run in a row, a list
+/// marker's apart, by the first of them.
+fn lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> Vec<LinesBy> {
+    let mut row: Option<(usize, bool, LinesBy)> = None;
+    let mut out = Vec::with_capacity(line.glyph_end.saturating_sub(line.glyph_start));
+    for (k, g) in lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default().iter().enumerate() {
+        let marker = lay.marker_of(line.glyph_start + k).is_some();
+        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, g.xf.translation().y), |(.., by)| by);
+        row = Some((g.run, marker, by));
+        out.push(by);
+    }
+    out
 }
 
 /// How far a reader may draw a character from where the layout draws it before the character is
@@ -1282,6 +1395,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
     for line in &lay.lines {
+        let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
         let style = t.para_at(para);
         let split_words = !fewer && !matches!(style.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right);
@@ -1373,6 +1487,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let moved = reader.is_some()
                 && segs.last().is_some_and(|last| (x - pen).abs() > PLACE_TOLERANCE || (g.origin.y - last.y).abs() > PLACE_TOLERANCE);
             pen = x + advance;
+            // A glyph at another height starts a segment: Character Alignment moves a run's characters
+            // by the face that draws each, and not the hyphen where a line breaks.
+            let level = segs.last().is_none_or(|last| (g.origin.y - last.y).abs() <= PLACE_TOLERANCE);
             // A list marker is a segment of its own, and so is the text after it. In horizontally
             // scaled type a tab is a segment apart from the characters before it, so a reader
             // stretching those characters to their width (`textLength`) stretches them alone.
@@ -1380,7 +1497,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let tab_apart = piece == "\t" && (run.style.h_scale - run.style.v_scale).abs() > 1e-9;
             match segs.last_mut() {
                 // The character a repeat mark is drawn as is a segment of its own, stretched to its width.
-                Some(last) if last.run == g.run && !last.brk && !fresh && !moved && last.marker == marker && !tab_apart && repeat.is_none() => {
+                Some(last)
+                    if last.run == g.run && !last.brk && !fresh && !moved && level && last.marker == marker && !tab_apart && repeat.is_none() =>
+                {
                     last.text.push_str(&piece);
                     last.advance += advance;
                     last.brk = brk;
@@ -1390,7 +1509,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                         last.brk |= moved || last.marker != marker;
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
-                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker });
+                    let lines = drawn_by.get(k).copied();
+                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker, lines });
                 }
             }
             tail = set.map(|_| (g.byte, advance));
@@ -1496,6 +1616,8 @@ struct BidiSource {
     /// Each cluster that takes room: its byte offset, its left edge, its advance and whether it is
     /// drawn right to left.
     clusters: Vec<(usize, f64, f64, bool)>,
+    /// What each run's underline and strikethrough are drawn by ([`runs_lines_by`]).
+    drawn_by: BTreeMap<usize, Option<LinesBy>>,
     /// The baseline.
     y: f64,
     /// The side it is anchored at: its paragraph's alignment, with [`Justify::Auto`] resolved by the
@@ -1621,7 +1743,22 @@ fn bidi_source(
         Justify::Auto => Justify::Left,
         justify => justify,
     };
-    Some(BidiSource { chars, clusters, y: y.unwrap_or(line.baseline), justify })
+    Some(BidiSource { chars, clusters, drawn_by: runs_lines_by(lay, line), y: y.unwrap_or(line.baseline), justify })
+}
+
+/// For each run on line `line` of `lay`, what its underline and strikethrough are drawn by
+/// ([`lines_by`]). `None` for a run that other characters part, when the canvas draws the lines of its
+/// parts by glyphs of different fonts or heights: the run is one `<tspan>`, which gives one line.
+fn runs_lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> BTreeMap<usize, Option<LinesBy>> {
+    let mut out: BTreeMap<usize, Option<LinesBy>> = BTreeMap::new();
+    let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+    for (g, by) in glyphs.iter().zip(lines_by(lay, line)) {
+        let known = out.entry(g.run).or_insert(Some(by));
+        if known.is_some_and(|(font, height)| font != by.0 || (height - by.1).abs() > PLACE_TOLERANCE) {
+            *known = None;
+        }
+    }
+    out
 }
 
 /// Whether a reader that takes `lines` of `t` as one paragraph with the base direction `rtl` draws
@@ -1696,7 +1833,9 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
         .chunk_by(|a, b| a.1 == b.1)
         .filter_map(|run| {
             let text = run.iter().map(|c| c.2.as_str()).collect();
-            Some(Segment { run: run.first()?.1, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false })
+            let run = run.first()?.1;
+            let lines = line.drawn_by.get(&run).copied().flatten();
+            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
         })
         .collect();
     BidiLine { segs, at: (x, line.y), anchor }

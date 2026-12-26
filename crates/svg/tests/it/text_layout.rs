@@ -76,6 +76,10 @@ fn assert_run_decorations(on_path: bool) {
                 let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
                 d.insert(Some(d.layers[0].id), 0, n).unwrap();
                 let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+                // The canvas draws no line on a path to give the thickness and place of.
+                let (under, lined) = (first.0 || second.0, first != (false, false) || second != (false, false));
+                assert_eq!(svg.contains("text-decoration-thickness"), lined && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
+                assert_eq!(svg.contains("text-underline-offset"), under && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
                 let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
                 for (content, (underline, strike)) in [("A", first), ("B", second)] {
                     let text = xml
@@ -580,6 +584,319 @@ fn feature_values_write_their_number() {
     assert_eq!(tags.len(), 2, "{svg}");
     assert!(tags[1].contains("font-feature-settings:&quot;salt&quot; 2, &quot;liga&quot; 0, &quot;ss01&quot; 1, &quot;swsh&quot; 12"), "{}", tags[1]);
     assert!(!tags[1].contains("salt=x") && !tags[0].contains("salt"), "{svg}");
+}
+
+/// The SVG of one line of `text` in style `st`.
+fn line_svg(text: &str, st: CharStyle) -> String {
+    export(&area_doc(vec![run(text, st)], 280.0, Justify::Left), &ExportOptions::default())
+}
+
+/// 12 pt type in the Regular style of `family`, tracked by `tracking`.
+fn tracked(family: &str, tracking: f64) -> CharStyle {
+    CharStyle { font_family: family.into(), tracking, ..style(12.0) }
+}
+
+/// Type that sets nothing of its own is written without the settings the tests below look for.
+#[test]
+fn plain_type_writes_no_settings_of_its_own() {
+    for svg in [line_svg("fi Own", style(12.0)), line_svg("Own", tracked("Inter", 0.0))] {
+        assert!(svg.contains("<text"), "{svg}");
+        for property in ["font-feature-settings", "font-optical-sizing", "font-variation-settings", "text-decoration", " dy="] {
+            assert!(!svg.contains(property), "{property}: {svg}");
+        }
+    }
+}
+
+/// The layout draws All Caps with the font's capital forms (`case`), which a reader draws when asked.
+#[test]
+fn all_caps_write_their_capital_forms() {
+    let svg = line_svg("Own", CharStyle { all_caps: true, ..style(12.0) });
+    assert!(svg.contains("OWN") && svg.contains("font-feature-settings:&quot;case&quot; 1"), "{svg}");
+}
+
+/// The capital forms are also written for a font that has them as positions alone (`GPOS`), as one that
+/// only raises its hyphens and parentheses.
+#[test]
+fn all_caps_write_capital_forms_a_font_only_positions() {
+    // The pair kerning test font under a name of its own, its substitutions for capitals under a tag
+    // that nothing asks for and its kerning as its capital forms.
+    let mut font = vectorcraft_text::test_fonts::pair_kerning_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let swaps = [(b"case".to_vec(), b"zzzz".to_vec()), (b"kern".to_vec(), b"case".to_vec()), (utf16("Pairtest"), utf16("Casetest"))];
+    for (from, to) in &swaps {
+        let found: Vec<usize> = (0..font.len()).filter(|&i| font[i..].starts_with(from)).collect();
+        assert!(!found.is_empty(), "{from:?}");
+        for at in found {
+            font[at..at + to.len()].copy_from_slice(to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(font), 1);
+    let st = tracked("Casetest Sans", 0.0);
+    let face = db.style_face(&st).unwrap();
+    assert!(!face.has_substitution_feature(*b"case") && face.has_positioning_feature(*b"case"));
+    let svg = line_svg("a-b", CharStyle { all_caps: true, ..st });
+    assert!(svg.contains("font-feature-settings:&quot;case&quot; 1"), "{svg}");
+}
+
+/// A reader leaves the ligatures and contextual alternates out of letter-spaced type, and the layout
+/// leaves out ligatures alone, from a tracking of its own. The file says which are drawn where the
+/// two differ.
+#[test]
+fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
+    const SERIF: &str = "Source Serif 4";
+    // Drawn as a ligature and as letters, as a reader draws them.
+    for tracking in [0.0, 100.0] {
+        let svg = line_svg("fi", tracked(SERIF, tracking));
+        assert!(svg.contains("<text") && !svg.contains("font-feature-settings"), "{tracking}: {svg}");
+    }
+    let svg = line_svg("fi", tracked(SERIF, 20.0));
+    assert!(svg.contains("font-feature-settings:&quot;liga&quot; 1"), "drawn as a ligature: {svg}");
+    // Tracking that the kerning takes back is no letter spacing, and still keeps the letters apart.
+    let svg = line_svg("fi", CharStyle { kerning: Some(-100.0), ..tracked(SERIF, 100.0) });
+    assert!(svg.contains("font-feature-settings:&quot;liga&quot; 0"), "{svg}");
+    let svg = line_svg("fi", tracked("Inter", 100.0));
+    assert!(svg.contains("font-feature-settings:&quot;calt&quot; 1"), "{svg}");
+    // A setting of the style's own that says the same is written once.
+    let svg = line_svg("fi", CharStyle { features: vec!["liga".into()], ..tracked(SERIF, 20.0) });
+    assert_eq!(svg.matches("liga").count(), 1, "{svg}");
+}
+
+/// Type in a font with an optical size axis is drawn at the font's default optical size, or at the
+/// one its named instance or the style sets, and the file asks for that one.
+#[test]
+fn the_optical_size_type_is_drawn_at_is_written() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    vectorcraft_text::FontDb::global().add_font(optical_size_font().unwrap());
+    let written = |st: CharStyle| {
+        let svg = line_svg("Own", st);
+        (svg.contains("font-optical-sizing:none"), svg.matches("opsz").count(), svg)
+    };
+    let regular = tracked(OPTICAL_SIZE_FAMILY, 0.0);
+    let (off, sizes, svg) = written(regular.clone());
+    assert_eq!((off, sizes), (true, 0), "{svg}");
+    let (off, sizes, svg) = written(CharStyle { font_style: "10pt Bold".into(), ..regular.clone() });
+    assert_eq!((off, sizes), (true, 1), "{svg}");
+    assert!(svg.contains("&quot;opsz&quot; 10"), "{svg}");
+    // The style's own size is no setting of the type once the file is open.
+    let settings = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.font_axes.clone();
+    assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
+    let variable = svg.replace("font-optical-sizing:none", "font-optical-sizing:var(--o, none)");
+    assert!(variable != svg && settings(&variable).is_empty(), "{:?}", settings(&variable));
+    // One set on the type stays a setting, also when it is the size the style has.
+    for (font_style, size) in [("Regular", 20.0), ("Regular", 12.0), ("10pt Bold", 10.0)] {
+        let st = CharStyle { font_style: font_style.into(), font_axes: [("opsz".to_string(), size)].into(), ..regular.clone() };
+        let (off, sizes, svg) = written(st);
+        assert_eq!((off, sizes), (false, 1), "{svg}");
+        assert!(svg.contains(&format!("&quot;opsz&quot; {size}")), "{svg}");
+        assert_eq!(settings(&svg).get("opsz"), Some(&size), "{font_style}: {svg}");
+    }
+}
+
+/// An underline is drawn through the letters that cross it, and the file asks for that beside the
+/// underline alone.
+#[test]
+fn underlined_type_writes_an_unbroken_line() {
+    for (underline, strikethrough) in [(true, false), (true, true), (false, true)] {
+        let svg = line_svg("gypsy", CharStyle { underline, strikethrough, ..style(12.0) });
+        assert!(svg.contains("text-decoration="), "{svg}");
+        assert_eq!(svg.contains("text-decoration-skip-ink:none"), underline, "{svg}");
+    }
+    // The `<text>` around the runs has neither, so the runs that aren't underlined don't either.
+    let runs = vec![run("gyp", CharStyle { underline: true, ..style(12.0) }), run("sy", style(12.0))];
+    let svg = export(&area_doc(runs, 280.0, Justify::Left), &ExportOptions::default());
+    let tags = tspans(&svg);
+    assert_eq!(tags.len(), 2, "{svg}");
+    assert!(tags[0].contains("skip-ink") && !tags[1].contains("skip-ink") && svg.matches("skip-ink").count() == 1, "{svg}");
+}
+
+/// The length in ems that the CSS in `tag` gives `property` as a percentage (`5%`, or
+/// `max(5%, 0.5px)`).
+fn ems(tag: &str, property: &str) -> Option<f64> {
+    let (_, value) = tag.split_once(&format!("{property}:"))?;
+    let (percent, _) = value.strip_prefix("max(").unwrap_or(value).split_once('%')?;
+    percent.parse::<f64>().ok().map(|v| v / 100.0)
+}
+
+/// Asserts that the SVG of `d`, a line of underlined runs, gives each run the underline that the
+/// canvas draws: as thick, and as far below the baseline.
+#[track_caller]
+fn assert_underlines_written(name: &str, d: &Document) {
+    let t = the_text(d);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    let svg = export(d, &ExportOptions::default());
+    let tags: Vec<&str> = tspans(&svg).into_iter().filter(|tag| tag.contains("underline")).collect();
+    assert!(!bars.is_empty() && tags.len() == bars.len(), "{name}: {} bars: {svg}", bars.len());
+    for ((run, bar), tag) in bars.iter().zip(tags) {
+        let bar = craft_geom::kurbo::Shape::bounding_box(bar);
+        let first = lay.glyphs.iter().find(|g| g.run == *run).unwrap();
+        let st = &t.runs[*run].style;
+        let em = st.size * st.v_scale / 100.0;
+        let points = |property: &str| em * ems(tag, property).unwrap_or_else(|| panic!("{name}, {property}: {svg}"));
+        let written = [points("text-decoration-thickness"), points("text-underline-offset")];
+        let drawn = [bar.height(), bar.y0 - (first.xf * Point::ZERO).y];
+        assert!(written.iter().zip(drawn).all(|(a, b)| (a - b).abs() < 1e-4), "{name}: {written:?} for {drawn:?}: {svg}");
+    }
+    let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(back.runs.iter().any(|r| r.style.underline), "{name}: {svg}");
+}
+
+/// A reader draws an underline by its own choice of thickness and place unless the file gives them,
+/// as shares of the run's height, which its Vertical Scale is part of.
+#[test]
+fn underlined_type_writes_the_thickness_and_place_of_its_line() {
+    let lined = |st: CharStyle| CharStyle { underline: true, ..st };
+    for (name, runs) in [
+        ("plain", vec![run("gypsy", lined(style(12.0)))]),
+        ("scaled", vec![run("gypsy", lined(CharStyle { h_scale: 150.0, v_scale: 80.0, ..style(20.0) }))]),
+        ("raised", vec![run("gypsy", lined(CharStyle { baseline_shift: 4.0, ..style(20.0) }))]),
+        ("two sizes and fonts", vec![run("Own ", lined(style(24.0))), run("gypsy", lined(tracked("Inter", 0.0)))]),
+    ] {
+        assert_underlines_written(name, &area_doc(runs, 280.0, Justify::Left));
+    }
+    let hebrew = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc", |t| t.runs[0].style.underline = true);
+    assert!(text_tag(&export(&hebrew, &ExportOptions::default())).contains(" direction=\"rtl\""));
+    assert_underlines_written("right to left", &hebrew);
+    let turned = line_svg("gypsy", lined(CharStyle { rotation: 30.0, ..style(20.0) }));
+    let given = ["text-decoration=\"underline\"", "thickness", "underline-offset"].map(|part| turned.contains(part));
+    assert_eq!(given, [true, false, false], "turned characters: {turned}");
+}
+
+/// Every styling writes the lines' thickness and place as CSS, which SVG has no attributes for. SVG
+/// Tiny 1.2 has no CSS: they are left out, with a warning.
+#[test]
+fn the_thickness_and_place_of_lines_are_css() {
+    use vectorcraft_svg::{Profile, Styling, export_full};
+    let d = area_doc(vec![run("gypsy", CharStyle { underline: true, ..style(12.0) })], 280.0, Justify::Left);
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        // An entity's value has `%` as a reference.
+        let svg = export(&d, &ExportOptions { styling, ..Default::default() }).replace("&#37;", "%");
+        for property in ["text-decoration-thickness", "text-underline-offset"] {
+            assert_eq!(ems(&svg, property), Some(0.05), "{styling:?}, {property}: {svg}");
+            assert!(!svg.contains(&format!(" {property}=")), "{styling:?}, {property}: {svg}");
+        }
+    }
+    let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+    let svg = &tiny.svg;
+    assert!(svg.contains("text-decoration=\"underline\"") && !svg.contains("thickness") && !svg.contains("underline-offset"), "{svg}");
+    assert!(tiny.warnings.iter().any(|w| w.contains("thickness and place of underlines")), "{:?}", tiny.warnings);
+}
+
+/// One thickness goes for every line of a style: where the font's underline and strikethrough differ
+/// in thickness, type with both leaves it to the reader. A strikethrough has no place to give.
+#[test]
+fn a_thickness_is_written_where_it_is_that_of_every_line() {
+    const FAMILY: &str = "SVGUnequalLines";
+    let mut font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "1.0", FAMILY)).unwrap();
+    // Twice the thickness of the strikethrough (`yStrikeoutSize` in the font's OS/2 table).
+    let table = font[12..].chunks(16).find(|r| r.starts_with(b"OS/2")).map(|r| u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as usize).unwrap();
+    font[table + 26..table + 28].copy_from_slice(&100u16.to_be_bytes());
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    for (family, underline, strikethrough, thickness) in [
+        ("Source Sans 3", true, true, Some(0.05)),
+        ("Source Sans 3", false, true, Some(0.05)),
+        (FAMILY, true, false, Some(0.05)),
+        (FAMILY, false, true, Some(0.1)),
+        (FAMILY, true, true, None),
+    ] {
+        let svg = line_svg("Own", CharStyle { underline, strikethrough, ..tracked(family, 0.0) });
+        let written = (ems(&svg, "text-decoration-thickness"), ems(&svg, "text-underline-offset"));
+        assert_eq!(written, (thickness, underline.then_some(0.05)), "{family}, {underline}, {strikethrough}: {svg}");
+    }
+}
+
+/// A file whose lines have another thickness and place opens with the lines, drawn as the font's.
+#[test]
+fn a_file_with_lines_of_its_own_thickness_opens() {
+    let style = "text-decoration:underline;text-decoration-thickness:3px;text-underline-offset:9px";
+    let text = format!("<text x=\"5\" y=\"30\" style=\"{style}\">Own</text>");
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\">{text}</svg>");
+    let t = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(t.runs[0].style.underline && !t.runs[0].style.strikethrough, "{:?}", t.runs[0].style);
+}
+
+/// Smaller characters that Character Alignment moves off the baseline are written where they are
+/// drawn: at a `y` of their own where each run is placed, and with a `dy`, their baseline shift
+/// included, in a line that is placed once.
+#[test]
+fn character_alignment_moves_smaller_characters_in_every_line() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, baseline_shift: 3.0, ..style(12.0) };
+    let runs = || vec![run("A", style(24.0)), run("b", small.clone()), run("C", style(24.0))];
+    for (name, justify, fewer_tspans) in [("placed", Justify::Left, false), ("anchored", Justify::Center, false), ("fewer", Justify::Left, true)] {
+        let d = area_doc(runs(), 200.0, justify);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &the_text(&d));
+        assert_eq!(lay.glyphs.len(), 3, "{name}");
+        let [a, b, c] = [0, 1, 2].map(|i| lay.glyphs[i].origin.y);
+        assert!((b - a).abs() > 1.0 && (c - a).abs() < 1e-9, "{name}: the small character is off the baseline: {a}, {b}");
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let shifts: Vec<f64> = tspans(&svg).iter().filter_map(|tag| attr(tag, "dy")).collect();
+        let expected = if name == "placed" { vec![-3.0] } else { vec![b - a - 3.0, a - b + 3.0] };
+        assert_eq!(shifts.len(), expected.len(), "{name}: {svg}");
+        assert!(shifts.iter().zip(&expected).all(|(at, to)| (at - to).abs() < 0.02), "{name}: {shifts:?} for {expected:?}: {svg}");
+    }
+}
+
+/// The hyphen where a line breaks stands on the baseline, beside smaller characters that Character
+/// Alignment moves off it, and the file writes it there.
+#[test]
+fn a_line_break_hyphen_stays_on_the_baseline_beside_aligned_characters() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, ..style(12.0) };
+    let d = area_doc(vec![run("A ", style(24.0)), run("hyphen\u{ad}ation", small)], 70.0, Justify::Left);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &the_text(&d));
+    assert_eq!(lay.lines.len(), 2, "the word breaks once");
+    let svg = export(&d, &ExportOptions { fewer_tspans: true, ..Default::default() });
+    let pieces: Vec<(&str, &str)> = svg.split("<tspan").skip(1).filter_map(|p| p.split_once('>')).collect();
+    let shift = |text: &str| pieces.iter().find(|(_, t)| t.starts_with(text)).and_then(|(tag, _)| attr(tag, "dy"));
+    let moved = shift("hyphen<").unwrap_or_else(|| panic!("the word is moved: {svg}"));
+    assert!(moved.abs() > 1.0, "{svg}");
+    assert_eq!(shift("-<"), Some(-moved), "{svg}");
+}
+
+/// The underline of a run whose characters stand at two heights is one straight line on the canvas,
+/// and each piece of the run in the file gives it at the same height.
+#[test]
+fn the_underline_of_a_run_at_two_heights_is_one_line() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, underline: true, ..style(12.0) };
+    let svg = export(&area_doc(vec![run("A ", style(24.0)), run("hyphen\u{ad}ation", small)], 70.0, Justify::Left), &ExportOptions::default());
+    let pieces: Vec<(&str, &str)> = svg.split("<tspan").skip(1).filter_map(|p| p.split_once('>')).collect();
+    let place = |text: &str| {
+        let (tag, _) = pieces.iter().find(|(_, t)| t.starts_with(text)).unwrap_or_else(|| panic!("{text}: {svg}"));
+        let y = attr(tag, "y").unwrap_or_else(|| panic!("{text} is placed: {svg}"));
+        (y, y + 12.0 * ems(tag, "text-underline-offset").unwrap_or_else(|| panic!("{text} is underlined: {svg}")))
+    };
+    let ((word, line), (hyphen, beside)) = (place("hyphen<"), place("-<"));
+    assert!((word - hyphen).abs() > 1.0, "the word is off the hyphen's baseline: {svg}");
+    assert!((line - beside).abs() < 0.02, "{line} and {beside}: {svg}");
+}
+
+/// The font features a file has open as the settings they were written from.
+#[test]
+fn font_features_open_as_the_settings_they_were_written_from() {
+    use vectorcraft_doc::GlyphForm;
+    const SERIF: &str = "Source Serif 4";
+    let listed = |tag: &str, tracking: f64| CharStyle { features: vec![tag.into()], ..tracked(SERIF, tracking) };
+    for (name, st) in [
+        ("All Caps", CharStyle { all_caps: true, ..style(12.0) }),
+        ("Proportional Metrics", CharStyle { proportional_metrics: true, ..style(12.0) }),
+        ("a glyph form", CharStyle { glyph_form: GlyphForm::Jis78, ..style(12.0) }),
+        ("no ligatures", listed("-liga", 0.0)),
+        ("ligatures in widely spaced type", listed("liga", 100.0)),
+        ("a drawn ligature in letter-spaced type", tracked(SERIF, 20.0)),
+        ("no contextual alternates", CharStyle { features: vec!["-calt".into()], ..tracked("Inter", 0.0) }),
+        ("contextual alternates in letter-spaced type", tracked("Inter", 100.0)),
+        ("discretionary ligatures", listed("dlig", 0.0)),
+        ("an alternate by number", listed("salt=2", 0.0)),
+    ] {
+        let svg = line_svg("OFFICE", st.clone());
+        assert!(svg.contains("font-feature-settings"), "{name}: {svg}");
+        let back = the_text(&vectorcraft_svg::import(&svg).unwrap()).runs.remove(0);
+        assert_eq!(back.text, "OFFICE", "{name}");
+        let settings = |st: &CharStyle| (st.all_caps, st.proportional_metrics, st.glyph_form, st.features.clone());
+        assert_eq!(settings(&back.style), settings(&st), "{name}: {svg}");
+        assert!((back.style.tracking - st.tracking).abs() < 0.1, "{name}: {}", back.style.tracking);
+    }
 }
 
 /// Identically styled runs retain their own language, even when SVG export uses fewer spans.

@@ -28,7 +28,7 @@ use craft_svg::tree::usvg::roxmltree;
 use super::colors::{Given, Unread};
 use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments};
 use super::prepass::without_sheets;
-use super::{Edits, SVG_NS, budget};
+use super::{Edits, SVG_NS, budget, text};
 
 /// The most bytes a value may have once its `var()`s are replaced: properties that each hold the
 /// one before twice double in size. Past it a value can't be used, as in browsers, which have
@@ -52,7 +52,7 @@ const MAX_AT_USES: usize = 4 << 20;
 const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 59] = [
+const PROPERTIES: [(&str, &str); 61] = [
     ("alignment-baseline", "baseline"),
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
@@ -70,7 +70,9 @@ const PROPERTIES: [(&str, &str); 59] = [
     ("flood-color", "black"),
     ("flood-opacity", "1"),
     ("font-family", "inherit"),
+    ("font-feature-settings", "inherit"),
     ("font-kerning", "inherit"),
+    ("font-optical-sizing", "inherit"),
     ("font-size", "inherit"),
     ("font-stretch", "inherit"),
     ("font-style", "inherit"),
@@ -173,6 +175,12 @@ fn tokens(value: &str) -> Vec<Token<'_>> {
 pub(super) fn is_valid(value: &str) -> bool {
     let names_one = |t: &Token| !matches!(t, Token::Var(name, _) if !name.starts_with("--") || name.contains(char::is_whitespace));
     !has_var(value) || value.len() <= MAX_VALUE && tokens(value).iter().all(names_one)
+}
+
+/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var()`? One in quotes is
+/// text. None longer than [`MAX_VALUE`] does, and those aren't searched.
+pub(super) fn has_reference(value: &str) -> bool {
+    value.len() <= MAX_VALUE && has_var(value) && tokens(value).iter().any(|t| matches!(t, Token::Var(..)))
 }
 
 /// Does `css` have a `var(`, in any case?
@@ -578,12 +586,15 @@ impl<'a, 'i> Walk<'a, 'i> {
                 // usvg doesn't read `initial`, and gives an inherited property its initial value then.
                 "initial" if unset != "inherit" => unset.to_string(),
                 // Text import takes one for the inherited size and weight.
-                "initial" if name == "font-size" => "medium".into(),
+                "initial" if name == "font-size" => css::initial_font_size(),
+                "initial" if name == "font-optical-sizing" => "auto".into(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
                 _ if font.is_some() => {
                     css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
                 }
+                // It counts as not set, and nothing it overrode is used instead.
+                _ if !text::is_value(name, v.trim()) => unset.to_string(),
                 _ => self.colors.read(name, v.trim(), counts).unwrap_or_else(|| unset.to_string()),
             },
             Err(name) => {
@@ -597,8 +608,12 @@ impl<'a, 'i> Walk<'a, 'i> {
 
     /// `value` of property `name` as it is written on the last element entered. usvg passes over
     /// `color:inherit` where no element above has a `color`: nothing is above the root, and
-    /// [`resolve`] gives the root one for the others.
+    /// [`resolve`] gives the root one for the others. It takes `font-size:inherit` for the length above as
+    /// written, and one in `em` would count twice.
     fn written(&mut self, name: &str, value: String) -> String {
+        if name == "font-size" && value == "inherit" {
+            return css::INHERITED_FONT_SIZE.into();
+        }
         if name != "color" || value != "inherit" {
             return value;
         }
@@ -653,7 +668,9 @@ impl<'a, 'i> Walk<'a, 'i> {
             let wins = |d: &String| parse_decls(d).iter().all(|(name, value, _)| declared.get(name).is_none_or(|v| v == value));
             let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
             // One usvg can't read whole goes last, where it would win over those that override it.
-            let kept = kept.filter(|d| is_whole(d) || wins(d));
+            // An overridden `inherit` is left out: usvg gives it the importance of the value above.
+            let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value.eq_ignore_ascii_case("inherit"));
+            let kept = kept.filter(|d| is_whole(d) && !inherits(d) || wins(d));
             let (whole, partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }
@@ -968,6 +985,15 @@ mod tests {
         assert!(copied > 0 && copied <= MAX_AT_USES, "{copied}");
         let warnings = resolve_all(&svg).unwrap().warnings;
         assert!(warnings.len() == 1 && warnings[0].len() < 200, "{warnings:?}");
+    }
+
+    /// The initial value of `font-optical-sizing` is `auto`: CSS doesn't read `normal` there.
+    #[test]
+    fn an_initial_optical_sizing_is_auto() {
+        for property in ["font-optical-sizing", "font"] {
+            let out = resolved("font-optical-sizing:none", &format!(r#"<text style="{property}:var(--missing,initial)">H</text>"#));
+            assert!(out.svg.contains("font-optical-sizing:auto") && !out.svg.contains("font-optical-sizing:normal"), "{property}: {}", out.svg);
+        }
     }
 
     #[test]

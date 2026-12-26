@@ -12,10 +12,19 @@
 //! A value with a `var()` stays as it is: whether it can be read depends on the element, and
 //! [`variables`](super::variables) reads the color it gives ([`Given`]). So does an attribute whose
 //! change a style sheet would tell (`[fill="currentcolor"]`).
+//!
+//! `revert-layer` in a `style` attribute, for any property, is taken out here with the declarations it
+//! rolls back ([`css::without_rolled_back`]), so that what the style sheets set applies.
+//!
+//! usvg passes over a `font` that is a keyword (`font:initial`) too. The font size it gives is written
+//! after it: lengths in `em` depend on it. Of several important sizes usvg keeps the first, so the one
+//! that wins is written before the others.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
@@ -35,14 +44,18 @@ pub(crate) fn is_color(prop: &str) -> bool {
 /// The elements whose `fill` says what an animation leaves behind.
 const ANIMATIONS: [&str; 5] = ["animate", "animateColor", "animateMotion", "animateTransform", "set"];
 
-/// What a color property's value is.
+/// What the value of a [`declaration`] is.
 #[derive(Debug, PartialEq)]
 enum Reading {
     /// Read as it is written.
     Kept,
     /// Read when written this way.
     As(String),
-    /// Not a color import can read.
+    /// Read with this declaration after it, and whether that has its importance.
+    With(String, bool),
+    /// A font size, read without its importance.
+    Unimportant,
+    /// Not a color import can read, or no font size.
     Unread,
 }
 
@@ -70,9 +83,31 @@ fn unset(prop: &str) -> &'static str {
     if is_inherited(prop) { "inherit" } else { initial(prop) }
 }
 
-/// `value` of property `prop` ([`COLORS`]).
+/// Font size `v` as usvg reads it.
+fn written_size(v: &str) -> &str {
+    if v.eq_ignore_ascii_case("inherit") { css::INHERITED_FONT_SIZE } else { v }
+}
+
+/// The names of font sizes that usvg reads.
+const NAMED_SIZES: [&str; 9] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"];
+
+/// Font size `v` ([`written_size`]) when usvg reads it: a length of up to [`MAX_SIZE`] bytes or one of
+/// [`NAMED_SIZES`].
+fn read_size(v: &str) -> Option<String> {
+    let size = Some(written_size(v)).filter(|size| size.len() <= MAX_SIZE)?;
+    let is_length = || svgtypes::Length::from_str(size).is_ok_and(|l| l.number >= 0.0);
+    (NAMED_SIZES.contains(&size) || is_length()).then(|| size.to_string())
+}
+
+/// `value` of property `prop`, one of [`COLORS`], `font-size` or the `font` of a [`declaration`].
 fn read(prop: &str, value: &str) -> Reading {
     let v = value.trim();
+    match prop {
+        "font" => return Reading::With(format!("font-size:{}", written_size(v)), true),
+        "font-size" if !css::may_be_value(prop, v) => return Reading::Unread,
+        "font-size" => return Reading::Kept,
+        _ => {}
+    }
     let kept = match v {
         "inherit" => true,
         "currentColor" => prop != "color",
@@ -307,11 +342,26 @@ fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
     out
 }
 
-/// The declaration of a color in `text`: its property ([`COLORS`]), value and importance.
+/// The declaration of a color or a `font-size` in `text`: its property, value and importance. For a
+/// `font` that is a keyword ([`css::is_font_keyword`]), the value is the font size it gives.
 fn declaration(text: &str) -> Option<(String, String, bool)> {
-    let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
-    let is_color = if text.contains("/*") { name(&strip_comments(text)) } else { name(text) };
-    parse_decls(text).into_iter().next().filter(|_| is_color)
+    let css = if text.contains("/*") { Cow::Owned(strip_comments(text)) } else { Cow::Borrowed(text) };
+    let (name, value) = css.split_once(':')?;
+    let name = name.trim();
+    if COLORS.iter().any(|c| c.eq_ignore_ascii_case(name)) || name.eq_ignore_ascii_case("font-size") {
+        return parse_decls(&css).into_iter().next();
+    }
+    // `!important` may follow the keyword.
+    let is_keyword = name.eq_ignore_ascii_case("font") && css::is_font_keyword(value.split('!').next().unwrap_or_default());
+    let size = parse_decls(if is_keyword { &css } else { "" }).into_iter().find(|(k, ..)| k == "font-size")?;
+    Some(("font".into(), size.1, size.2))
+}
+
+/// Is `text` the declaration of an important `font` that isn't a keyword?
+fn is_important_font(text: &str) -> bool {
+    let css = strip_comments(text);
+    let is_font = css.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("font"));
+    is_font && declaration(&css).is_none() && parse_decls(&css).iter().any(|(.., important)| *important)
 }
 
 /// `css` past the white space and comments it starts with.
@@ -323,11 +373,11 @@ fn past_comments(css: &str) -> &str {
     rest
 }
 
-/// `css` without the declarations of colors that `reading` (given the property, the value and the
-/// importance) says can't be read, and with the others written as it says. For a style sheet, `blocks`
-/// is how many blocks are open where `css` starts, and becomes how many are where it ends: outside
-/// them are selectors, not declarations. It is `None` for a `style` attribute. `None` when `css` has
-/// nothing to change.
+/// `css` without the declarations that `reading` (given the property, the value and the importance of
+/// each [`declaration`]) says can't be read, and with the others written as it says. For a style sheet,
+/// `blocks` is how many blocks are open where `css` starts, and becomes how many are where it ends:
+/// outside them are selectors, not declarations. It is `None` for a `style` attribute. `None` when `css`
+/// has nothing to change.
 fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str, &str, bool) -> Reading) -> Option<String> {
     // Each segment, and whether it is where declarations are.
     let mut parts = vec![];
@@ -357,6 +407,12 @@ fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str
             // `inherit`, over the later one.
             Reading::As(v) if v == "inherit" && !important && later.contains(&prop) => String::new(),
             Reading::As(v) => format!("{prop}:{v}{}", if important { "!important" } else { "" }),
+            // `inherit` would take the importance of the parent's size.
+            Reading::Unimportant => format!("{prop}:{}", written_size(&value)),
+            Reading::With(after, as_important) => {
+                edits.push((range.end..range.end, format!(";{after}{}", if important && as_important { "!important" } else { "" })));
+                continue;
+            }
             Reading::Kept => {
                 later.insert(prop);
                 continue;
@@ -493,9 +549,15 @@ struct Pass<'s> {
     changed: bool,
     /// The document's [`selectors`].
     selectors: Option<Vec<simplecss::Selector<'s>>>,
-    /// The document's cascade, and which of [`COLORS`] each of its rules, and any of those it doesn't
-    /// support, sets to a color that can be read, made when they are asked for.
-    styles: OnceCell<(Styles, Vec<[bool; COLORS.len()]>, [bool; COLORS.len()])>,
+    /// The document's cascade, made when it is asked for.
+    cascade: OnceCell<Styles>,
+    /// Which of [`COLORS`] each of the cascade's rules, and any of those it doesn't support, sets to a
+    /// color that can be read, made when they are asked for.
+    set_colors: OnceCell<(Vec<[bool; COLORS.len()]>, [bool; COLORS.len()])>,
+    /// [`Pass::sizes_clash`], worked out when it is asked for.
+    sizes_clash: OnceCell<bool>,
+    /// [`Pass::ruled_sizes`].
+    ruled_sizes: Option<HashMap<roxmltree::NodeId, String>>,
     /// The document's [`servers`].
     servers: HashSet<&'s str>,
     /// The document's [`important`] properties.
@@ -509,14 +571,91 @@ struct Pass<'s> {
     unread: Cell<bool>,
 }
 
-/// The inherited properties ([`COLORS`]) that something in `xml` sets with `!important`. usvg takes
-/// that along with `inherit`, and no later declaration overrides it then.
+/// The inherited properties ([`COLORS`]) that something in `xml` sets with `!important`, `font` when it is
+/// set to a keyword so, and `font-size` when it is set to `inherit` so. usvg takes that along with
+/// `inherit`, and no later declaration overrides it then.
 fn important(xml: &roxmltree::Document) -> HashSet<String> {
     let in_sheets = sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text());
     let all = in_sheets.chain(xml.descendants().filter_map(css::style));
     let declared = |css: &str| segments(css).into_iter().filter_map(|(range, _)| declaration(css.get(range)?)).collect::<Vec<_>>();
     let found = all.filter(|css| css.to_ascii_lowercase().contains("important")).flat_map(declared);
-    found.filter(|(prop, _, important)| *important && is_inherited(prop)).map(|(prop, ..)| prop).collect()
+    let counts = |prop: &str, value: &str| is_inherited(prop) || prop == "font" || (prop == "font-size" && value.eq_ignore_ascii_case("inherit"));
+    found.filter(|(prop, value, important)| *important && counts(prop, value)).map(|(prop, ..)| prop).collect()
+}
+
+/// The declarations `css` after an important font size `size`, which usvg takes over any other of theirs.
+fn with_size_first(size: &str, css: &str) -> String {
+    format!("font-size:{size}!important;{css}")
+}
+
+/// The most bytes of a font size that [`Sizes`] compares.
+const MAX_SIZE: usize = 64;
+
+/// The important font sizes that some declarations set, those of a `font` among them.
+#[derive(Clone)]
+struct Sizes {
+    /// The first of them, empty when it is longer than [`MAX_SIZE`].
+    first: Rc<str>,
+    /// The last of them, empty when it is longer than [`MAX_SIZE`].
+    last: Rc<str>,
+    /// They aren't all the same, or one is longer than [`MAX_SIZE`].
+    differ: bool,
+    /// One is as a `font` keyword gives it.
+    keyword: bool,
+    /// One is that of a `font` with a `var()` ([`css::UNSPLIT_FONT`]), not known yet.
+    unsplit: bool,
+}
+
+impl Sizes {
+    /// Those of declarations `block`, if it sets any. One that isn't a size sets none.
+    fn of(block: &[(String, String, bool)]) -> Option<Self> {
+        let is_size = |prop: &str, value: &str| prop == "font-size" && css::may_be_value(prop, value);
+        let sizes = css::counted(block.iter()).filter(|(prop, value, important)| *important && is_size(prop, value));
+        let each = sizes.map(|(_, size, _)| {
+            let read = (size.len() <= MAX_SIZE).then_some(size.as_str());
+            // The inherited size may be written as a length already ([`css::without_rolled_back`]).
+            let keyword = read.is_some_and(|v| written_size(v) == css::INHERITED_FONT_SIZE || v == css::initial_font_size());
+            let first: Rc<str> = read.unwrap_or_default().into();
+            Self { last: first.clone(), first, differ: read.is_none(), keyword, unsplit: size.starts_with(css::UNSPLIT_FONT) }
+        });
+        each.reduce(Self::and)
+    }
+
+    /// These and `more`.
+    fn and(self, more: Self) -> Self {
+        Self {
+            differ: self.differ || more.differ || self.first != more.first,
+            keyword: self.keyword || more.keyword,
+            unsplit: self.unsplit || more.unsplit,
+            first: self.first,
+            last: more.last,
+        }
+    }
+
+    /// The one that wins where a single block sets them, the last ([`read_size`]).
+    fn winner(&self) -> Option<String> {
+        read_size(&self.last)
+    }
+
+    /// May an important size written after a `font` keyword take the place of the one that wins? usvg keeps
+    /// the first important one.
+    fn clash(&self) -> bool {
+        self.keyword && self.differ
+    }
+}
+
+/// The rules of `styles` with a selector it doesn't support and usvg does, that set important font sizes:
+/// the selector, the place and the sizes of each. `unsupported` is what [`Styles::of_rules`] gives for them
+/// with [`Sizes::of`]. usvg drops the rules with the other selectors.
+fn usvg_sizes<'a>(styles: &'a Styles, unsupported: &'a [Option<Sizes>]) -> Vec<(simplecss::Selector<'a>, css::Place, &'a Sizes)> {
+    let read = |((selector, source), sizes): ((&'a str, (usize, usize)), &'a Option<Sizes>)| {
+        // One that starts with a combinator isn't a selector.
+        let sizes = sizes.as_ref().filter(|_| !selector.starts_with(['>', '+', '~']))?;
+        let selector = simplecss::Selector::parse(selector)?;
+        let [ids, classes, types] = selector.specificity().map(u32::from);
+        Some((selector, ((ids, classes, types), source), sizes))
+    };
+    styles.unsupported().zip(unsupported).filter_map(read).collect()
 }
 
 impl Pass<'_> {
@@ -530,7 +669,7 @@ impl Pass<'_> {
     /// [`read_in`] the document, noting a color that can't be.
     fn read(&self, prop: &str, value: &str) -> Reading {
         let reading = read_in(&self.servers, prop, value);
-        if reading == Reading::Unread {
+        if reading == Reading::Unread && is_color(prop) {
             self.unread.set(true);
         }
         reading
@@ -549,19 +688,90 @@ impl Pass<'_> {
             }
             set
         };
-        let (styles, by_rule, others) = self.styles.get_or_init(|| {
-            let styles = Styles::new(n.document());
-            let (by_rule, unsupported) = styles.of_rules(sets);
+        let (by_rule, others) = self.set_colors.get_or_init(|| {
+            let (by_rule, unsupported) = self.cascade(n).of_rules(sets);
             let others = std::array::from_fn(|at| unsupported.iter().any(|set| set.get(at) == Some(&true)));
-            (styles, by_rule, others)
+            (by_rule, others)
         });
         let has = |set: &[bool; COLORS.len()]| set.get(at) == Some(&true);
-        has(others) || styles.matches_any(n, |i| by_rule.get(i).is_some_and(has))
+        has(others) || self.cascade(n).matches_any(n, |i| by_rule.get(i).is_some_and(has))
+    }
+
+    /// The cascade of the document of `n`.
+    fn cascade(&self, n: XNode) -> &Styles {
+        self.cascade.get_or_init(|| Styles::new(n.document()))
+    }
+
+    /// Do the important font sizes of an element of the document of `n` clash ([`Sizes::clash`]), one of them
+    /// set by a rule? A rule whose selector [`Styles`] doesn't support may match any element. Yes when it
+    /// takes too many tests to tell.
+    fn sizes_clash(&self, n: XNode) -> bool {
+        *self.sizes_clash.get_or_init(|| {
+            let (by_rule, unsupported) = self.cascade(n).of_rules(Sizes::of);
+            let anywhere = unsupported.into_iter().flatten().reduce(Sizes::and);
+            let mut tests = 0;
+            n.document().descendants().filter(is_colored).any(|n| {
+                let has_size = |i: usize| by_rule.get(i).is_some_and(Option::is_some);
+                let Some(rules) = self.cascade(n).matching(n, has_size, &mut tests, budget::MAX_SELECTOR_TESTS) else { return true };
+                let ruled = rules.into_iter().filter_map(|i| by_rule.get(i)?.clone()).chain(anywhere.clone()).reduce(Sizes::and);
+                let own = || css::style(n).and_then(|css| self.own_sizes(css));
+                ruled.is_some_and(|ruled| ruled.clash() || own().is_some_and(|own| ruled.and(own).clash()))
+            })
+        })
+    }
+
+    /// Where the important font sizes of an element of `xml` clash ([`Pass::sizes_clash`]), the size that
+    /// wins on each element a rule gives an important one. It goes first in the element's `style`, and the
+    /// rules' own are written without `!important`: usvg would keep the first of them. `None` when none
+    /// clash, or an element can't have its size written.
+    fn ruled_sizes(&self, xml: &roxmltree::Document) -> Option<HashMap<roxmltree::NodeId, String>> {
+        if !["font", "font-size"].iter().any(|prop| self.important.contains(*prop)) || !self.sizes_clash(xml.root_element()) {
+            return None;
+        }
+        // The importance of the size a `font` gives can't be taken from it alone.
+        let mut in_sheets = sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text());
+        if in_sheets.any(|css| segments(css).into_iter().any(|(range, _)| css.get(range).is_some_and(is_important_font))) {
+            return None;
+        }
+        let styles = self.cascade(xml.root_element());
+        let (by_rule, unsupported) = styles.of_rules(Sizes::of);
+        if by_rule.iter().chain(&unsupported).flatten().any(|sizes| sizes.unsplit) {
+            return None;
+        }
+        let others = usvg_sizes(styles, &unsupported);
+        let has_size = |i: usize| by_rule.get(i).is_some_and(Option::is_some);
+        let (mut tests, mut sizes) = (0, HashMap::new());
+        for n in xml.descendants().filter(is_colored) {
+            let rules = styles.matching(n, has_size, &mut tests, budget::MAX_SELECTOR_TESTS)?;
+            let mut found: Vec<(css::Place, &Sizes)> =
+                rules.into_iter().filter_map(|i| Some((styles.place(i)?, by_rule.get(i)?.as_ref()?))).collect();
+            for (selector, place, sizes) in &others {
+                if budget::selector_matches(selector, n, &mut tests, budget::MAX_SELECTOR_TESTS)? {
+                    found.push((*place, *sizes));
+                }
+            }
+            let Some((_, ruled)) = found.into_iter().max_by_key(|(place, _)| *place) else { continue };
+            // One in an entity's declaration, before the root, may stand for several.
+            let in_entity = n.range().start < xml.root_element().range().start;
+            // An important size of its own wins over those of the rules.
+            let own = css::style(n).and_then(|css| self.own_sizes(css));
+            if in_entity || own.as_ref().is_some_and(|own| own.unsplit) {
+                return None;
+            }
+            sizes.insert(n.id(), own.as_ref().unwrap_or(ruled).winner()?);
+        }
+        Some(sizes)
     }
 
     /// Edit the style sheet `<style>` element `n` holds.
     fn sheet(&mut self, n: XNode) {
-        let reading = |prop: &str, value: &str, _| match self.read(prop, value) {
+        let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value) {
+            // The `style` of each element it matches has the one that wins.
+            Reading::Kept if prop == "font-size" && (important || value.eq_ignore_ascii_case("inherit")) && self.ruled_sizes.is_some() => {
+                Reading::Unimportant
+            }
+            // Any important size overrides it then.
+            Reading::With(after, _) if important && self.sizes_clash(n) => Reading::With(after, false),
             // `inherit` has the importance of the parent's color, not that of its declaration.
             Reading::As(v) if v == "inherit" && self.important.contains(prop) => {
                 self.kept.borrow_mut().insert(prop.to_string());
@@ -631,13 +841,29 @@ impl Pass<'_> {
         }
     }
 
+    /// `style`, the text of a `style` attribute, with the values that `revert-layer` brings back left to
+    /// the rules and the attributes ([`css::without_rolled_back`]), for every cascade after this one.
+    /// `None` when it has no `revert-layer`.
+    fn reverted(&self, style: &str) -> Option<String> {
+        css::without_rolled_back(style, |prop, value| {
+            css::may_be_value(prop, value) && (!is_color(prop) || read_in(&self.servers, prop, value) != Reading::Unread)
+        })
+    }
+
+    /// The important font sizes of `style`, the text of a `style` attribute, without those it rolls back.
+    fn own_sizes(&self, style: &str) -> Option<Sizes> {
+        Sizes::of(&parse_decls(self.reverted(style).as_deref().unwrap_or(style)))
+    }
+
     /// Edit the `style` attribute `a` of element `n`.
     fn style(&mut self, n: XNode, a: roxmltree::Attribute, is_root: bool) {
+        let reverted = self.reverted(a.value());
+        let text = reverted.as_deref().unwrap_or(a.value());
         // The properties that have a color that can be read here or in an attribute.
         let others = OnceCell::new();
         let has_other = |prop: &str| {
             let props: &HashSet<String> = others.get_or_init(|| {
-                let decls = parse_decls(a.value()).into_iter().map(|(k, v, _)| (k, v));
+                let decls = parse_decls(text).into_iter().map(|(k, v, _)| (k, v));
                 let attributes = n.attributes().filter(|a| a.namespace().is_none()).map(|a| (a.name().to_string(), a.value().to_string()));
                 decls.chain(attributes).filter(|(k, v)| COLORS.contains(&k.as_str()) && read(k, v) != Reading::Unread).map(|(k, _)| k).collect()
             });
@@ -646,9 +872,23 @@ impl Pass<'_> {
         // Whether a rule gives each property one, asked once however often the `style` sets it.
         let by_rule = RefCell::new(HashMap::new());
         let in_sheets = |prop: &str| *by_rule.borrow_mut().entry(prop.to_string()).or_insert_with(|| self.in_sheets(n, prop));
+        // The size that wins over those of the rules too.
+        let ruled = self.ruled_sizes.as_ref().and_then(|sizes| sizes.get(&n.id()));
+        // Its own important font sizes, where they clash. The one that wins is written first then.
+        let clashing = OnceCell::new();
+        let own = || clashing.get_or_init(|| Sizes::of(&parse_decls(text)).filter(Sizes::clash)).as_ref();
         let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value) {
+            // Any important size overrides it when the one that wins isn't known.
+            Reading::With(after, _) if important && ruled.is_none() && own().is_some_and(|sizes| sizes.winner().is_none()) => {
+                Reading::With(after, false)
+            }
             // Read as the initial color, and kept to be edited in an SVG filter's text.
-            Reading::Unread if !is_inherited(prop) && !has_other(prop) && !in_sheets(prop) => Reading::Kept,
+            Reading::Unread if is_color(prop) && !is_inherited(prop) && !has_other(prop) && !in_sheets(prop) => Reading::Kept,
+            // Whether another important size has to go before it.
+            Reading::Kept if prop == "font-size" && important && value.eq_ignore_ascii_case("inherit") => {
+                own();
+                Reading::Kept
+            }
             Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
             // As in a style sheet ([`Pass::sheet`]).
             Reading::As(v) if v == "inherit" && important && is_inherited(prop) => {
@@ -657,7 +897,19 @@ impl Pass<'_> {
             }
             reading => reading,
         };
-        let Some(css) = readable_css(a.value(), None, reading) else { return };
+        let css = readable_css(text, None, reading);
+        // A `font` keyword that is rolled back in part is written as its longhands, and isn't read as one.
+        if reverted.is_some() {
+            own();
+        }
+        let first = ruled.cloned().or_else(|| clashing.get()?.as_ref()?.winner());
+        let css = match first {
+            Some(size) => with_size_first(&size, css.as_deref().unwrap_or(text)),
+            None => {
+                let Some(css) = css.or_else(|| reverted.clone()) else { return };
+                css
+            }
+        };
         if !self.tells("style", Some(a.value()), Some(&css)) {
             self.edits.set_value(a, &crate::xml_escape(&css));
             self.inherits_color |= css.contains("color:inherit");
@@ -668,7 +920,8 @@ impl Pass<'_> {
     /// Does the `style` of element `n`, or a rule, give `prop` a color that can be read?
     fn is_overridden(&self, n: XNode, prop: &str) -> bool {
         let reads = |v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
-        let in_style = css::style(n).is_some_and(|css| parse_decls(css).iter().any(|(k, v, _)| k == prop && reads(v)));
+        let sets = |css: &str| parse_decls(css).iter().any(|(k, v, _)| k == prop && reads(v));
+        let in_style = css::style(n).is_some_and(|css| sets(self.reverted(css).as_deref().unwrap_or(css)));
         in_style || self.in_sheets(n, prop)
     }
 
@@ -678,7 +931,7 @@ impl Pass<'_> {
         let new = match self.read(name, a.value()) {
             Reading::As(v) => v,
             Reading::Unread if is_inherited(name) => "inherit".into(),
-            Reading::Kept | Reading::Unread => return,
+            Reading::Kept | Reading::With(..) | Reading::Unimportant | Reading::Unread => return,
         };
         let new = if is_root && new == "inherit" { initial(name).into() } else { new };
         // `inherit` only where the attribute can't go: usvg takes the importance of the parent's
@@ -697,8 +950,9 @@ impl Pass<'_> {
     }
 }
 
-/// `svg`, whose XML is `xml`, with only colors usvg reads (see the module), `None` when it has
-/// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
+/// `svg`, whose XML is `xml`, with only colors usvg reads and the font sizes of `font` keywords (see the
+/// module), `None` when it has nothing to change; and whether it has a color that can't be read
+/// ([`Unread::find`]).
 pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
     let (text, unread, _) = readable_counting(svg, xml);
     (text, unread)
@@ -713,16 +967,28 @@ pub(super) fn readable_counting(svg: &str, xml: &roxmltree::Document) -> (Option
         edits: Edits::default(),
         changed: false,
         selectors: selectors.as_ref().map(|all| all.iter().filter_map(|s| simplecss::Selector::parse(s)).collect()),
-        styles: OnceCell::new(),
+        cascade: OnceCell::new(),
+        set_colors: OnceCell::new(),
+        sizes_clash: OnceCell::new(),
+        ruled_sizes: None,
         servers: servers(xml),
         important: important(xml),
         kept: RefCell::default(),
         inherits_color: false,
         unread: Cell::new(false),
     };
+    // A `style` is written only where no selector of the document may tell.
+    if selectors.as_ref().is_some_and(|all| !all.iter().any(|s| s.starts_with("*[style"))) {
+        pass.ruled_sizes = pass.ruled_sizes(xml);
+    }
     let root = xml.root_element();
     sheets(xml).for_each(|n| pass.sheet(n));
     for n in xml.descendants().filter(is_colored) {
+        let size = pass.ruled_sizes.as_ref().and_then(|sizes| sizes.get(&n.id())).filter(|_| css::style(n).is_none());
+        if let Some(css) = size.map(|size| with_size_first(size, "")) {
+            pass.edits.set(svg, n, "style", &crate::xml_escape(&css));
+            pass.changed = true;
+        }
         for a in n.attributes().filter(|a| a.namespace().is_none()) {
             if a.name() == "style" {
                 pass.style(n, a, n == root);
@@ -777,7 +1043,7 @@ impl<'a> Given<'a> {
             return Some(value.to_string());
         }
         match read_in(&self.servers, prop, value) {
-            Reading::Kept => Some(value.to_string()),
+            Reading::Kept | Reading::With(..) | Reading::Unimportant => Some(value.to_string()),
             Reading::As(v) => Some(v),
             Reading::Unread => {
                 if counts && (self.current || prop != "color") {
@@ -881,7 +1147,7 @@ mod tests {
 
     fn written(prop: &str, value: &str) -> Option<String> {
         match read(prop, value) {
-            Reading::Kept => Some(value.to_string()),
+            Reading::Kept | Reading::With(..) | Reading::Unimportant => Some(value.to_string()),
             Reading::As(v) => Some(v),
             Reading::Unread => None,
         }
@@ -978,6 +1244,64 @@ mod tests {
         assert_eq!(css("fill:lab(1 2 3);stroke:red").as_deref(), Some("stroke:red"));
         assert_eq!(sheet("fill:lab(1 2 3);path{stroke:red}"), None);
         assert_eq!(sheet(".a{fill:lab(1 2 3)}}fill:unset;path{stroke:red}").as_deref(), Some(".a{}}fill:unset;path{stroke:red}"));
+    }
+
+    /// The font size a `font` keyword gives goes after it, with its importance.
+    #[test]
+    fn the_size_a_font_keyword_gives_is_written() {
+        let css = |s: &str| readable_css(s, None, |prop, v, _| read(prop, v));
+        let sheet = |s: &str| readable_css(s, Some(&mut 0), |prop, v, _| read(prop, v));
+        assert_eq!(css("font: Initial !important").as_deref(), Some("font: Initial !important;font-size:12px!important"));
+        assert_eq!(css("font-size:3px;font:inherit;fill:unset").as_deref(), Some("font-size:3px;font:inherit;font-size:1em;fill:inherit"));
+        assert_eq!(sheet("a{FONT/**/:unset}b{font:revert;x:y}").as_deref(), Some("a{FONT/**/:unset;font-size:1em}b{font:revert;font-size:1em;x:y}"));
+        for other in ["font:12px Inter;font-size:inherit", "font-family:initial", "/* font:initial */x:y", "font:revert-layer", "x:'font:initial'"] {
+            assert_eq!(css(other), None, "{other}");
+        }
+        assert_eq!(sheet("font:initial{x:y}"), None);
+        // One that isn't a size goes. One that usvg can't read stays.
+        assert_eq!(css("font-size:3px;font-size:1bogus;x:y").as_deref(), Some("font-size:3px;x:y"));
+        assert_eq!(sheet("a{font-size:bogus!important}b{font-size:2REM}").as_deref(), Some("a{}b{font-size:2REM}"));
+        assert_eq!(css("font-size:var(--s,1bogus)"), None);
+    }
+
+    /// Of important font sizes that clash, the one that wins goes first in a `style`. One of a rule goes in
+    /// the `style` of each element the rule matches, unless one of them is in an entity, a selector may tell
+    /// or a rule has an important `font`.
+    #[test]
+    fn the_important_font_size_that_wins_is_written_first() {
+        let written = |doctype: &str, sheet: &str, body: &str| {
+            let svg = format!(r#"{doctype}<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style>{body}</svg>"#);
+            let text = readable(&svg, &super::super::parse(&svg).unwrap()).0.unwrap();
+            assert!(super::super::parse(&text).is_ok(), "{text}");
+            text.rsplit_once("<style>").unwrap().1.strip_suffix("</svg>").unwrap().replace("</style>", " ")
+        };
+        let rules = "rect{font-size:5px!important}rect{font:inherit!important}";
+        let edited = r#"rect{font-size:5px}rect{font:inherit!important;font-size:1em} <rect style="font-size:1em!important;"/><g/>"#;
+        assert_eq!(written("", rules, "<rect/><g/>"), edited);
+        let named = written("", &format!("{rules}g{{font-size:larger!important}}"), "<rect/><g/>");
+        assert!(named.contains("g{font-size:larger} ") && named.ends_with(r#"<g style="font-size:larger!important;"/>"#), "{named}");
+        let inherits = "rect{font-size:inherit!important;font-size:inherit}";
+        let inherited = written("", inherits, r#"<g><rect style="font:initial!important"/></g>"#);
+        assert!(inherited.starts_with("rect{font-size:1em;font-size:1em} "), "{inherited}");
+        // As the rules are written where no `style` can be.
+        let kept = "rect{font-size:5px!important}rect{font:inherit!important;font-size:1em}";
+        let entity = r#"<!DOCTYPE svg [<!ENTITY r "<rect/>">]>"#;
+        assert_eq!(written(entity, rules, "&r;&r;"), format!("{kept} &r;&r;"));
+        for other in ["[style]{fill:red}", "g{font:5px serif!important}"] {
+            assert_eq!(written("", &format!("{rules}{other}"), "<rect/>"), format!("{kept}{other} <rect/>"));
+        }
+        // usvg can't read the last one.
+        let unread = r#"<rect style="font:inherit!important;font-size:5px!important;font-size:5rem!important"/>"#;
+        assert_eq!(written("", "", unread), format!(" {}", unread.replacen(';', ";font-size:1em;", 1)));
+        // One that isn't a size is left out.
+        let invalid = r#"<rect style="font:inherit!important;font-size:5px!important;font-size:1bogus!important"/>"#;
+        let first = r#" <rect style="font-size:5px!important;font:inherit!important;font-size:1em!important;font-size:5px!important;"/>"#;
+        assert_eq!(written("", "", invalid), first);
+        // Each element has the size of the rules that match it, by the selectors that usvg alone reads too.
+        let first_child = "rect{font:initial!important}rect:first-child{font:inherit!important}";
+        let each = written("", first_child, r#"<g><rect/><rect style="font-size:5px"/></g>"#);
+        let expected = r#"<g><rect style="font-size:1em!important;"/><rect style="font-size:12px!important;font-size:5px"/></g>"#;
+        assert_eq!(each.split_once("} ").unwrap().1, expected);
     }
 
     #[test]

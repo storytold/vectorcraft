@@ -236,8 +236,25 @@ fn type_gives_font_properties() {
     assert_eq!(prop(&r, "letter-spacing"), Some("0.9px"));
     assert_eq!(prop(&r, "line-height"), Some("24px"));
     assert_eq!(prop(&r, "text-decoration"), Some("underline"));
+    // The font's underline is 50 of its 1000 units thick, its top edge 50 below the baseline.
+    assert_eq!((prop(&r, "text-decoration-thickness"), prop(&r, "text-underline-offset")), (Some("max(5%, 0.5px)"), Some("5%")));
     assert_eq!(prop(&r, "text-align"), Some("center"));
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
+}
+
+/// Turned characters leave the thickness and place of their underline to the reader, as in SVG export.
+#[test]
+fn turned_type_gives_no_thickness_or_place_of_its_line() {
+    for (rotation, given) in [(0.0, true), (30.0, false)] {
+        let mut d = doc();
+        let st = CharStyle { font_family: "Source Sans 3".into(), size: 18.0, underline: true, rotation, ..CharStyle::default() };
+        let n = text(&mut d, "Hello", st);
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert_eq!(prop(&r, "text-decoration"), Some("underline"), "{r:?}");
+        let lines = ["text-decoration-thickness", "text-underline-offset"].map(|k| prop(&r, k).is_some());
+        assert_eq!(lines, [given, given], "{rotation}: {r:?}");
+    }
 }
 
 /// Area type that Shrink Text to Fit scales down gives the size, spacing and leading it draws at.
