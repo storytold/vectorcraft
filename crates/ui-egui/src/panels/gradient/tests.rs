@@ -5482,7 +5482,7 @@ fn a_joined_location_recolor_preserves_tracking_only_for_its_target() {
 }
 
 #[test]
-fn a_swatch_only_recolors_the_selected_stop_of_each_run() {
+fn a_swatch_only_recolors_one_stop_of_each_selected_run() {
     let mut app = app(json!({"gradient": {}}));
     let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
     app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
@@ -5514,6 +5514,15 @@ fn a_swatch_only_recolors_the_selected_stop_of_each_run() {
     assert!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})));
 
     assert_eq!(stops(&app), expected);
+
+    let label = format!("Color stop 2 of {}", expected[0].len());
+    for stops in &mut expected {
+        stops[1].set_color(color, Some(("Ink".into(), 1.0)));
+        stops[1].opacity = 1.0;
+    }
+    let mut rig = Rig::with(app, with_swatches);
+    rig.drag(rig.swatch("Ink"), rig.at(&label));
+    assert_eq!(stops(&rig.app()), expected);
 }
 
 #[test]

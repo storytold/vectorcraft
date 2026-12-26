@@ -518,8 +518,10 @@ impl Session {
     /// A character selection reads the selected ranges, including Select All across threaded
     /// frames. A caret keeps whole-object scope.
     pub fn gradient_fill_paints(&self) -> Result<(Paint, GradientEditPaints)> {
-        if self.proxy_text_selection().is_some() {
-            let out = self.character_edit_paints(false, character_ranges(self))?;
+        if let Some((id, start, end, _)) = self.proxy_text_selection() {
+            let story = super::textedit::editing_story(self);
+            let ranges = if story.is_empty() { vec![(id, start, end)] } else { story.into_iter().map(|id| (id, 0, usize::MAX)).collect() };
+            let out = self.character_edit_paints(false, ranges)?;
             let first = out.iter().flat_map(|target| &target.paints).next().cloned().unwrap_or(Paint::None);
             return Ok((first, GradientEditPaints(out)));
         }

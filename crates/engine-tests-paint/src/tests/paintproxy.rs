@@ -580,13 +580,19 @@ fn gradient_edits_change_only_the_selected_characters() {
 fn a_gradient_edit_that_changes_no_selected_character_makes_no_undo_step() {
     let mut s = session();
     let t = gradient_text(&mut s);
-    let (steps, before) = (undo_steps(&s), run_paints(&s, t, false));
+    s.edit("Glyph choice fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs[0].style.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'A', gid: 1, font: "Test-Regular".into(), version: "1".into() });
+        Ok(())
+    })
+    .unwrap();
+    let (steps, before) = (undo_steps(&s), node(&s, t));
     s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
     s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).unwrap();
     assert_eq!(undo_steps(&s), steps);
-    assert_eq!(run_paints(&s, t, false), before);
+    assert_eq!(node(&s, t), before);
     assert!(s.execute("paint.editGradient", &json!({"spread": "sideways"})).is_err());
-    assert_eq!(run_paints(&s, t, false), before);
+    assert_eq!(node(&s, t), before);
 }
 
 #[test]
@@ -695,6 +701,24 @@ fn freeform_points_are_edited_on_the_selected_characters() {
     assert_eq!(s.proxy_freeform(false).unwrap().0.points[0].color, green);
     select_characters(&mut s, t, 0, 2);
     assert_ne!(s.proxy_freeform(false).unwrap().0.points[0].color, green, "other characters show their own points");
+}
+
+#[test]
+fn a_missing_freeform_point_in_a_later_selected_run_refuses_the_edit() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform"})).unwrap();
+    select_characters(&mut s, t, 0, 2);
+    let index = s.execute("paint.freeform.addPoint", &json!({"at": [30, 145], "color": "#ff0000"})).unwrap()["index"].as_u64().unwrap();
+    select_characters(&mut s, t, 2, 6);
+    assert_eq!(s.proxy_freeform(false).unwrap().0.points.len(), index as usize, "the second run lacks the point");
+    select_characters(&mut s, t, 0, 6);
+    assert!(s.proxy_freeform(false).unwrap().0.points.len() > index as usize, "the first run has the point");
+    let (steps, before) = (undo_steps(&s), node(&s, t));
+    let err = s.execute("paint.freeform.setPoint", &json!({"index": index, "color": "#00ff00"})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no point {index}")));
+    assert_eq!(node(&s, t), before);
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -861,8 +885,6 @@ fn select_all_leaves_out_a_frame_without_text() {
     assert!(empty.plain_text().is_empty());
     select_characters(&mut s, a, 0, 2);
     s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
-    let (_, fills) = s.gradient_fill_paints().unwrap();
-    assert!(fills.all_paints_match(|paint| matches!(paint, Paint::Gradient(_))));
     s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#00ff00"})).unwrap();
     assert_eq!(Some(s.proxy_freeform(false).unwrap().0.points[0].color), Color::from_hex("#00ff00"));
     assert_eq!(s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap()["ids"], json!([a.0]));

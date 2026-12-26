@@ -821,6 +821,11 @@ pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Valu
     }
     let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return false };
     let link = dropped_link(app, params);
+    recolor_stop(app, &g.gradient, i, c, link);
+    true
+}
+
+fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link: Option<(String, f32)>) {
     if app.session.proxy_text_selection().is_some() && !app.session.tool_paints(!app.session.fill_active) {
         let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
         if let Some((name, tint)) = link {
@@ -831,10 +836,9 @@ pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Valu
             app.status(e);
         }
     } else {
-        let (v, i) = drop_color(&g.gradient, Some(i), 0.0, c, link);
+        let (v, i) = drop_color(g, Some(i), 0.0, c, link);
         set_stops_keeping_models(app, &v, Some(i), Live::Released);
     }
-    true
 }
 
 /// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
@@ -2278,13 +2282,14 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(c) = drag.color()
     {
         let link = drag_link(app, drag);
-        let (on, offset) = match *place {
-            StopDrop::OnStop(i) => (Some(i), 0.0),
-            StopDrop::At(at) => (None, at),
-            _ => return,
-        };
-        let (v, i) = drop_color(&g.gradient, on, offset, c, link);
-        set_stops_keeping_models(app, &v, Some(i), Live::Released);
+        match *place {
+            StopDrop::OnStop(i) => recolor_stop(app, &g.gradient, i, c, link),
+            StopDrop::At(at) => {
+                let (v, i) = drop_color(&g.gradient, None, at, c, link);
+                set_stops_keeping_models(app, &v, Some(i), Live::Released);
+            }
+            _ => {}
+        }
     }
 }
 
