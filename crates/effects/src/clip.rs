@@ -706,9 +706,10 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let mut members = clip_members(n);
     // The effects of a group or layer that reshape its members, below, take the members as drawn for
-    // them: an Outline Stroke effect takes the outside of letters and the strokes of paths.
+    // them: an Outline Stroke effect takes the outside of letters and the strokes of paths. Effects
+    // that reshape the overlap of the members take it as one path, without the members' strokes.
     let outlined = container.then(|| {
-        if n.clips_by_overlap() {
+        if crate::reshape::reshapes_overlap(n) {
             crate::reshape::OutlinedMembers::suspend()
         } else {
             crate::reshape::OutlinedMembers::enter(&n.appearance.effects)

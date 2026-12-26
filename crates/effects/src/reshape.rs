@@ -934,7 +934,8 @@ impl OutlinedMembers {
         Self::when(outlines_stroke(&owner.appearance.effects), effects_take_paths(owner))
     }
 
-    /// The enclosing Outline Stroke scope stays off until this guard drops.
+    /// Draw the members of a group whose own geometry effects take the overlap of those members as one
+    /// path ([`reshapes_overlap`]): no Outline Stroke effect, its own or one around it, reaches them.
     pub(crate) fn suspend() -> Self {
         Self { was: OUTLINED_MEMBERS.replace(false), _shapes: TypeOnOnePath::when(false) }
     }
@@ -3506,17 +3507,27 @@ pub fn clipping_text_outline(t: &Node) -> Option<Node> {
 
 /// What `outline` gives for clipping type in object `holder` of `doc`, for the effects of the holder
 /// and the objects around it to reshape: where one of them is Outline Stroke, the paths are those that
-/// strokes follow. An overlap group takes the intersection before those effects apply.
+/// strokes follow. A group in the clipping path that reshapes the overlap of its members
+/// ([`reshapes_overlap`]) gives its own effects and those around it that one path, so they don't count
+/// for the type in it.
 pub fn outlining_clip_in<T>(doc: &Document, holder: Option<NodeId>, outline: impl FnOnce() -> T) -> T {
     let around = holder.and_then(|id| doc.ancestry(id)).unwrap_or_default();
-    let outlined = around
-        .into_iter()
-        .rev()
-        .filter_map(|id| doc.node(id))
-        .take_while(|n| !n.clips_by_overlap())
-        .any(|n| outlines_stroke(&n.appearance.effects));
+    // From the outermost object inward: is what it holds outlined, and is it in a clipping path?
+    let (mut outlined, mut clipping) = (false, false);
+    for (i, id) in around.iter().enumerate() {
+        let Some(n) = doc.node(*id) else { continue };
+        outlined = !(clipping && reshapes_overlap(n)) && (outlined || outlines_stroke(&n.appearance.effects));
+        clipping |= n.clips() && n.children().and_then(|ch| ch.first()).map(|c| c.id) == around.get(i + 1).copied();
+    }
     let _outlined = OutlinedMembers::when(outlined, false);
     outline()
+}
+
+/// Do the geometry effects of `n`, a group in a clipping path, reshape the overlap of its members as
+/// one path ([`Node::clips_by_overlap`])? Without such effects its members stay apart until the
+/// effects around it have reshaped each of them.
+pub(crate) fn reshapes_overlap(n: &Node) -> bool {
+    n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects)
 }
 
 /// The type's flat outlines before its own geometry effects reshape its clipping region.
@@ -3942,6 +3953,7 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
     let _type_shapes = TypeOnOnePath::in_members_of(n);
+    let _overlap = (clipping && reshapes_overlap(n)).then(OutlinedMembers::suspend);
     if !clipping {
         paint_type_clip(doc, n);
     }

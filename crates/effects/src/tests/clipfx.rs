@@ -1953,8 +1953,9 @@ fn stroked_clipping_type_under_an_effect_clips_by_the_contours_of_its_fonts() {
 }
 
 /// An Outline Stroke effect takes the outside of the letters of clipping type, its own as on an
-/// object around the type. Other effects take the contours of the fonts, as does a group that
-/// intersects its members before Outline Stroke reshapes the result.
+/// object around the type, with a group that clips by the overlap of its members between them. Other
+/// effects take the contours of the fonts, as do those of the overlap group, which reshape the overlap
+/// as one path and give the objects around the group that path.
 #[test]
 fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
     let contours = |runs: Option<Node>| {
@@ -1977,19 +1978,27 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
         assert_eq!(contours(runs), [want], "{what} on the clip group");
     }
 
-    let square = Node::path(NodeId(12), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
-    let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone()), Arc::new(square)]);
-    overlap.extras_mut().clip_intersect = true;
-    overlap.appearance.effects = outline_stroke();
-    let mut group = clip_group(10, overlap);
-    group.appearance.effects = outline_stroke();
-    let mut outer = Node::group(NodeId(13), vec![Arc::new(group)]);
-    outer.appearance.effects = outline_stroke();
-    let mut d = Document::new(400.0, 400.0);
-    let layer = d.layers[0].id;
-    d.insert(Some(layer), 0, outer).unwrap();
-    let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
-    assert_eq!(contours(runs), [4], "Outline Stroke on the finished intersection");
+    for (what, on_overlap, on_clip, on_outer, want) in [
+        ("the overlap group", true, false, false, 4),
+        ("the clip group", false, true, false, 2),
+        ("a group around the clip group", false, false, true, 2),
+        ("the overlap group and those around it", true, true, true, 4),
+    ] {
+        let effects = |on: bool| if on { outline_stroke() } else { vec![] };
+        let square = Node::path(NodeId(12), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+        let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone()), Arc::new(square)]);
+        overlap.extras_mut().clip_intersect = true;
+        overlap.appearance.effects = effects(on_overlap);
+        let mut group = clip_group(10, overlap);
+        group.appearance.effects = effects(on_clip);
+        let mut outer = Node::group(NodeId(13), vec![Arc::new(group)]);
+        outer.appearance.effects = effects(on_outer);
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, outer).unwrap();
+        let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
+        assert_eq!(contours(runs), [want], "Outline Stroke on {what}");
+    }
 
     // The stroke follows the outside of the moved letters and skips the crossbar's end inside the stem.
     let mut group = Node::group(NodeId(10), vec![Arc::new(crossed_clip(moved()))]);
@@ -1997,6 +2006,31 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
     let (region, _) = clip_outline(&group).expect("a region");
     assert_ne!(region.winding((101.0, 90.0).into()), 0, "the right side of the stem");
     assert_eq!(region.winding((98.0, 65.0).into()), 0, "the crossbar's end inside the stem");
+}
+
+/// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
+/// the overlap of its members, also around the path's fill, which an effect of its own makes larger.
+#[test]
+fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
+    let mut square = clipping_path(3, vec![]);
+    square.set_clipping_path(false);
+    square.appearance = Appearance::basic(blue(), green(), 6.0).into();
+    square.appearance.fill_mut().unwrap().effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    // The outline of this line's stroke covers the square and the space around it.
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((0.0, 100.0));
+    line.line_to((200.0, 100.0));
+    let wide = Node::path(NodeId(4), PathData::from_bezpath(&line), Appearance::basic(Paint::None, green(), 200.0));
+    let mut overlap = Node::group(NodeId(2), vec![Arc::new(square), Arc::new(wide)]);
+    overlap.extras_mut().clip_intersect = true;
+    let mut group = clip_group(1, overlap);
+    group.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
+    let art = crate::evaluate_container(None, &group).expect("the effect reshapes the clip group");
+    let (region, _) = clip_outline(&art.children().unwrap()[0]).expect("a region");
+    // The larger fill's left edge is at 40, so a stroke 6 pt wide covers 37 to 43.
+    for (x, inside) in [(36.0, false), (38.0, true), (42.0, true), (44.0, false)] {
+        assert_eq!(region.winding((x, 100.0).into()) != 0, inside, "at {x}");
+    }
 }
 
 /// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.

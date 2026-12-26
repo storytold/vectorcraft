@@ -291,6 +291,76 @@ fn moved_crossed_type_clips_by_its_stroke_under_a_group_outline_stroke() {
     check(d, "outlined");
 }
 
+/// Type in a group that clips by the overlap of its members clips the same live and outlined, with
+/// Outline Stroke on that group, on the clip group and on a group around it. The effect of the overlap
+/// group follows the edges of the overlap, which has the contours of the fonts. The other two follow
+/// the outside of the letters, unless the overlap group has effects of its own.
+#[test]
+fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
+    /// Outline Stroke on the overlap group, the clip group and the group around it, whether the type is
+    /// moved by 20 pt, and a pixel that shows the clipped art and one that does not.
+    type Case = ([bool; 3], bool, (u32, u32), (u32, u32));
+
+    let _adding = adding_fonts();
+    // Before a move, the crossbar ends in the left stem at x = 60.4, and the stem ends at x = 65.2.
+    let cases: [Case; 6] = [
+        // The 4 pt stroke around the crossbar's end covers 78.4 to 82.4.
+        ([true, false, false], true, (80, 108), (90, 108)),
+        // A 1 pt stroke follows both sides of that stroke.
+        ([true, true, false], true, (82, 108), (80, 108)),
+        ([false, true, false], false, (65, 80), (60, 108)),
+        ([false, true, false], true, (85, 80), (80, 108)),
+        ([false, false, true], false, (65, 80), (60, 108)),
+        ([false, false, true], true, (85, 80), (80, 108)),
+    ];
+    let orange = || Appearance::basic(fill(), fill(), 200.0);
+    for (on, moved, shown, open) in cases {
+        let stroked = CharStyle { stroke_width: 6.0, ..style(StrokeOf::Characters) };
+        let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
+        let mut s = placed(text, StrokeOf::Characters, 1.0);
+        if moved {
+            move_live(&mut s);
+        }
+        let file = s.doc_mut().unwrap();
+        let d = Arc::make_mut(&mut file.doc);
+        let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let outline = |params| Effect { id: "path.outlineStroke".into(), params, visible: true };
+        // The outline of the stroke of this line covers the page.
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((200.0, 100.0));
+        let line = craft_geom::PathData::from_bezpath(&line);
+        // An overlap group with the effect measures the other member before any stroke is outlined.
+        let page = if on[0] { shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)) } else { line.clone() };
+        let text = d.node_mut(file.selection.objects[0]).unwrap();
+        let mut overlap = Node::group(ids[0], vec![Arc::new(text.clone()), Arc::new(Node::path(ids[1], page, orange()))]);
+        overlap.extras_mut().clip_intersect = true;
+        overlap.appearance.effects.extend(on[0].then(|| outline(json!({"width": 4.0}))));
+        // Without an Outline Stroke effect on it, the art fills the page as a rectangle.
+        let art = if on[1] || on[2] { line } else { shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)) };
+        let art = Node::path(ids[2], art, orange());
+        let mut clip = Node::new(ids[3], NodeKind::Group { children: vec![Arc::new(overlap), Arc::new(art)], clip: true });
+        clip.appearance.effects.extend(on[1].then(|| outline(json!({}))));
+        let mut around = Node::group(ids[4], vec![Arc::new(clip)]);
+        around.appearance.effects.extend(on[2].then(|| outline(json!({}))));
+        *text = around;
+        file.selection.objects = vec![ids[4]];
+
+        let check = |d: &Document, what: &str| {
+            let image = render_artboard(d);
+            let [red, _, blue] = image.over_white(shown.0, shown.1);
+            assert!(red > 200 && blue < 150, "{on:?}, moved {moved}, {what}: the art shows at {shown:?}: red {red}, blue {blue}");
+            let blue = image.over_white(open.0, open.1)[2];
+            assert!(blue > 200, "{on:?}, moved {moved}, {what}: the page shows at {open:?}: blue {blue}");
+        };
+        check(&s.doc().unwrap().doc, "live");
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(types(d), 0);
+        check(d, "outlined");
+    }
+}
+
 /// Outline Stroke on a clip group uses a 1 pt stroke for its painted type's clipping region.
 #[test]
 fn moved_painted_type_clips_at_the_default_width_under_a_group_outline_stroke() {
