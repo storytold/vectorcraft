@@ -292,6 +292,23 @@ fn knife_cuts_the_squares_of_a_member_beside_a_hole() {
     assert_eq!(heights, [50.0, 50.0, 100.0], "two halves of the first square and the second one");
 }
 
+/// One drag crosses the isolated square above the hole that another member makes, and comes back
+/// through that hole. It cuts off the strip above, and the rest stays whole around the hole.
+#[test]
+fn knife_cuts_above_a_hole_that_the_same_drag_goes_through() {
+    use craft_geom::FillRule::NonZero;
+    let mut s = session();
+    let (g, b) = compound_with_isolated_member(&mut s, "M100 100H200V200H100Z", "M130 130V170H170V130Z", NonZero);
+    run(&mut s, "path.knife", json!({"points": [[80, 115], [220, 115], [220, 150], [80, 150]]}));
+    let whole = node(&s, g).unwrap();
+    let pieces = whole.children().unwrap().iter().filter(|n| n.id != b);
+    let mut heights: Vec<f64> = pieces.map(|n| n.path_data().unwrap().bounds().unwrap().height().round()).collect();
+    heights.sort_by(f64::total_cmp);
+    assert_eq!(heights, [15.0, 85.0], "the strip above the hole and the rest");
+    let points = [(110.0, 110.0), (110.0, 150.0), (190.0, 190.0), (150.0, 150.0)];
+    assert_eq!(compound_fills(&s, g, NonZero, points), [true, true, true, false]);
+}
+
 /// Two contours of the isolated member share an edge and run opposite ways, so they fill one area.
 /// A hole in the larger one stays empty, in either piece.
 #[test]

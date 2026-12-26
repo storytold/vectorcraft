@@ -445,8 +445,11 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let cut = filled_areas(&pd, rule, keeps_pieces_in_one_path(&st.doc, id)).and_then(|areas| {
             let along = |area: &PathData, line: &PathData| {
-                let pieces = pieces_along(area, line)?;
-                Ok(if pieces.len() < 2 || crosses_a_sibling_hole(&st.doc, id, area, line)? { None } else { Some(pieces) })
+                let mut pieces = pieces_along(area, line)?;
+                if pieces.len() > 1 {
+                    pieces = joined_in_sibling_holes(&st.doc, id, area, line, pieces)?;
+                }
+                Ok((pieces.len() > 1).then_some(pieces))
             };
             let Some(mut pieces) = knife_pieces(&areas, near, &drag, fitted.as_ref(), &along)? else { return Ok(None) };
             if keeps_compound_fill(&st.doc, id, &pd, &pieces, &plan).is_err() {
@@ -505,21 +508,50 @@ fn knife_pieces(
     Ok(cut.then_some(out))
 }
 
-/// Whether `line` splits a hole that other members of a compound path make in `area`, an area of its member `id`.
-/// The compound path's stroke would show the cut edge in the empty hole.
-fn crosses_a_sibling_hole(doc: &Document, id: NodeId, area: &PathData, line: &PathData) -> std::result::Result<bool, String> {
+/// `pieces` ([`pieces_along`] of `area`, an area of member `id` of a compound path, and `line`), with those joined that
+/// meet where `line` splits a hole that the other members make in `area`. The compound path's stroke would show the cut
+/// edge in the empty hole.
+fn joined_in_sibling_holes(
+    doc: &Document,
+    id: NodeId,
+    area: &PathData,
+    line: &PathData,
+    mut pieces: Vec<PathData>,
+) -> std::result::Result<Vec<PathData>, String> {
     if !doc.parent_of(id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
-        return Ok(false);
+        return Ok(pieces);
     }
     let holes = scoped_cutter(doc, id, area)
         .and_then(|painted| po::try_boolean(area, FillRule::NonZero, &painted, FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION))
         .map_err(|e| e.to_string())?;
     for hole in components(&holes) {
-        if pieces_along(&hole, line)?.len() > 1 {
-            return Ok(true);
+        if pieces.len() < 2 {
+            break;
+        }
+        let parts = pieces_along(&hole, line)?;
+        if parts.len() < 2 {
+            continue;
+        }
+        let inside: Vec<Point> = parts.iter().filter_map(po::interior_point).collect();
+        let (around, apart): (Vec<PathData>, Vec<PathData>) = pieces.into_iter().partition(|piece| {
+            let (outline, bounds) = (piece.to_bezpath(), piece.bounds());
+            inside.iter().any(|p| bounds.is_some_and(|b| b.contains(*p)) && fill_contains(&outline, FillRule::NonZero, *p))
+        });
+        pieces = apart;
+        // An earlier hole may have joined them already.
+        if around.len() < 2 {
+            pieces.extend(around);
+            continue;
+        }
+        // All pieces run one way, so together they fill one area.
+        let around = PathData::new(around.into_iter().flat_map(|p| p.subpaths).collect());
+        let joined = po::try_boolean(&around, FillRule::NonZero, &PathData::default(), FillRule::NonZero, BoolOp::Union, po::DEFAULT_PRECISION)
+            .map_err(|e| e.to_string())?;
+        if !joined.is_empty() {
+            pieces.push(running_like(joined, area));
         }
     }
-    Ok(false)
+    Ok(pieces)
 }
 
 /// The separate areas that `pd` fills, as outlines that do not cross themselves and run the way `pd` does. With
@@ -921,10 +953,12 @@ fn erase_target(
         && areas.len() > 1
     {
         let erased: Vec<_> = areas.iter().map(|area| erase_filled_area(area, FillRule::NonZero, region, Vec::new)).collect();
-        return erased
-            .iter()
-            .any(Option::is_some)
-            .then(|| erased.into_iter().zip(areas).flat_map(|(left, area)| left.unwrap_or_else(|| vec![area])).collect());
+        // All of them keep running one way, which tells a hole from a piece with the same outline at the next cut.
+        let kept = |(left, area): (Option<Vec<PathData>>, PathData)| match left {
+            Some(left) => left.into_iter().map(|piece| running_like(piece, &area)).collect(),
+            None => vec![area],
+        };
+        return erased.iter().any(Option::is_some).then(|| erased.into_iter().zip(areas).flat_map(kept).collect());
     }
     erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
 }
