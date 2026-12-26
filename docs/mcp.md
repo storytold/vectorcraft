@@ -1636,8 +1636,11 @@ are VectorCraft's own rules. A `pattern` that the document does not have, one ne
 be undone are errors, and nothing changes. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
 `appearance.setNewArt` take `pattern` and `patternMatrix` with the same rules, and the matrix goes to document
 coordinates there too, so the next object drawn shows the pattern where the document has it.
-`appearance.setNewArt` refuses a `swatch` or `tint` of null, so leave those out next to a `pattern`. `swatch.new`
-and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
+`appearance.setNewArt` refuses a `swatch` or `tint` of null, so leave those out next to a `pattern`.
+`appearance.setItem`, and the `fill` and `stroke` of `symbol.instance.setAppearance`, `shapeBuilder.merge` (`fill` only)
+and `shapeBuilder.copyRegion`, also refuse a `pattern` next to one of those five. `swatch.new` and `swatch.edit` refuse
+a `tint` next to a `pattern` (inside `paint` for `swatch.edit`), but use the `pattern` before a `color`, `swatch`, `gradient` or `none`. They also refuse
+`patternMatrix`, since a swatch holds a pattern without a placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store

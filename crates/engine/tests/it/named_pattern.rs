@@ -145,18 +145,70 @@ fn a_bad_pattern_is_refused_with_nothing_changed() {
     }
 }
 
-/// `paint.setFill` and `paint.setStroke` follow the same rule: `pattern` next to a color, a gradient
-/// or none is an error, and the object keeps its paint.
+/// Every command that paints art refuses `pattern` next to a color, a gradient, none, a swatch, or a tint, among
+/// its own parameters or in its `fill` or `stroke`, and changes nothing.
 #[test]
-fn a_pattern_next_to_another_paint_is_refused_on_objects() {
+fn a_pattern_next_to_another_paint_is_refused_by_the_commands_that_paint_art() {
     let mut s = session();
     let r = rect(&mut s, 200.0, 200.0, 100.0);
-    let was = look(&s, r);
-    for cmd in ["paint.setFill", "paint.setStroke"] {
-        for (key, value) in [("color", json!("#ff0000")), ("gradient", json!({"angle": 0})), ("none", json!(true))] {
-            let e = s.execute(cmd, &json!({"ids": [r.0], "pattern": "Dots", key: value})).unwrap_err().to_string();
-            assert!(e.contains(&format!("give `{key}` or `pattern`, not both")), "{cmd}: {e}");
+    let parts = [rect(&mut s, 400.0, 200.0, 40.0).0, rect(&mut s, 460.0, 200.0, 40.0).0];
+    let instance = run(&mut s, "symbol.new", json!({"name": "Pair", "ids": parts, "type": "dynamic"}))["id"].clone();
+    let g = live(&mut s);
+    let object = json!({"ids": [r.0]});
+    let part = json!({"id": instance, "path": [0]});
+    let area = json!({"ids": [r.0], "point": [250, 250]});
+    let commands = [
+        ("paint.setFill", object.clone(), None),
+        ("paint.setStroke", object, None),
+        ("appearance.setItem", json!({"ids": [r.0], "index": 0}), None),
+        ("livePaint.fill", json!({"group": g.0, "point": [275, 250]}), None),
+        ("appearance.setNewArt", json!({}), Some("fill")),
+        ("appearance.setNewArt", json!({}), Some("stroke")),
+        ("symbol.instance.setAppearance", part.clone(), Some("fill")),
+        ("symbol.instance.setAppearance", part, Some("stroke")),
+        ("shapeBuilder.merge", json!({"ids": [r.0], "points": [[250, 250]]}), Some("fill")),
+        ("shapeBuilder.copyRegion", area.clone(), Some("fill")),
+        ("shapeBuilder.copyRegion", area, Some("stroke")),
+    ];
+    let cases = [
+        ("color", json!("#ff0000"), "give `color` or `pattern`, not both"),
+        ("gradient", json!({"angle": 0}), "give `gradient` or `pattern`, not both"),
+        ("none", json!(true), "give `none` or `pattern`, not both"),
+        ("swatch", json!("Dots"), "give `swatch` or `pattern`, not both"),
+        ("tint", json!(50), "`tint`"),
+    ];
+    let before = (s.doc().unwrap().doc.clone(), s.new_art(), undo_len(&s));
+    for (cmd, target, inside) in &commands {
+        for (key, value, why) in &cases {
+            let mut p = target.clone();
+            let paint = match inside {
+                None => &mut p,
+                Some(part) => &mut p[*part],
+            };
+            paint["pattern"] = json!("Dots");
+            paint[*key] = value.clone();
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains(why), "{cmd} {p}: {e}");
+            assert!((s.doc().unwrap().doc.clone(), s.new_art(), undo_len(&s)) == before, "{cmd} {p} changed something");
         }
     }
-    assert_eq!(look(&s, r), was);
+}
+
+/// `swatch.new` and `swatch.edit` use the `pattern` and leave the paint given next to it unused.
+#[test]
+fn the_swatch_commands_use_the_pattern_before_another_paint() {
+    let mut s = session();
+    let bar = rect(&mut s, 0.0, 100.0, 10.0);
+    run(&mut s, "object.pattern.make", json!({"ids": [bar.0], "name": "Bars", "width": 20, "height": 20, "edit": false}));
+    let bars = Paint::Pattern { pattern: "Bars".into(), xf: Affine::IDENTITY };
+    let stored = |s: &Session, name: &str| s.doc().unwrap().doc.swatch(name).unwrap().paint.clone();
+    for (key, value) in [("color", json!("#ff0000")), ("swatch", json!("Dots")), ("gradient", json!({"angle": 0})), ("none", json!(true))] {
+        let made = run(&mut s, "swatch.new", json!({"name": "Made", "pattern": "Bars", key: value}));
+        assert_eq!(stored(&s, made["name"].as_str().unwrap()), bars, "swatch.new with {key}");
+
+        assert_eq!(stored(&s, "Dots"), dots(Affine::IDENTITY), "before swatch.edit with {key}");
+        run(&mut s, "swatch.edit", json!({"name": "Dots", "paint": {"pattern": "Bars", key: value}}));
+        assert_eq!(stored(&s, "Dots"), bars, "swatch.edit with {key}");
+        run(&mut s, "edit.undo", json!({}));
+    }
 }
