@@ -17001,7 +17001,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
   the spaces between them. The unfilled inside of a key or of the art is not hit, also with
   `selectInsideUnfilledShapes` on. When off, a click anywhere in the bounds of a blend or an envelope hits it, except with
-  `objectSelectionByPathOnly` on and in Outline view.
+  `objectSelectionByPathOnly` on and in Outline view. With a visible geometry effect of its own, these are the bounds of
+  the art the effect draws, and where a Transform effect makes copies, only a click on that art hits it.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. A click inside an unselected object's closed path, on the center point the object shows (a
@@ -27479,7 +27480,9 @@ drag of mesh points or handles. `command.batch` keeps a drag in progress as its 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
 object envelope's outline. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point selects its mesh or
-envelope. Shift-click adds the object to the selection or removes it when its last point is unpicked. Dragging picked
+envelope. While geometry effects of its own reshape an unselected mesh or envelope, the Mesh tool picks and deletes its
+points only where the object is the one drawn under the pointer. Shift-click adds the object to the selection or
+removes it when its last point is unpicked. Dragging picked
 points across multiple meshes or envelopes keeps their objects selected. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
