@@ -72,9 +72,9 @@ use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
     copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
     has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
-    has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
-    stage_maps, staged, without_clipped_raster,
+    has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects,
+    outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
+    solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -499,6 +499,7 @@ fn has_object_effects(n: &Node) -> bool {
         || needs_outline(n) && n.projection().is_some()
         || has_item_geometry(n)
         || has_instance_row_raster(n)
+        || has_type_row_raster(n)
         || has_container_appearance(n)
 }
 
@@ -626,8 +627,7 @@ fn steps_pass_keys(n: &Node) -> bool {
 /// Whether blend, envelope, repeat, Intertwine group or symbol instance `n` draws the type in it as
 /// outlines: an envelope, and an object with a perspective or an effect other than Crop Marks and
 /// Vector Halftone, which draw the object itself. An instance's fill or stroke with effects outlines
-/// the type too. Outlines paint the raster effects on the type's own fills and strokes, and live
-/// type leaves them out.
+/// the type too.
 fn outlines_type(n: &Node) -> bool {
     let object_itself = |id: &str| id == crate::CROP_MARKS || id == crate::addons::halftone::HALFTONE;
     let own = || n.projection().is_some() || n.appearance.effects.iter().any(|e| e.visible && !object_itself(&e.id));
@@ -639,16 +639,21 @@ fn outlines_type(n: &Node) -> bool {
     }
 }
 
-/// Clears the effects on the own fills and strokes of the live type in `n`. Type and groups that a
-/// geometry, 3D or cutting Pathfinder effect outlines keep them, and so do type with a perspective,
-/// Intertwine groups whose effects outline it ([`outlines_type`]), and the blends, envelopes and
-/// repeats in `n`, which are evaluated on their own.
+/// Clears the effects on the own fills and strokes of the type in the compound shapes in `n`, whose
+/// area takes none of them. Type and groups that a geometry, 3D or cutting Pathfinder effect outlines
+/// keep them, and so do type with a perspective, Intertwine groups whose effects outline it
+/// ([`outlines_type`]), and the blends, envelopes and repeats in `n`, which are evaluated on their own.
 fn clear_type_rows(n: &mut Node) {
+    clear_type_rows_in(n, false);
+}
+
+/// [`clear_type_rows`] of `n`, with `area` a member of a compound shape.
+fn clear_type_rows_in(n: &mut Node, area: bool) {
     let holds = |c: &Node| matches!(c.kind, NodeKind::Text(_)) && has_row_raster(c);
     let own = &n.appearance.effects;
     let outlined = match &n.kind {
         // Revolve builds no art from type.
-        NodeKind::Text(_) => has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n),
+        NodeKind::Text(_) => !area || has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n),
         NodeKind::Intertwine { .. } => outlines_type(n),
         // A 3D effect on a group's own fill or stroke leaves its members as they are, and so does Trap.
         _ => {
@@ -664,8 +669,9 @@ fn clear_type_rows(n: &mut Node) {
             item.effects_mut().clear();
         }
     } else if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
+        let area = area || n.is_compound_shape();
         for c in n.children_mut().into_iter().flatten() {
-            clear_type_rows(Arc::make_mut(c));
+            clear_type_rows_in(Arc::make_mut(c), area);
         }
     }
 }
@@ -1726,7 +1732,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
         let frame = n.type_path_shape().filter(|frame| self.has_raster_reach(frame));
         let outlined = self.outlined_type.get() || live && self.outlines_type_in(n);
-        let holds_effects = frame.is_some() || live && self.live_reaches_past(n, outlined);
+        let holds_effects = frame.is_some() || has_type_row_raster(n) || live && self.live_reaches_past(n, outlined);
         let placed = |art: &Node| {
             let measure = |c: &Node| self.bounds_in(c, a);
             self.drawing_type(outlined, || self.paint(art, a, &mut || measure(art), &measure, whole))
@@ -1940,13 +1946,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(art)
     }
 
-    /// The art that blend, envelope or repeat `n`, or type that geometry effects reshape, is drawn as
-    /// before its own raster stack, with the raster effects in it. `None` for other type and past
-    /// [`MAX_LIVE_OBJECTS`].
+    /// The art that blend, envelope or repeat `n`, or type that geometry effects reshape or whose own
+    /// fills and strokes have raster effects, is drawn as before its own raster stack, with the raster
+    /// effects in it. `None` for other type and past [`MAX_LIVE_OBJECTS`].
     fn live_art(&self, n: &Node) -> Option<Node> {
         let mut art = if self.projects(n) {
             self.own_art(n)?.0
-        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || n.projection().is_some() {
+        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || has_type_row_raster(n) || n.projection().is_some() {
             reshape(Some(self.symbols.document()), n, None)?
         } else {
             // A distorted Repeater's group carries the geometry effects of its boundary.
@@ -1959,8 +1965,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// Live object `n` evaluated without its own effects ([`expanded_live_group`]), and without the
-    /// raster effects that its live type leaves out ([`clear_type_rows`]). `None` past
-    /// [`MAX_LIVE_OBJECTS`].
+    /// raster effects that the type in its compound shapes leaves out ([`clear_type_rows`]). `None`
+    /// past [`MAX_LIVE_OBJECTS`].
     fn live_group(&self, n: &Node) -> Option<Node> {
         self.charge_work(1)?;
         let (live_objects, work) = (self.live_objects.get(), self.work.get());
@@ -2049,18 +2055,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// How far the visible groups, type, images, instances and live objects in `n` with effects of
     /// their own reach past their boxes, on the farthest side. An object with effects is measured with
-    /// everything in it. `outlined` says that the art around `n` draws its type as outlines, which
-    /// carry the raster effects of the type's own fills and strokes. A clip hides what the members under
-    /// its clipping path paint past it.
+    /// everything in it. `outlined` says that the art around `n` draws its type as outlines. A clip
+    /// hides what the members under its clipping path paint past it, and what the raster effects of the
+    /// clipping path's fills paint ([`without_clipped_raster`]). The area of a compound shape takes none
+    /// of the effects on the own fills and strokes of the type in it.
     fn members_reach(&self, n: &Node, outlined: bool) -> f64 {
-        let outlined = !n.is_compound_shape() && (outlined || outlines_type(n));
-        let bent = !n.is_compound_shape() && (self.bent.get() || matches!(n.kind, NodeKind::Envelope { .. }));
+        let area = n.is_compound_shape();
+        let outlined = !area && (outlined || outlines_type(n));
+        let bent = !area && (self.bent.get() || matches!(n.kind, NodeKind::Envelope { .. }));
         let reach = |c: &Node| match &c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
             _ if has_object_effects(c) && outlined => self.reach_past(self.drawing_type(true, || self.member_extent(c)), c),
             _ if has_object_effects(c) => {
                 let mut drawn = c.clone();
-                clear_type_rows(&mut drawn);
+                clear_type_rows_in(&mut drawn, area);
                 self.reach_past(self.drawing_type(false, || self.member_extent(&drawn)), c)
             }
             NodeKind::SymbolInstance { .. } if self.bends_symbol_art(c) => {
@@ -2068,14 +2076,19 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 self.reach_past(art.and_then(|p| p.bounds), c)
             }
             NodeKind::SymbolInstance { .. } => 0.0,
-            NodeKind::Text(_) if outlined && has_row_raster(c) => self.reach_past(self.member_extent(c), c),
             NodeKind::Text(_) => self.reach_past(type_path_with_effects(c).and_then(|frame| self.member_extent(&frame)), c),
+            _ if area => {
+                let mut drawn = c.clone();
+                clear_type_rows_in(&mut drawn, true);
+                self.members_reach(&drawn, outlined)
+            }
             _ => self.members_reach(c, outlined),
         };
+        let shown = |c: &Node| if n.clips() { reach(&without_clipped_raster(c)) } else { reach(c) };
         // A clipping path that is or holds an Intertwine group paints nothing ([`Node::clip_paint`]).
         // Its geometry effects only move the region it clips to ([`Self::region_reach`]).
         let paints = |c: &Node| !(n.clips() && self.holds_effected_intertwine(c));
-        shown_members(n).filter(|c| c.visible && paints(c)).map(|c| self.bending(bent, || reach(c))).fold(0.0, f64::max)
+        shown_members(n).filter(|c| c.visible && paints(c)).map(|c| self.bending(bent, || shown(c))).fold(0.0, f64::max)
     }
 
     /// How far the art that the envelopes in live object `n` bend reaches past the box of each, on the
@@ -2757,9 +2770,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         own() || in_frame() || in_art() || self.members_reach_past(n, shown)
     }
 
-    /// Whether a raster effect in live object `n` can paint past it, without those that live type
-    /// leaves out unless `outlined` ([`clear_type_rows`]). The steps of a blend from type to a path
-    /// take the effects on the type's fills and strokes.
+    /// Whether a raster effect in live object `n` can paint past it, without those that the type in a
+    /// compound shape leaves out unless `outlined` ([`clear_type_rows`]). The steps of a blend from
+    /// type to a path take the effects on the type's fills and strokes.
     fn live_reaches_past(&self, n: &Node, outlined: bool) -> bool {
         let drawn = |c: &Node| {
             let mut c = c.clone();

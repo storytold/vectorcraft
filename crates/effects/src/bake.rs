@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
@@ -1131,7 +1131,9 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return None;
     }
-    let out = bake_object(d, n);
+    // The raster pass evaluates this type's geometry together with its raster effects.
+    let deferred = RASTERIZING_TYPE.with(|f| f.borrow().as_ref().is_some_and(|f| type_rows_need_frame(n) && f(n)));
+    let out = if deferred { None } else { bake_object(d, n) };
     let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
         return out;
     };
@@ -1146,14 +1148,29 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     Some(out)
 }
 
+/// Whether rasterizing type's appearance rows needs the painted frame as their backdrop.
+pub fn type_rows_need_frame(n: &Node) -> bool {
+    crate::has_type_row_raster(n)
+        && crate::has_painted_type_frame(n)
+        && !crate::below_only_from(n, crate::over_art_without_frame(n))
+        && n.appearance.items.iter().any(|i| {
+            paints(i)
+                && (i.blend() != BlendMode::Normal
+                    || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
+        })
+}
+
 /// Type `n` as a group of its painted frame or path and its characters
-/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
-/// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
-/// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
-/// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
-/// out, apart from the build that draws it and from the room for its copies
+/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` when the rows need the
+/// frame in the raster image, or when a 3D effect of `n` or of its fills and strokes builds art.
+/// A 3D effect builds art from the frame and the characters together, and the Pathfinder effects
+/// of `n` combine its faces. When there are no faces, the group leaves those Pathfinder effects out.
+/// The solid is checked apart from the build that draws it and from the room for its copies
 /// ([`vectorcraft_doc::live::with_copy_room`]).
-pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
+pub fn separate_type_path(doc: &Document, n: &Node, rasterizing: bool) -> Option<Node> {
+    if rasterizing && type_rows_need_frame(n) {
+        return None;
+    }
     if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
     }
@@ -1341,7 +1358,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        && let Some(group) = separate_type_path(d, n)
+        && let Some(group) = separate_type_path(d, n, false)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
         FACES.set(faces && own_three_d);
@@ -2643,6 +2660,26 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
+}
+
+type RasterizingType = Box<dyn Fn(&Node) -> bool>;
+
+thread_local! {
+    static RASTERIZING_TYPE: std::cell::RefCell<Option<RasterizingType>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Bake geometry before flattening raster effects, deferring type that needs its painted frame
+/// when `rasterizing` selects it for an image.
+pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -> bool + 'static) -> Option<Document> {
+    struct RestoreRasterizingType(Option<RasterizingType>);
+    impl Drop for RestoreRasterizingType {
+        fn drop(&mut self) {
+            RASTERIZING_TYPE.with(|f| drop(f.replace(self.0.take())));
+        }
+    }
+
+    let _restore = RestoreRasterizingType(RASTERIZING_TYPE.with(|f| f.replace(Some(Box::new(rasterizing)))));
+    bake_document(doc)
 }
 
 /// [`bake_document`] for a `doc` whose layers hold objects taken out of the groups and layers around

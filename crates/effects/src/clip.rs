@@ -156,13 +156,12 @@ pub fn clip_paints(clip: &Node) -> bool {
 /// What the clipping path of clip group or clipping layer `n` paints outside the clip with visible
 /// effects on it ([`Node::clip_paint`]): the type path behind clipping type, and the clipping path's
 /// strokes. Empty for any other object, when the clipping path is hidden, and for a clipping layer with
-/// a Pathfinder effect, which draws the effect's result without its clip. The effects on type's own
-/// fills and strokes do not count, as live type does not draw them.
+/// a Pathfinder effect, which draws the effect's result without its clip.
 pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
     fn effected(n: &Node) -> bool {
         let visible = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
         visible(&n.appearance.effects)
-            || !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
+            || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
             || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected(c)))
     }
     let clip = n.children().filter(|_| n.clips() && !crate::has_pathfinder(n)).and_then(|c| c.first()).filter(|c| c.visible);
@@ -171,13 +170,15 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
 }
 
-/// Clipping path `clip`, a path or compound path, without the raster effects that paint only inside
-/// the clip: those of its fills, and its own when none of its strokes paint ([`Node::clip_paint`]).
-/// Its geometry effects stay, as they reshape the region it clips to. Any other object is unchanged.
+/// Clipping path `clip`, a path, a compound path or type, without the raster effects that paint only
+/// inside the clip: those of its own fills, and those of a path or compound path itself when none of
+/// its strokes paint ([`Node::clip_paint`]). Its geometry effects stay, as they reshape the region it
+/// clips to. Any other object is unchanged.
 pub fn without_clipped_raster(clip: &Node) -> std::borrow::Cow<'_, Node> {
     let raster = |e: &vectorcraft_doc::Effect| !crate::raster_effects(std::slice::from_ref(e)).is_empty();
     let leaf = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let fills = leaf && clip.appearance.items.iter().any(|i| i.is_fill() && i.effects().iter().any(raster));
+    let paints_rows = leaf || matches!(clip.kind, NodeKind::Text(_));
+    let fills = paints_rows && clip.appearance.items.iter().any(|i| i.is_fill() && i.effects().iter().any(raster));
     let own = leaf && clip.appearance.effects.iter().any(raster) && clip.clip_paint().stroke.is_none();
     if !fills && !own {
         return std::borrow::Cow::Borrowed(clip);

@@ -1147,9 +1147,16 @@ impl Renderer {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                // Outlined clipping type uses the source inks of the same painted part.
+                let source = [&fill, &stroke]
+                    .into_iter()
+                    .flatten()
+                    .find(|part| fx::draws_type_rows(part))
+                    .and_then(|part| f.unseparated_node(part.id))
+                    .map(Node::clip_paint);
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
-                    self.draw_clip_part(ctx, f, background, &mut shared);
+                    self.draw_clip_part(ctx, f, background, &mut shared, None);
                 }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
@@ -1178,13 +1185,13 @@ impl Renderer {
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
-                            r.draw_clip_part(c, fr, fill, &mut shared);
+                            r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
                     self.in_warp_piece = outer_piece;
                     if let Some(stroke) = &stroke {
-                        self.draw_clip_part(ctx, f, stroke, &mut shared);
+                        self.draw_clip_part(ctx, f, stroke, &mut shared, source.as_ref().and_then(|p| p.stroke.as_ref()));
                     }
                 }
             }

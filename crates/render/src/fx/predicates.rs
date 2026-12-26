@@ -1,4 +1,4 @@
-use super::bounds::drawn_bounds;
+use super::bounds::{drawn_bounds, outlined_for_rows};
 use super::brush_reach::brush_art_bounds_before_raster;
 use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, Rect, SymbolBoxes, Vec2, effects};
 
@@ -145,9 +145,10 @@ pub(crate) fn has_fx(n: &Node) -> bool {
 
 /// Does `n` carry visible object-level effects that only apply through its art (type, images,
 /// symbol instances, live objects; Crop Marks and colour adjustments on anything), is it type with
-/// a geometry effect on a fill or stroke of its own or an image with a fill or stroke of its own
-/// that paints a shape ([`effects::has_item_geometry`]), a symbol instance whose active fill or
-/// stroke has a raster effect ([`effects::has_instance_row_raster`]), is it a path whose Transform
+/// a geometry or raster effect on a fill or stroke of its own ([`effects::has_type_row_raster`]) or an
+/// image with a fill or stroke of its own that paints a shape ([`effects::has_item_geometry`]), a
+/// symbol instance whose active fill or stroke has a raster effect
+/// ([`effects::has_instance_row_raster`]), is it a path whose Transform
 /// effect copies it with a gradient or changes its fills and strokes ([`effects::has_transform_art`]),
 /// or is it a group or layer with an appearance of its own (see [`Renderer::draw_object_fx`])?
 pub(crate) fn has_object_fx(n: &Node) -> bool {
@@ -177,6 +178,7 @@ fn object_fx(n: &Node, containers: bool) -> bool {
     (effects::needs_outline(n) && (visible(&n.appearance.effects) || n.projection().is_some()))
         || effects::has_item_geometry(n)
         || effects::has_instance_row_raster(n)
+        || effects::has_type_row_raster(n)
         || effects::has_transform_art(n)
         || (containers && effects::has_container_appearance(n))
         || effects::has_crop_marks(n)
@@ -186,11 +188,19 @@ fn object_fx(n: &Node, containers: bool) -> bool {
         || effects::has_solid(n)
 }
 
+/// Is the art of `n` the outlines of type where its glyphs are, made for the raster effects on its
+/// own fills and strokes ([`outlined_for_rows`])? Crop Marks and Vector Halftone make other art.
+pub(crate) fn draws_type_rows(n: &Node) -> bool {
+    outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::addons::halftone::has_halftone(n)
+}
+
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
 /// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
+/// Type paints those below its characters on one path of its outline, the lowest piece of its art
+/// unless its frame or path paints under it.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
     if effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
@@ -200,7 +210,15 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
-    on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
+    let under_type = outlined_for_rows(n) && !effects::has_painted_type_frame(n);
+    let lowest = if under_type { n.appearance.contents_at() } else { 0 };
+    on_path
+        || n.appearance
+            .items
+            .iter()
+            .take(rows)
+            .skip(lowest)
+            .all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?

@@ -1461,7 +1461,7 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     if effects::live_outlines_failed() {
         return Ok(None);
     }
-    let below = fx.iter().all(effects::RasterFx::is_below);
+    let below = fx.iter().all(effects::RasterFx::is_below) && !effects::type_rows_need_frame(n);
     let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
     budget.take(images, pixels)?;
     let mut image = rasterfx::raster_image(d, n, below, true);
@@ -2283,12 +2283,12 @@ pub(crate) fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]), and the clipping
-/// path of a clip group ([`expanded_clipping`]) its region and the art of what it paints. With the
-/// id of that clipping path.
+/// unless its raster effects need the frame or a 3D effect draws it as one object
+/// ([`effects::separate_type_path`]). The clipping path of a clip group becomes its region and the
+/// art of what it paints ([`expanded_clipping`]), with the id of that clipping path.
 fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
     if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
-        return Some((effects::separate_type_path(d, n)?, None));
+        return Some((effects::separate_type_path(d, n, true)?, None));
     }
     let clip = n.children()?.first()?.id;
     Some((expanded_clipping(n, skip)?, Some(clip)))
@@ -2456,6 +2456,7 @@ fn expanded_art(
     // A symbol instance with a color adjustment has become its art, and an object whose solids have
     // copies that carry its raster effects the group of those copies.
     let container = is_container(&n);
+    let type_row_raster = effects::has_type_row_raster(&n);
     let mut v = n.clone();
     rasterfx::strip_raster_below(&mut v, row);
     let mut splits = row < n.appearance.items.len();
@@ -2516,7 +2517,7 @@ fn expanded_art(
                     // (now in the image) becomes its art as well.
                     let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
                     let outlined = effects::drawing_three_d_members(false, || {
-                        effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
+                        effects::expand_outlined_with_type_row_raster(Some(&*d), &v, symbol.as_ref(), type_row_raster)
                             .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
                     });
                     outlined
