@@ -78,7 +78,138 @@
       "Software\\Classes\\.vctemplate\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}",
       "",
       "{1971F5DA-D761-4655-AB25-6B3825BD1748}"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Document",
+      "",
+      "VectorCraft Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Document\\DefaultIcon",
+      "",
+      "[#VectorcraftExe],0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Document\\shell\\open\\command",
+      "",
+      "\"[#VectorcraftExe]\" \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Template",
+      "",
+      "VectorCraft Template"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Template\\DefaultIcon",
+      "",
+      "[#VectorcraftExe],0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\VectorCraft.Template\\shell\\open\\command",
+      "",
+      "\"[#VectorcraftExe]\" \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.vectorcraft\\OpenWithProgids",
+      "VectorCraft.Document",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.drawcraft\\OpenWithProgids",
+      "VectorCraft.Document",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.vctemplate\\OpenWithProgids",
+      "VectorCraft.Template",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.vectorcraft",
+      "",
+      "VectorCraft.Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.drawcraft",
+      "",
+      "VectorCraft.Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\.vctemplate",
+      "",
+      "VectorCraft.Template"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe",
+      "FriendlyAppName",
+      "VectorCraft"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\DefaultIcon",
+      "",
+      "[#VectorcraftExe],0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\shell\\open\\command",
+      "",
+      "\"[#VectorcraftExe]\" \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\RegisteredApplications",
+      "VectorCraft",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities",
+      "ApplicationName",
+      "VectorCraft"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities",
+      "ApplicationDescription",
+      "VectorCraft vector illustration app"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities\\FileAssociations",
+      ".vectorcraft",
+      "VectorCraft.Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities\\FileAssociations",
+      ".drawcraft",
+      "VectorCraft.Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\vectorcraft.exe\\Capabilities\\FileAssociations",
+      ".vctemplate",
+      "VectorCraft.Template"
     ]
+  ],
+  "fileTypes": [
+    ".vectorcraft",
+    ".drawcraft",
+    ".vctemplate"
   ],
   "shortcuts": [
     [

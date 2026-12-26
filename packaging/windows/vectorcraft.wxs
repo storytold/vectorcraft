@@ -121,6 +121,48 @@
 
         <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\vectorcraft.exe" Value="[#VectorcraftExe]" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\VectorCraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
+
+        <!-- VectorCraft's own file types, in the scope of the installation. Every value here names
+             vectorcraft.exe or a key that does, so it is installed, updated and removed with the
+             program. Other formats, .ai included, are left to the programs that have them.
+             The program identifiers: the name of the file type, its icon and its open command. A
+             template opens as a new untitled document, so it has its own identifier. -->
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Document" Value="VectorCraft Document" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Document\DefaultIcon" Value="[#VectorcraftExe],0" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Document\shell\open\command" Value="&quot;[#VectorcraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Template" Value="VectorCraft Template" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Template\DefaultIcon" Value="[#VectorcraftExe],0" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\VectorCraft.Template\shell\open\command" Value="&quot;[#VectorcraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <!-- The Open with menu of each extension. -->
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vectorcraft\OpenWithProgids" Name="VectorCraft.Document" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.drawcraft\OpenWithProgids" Name="VectorCraft.Document" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vctemplate\OpenWithProgids" Name="VectorCraft.Template" Value="" Type="string" />
+        <!-- The program itself under Open with: its name, icon and open command. A SupportedTypes key
+             here would take VectorCraft out of the Open with window for every format it does not list,
+             such as .svg
+             (https://learn.microsoft.com/windows/win32/shell/how-to-exclude-an-application-from-the-open-with-dialog-box-for-unassociated-file-types). -->
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe" Name="FriendlyAppName" Value="VectorCraft" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\DefaultIcon" Value="[#VectorcraftExe],0" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\shell\open\command" Value="&quot;[#VectorcraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <!-- The Default apps page of Windows Settings. RegisteredApplications names the Capabilities
+             key. Both are in keys that 32-bit and 64-bit programs share; HKLM\Software\VectorCraft
+             has a separate view for each, so Windows would not find a 32-bit package's key there. -->
+        <RegistryValue Root="HKMU" Key="Software\RegisteredApplications" Name="VectorCraft" Value="Software\Classes\Applications\vectorcraft.exe\Capabilities" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\Capabilities" Name="ApplicationName" Value="VectorCraft" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\Capabilities" Name="ApplicationDescription" Value="VectorCraft vector illustration app" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\Capabilities\FileAssociations" Name=".vectorcraft" Value="VectorCraft.Document" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\Capabilities\FileAssociations" Name=".drawcraft" Value="VectorCraft.Document" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\vectorcraft.exe\Capabilities\FileAssociations" Name=".vctemplate" Value="VectorCraft.Template" Type="string" />
+      </Component>
+
+      <!-- The program that a double-click opens, unless the user chose another one. Permanent: another
+           program can write its own identifier here later, and Windows Installer removes a value
+           without comparing it. Windows ignores the value when the identifier it names is gone
+           (https://learn.microsoft.com/windows/win32/shell/fa-file-types), as after an uninstall. -->
+      <Component Id="VectorcraftFileTypes" Guid="071FA4E2-E992-479A-8612-BDE1E406639F" Permanent="yes">
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vectorcraft" Value="VectorCraft.Document" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.drawcraft" Value="VectorCraft.Document" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.vctemplate" Value="VectorCraft.Template" Type="string" />
       </Component>
 
       <!-- The shortcuts are plain links to vectorcraft.exe and show the icon embedded in it
