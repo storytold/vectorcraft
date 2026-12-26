@@ -2,11 +2,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::SubPath;
-use vectorcraft_doc::Effect;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
-use vectorcraft_render::effects::{settle_object_pieces, take_group_effects};
+use vectorcraft_doc::{Effect, Knockout};
+use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::flatten::in_clipping_path;
 use super::common::{
@@ -179,6 +179,9 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
+                if builds_solid(&n) {
+                    g.knockout = Knockout::Off;
+                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
                 groups.push(g.id);
@@ -813,9 +816,10 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
-/// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
-/// opacity mask and appearance, without the visible Pathfinder effects, which would combine its
-/// steps, unless its 3D effect builds faces from them ([`settle_object_pieces`]).
+/// blend itself: id, name, visibility, lock, transparency (isolation included), opacity mask and
+/// appearance, without the visible Pathfinder effects, which would combine its steps, unless its 3D
+/// effect builds faces from them ([`settle_object_pieces`]). The knockout is kept too, unless a
+/// visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     if !d.node(id).is_some_and(is_blend) {
         return Ok(());
@@ -846,12 +850,16 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 }
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
-/// ([`Node::take_effects_as_group`]).
+/// ([`Node::take_effects_as_group`]). With a visible 3D effect the group's Knockout Group is Off, so
+/// its solids draw as the blend's do ([`builds_solid`]).
 fn blend_group(n: &Node) -> Node {
     let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
     let mut g = n.clone();
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
+    if builds_solid(n) {
+        g.knockout = Knockout::Off;
+    }
     g
 }
 

@@ -1064,6 +1064,7 @@ fn outline_profile_art(
                 visible: st.visible,
                 effects: vec![],
                 overprint: st.overprint,
+                darkened: st.darkened,
                 open: Default::default(),
                 part: None,
             };

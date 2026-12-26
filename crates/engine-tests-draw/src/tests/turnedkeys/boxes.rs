@@ -429,6 +429,31 @@ fn bounding_box_commands_turn_a_turned_key_s_box_on_the_canvas() {
     assert!(near(shown_angle(&s), 40.0) && near(r["angle"].as_f64().unwrap(), 40.0), "turned by 10° on the canvas: {r}");
 }
 
+/// `selectionRotation` is the angle of the selection's box: that of a blend selected with its key,
+/// whose own angle differs, and 0 with anchors selected. A key alone counts at its stored angle.
+#[test]
+fn the_selection_rotation_of_a_blend_with_its_key_is_the_blend_s() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let blend = s.doc().unwrap().doc.parent_of(bar).unwrap();
+    select(&mut s, &[bar]);
+    s.execute("object.rotateBoundingBox", &json!({"angle": 15})).unwrap();
+    select(&mut s, &[blend]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotation = |s: &mut Session| s.execute("document.inspect", &json!({})).unwrap()["selectionRotation"].as_f64().unwrap();
+    let near = |a: f64, want: f64| craft_geom::normalize_deg(a - want).abs() < 1e-6;
+    for (ids, want, why) in [(vec![bar], 45.0, "the key alone"), (vec![blend, bar], 30.0, "the blend and its key")] {
+        select(&mut s, &ids);
+        let got = rotation(&mut s);
+        assert!(near(got, want), "{why}: {got}");
+    }
+    let boxed = s.shown_box(&[blend, bar]).unwrap().angle;
+    assert!(near(boxed, 30.0), "the box of the blend and its key: {boxed}");
+    select(&mut s, &[blend]);
+    s.execute("select.anchors", &json!({"id": bar.0, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    assert_eq!(rotation(&mut s), 0.0, "the box around anchors is square to the page");
+}
+
 /// Reset Bounding Box on a whole blend squares the box of a key it turns where the canvas draws it.
 #[test]
 fn reset_bounding_box_on_a_whole_blend_squares_a_turned_key_on_the_canvas() {
@@ -483,6 +508,51 @@ fn a_distort_to_the_drawn_box_changes_nothing() {
         s.execute("object.distort", &p).unwrap();
         assert_eq!((stored(&s, blend), undo_steps(&s)), (before, steps), "{p}");
     }
+}
+
+/// A blend is mapped about the center of the art its keys draw. A quarter turn about the 20 pt
+/// square of a symbol instance swings art that lies away from the symbol's origin to another place.
+#[test]
+fn a_distort_of_a_blend_of_instances_is_about_the_art_its_turned_keys_draw() {
+    let mut s = session();
+    let keys = [Point::new(50.0, 50.0), Point::new(250.0, 250.0)];
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = craft_geom::shapes::rectangle(Rect::new(200.0, 300.0, 300.0, 340.0));
+    let art = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+    let layer = d.layers[0].id;
+    let [first, last] = keys.map(|at| {
+        let xf = Affine::translate(at.to_vec2());
+        let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        let id = n.id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        id
+    });
+    let blend = blend_round(&mut s, (first, keys[0]), (last, keys[1]), &[Point::new(250.0, 50.0)]);
+    let place = |s: &Session| match stored(s, last).kind {
+        NodeKind::SymbolInstance { xf, .. } => xf,
+        kind => panic!("{kind:?} is not an instance"),
+    };
+    let doc = s.doc().unwrap().doc.clone();
+    let center = |n: &Node| n.geometric_bounds_with(&doc.symbol_boxes()).unwrap().center();
+    let drawn_center = center(&drawn_object(&doc, blend).unwrap());
+    assert!(drawn_center.distance(center(&stored(&s, blend))) > 100.0, "the turn moves the art");
+
+    // A perspective warp of a 200 × 80 box around that center. The center goes to where the
+    // diagonals of the corners cross.
+    let corner = drawn_center - craft_geom::Vec2::new(100.0, 40.0);
+    let at = |x: f64, y: f64| [corner.x + x, corner.y + y];
+    let p = json!({
+        "ids": [blend.0],
+        "from": [corner.x, corner.y, corner.x + 200.0, corner.y + 80.0],
+        "corners": [at(0.0, 0.0), at(200.0, 20.0), at(180.0, 90.0), at(10.0, 80.0)],
+    });
+    let (before, steps) = (place(&s), undo_steps(&s));
+    s.execute("object.distort", &p).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let map = place(&s) * before.inverse();
+    let want = corner + craft_geom::Vec2::new(3160.0 / 31.0, 1580.0 / 31.0);
+    assert!((map * drawn_center).distance(want) < 1e-6, "{:?}, not {want:?}", map * drawn_center);
 }
 
 #[test]

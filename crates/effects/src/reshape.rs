@@ -450,6 +450,12 @@ pub fn has_painted_effects(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && painting_plugin_draws(n)
 }
 
+/// [`has_painted_effects`] for the plug-ins on the strokes of `n` alone.
+pub fn has_painted_stroke_effect(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+        && n.appearance.items.iter().any(|i| !i.is_fill() && crate::paints(i) && paints_pieces(i.effects()))
+}
+
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints? One on a hidden fill or stroke draws nothing.
 fn painting_plugin_draws(n: &Node) -> bool {
@@ -1635,6 +1641,7 @@ fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &imp
         blend: st.blend,
         effects: st.effects.clone(),
         overprint: st.overprint,
+        darkened: st.darkened,
         ..vectorcraft_doc::FillLayer::new(st.paint.stroke_as_fill())
     };
     Ok(Some(Node::path(piece.id, region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() })))
@@ -1823,8 +1830,8 @@ fn placed_inline(
 /// art to `nodes` once. If the local counter is spent, mark `nodes` spent and return `None`.
 /// On both paths, charge the source art, including masks, to `frame` when it holds a nested
 /// instance or a live object with geometry effects. This bounds the work even if little art
-/// remains after evaluation. When placing first, reserve any additional 9-slice work against
-/// the shared placement budget before building the pieces.
+/// remains after evaluation. On both paths, reserve any additional 9-slice work against the
+/// shared placement budget before building the pieces.
 /// `shown` holds the graphic's own symbol and the symbols around `m` in it, outermost first.
 /// Return `None` for a missing symbol or a symbol already in `shown`.
 /// A symbol nested more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep below the graphic's own
@@ -2911,9 +2918,12 @@ fn live_member_art(
         accepted
     };
     let within = (nodes, shown, reserve.map(|_| &counting as ReserveArtwork<'_>));
+    let left_out = crate::live::left_out();
     let art = art_with_own_effects(symbols, paint_doc, n, evaluated.as_ref(), outline, within);
     if let Some(charge) = reserve {
-        let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()).saturating_sub(charged.get()));
+        let left_out = crate::live::left_out().wrapping_sub(left_out);
+        let made = |art: &Node| art.count_with_masks().saturating_add(left_out);
+        let growth = art.as_ref().map_or(0, |art| made(art).saturating_sub(n.count_with_masks()).saturating_sub(charged.get()));
         if !charge(growth) {
             return Some(Node::group(n.id, vec![]));
         }
@@ -2963,14 +2973,17 @@ fn art_with_own_effects(
     Some(art)
 }
 
-/// Do the 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
-fn builds_solid(n: &Node) -> bool {
+/// Do the visible 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
+/// Such solids never knock each other out, whatever the Knockout Group of `n` and of the group
+/// around it. A group that takes the place of `n` with its 3D effects must therefore have
+/// [`vectorcraft_doc::Knockout::Off`] to draw the same.
+pub fn builds_solid(n: &Node) -> bool {
     crate::solids::resolves_live(n) && (crate::has_solid(n) || crate::has_revolve(n))
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
-/// Knockout On is Off when its steps show no knockout. That of the solids its 3D effects build is
-/// Off, as the canvas draws them on `n` itself.
+/// Knockout On is Off when its steps show no knockout. That of the solids its 3D effects build
+/// ([`builds_solid`]) is Off, as the canvas draws them on `n` itself.
 fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
     if builds_solid(n) {
         return vectorcraft_doc::Knockout::Off;
@@ -3380,7 +3393,12 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
 /// paints, the geometry effects of its fills and strokes reshape what they paint and leave that
 /// region as it is. `None` when it has nothing to clip by.
 pub fn clip_region_path(clip: &Node) -> Option<Node> {
-    let (bp, rule) = crate::clip_outline(clip)?;
+    clip_region_path_reserving(clip, None)
+}
+
+/// [`clip_region_path`] with the live art it generates charged to `reserve`.
+pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArtwork<'_>>) -> Option<Node> {
+    let (bp, rule) = crate::clip::clip_outline_reserving(clip, reserve)?;
     let mut p = Node::path(clip.id, PathData::from_bezpath(&bp), Appearance::default());
     if let NodeKind::Path { rule: r, clipping, .. } = &mut p.kind {
         (*r, *clipping) = (rule, true);
@@ -5425,6 +5443,8 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
     let before = art.count_with_masks();
     // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.
     let reserved = Cell::new(0_usize);
+    // Objects left out for the regions of live clipping paths do not offset growth elsewhere.
+    let left_out = crate::live::left_out();
     let hook_charge = |nodes: usize| {
         let accepted = charge(nodes);
         if accepted {
@@ -5434,12 +5454,17 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
     };
     // Growth that expanding the live art makes beyond what its hooks reserved, and the growth from
     // outlining the type left in the expanded art, measured on its own.
+    let added = |expanded: usize| {
+        let left_out = crate::live::left_out().wrapping_sub(left_out);
+        expanded.saturating_add(left_out).saturating_sub(before).saturating_sub(reserved.get())
+    };
     let (mut out, growth) = match whole(Some(&hook_charge)) {
         Some(mut out) => {
             let expanded = out.count_with_masks();
+            let added = added(expanded);
             outline_nested_text(doc, &mut out, false);
             let outlined = out.count_with_masks().saturating_sub(expanded);
-            (out, expanded.saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
+            (out, added.saturating_add(outlined))
         }
         None => {
             let _later = later_effects_of(art);
@@ -5461,9 +5486,10 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
                 vectorcraft_doc::live::expand_deep_hooks(art, hooks)
             });
             let expanded = out.count_with_masks();
+            let added = added(expanded);
             outline_nested_text(doc, &mut out, false);
             let outlined = out.count_with_masks().saturating_sub(expanded);
-            (out, expanded.saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
+            (out, added.saturating_add(outlined))
         }
     };
     // Each new node is charged once: the hooks charged what they reserved.
@@ -10696,6 +10722,44 @@ mod inline_frame_tests {
             n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
             assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
             assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+            // Leaving the instance out does not use up a placement limit, so the rest is still drawn.
+            let mut left = 16_000_000;
+            let drawn = vectorcraft_doc::live::with_placement_work(&mut left, || (outline_art(Some(&doc), &n, None).is_some(), 0));
+            assert!(drawn.is_some_and(|(drawn, _)| drawn), "side {side}, {left} left");
+        }
+    }
+
+    /// The pieces that 9-slice guides cut an instance in an inline graphic into are reserved before
+    /// the art is cut, so a graphic whose art fits in the placement limit but whose pieces do not is
+    /// left out.
+    #[test]
+    fn nine_slice_pieces_in_an_inline_graphic_are_reserved_before_they_are_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        for (guides, limit, graphics) in [(false, 500, 1), (true, 500, 0), (true, 65_536, 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let square = Arc::new(Node::path(doc.alloc_id(), square, Appearance::basic(gradient, Paint::None, 0.0)));
+            let many = Node::group(doc.alloc_id(), vec![square; 120]);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            let xf = Affine::scale_non_uniform(2.0, 1.5);
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..60_000).contains(&most), "{most} pieces");
+            }
+            let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
+            let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let (mut left, mut placed) = (limit, 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                each_inline(&outline_art(Some(&doc), &n, None).unwrap(), &mut |_| placed += 1);
+                ((), 0)
+            });
+            assert_eq!(placed, graphics, "guides: {guides}, limit: {limit}, {left} left");
         }
     }
 
@@ -11425,6 +11489,201 @@ mod copy_measure_tests {
 #[cfg(test)]
 mod row_effect_transfer_tests {
     use super::*;
+
+    #[test]
+    fn print_row_art_reserves_live_clipping_geometry() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+        let mut clip = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let art = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), key(4, 5.0)], clip: true });
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        // Two keys, eight steps and one resulting clipping path fit in the larger allowance.
+        for budget in [2_usize, 11] {
+            let remaining = Cell::new(budget);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+            if budget == 2 {
+                assert!(result.is_none(), "the intermediate blend steps exceed the print allowance");
+            } else {
+                let result = result.unwrap();
+                let path = result.children().unwrap()[0].path_data().unwrap();
+                assert!(!path.is_empty(), "affordable live clipping geometry becomes a path");
+                assert_eq!(remaining.get(), 0, "each blend member and the resulting path consume the allowance once");
+            }
+        }
+    }
+
+    #[test]
+    fn print_row_art_reserves_live_members_under_clipping_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(32), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let mut group = Node::group(NodeId(4), vec![Arc::new(blend)]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(group)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let clip = Node::new(NodeId(5), NodeKind::Repeat(repeat));
+        let (expected, _) = crate::clip_outline(&clip).unwrap();
+        let art = Node::new(NodeId(7), NodeKind::Group { children: vec![Arc::new(clip), key(6, 5.0)], clip: true });
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        // The smaller allowance holds the repeat's source but not the generated blend steps.
+        for budget in [16_usize, 1000] {
+            let remaining = Cell::new(budget);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+            if budget == 16 {
+                assert!(result.is_none(), "blend steps under the group effect exceed the print allowance");
+            } else {
+                let result = result.unwrap();
+                let clip = &result.children().unwrap()[0];
+                assert!(clip.path_data().is_some(), "affordable live clipping geometry becomes a path");
+                let (actual, _) = crate::clip_outline(clip).unwrap();
+                let (p, q) = (actual.bounding_box(), expected.bounding_box());
+                assert!([p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1].iter().all(|d| d.abs() < 1e-3));
+                assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn print_row_art_skips_art_behind_nested_clipping_members_under_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let nested = Node::new(NodeId(5), NodeKind::Group { children: vec![key(4, 0.0), Arc::new(blend)], clip: true });
+        let single_copy = |id, source| {
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols) = (1, 1);
+            Node::new(NodeId(id), NodeKind::Repeat(repeat))
+        };
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        // Unite takes the art behind the clipping path too, so that art stays under it.
+        let clipped = Node::new(NodeId(11), NodeKind::Group { children: vec![key(4, 0.0), key(12, 5.0)], clip: true });
+        let mut united = Node::group(NodeId(13), vec![Arc::new(clipped)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let members = [(nested.clone(), 10.0), (single_copy(6, nested), 10.0), (united.clone(), 15.0), (single_copy(6, united), 15.0)];
+        for (member, width) in members {
+            let mut group = Node::group(NodeId(7), vec![Arc::new(member)]);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+            let clip = single_copy(8, group);
+            let (expected, _) = crate::clip_outline(&clip).unwrap();
+            let art = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), key(9, 5.0)], clip: true });
+            let remaining = Cell::new(100_usize);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None)).unwrap();
+            let clip = &result.children().unwrap()[0];
+            assert!(clip.path_data().is_some());
+            let (actual, _) = crate::clip_outline(clip).unwrap();
+            let (p, q) = (actual.bounding_box(), expected.bounding_box());
+            for d in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1, q.width() - width] {
+                assert!(d.abs() < 1e-3, "{p:?} and {q:?}");
+            }
+            assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn print_row_art_reserves_unvisited_live_members_under_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let mut hidden = blend.clone();
+        hidden.visible = false;
+        let members = vec![key(4, 0.0), Arc::new(hidden)];
+        let single_copy = |id, source| {
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols) = (1, 1);
+            Node::new(NodeId(id), NodeKind::Repeat(repeat))
+        };
+        let nested = single_copy(6, Node::group(NodeId(5), members.clone()));
+        let clipped = Node::new(NodeId(7), NodeKind::Group { children: vec![key(4, 0.0), Arc::new(blend)], clip: true });
+        let mut united = Node::group(NodeId(8), vec![Arc::new(clipped)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        // Unite leaves out hidden members, so their art is not made.
+        let mut united_hidden = Node::group(NodeId(13), members.clone());
+        united_hidden.appearance.effects = united.appearance.effects.clone();
+        // A hidden member of a group with its own effect counts in the box that effect scales about.
+        let mut far = (*key(14, 40.0)).clone();
+        far.visible = false;
+        let mut scaled = Node::group(NodeId(15), vec![key(4, 0.0), Arc::new(far)]);
+        scaled.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 50}), visible: true });
+        let mut united_scaled = Node::group(NodeId(16), vec![Arc::new(scaled)]);
+        united_scaled.appearance.effects = united.appearance.effects.clone();
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        for (case, members, fits) in [
+            ("hidden", members, false),
+            ("repeated hidden", vec![Arc::new(nested)], false),
+            ("combined clipped", vec![Arc::new(united)], false),
+            ("combined hidden", vec![Arc::new(united_hidden)], true),
+            ("combined hidden bounds", vec![Arc::new(united_scaled)], true),
+        ] {
+            let mut group = Node::group(NodeId(9), members);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+            let clip = single_copy(10, group);
+            let (expected, _) = crate::clip_outline(&clip).unwrap();
+            let art = Node::new(NodeId(12), NodeKind::Group { children: vec![Arc::new(clip), key(11, 5.0)], clip: true });
+            for budget in [100_usize, 100000] {
+                let remaining = Cell::new(budget);
+                let reserve = |nodes| {
+                    let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                    remaining.set(left);
+                    true
+                };
+                let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+                if budget == 100 && !fits {
+                    assert!(result.is_none(), "{case}: blend steps exceed the print allowance");
+                } else {
+                    let result = result.unwrap();
+                    let clip = &result.children().unwrap()[0];
+                    assert!(clip.path_data().is_some(), "{case}");
+                    let (actual, _) = crate::clip_outline(clip).unwrap();
+                    let (p, q) = (actual.bounding_box(), expected.bounding_box());
+                    for d in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1] {
+                        assert!(d.abs() < 1e-3, "{case}: {p:?} and {q:?}");
+                    }
+                    assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1, "{case}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn pattern_row_geometry_respects_transform_order() {
