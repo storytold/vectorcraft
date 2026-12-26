@@ -37,10 +37,12 @@ pub(super) struct Note {
     pub(super) at: usize,
     /// Where its reference is in the main text.
     reference: usize,
+    /// The CP of its reference.
+    cp: u32,
     /// It is numbered automatically (else its mark is text).
     automatic: bool,
-    /// How the notes of its section are numbered.
-    rule: Rule,
+    /// How the notes of its section are numbered, once [`set_rules`] has given it.
+    rule: Option<Rule>,
     /// Its reference has been read, in text that is placed.
     pub(super) shown: bool,
     /// Its reference is in a cell that a merged cell covers.
@@ -147,7 +149,7 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
         if !note.automatic {
             continue;
         }
-        let rule = note.rule;
+        let Some(rule) = note.rule else { continue };
         let number = kind.number_next(rule);
         mark = mark.or_else(|| Some(number.clone()));
         if let Some(note) = kind.list.get_mut(kind.next) {
@@ -161,71 +163,70 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
 /// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
-/// before the notes' text is read, and counts text that can't be read. `numbering` numbers them.
+/// before the notes' text is read, and counts text that can't be read. [`set_rules`] says how the
+/// notes are numbered.
 pub(super) fn append(
-    (text, main): (&mut Vec<Char>, usize),
+    text: &mut Vec<Char>,
+    main: usize,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
-    numbering: &Numbering,
     stored: &mut usize,
     cmd: &str,
 ) -> Result<[Option<Notes>; 2]> {
+    let [footnotes, headers, comments, endnotes, ..] = fib.stories;
+    let start = [footnotes, headers, comments].into_iter().try_fold(fib.ccp_text, u32::checked_add);
     let mut out = [None, None];
-    for (kind, slot) in out.iter_mut().enumerate() {
-        let Some((start, len)) = story(kind, pieces, fib) else { continue };
+    let stories = [(Some(fib.ccp_text), footnotes), (start, endnotes)];
+    for ((slot, (start, len)), plcs) in out.iter_mut().zip(stories).zip(PLCS) {
         if len == 0 {
             *slot = Some(Notes::default());
             continue;
         }
-        let listed = lists(kind, table, fib, cmd).and_then(|(refs, txt)| listed(text.get(..main)?, refs, txt, len));
+        let part = |index: usize| fib.part(table, index, cmd).ok().flatten();
+        let listed = part(plcs.0).zip(part(plcs.1)).and_then(|(refs, txt)| listed(text.get(..main)?, refs, txt, len));
         let Some(Listed { notes, starts, end }) = listed else { continue };
+        // The pieces hold all of the story.
+        let Some(cps) = start.and_then(|s| Some((s, s.checked_add(len)?))).filter(|(_, e)| pieces.last().is_some_and(|p| p.end >= *e)) else {
+            continue;
+        };
         *stored = stored.saturating_add(end as usize);
         if *stored > text::MAX_TEXT {
             return Err(too_long(cmd));
         }
-        let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { continue };
+        let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };
         let Some(places) = places(&chars, &starts) else { continue };
         let from = text.len();
-        let note = |((reference, automatic, cp), at): ((usize, bool, u32), usize)| {
-            let rule = numbering.rule(kind, cp)?;
-            Some(Note { at: from + at, reference, automatic, rule, shown: false, covered: false, number: None })
+        let note = |((reference, automatic, cp), at): ((usize, bool, u32), usize)| Note {
+            at: from + at,
+            reference,
+            cp,
+            automatic,
+            rule: None,
+            shown: false,
+            covered: false,
+            number: None,
         };
-        let Some(list) = notes.into_iter().zip(places).map(note).collect::<Option<Vec<_>>>() else { continue };
-        *slot = Some(Notes { list, unread: numbering.unread(kind), ..Notes::default() });
+        *slot = Some(Notes { list: notes.into_iter().zip(places).map(note).collect(), ..Notes::default() });
         text.extend(chars);
     }
     Ok(out)
 }
 
-/// Does a document of the main text `main`, whose tables are in the stream `table`, refer to a note
-/// that is numbered automatically and that its lists and `pieces` give?
-pub(super) fn numbered(main: &[Char], table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> bool {
-    (0..PLCS.len()).any(|kind| {
-        let Some((_, len)) = story(kind, pieces, fib).filter(|s| s.1 > 0) else { return false };
-        let listed = lists(kind, table, fib, cmd).and_then(|(refs, txt)| listed(main, refs, txt, len));
-        listed.is_some_and(|l| l.notes.iter().any(|n| n.1))
-    })
+/// Is a note of `notes` numbered automatically?
+pub(super) fn any_automatic(notes: &[Option<Notes>; 2]) -> bool {
+    notes.iter().flatten().any(|kind| kind.list.iter().any(|n| n.automatic))
 }
 
-/// The CP the notes of `kind` (0: footnotes, 1: endnotes) start at and how many characters they
-/// have; None when `pieces` don't hold them all.
-fn story(kind: usize, pieces: &[Piece], fib: &Fib) -> Option<(u32, u32)> {
-    let [footnotes, headers, comments, endnotes, ..] = fib.stories;
-    let (before, len) = if kind == 0 { ([0; 3], footnotes) } else { ([footnotes, headers, comments], endnotes) };
-    if len == 0 {
-        return Some((0, 0));
+/// Gives the footnotes and the endnotes of `notes` the rules that `numbering` has for their numbers.
+pub(super) fn set_rules(notes: &mut [Option<Notes>; 2], numbering: &Numbering) {
+    for (kind, notes) in notes.iter_mut().enumerate() {
+        let Some(notes) = notes else { continue };
+        notes.unread = numbering.unread(kind);
+        for note in &mut notes.list {
+            note.rule = numbering.rule(kind, note.cp);
+        }
     }
-    let start = before.into_iter().try_fold(fib.ccp_text, u32::checked_add)?;
-    let end = start.checked_add(len)?;
-    pieces.last().is_some_and(|p| p.end >= end).then_some((start, len))
-}
-
-/// The lists of the notes of `kind`, of their references and of their text, in the stream `table`.
-fn lists<'a>(kind: usize, table: &'a [u8], fib: &Fib, cmd: &str) -> Option<(&'a [u8], &'a [u8])> {
-    let part = |index: usize| fib.part(table, index, cmd).ok().flatten();
-    let &(refs, txt) = PLCS.get(kind)?;
-    part(refs).zip(part(txt))
 }
 
 /// The notes the lists of one kind give.
@@ -297,7 +298,7 @@ mod tests {
     /// `n` automatically numbered notes of one kind, each referred to at the character of its index
     /// and numbered by the rule `rule` gives for it.
     fn notes(n: usize, rule: impl Fn(usize) -> Rule) -> Notes {
-        let note = |i| Note { at: n, reference: i, automatic: true, rule: rule(i), shown: false, covered: false, number: None };
+        let note = |i| Note { at: n, reference: i, cp: 0, automatic: true, rule: Some(rule(i)), shown: false, covered: false, number: None };
         Notes { list: (0..n).map(note).collect(), ..Notes::default() }
     }
 

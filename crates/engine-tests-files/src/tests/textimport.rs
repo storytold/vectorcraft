@@ -2297,6 +2297,12 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
         let warnings = [notes_placed("footnotes", Some(from))].into_iter().chain(warned.then(|| unread.to_string())).collect::<Vec<_>>();
         assert_eq!(numbers_of(&mut s, &doc, 2), (numbers.into(), json!(warnings)), "{case}");
     }
+    // A section whose properties have a size below 0 has the default numbers, and the other keeps its own.
+    let (damaged, good) = (Some(vec![0; 0x8000]), Some(number_prls(0, (1, 9, 1))));
+    let warnings = json!([notes_placed("footnotes", None), unread]);
+    for (sections, numbers) in [(vec![damaged.clone(), good.clone()], "1 2 I"), (vec![good, damaged], "I II 3")] {
+        assert_eq!(numbers_of(&mut s, &Word97 { sections, ..new() }, 2), (numbers.into(), warnings.clone()));
+    }
     // A document's own restarts don't need the sections' properties.
     let restarts = Word97 { fc_sepx: outside, ..old(1) };
     assert_eq!(numbers_of(&mut s, &restarts, 2), ("5 6 5".into(), json!([notes_placed("footnotes", None)])));
@@ -2308,10 +2314,16 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
     assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
     let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
-    // Notes whose lists are damaged or that are marked with text of their own don't take numbers either.
+    // Neither do they when the places of the sections can't be read.
+    let unplaced = Word97 { section_cps: vec![0; 513], ..shared(0x0101) };
+    assert_eq!(place_doc(&mut s, &unplaced).map(|r| r.0.trim_start().to_string()), Ok("1,\n1".into()));
+    // Notes whose lists or text are damaged or that are marked with text of their own don't take numbers
+    // either.
     let mut own_marks = shared(0x0101);
     own_marks.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
-    for doc in [Word97 { note_cps: Default::default(), ..shared(0x0101) }, own_marks] {
+    let main: &str = format!("{}\u{2},\r", "\r".repeat(512)).leak();
+    let half = Word97 { pieces: vec![(main, true), ("\u{2}\u{FFFF}\r", false)], ..shared(0x0101) };
+    for doc in [Word97 { note_cps: Default::default(), ..shared(0x0101) }, half, own_marks] {
         assert!(place_doc(&mut s, &doc).is_ok_and(|r| r.0.trim_start().starts_with(',')));
     }
     // Notes marked with text of their own have no numbers to warn about.

@@ -34,15 +34,14 @@ pub(super) struct Sections {
     pub(super) list: Option<Vec<Section>>,
 }
 
-/// What needs the sections' properties.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Needed {
-    /// Nothing: only where the sections start is read.
-    No,
-    /// The headers and footers, which can't be read without all of them.
-    ByHeaders,
-    /// The numbers of the notes, which the properties before a damaged one can still give.
-    ByNotes,
+/// What needs the sections' properties. When nothing does, only where the sections start is read.
+#[derive(Clone, Copy)]
+pub(super) struct Needed {
+    /// The numbers of the notes, which the properties that can be read still give when others can't,
+    /// but not without the places of the sections.
+    pub(super) notes: bool,
+    /// The headers and footers, which can't be read without all of the properties.
+    pub(super) headers: bool,
 }
 
 /// The properties of a section.
@@ -51,7 +50,8 @@ pub(super) struct Section {
     pub(super) title_page: bool,
     /// How its footnotes and its endnotes are numbered.
     pub(super) numbers: [Numbers; 2],
-    /// One of its properties is cut short: that one and the ones after it aren't read.
+    /// Its properties lie outside the file, or one of them is cut short: that one and the ones after it
+    /// aren't read.
     pub(super) cut_short: bool,
 }
 
@@ -112,13 +112,15 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_l
     if let Some(cps) = &mut starts {
         cps.pop();
     }
-    let list = if needed == Needed::No { None } else { properties(wd, plc, n, needed, prl_left, cmd)? };
+    let by_notes = needed.notes && starts.is_some();
+    let list = if by_notes || needed.headers { properties(wd, plc, n, by_notes, prl_left, cmd)? } else { None };
     Ok(Some(Sections { starts, list }))
 }
 
-/// The properties of the `n` sections that the PlcfSed `plc` lists. None when those of one lie outside
-/// the stream `wd`, or are cut short and `needed` by the headers alone; the ones after it aren't read.
-fn properties(wd: &[u8], plc: &[u8], n: usize, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<Section>>> {
+/// The properties of the `n` sections that the PlcfSed `plc` lists. Unless `all` are wanted whatever
+/// they are, None when those of one lie outside the stream `wd` or are cut short; the ones after it
+/// aren't read then.
+fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<Section>>> {
     let mut list = Vec::with_capacity(n);
     for i in 0..n {
         let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
@@ -129,10 +131,9 @@ fn properties(wd: &[u8], plc: &[u8], n: usize, needed: Needed, prl_left: &mut us
         // A Sepx: the size of its Prls, a signed integer, then the Prls.
         let at = fc as usize;
         let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
-        let Some(grpprl) = grpprl else { return Ok(None) };
-        spend(prl_left, grpprl.len(), cmd)?;
-        let section = Section::of(grpprl);
-        if section.cut_short && needed == Needed::ByHeaders {
+        spend(prl_left, grpprl.map_or(0, <[u8]>::len), cmd)?;
+        let section = grpprl.map_or_else(|| Section { cut_short: true, ..Section::default() }, Section::of);
+        if section.cut_short && !all {
             return Ok(None);
         }
         list.push(section);
