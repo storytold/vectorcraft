@@ -248,12 +248,18 @@ private editing data. VectorCraft:
   object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
-  link, opacity mask, color and transparency: its drawn look is the image without them. A Gaussian Blur together with a
-  shadow or a glow, or listed before a Feather, is left out with the image's other effects, and so is a Gaussian Blur in
-  linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an ink with
-  transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of one
-  whose pixels don't fit twice within the 512 MB limit; where other images don't fit within that limit, or other art, a
-  symbol, a pattern or a brush doesn't fit within the object limit, all images are written without these effects. Other objects with
+  link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
+  Transform effects, copies included, alone or with those, or, without an opacity mask, with one Warp and those: its
+  drawn look is the moved images or the bent pieces without them, and both saving and opening keep the effects only where
+  the image draws with them as that look, for at most 256 envelopes and images with a Warp or Transforms. A random Transform
+  and a Warp with a Transform are applied to the drawn art. A Gaussian Blur together with a
+  shadow or a glow, or listed before a Feather, a Warp or a Transform, is left out with the image's other effects, and so
+  is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an
+  ink with transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of
+  one whose pixels don't fit within the 512 MB limit in its drawn look and once more; where other images, or their
+  copies for these effects, don't fit within that limit, or other art, a symbol, a pattern or a brush doesn't fit within the
+  object limit, the images with Transforms, or with a Warp and these effects, are all written as their drawn look, and only
+  where that doesn't make enough room are the other images written without these effects too. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
