@@ -18,6 +18,7 @@
 //! the caller).
 
 mod copies;
+pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 
 use std::borrow::Cow;
@@ -781,12 +782,12 @@ fn with_repeaters_charged(
         return Ok(evaluate());
     }
     if !(holds_repeater(d, art, in_blend, written) || shows_repeater_symbol(art, in_blend)) {
-        return Ok(crate::live::files_that_fit(Some(d), evaluate, |_| true));
+        return Ok(crate::live::files_that_fit(evaluate, |_| true));
     }
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let _inside = InRepeater::enter();
-    let evaluate = || crate::live::files_that_fit(Some(d), evaluate, |_| true);
+    let evaluate = || crate::live::files_that_fit(evaluate, |_| true);
     let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
@@ -1004,7 +1005,8 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
 /// left out ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend.
 /// Placed documents used as clipping geometry are left out. `clear`: also those at 0% opacity
 /// ([`undrawn`]), those among the original shapes of a Shaper group, those in a Repeater that makes no
-/// copies and those among the sources of a Template Repeater that no area draws. `masks`: also those
+/// copies, those among the sources of a Template Repeater that no area draws, and placements with
+/// an empty frame. `masks`: also those
 /// in enabled opacity masks, including masks on the parts a clipping path paints.
 fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
@@ -1119,6 +1121,12 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             if self.leaves_out(n, in_blend) {
                 return;
             }
+            if !self.clear
+                && let NodeKind::PlacedDocument(p) = &n.kind
+                && self.doc.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none())
+            {
+                return;
+            }
             self.add_mask(n, part, level);
             let members: Cow<[Arc<Node>]> = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
@@ -1218,7 +1226,7 @@ struct PlacedFiles {
     drawn: Vec<(String, usize)>,
     /// The files only at 0% opacity, in opacity masks that the export leaves out, among the original
     /// shapes of a Shaper group, in a Repeater that makes no copies, or among the sources that a
-    /// Template Repeater does not draw.
+    /// Template Repeater does not draw, or only in placements with an empty frame.
     others: Vec<(String, usize)>,
     /// [`PLACED_NODES`] and [`DROPPED_NODES`] for the art of the files, which has a count of its own:
     /// the instances in it take nothing from what those of the document may hold.

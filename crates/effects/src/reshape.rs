@@ -2218,12 +2218,12 @@ thread_local! {
     static INSTANCES_PAST_DEPTH: Cell<u64> = const { Cell::new(0) };
 }
 
-/// What [`INLINES`], [`INLINES_DROPPED`] and [`INSTANCES_PAST_DEPTH`] hold, for [`set_inline_counts`].
+/// Inline art counts before an evaluation that may be discarded.
 #[derive(Clone, Copy)]
-pub(crate) struct InlineCounts((u32, u64), bool, u64);
+pub(crate) struct InlineCounts((u32, u64), bool, u64, u64);
 
 pub(crate) fn inline_counts() -> InlineCounts {
-    InlineCounts(INLINES.get(), INLINES_DROPPED.get(), INSTANCES_PAST_DEPTH.get())
+    InlineCounts(INLINES.get(), INLINES_DROPPED.get(), INSTANCES_PAST_DEPTH.get(), MEASURED_INLINES.get())
 }
 
 /// Put back `counts` ([`inline_counts`]) from before an evaluation that was dropped.
@@ -2231,6 +2231,7 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
     INLINES.set(counts.0);
     INLINES_DROPPED.set(counts.1);
     INSTANCES_PAST_DEPTH.set(counts.2);
+    MEASURED_INLINES.set(counts.3);
 }
 
 /// At the depth limit, only graphics that would have been placed count as dropped.

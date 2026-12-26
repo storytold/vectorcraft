@@ -177,7 +177,7 @@ fn holds_members(n: &Node) -> bool {
 
 /// What the bakes of one document have spent of their limits so far, and how many groups lost their
 /// effects in them ([`super::group_effects_left_out`]).
-struct Spent {
+pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
@@ -188,7 +188,7 @@ struct Spent {
 }
 
 impl Spent {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
@@ -200,7 +200,7 @@ impl Spent {
         }
     }
 
-    fn put_back(&self) {
+    pub(crate) fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);

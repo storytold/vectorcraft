@@ -3049,6 +3049,18 @@ impl Drop for PlacedTotal {
     }
 }
 
+/// Restore member work when the expanded art is discarded.
+pub(crate) fn undoing_failed_member_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let drawn = DRAWN.get();
+    let placed = PlacedTotal::placed();
+    let out = three_d::undoing_failed_work(attempt);
+    if out.is_err() {
+        DRAWN.set(drawn);
+        PlacedTotal::restore(placed);
+    }
+    out
+}
+
 /// While it lives, the art that effects make of the symbol instances and images nested in what
 /// [`crate::reshape()`] and [`evaluate_container`] are given counts toward one limit of
 /// [`crate::SYMBOL_ART_MAX_NODES`] objects, over all of those calls. An instance whose art does not fit

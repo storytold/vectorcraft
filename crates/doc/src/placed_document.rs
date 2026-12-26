@@ -2020,11 +2020,6 @@ impl Document {
         self.baked(key).map(|baked| baked.count)
     }
 
-    /// Whether [`Self::baked_placed_art`] gives art for any file.
-    pub fn shows_baked_art(&self) -> bool {
-        self.placed_reads.baked.keys().any(|key| self.baked(key).is_some())
-    }
-
     fn baked(&self, key: &str) -> Option<&BakedArt> {
         let named = self.placed_reads.brush_dependencies.is_some() || !names_brush_owners();
         self.placed_reads.baked.get(key).filter(|baked| named && MOST_BAKED.get().is_some_and(|limit| baked.count <= limit))
@@ -2827,7 +2822,7 @@ mod tests {
         d.bake_placed_art(key, art(20.0));
 
         let source = SourceArt::show();
-        assert!(d.baked_placed_art(key).is_none() && d.baked_placed_count(key).is_none() && !d.shows_baked_art());
+        assert!(d.baked_placed_art(key).is_none() && d.baked_placed_count(key).is_none());
         assert_eq!(largest_baked_use(|| shown(&d)), (Rect::new(10.0, 20.0, 30.0, 30.0), None));
         // The outer guard still hides the art when the inner guard would allow it.
         let count_past = |most| {
@@ -2837,7 +2832,6 @@ mod tests {
         assert_eq!(count_past(2), None);
         drop(source);
         assert_eq!([1, 2].map(count_past), [None, Some(2)]);
-        assert!(d.shows_baked_art());
         let ((bounds, inner), outer) = largest_baked_use(|| largest_baked_use(|| shown(&d)));
         assert_eq!(bounds, Rect::new(10.0, 20.0, 50.0, 40.0));
         assert_eq!((inner, outer), (Some(2), Some(2)));

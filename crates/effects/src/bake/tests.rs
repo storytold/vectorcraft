@@ -2789,16 +2789,16 @@ fn placed_documents_whose_art_is_not_used_leave_the_allowance_to_the_others() {
     }
 }
 
-/// The Repeater of a placed document that is only at 0% opacity takes what the Repeaters that draw leave
-/// of the allowance, and is baked when that is enough. One in an opacity mask draws, so it comes before
-/// those of the document.
+/// A placement at 0% opacity or with an empty frame takes the allowance last.
+/// A placement in a drawn opacity mask takes it first.
 #[test]
 fn placed_documents_that_do_not_draw_take_the_allowance_last() {
     let alone = doc_with(distorted_repeater(900));
     let cost = repeater_cost(&alone, &distorted_repeater(900));
-    for in_mask in [true, false] {
+    for (what, in_mask) in [("mask", true), ("clear", false), ("empty frame", false)] {
         let mut d = alone.clone();
-        let mut placed = placed_repeater(&mut d, "repeater-allowance-last", 701, Affine::IDENTITY);
+        let key = "repeater-allowance-last";
+        let mut placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
         let n = placed.clone();
         let layer = d.layers[0].id;
         let shown = if in_mask {
@@ -2806,7 +2806,11 @@ fn placed_documents_that_do_not_draw_take_the_allowance_last() {
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
             masked
         } else {
-            placed.opacity = 0.0;
+            if what == "clear" {
+                placed.opacity = 0.0;
+            } else if let NodeKind::PlacedDocument(p) = &mut placed.kind {
+                p.width = 0.0;
+            }
             placed
         };
         d.insert(Some(layer), 0, shown).unwrap();
@@ -2814,7 +2818,7 @@ fn placed_documents_that_do_not_draw_take_the_allowance_last() {
         for (room, live) in [(cost, (in_mask, !in_mask)), (100 * cost, (false, false))] {
             let out = with_repeater_allowance(room, || bake(&d, None)).unwrap();
             let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
-            assert_eq!((own, found(&out, &n)), live, "in a mask: {in_mask}, room for {room}");
+            assert_eq!((own, found(&out, &n)), live, "{what}, room for {room}");
         }
         if in_mask {
             // Writers that leave masks out take the Repeater of the document first.
@@ -3194,7 +3198,7 @@ impl BakedFiles {
 /// takes.
 #[test]
 fn placed_files_whose_baked_art_fits_beside_the_others_keep_it() {
-    let files = BakedFiles::new("repeater-fits", vec![(squares(3.0, 1), 2), (squares(4.0, 1), 20), (squares(5.0, 1), 200)]);
+    let files = BakedFiles::new("repeater-fits", vec![(squares(3.0, 1), 4), (squares(4.0, 1), 20), (squares(5.0, 1), 200)]);
     let costs = [0, 1, 2, 3].map(|kept| files.cost(kept));
     assert!(costs.windows(2).all(|c| c[0] < c[1]), "{costs:?}");
     for (kept, room) in costs.into_iter().enumerate() {
@@ -3205,6 +3209,116 @@ fn placed_files_whose_baked_art_fits_beside_the_others_keep_it() {
         let own = [3.0, 4.0, 5.0].map(|side| paths_as_wide_as(&art, side));
         assert_eq!(own, [0, 1, 2].map(|i| if i < kept { 0 } else { 9 }), "room for {kept}");
     }
+}
+
+#[test]
+fn only_the_kept_file_attempt_reports_incomplete_effects() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback};
+    use vectorcraft_doc::live::{Hooks, expand_deep_hooks};
+
+    let files = BakedFiles::new("repeater-retry-effects", vec![(squares(3.0, 1), 2)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    let expand = || {
+        let art = expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        if paths_as_wide_as(&art, 20.0) != 0 {
+            crate::note_incomplete_effect();
+            note_lobe_fallback();
+            GROUP_EFFECTS_LOST.set(group_effects_left_out() + 1);
+        }
+        art
+    };
+    let before = group_effects_left_out();
+    let (art, fallback) =
+        with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |art| paths_as_wide_as(art, 3.0) == 1)));
+    assert_eq!(paths_as_wide_as(&art.unwrap(), 3.0), 1);
+    assert!(!fallback);
+    assert_eq!(group_effects_left_out(), before);
+    for (kept, fits) in [true, false].into_iter().enumerate() {
+        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |_| fits)));
+        assert!(art.is_err());
+        assert!(fallback);
+        assert_eq!(group_effects_left_out(), before + kept as u64 + 1);
+    }
+}
+
+#[test]
+fn a_retry_that_fits_wins_even_with_a_refusal() {
+    use vectorcraft_doc::live::{Hooks, charge_generated, expand_deep_hooks, generation_refusals, with_generation_budget};
+
+    let files = BakedFiles::new("repeater-retry-fits", vec![(squares(3.0, 1), 2)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    let fits = |art: &Node| paths_as_wide_as(art, 20.0) == 0;
+    let room = 100;
+    let expand = || {
+        let before = generation_refusals();
+        let art = expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        assert_eq!(generation_refusals(), before);
+        if fits(&art) {
+            assert!(!charge_generated(room + 1));
+        }
+        art
+    };
+
+    let before = generation_refusals();
+    let art = with_generation_budget(room, || crate::live::files_that_fit(expand, fits));
+    assert_eq!(paths_as_wide_as(&art, 3.0), 1);
+    assert_eq!(generation_refusals().wrapping_sub(before), 1);
+}
+
+/// A refusal in a separate branch does not cost a file its baked art.
+#[test]
+fn a_placed_file_stays_baked_when_an_unrelated_repeat_cannot_fit() {
+    use vectorcraft_doc::live::{generation_refusals, with_generation_budget};
+
+    let files = BakedFiles::new("repeater-unrelated-refusal", vec![(squares(3.0, 1), 2)]);
+    let room = files.cost(1) + 10;
+    let mut large = grid(squares(7.0, 200));
+    large.id = NodeId(810);
+    let refused = generation_refusals();
+    with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &large));
+    assert!(generation_refusals() > refused);
+
+    let both = Node::group(NodeId(811), vec![Arc::new(files.host), Arc::new(large)]);
+    let (before, refused) = (crate::files_shown_unbaked(), generation_refusals());
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &both));
+    assert!(generation_refusals() > refused);
+    assert_eq!(paths_as_wide_as(&art, 7.0), 0);
+    assert_eq!(paths_as_wide_as(&art, 20.0), 18);
+    assert_eq!(crate::files_shown_unbaked(), before);
+}
+
+/// When nothing fits, the try that leaves out the least is kept, also when it is neither the first nor
+/// the one without baked art.
+#[test]
+fn a_lower_baked_limit_recovers_a_file_even_when_a_repeat_cannot_fit() {
+    use vectorcraft_doc::live::{Hooks, expand_deep_hooks, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::placed_document::SourceArt;
+
+    let files = BakedFiles::new("repeater-best-limit", vec![(squares(3.0, 30), 2), (squares(4.0, 1), 30)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = repeat.repeated()[0].children().unwrap();
+    let mut large = grid(squares(7.0, 200));
+    large.id = NodeId(810);
+    let both = Node::group(NodeId(811), vec![placed[1].clone(), placed[0].clone(), Arc::new(large)]);
+    let room = 12;
+    let refusals = |limit: Option<usize>| {
+        let _source = limit.map(SourceArt::past);
+        let before = generation_refusals();
+        with_generation_budget(room, || expand_deep_hooks(&both, Hooks { symbols: Some(&files.doc), ..Hooks::default() }));
+        generation_refusals().wrapping_sub(before)
+    };
+    // Fully baked, the first file costs 32 and uses up the budget on refusal.
+    // With the lower limit, both files cost 4 each. In source art the second costs 33.
+    // The Repeat costs 1819 and adds one refusal in every case.
+    assert_eq!([None, Some(30), Some(0)].map(refusals), [3, 1, 2]);
+
+    let (before, refused) = (crate::files_shown_unbaked(), generation_refusals());
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &both));
+    assert_eq!([3.0, 4.0, 7.0, 20.0, 21.0].map(|side| paths_as_wide_as(&art, side)), [0, 1, 0, 2, 0]);
+    assert_eq!(generation_refusals().wrapping_sub(refused), 1);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
 }
 
 /// A file whose own art makes more objects than its baked art keeps the baked art when that fits,

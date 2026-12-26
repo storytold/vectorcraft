@@ -1680,21 +1680,9 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
-/// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
-/// complete now.
-pub fn forget_generation_refusals(refusals: u64) {
-    GENERATION_REFUSALS.set(refusals);
-}
-
-/// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
+/// What is left of the budget around the caller, `None` outside one.
 pub fn generation_left() -> Option<usize> {
     GENERATED_LEFT.get()
-}
-
-/// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
-/// again. Every use must be followed by at most one more evaluation of that art.
-pub fn restore_generation(left: Option<usize>) {
-    GENERATED_LEFT.set(left);
 }
 
 std::thread_local! {
