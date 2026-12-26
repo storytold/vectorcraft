@@ -594,9 +594,11 @@ fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
 }
 
 /// A file on a regular layer defines the shared ink for listing and sampling plates.
-/// A file on a template layer still contributes a swatch when it alone defines the name.
+/// A file on a template layer, or on one with Print turned off, still contributes a swatch when it
+/// alone defines the name. Print leaves out template layers in groups too, but prints a layer in a
+/// group whose Print is off.
 #[test]
-fn a_file_on_a_template_layer_does_not_define_an_ink_that_prints() {
+fn a_file_on_a_layer_that_does_not_print_does_not_define_an_ink_that_prints() {
     let _serial = serial();
     let mut doc = cmyk_host("sample-plate-regular-ink", spot_page("Template Ink"));
     let process = ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 0.0, 0.0), false);
@@ -606,19 +608,31 @@ fn a_file_on_a_template_layer_does_not_define_an_ink_that_prints() {
     let placed = placed_node(51, key, 40.0, 20.0, Affine::translate((10.0, 70.0)));
     keep_file(&mut doc, key, &placed, read);
 
-    let mut layer = Node::layer(NodeId(52), "Template", vectorcraft_doc::LayerColor::Preset(1));
-    if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
-        *template = true;
-        children.push(Arc::new(placed));
-    }
-
-    for child in [layer.clone(), Node::group(NodeId(53), vec![Arc::new(layer)])] {
+    let layer = |is_template: bool| {
+        let mut layer = Node::layer(NodeId(52), "Left Out", vectorcraft_doc::LayerColor::Preset(1));
+        if let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind {
+            (*template, *printable) = (is_template, is_template);
+            children.push(Arc::new(placed.clone()));
+        }
+        layer
+    };
+    let in_group = |is_template: bool| Node::group(NodeId(53), vec![Arc::new(layer(is_template))]);
+    let above = |child: Node| {
         let mut doc = doc.clone();
         let parent = doc.layers[0].id;
         doc.insert(Some(parent), 1, child).unwrap();
+        doc
+    };
+
+    let printed = above(in_group(false));
+    assert_eq!(printed.placed_swatches(proof::PlacedFiles::Drawn).swatches, [process.clone()], "the layer in the group prints");
+    assert_eq!(plate_names(&printed), ["Cyan", "Magenta", "Yellow", "Black"]);
+
+    for (case, child) in [("template", layer(true)), ("template in a group", in_group(true)), ("Print off", layer(false))] {
+        let mut doc = above(child);
         let found = doc.placed_swatches(proof::PlacedFiles::Drawn);
-        assert_eq!(found.swatches, [ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true)]);
-        assert_eq!(plate_names(&doc), ["Cyan", "Magenta", "Yellow", "Black", "Template Ink"]);
+        assert_eq!(found.swatches, [ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true)], "{case}");
+        assert_eq!(plate_names(&doc), ["Cyan", "Magenta", "Yellow", "Black", "Template Ink"], "{case}");
 
         let _reads = doc.use_prepared_placed_reads();
         let mut renderer = Renderer::new();

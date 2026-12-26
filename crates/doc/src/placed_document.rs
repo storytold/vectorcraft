@@ -1708,8 +1708,9 @@ impl Document {
     /// before theirs has. The files placed in those files count too, with the depth and the number of
     /// nested reads limited as there. The hidden layers of this document bring none, as in print,
     /// which leaves them out; a file placed on one and elsewhere too can be read by either path.
-    /// Other hidden objects count, as they do there. Files on template layers, which do not print,
-    /// come last. [`Self::scope_placed_brushes`] adds the files that brushes place.
+    /// Other hidden objects count, as they do there. Files on the layers that print leaves out by
+    /// default, which are template layers and layers with Print turned off, come last.
+    /// [`Self::scope_placed_brushes`] adds the files that brushes place.
     pub fn placed_swatches(&self, files: PlacedFiles) -> PlacedSwatches {
         let mut found = PlacedSwatches { complete: true, ..PlacedSwatches::default() };
         if self.images.is_empty() {
@@ -1724,8 +1725,13 @@ impl Document {
         {
             let mut layers = self.layers.clone();
             drop_layers(&mut layers, &|n| !n.visible, &Node::is_layer);
-            let printing = layers.iter().any(|n| holds_layer(n, &Node::is_template, &|_| true)).then(|| {
+            // Print leaves out the layers with Print turned off among the layers and their sublayers,
+            // and template layers anywhere.
+            let print_off = |n: &Node| matches!(n.kind, NodeKind::Layer { printable: false, .. });
+            let unprinted = |n: &Arc<Node>| holds_layer(n, &print_off, &Node::is_layer) || holds_layer(n, &Node::is_template, &|_| true);
+            let printing = layers.iter().any(unprinted).then(|| {
                 let mut printing = layers.clone();
+                drop_layers(&mut printing, &print_off, &Node::is_layer);
                 drop_layers(&mut printing, &Node::is_template, &|_| true);
                 printing
             });
@@ -1733,19 +1739,19 @@ impl Document {
             PlacedFile::push_all(self, &art, dependencies, 0, &mut left);
             if printing.is_some() {
                 let shown: Vec<&Node> = layers.iter().map(Arc::as_ref).collect();
-                let mut templates = Vec::new();
-                PlacedFile::push_all(self, &shown, dependencies, 0, &mut templates);
+                let mut others = Vec::new();
+                PlacedFile::push_all(self, &shown, dependencies, 0, &mut others);
                 let at: HashMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
-                templates.retain(|file| {
+                others.retain(|file| {
                     let Some(&i) = at.get(&file.links[0].key) else { return true };
                     for link in &file.links {
                         left[i].add_link(link);
                     }
                     false
                 });
-                // The scan pops files from the end, so files on template layers go first here.
-                templates.append(&mut left);
-                left = templates;
+                // The scan pops files from the end, so files on layers that do not print go first here.
+                others.append(&mut left);
+                left = others;
             }
             let at: BTreeMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
             self.visit_placed(|_, p| {
