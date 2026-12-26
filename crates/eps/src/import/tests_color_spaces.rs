@@ -1,6 +1,8 @@
 //! Color spaces: what selecting one costs against the operation and memory budgets, however long
 //! the strings, names and arrays that describe it are.
 
+use std::rc::Rc;
+
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ColorMode, Document};
 
@@ -16,6 +18,11 @@ const LONG_OPS: u64 = (LONG / 256) as u64;
 const SHORT: usize = 1024;
 /// The operations counted for [`SHORT`] bytes.
 const SHORT_OPS: u64 = (SHORT / 256) as u64;
+
+/// The bytes the two lists of the spot inks used take for a new ink with a name of `name` bytes.
+const fn listed(name: usize) -> usize {
+    2 * name + size_of::<(String, Color)>() + size_of::<(Rc<str>, Color)>()
+}
 
 /// Runs `setcolorspace` on the operand `src` leaves: the error raised, if any, and the operations
 /// and the bytes it counted.
@@ -46,9 +53,9 @@ fn selecting_a_color_space_counts_what_it_reads() {
         ("[n]", (Some("undefined"), LONG_OPS, 0)),
         ("n", (Some("undefined"), LONG_OPS, 0)),
         // An ink's long name is shortened, which takes a copy. The paint names a single ink's swatch:
-        // a second copy of the short name.
-        ("[/Separation s /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, text + SHORT)),
-        ("[/Separation n /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, SHORT)),
+        // a second copy of the short name, and the lists of the spot inks used keep it.
+        ("[/Separation s /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, text + SHORT + listed(SHORT))),
+        ("[/Separation n /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, SHORT + listed(SHORT))),
         ("[/DeviceN [s n] /DeviceGray {}]", (None, 2 * LONG_OPS, text + 2 * SHORT)),
         ("[/DeviceN 1048576 array /DeviceGray {}]", (None, LONG_OPS, 0)),
         // 33 inks are one too many: none of their names is read.
@@ -68,9 +75,12 @@ fn a_lookup_procedure_counts_its_table() {
 /// The spaces files use cost next to nothing.
 #[test]
 fn short_color_spaces_count_little() {
-    for (space, bytes) in
-        [("/DeviceRGB", 0), ("[/DeviceCMYK]", 0), ("[/Indexed /DeviceRGB 1 <ff000000ff00>]", 6), ("[/Separation (Gold) /DeviceGray {}]", 12)]
-    {
+    for (space, bytes) in [
+        ("/DeviceRGB", 0),
+        ("[/DeviceCMYK]", 0),
+        ("[/Indexed /DeviceRGB 1 <ff000000ff00>]", 6),
+        ("[/Separation (Gold) /DeviceGray {}]", 12 + listed(4)),
+    ] {
         assert_eq!(select(space), (None, 0, bytes), "{space}");
     }
 }

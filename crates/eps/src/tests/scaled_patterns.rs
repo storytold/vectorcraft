@@ -256,12 +256,56 @@ fn the_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
     use kurbo::Shape;
     let mut cross = Rect::new(0.0, 499.998, 1000.0, 500.002).to_path(0.1);
     cross.extend(Rect::new(499.998, 0.0, 500.002, 1000.0).to_path(0.1));
-    let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, Rect::new(-1.0, -1.0, 1001.0, 1001.0), 100.0);
+    let frame = Rect::new(-1.0, -1.0, 1001.0, 1001.0);
+    let (clip, exact) = vectorcraft_effects::stroke::outside_clip(&cross, craft_geom::FillRule::NonZero, frame, 100.0);
     assert!(exact, "the bars are united");
     // By the even-odd rule.
     let open = |x: f64, y: f64| clip.winding(Point::new(x, y)) % 2 != 0;
     assert!(!open(500.0, 500.0) && !open(200.0, 500.0), "the crossing and a bar");
     assert!(open(200.0, 200.0), "beside them");
+}
+
+/// The clip outside parts too thin to unite at their own size is exact in the file when a pattern or
+/// the type's transform enlarges them.
+#[test]
+fn a_file_clips_outside_enlarged_art_as_finely_as_it_shows() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let inexact = |mut d: Document, n: Node| {
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let warnings = export(&d, &opts(&d), None, None).unwrap().warnings;
+        warnings.iter().any(|w| w == vectorcraft_effects::stroke::OUTSIDE_CLIP_INEXACT)
+    };
+    for (scale, want) in [(1.0, true), (100.0, false)] {
+        // Bars that cross in the middle of a 100 pt tile.
+        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+        let mut look = Appearance::basic(Paint::None, red(), 0.01);
+        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let mut d = Document::new(80.0, 80.0);
+        define(&mut d, "Tile", Node::path(NodeId(0), cross, look));
+        d.patterns[0].tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let square = path(&mut d, square, Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
+        assert_eq!(inexact(d, square), want, "a tile drawn {scale} times as large");
+    }
+    for (scale, want) in [(1.0, true), (200.0, false)] {
+        // A strikethrough 0.0005 pt thick crosses two letters 100 pt apart.
+        let style = CharStyle {
+            size: 0.01,
+            tracking: 1e7,
+            strikethrough: true,
+            stroke: red(),
+            stroke_width: 0.001,
+            stroke_align: StrokeAlign::Outside,
+            ..Default::default()
+        };
+        let mut t = TextObject::point(Point::new(60.0, 150.0), "II", style);
+        t.xf *= Affine::scale(scale);
+        let mut d = Document::new(200.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        assert_eq!(inexact(d, n), want, "type drawn {scale} times as large");
+    }
 }
 
 /// A freeform gradient in a tile has the pixels its size on the page asks for, across and down:

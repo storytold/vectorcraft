@@ -316,8 +316,10 @@ fn document_base(s: &Session) -> Value {
         "isolation": st.isolation.map(|l| l.0),
         "selection": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>(),
         "selectionBounds": rect_json(d.bounds_of(&st.selection.objects, false)),
-        // The angle the selection's bounding box stands at (counter-clockwise degrees).
-        "selectionRotation": d.bbox_angle(&st.selection.objects),
+        // The angle the selection's bounding box stands at (counter-clockwise degrees), with a key
+        // that a blend turns taken where it is stored, as `selectionBounds` and a node's `rotation`
+        // take it.
+        "selectionRotation": st.selection.box_angle(d),
         // The layer, group or object targeted through the Layers panel (`layer.target`).
         "target": st.selection.target.map(|t| t.0),
         // The key object Align aligns to and Distribute Spacing spaces from (`select.key`).

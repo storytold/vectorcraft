@@ -959,6 +959,57 @@ fn color_settings_come_back_in_the_next_session() {
     assert_eq!(saved, chosen, "the file is left alone");
 }
 
+/// A script reads the Color Settings but cannot change them: they are the app's, kept in its file,
+/// and undoing or rolling back the run would leave them changed.
+#[test]
+fn a_script_reads_the_color_settings_but_does_not_change_them() {
+    let _g = restored_settings();
+    let dir = vectorcraft_testkit::TempDir::new("color-settings-script");
+    let file = dir.join("Color Settings.json");
+    let mut s = session();
+    s.attach_color_settings(file.clone());
+    let before = cms::working_settings();
+    let change = json!({"command": "edit.colorSettings", "params": {"bpc": !before.bpc}});
+    let square = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    let files = json!({"command": "action.batch", "params": {"commands": [square, change]}});
+    // A step saved by an older version can hold a null, which reads as a setting left out, and a key
+    // that is no setting, which is left alone.
+    let reads = json!({"command": "edit.colorSettings", "params": {"bpc": null, "profiles": []}});
+    let mixed = json!({"command": "edit.colorSettings", "params": {"profiles": [], "bpc": !before.bpc}});
+    let actions = json!([
+        {"set": "Set", "name": "Step", "steps": [square, change]},
+        {"set": "Set", "name": "Files", "steps": [files]},
+        {"set": "Set", "name": "Mixed", "steps": [mixed]},
+        {"set": "Set", "name": "Reads", "steps": [reads]}
+    ]);
+    let source = format!(
+        "vc.log(vc.run('edit.colorSettings', {{}}).bpc);\
+         function t(f) {{ try {{ f(); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} }}\
+         t(function () {{ vc.run('edit.colorSettings', {}); }});\
+         t(function () {{ app.doScript('Step', 'Set'); }});\
+         t(function () {{ app.doScript('Files', 'Set'); }});\
+         t(function () {{ app.doScript('Mixed', 'Set'); }});\
+         t(function () {{ app.doScript('Reads', 'Set'); }});",
+        change["params"]
+    );
+    let art = s.doc().unwrap().doc.clone();
+    let r = exec(&mut s, "script.run", json!({"source": source, "name": "t.js", "actions": actions}));
+    let expected = json!([
+        before.bpc,
+        "a script cannot run `edit.colorSettings`",
+        "step 2 of “Step” runs `edit.colorSettings`, which a script cannot run",
+        "step 1.2 of “Files” runs `edit.colorSettings`, which a script cannot run",
+        "step 1 of “Mixed” runs `edit.colorSettings`, which a script cannot run",
+        "ran"
+    ]);
+    assert_eq!(r["log"], expected);
+    assert_eq!(s.doc().unwrap().doc.layers, art.layers, "no step of the action ran");
+    assert_eq!(cms::working_settings(), before);
+    assert!(!file.exists(), "nothing was saved");
+    exec(&mut s, "edit.colorSettings", json!({"bpc": !before.bpc}));
+    assert!(file.exists() && cms::working_settings().bpc != before.bpc, "a person's change is saved");
+}
+
 /// #6335: saved Color Settings that can't be used (a profile that is gone, a damaged or oversized
 /// file) leave the defaults and the file as it is; the next change writes over it.
 #[test]
@@ -1641,6 +1692,48 @@ fn a_profile_answer_waits_for_the_question_it_answers() {
     assert_eq!((doc_profiles(&opened.doc().unwrap().doc).0, fill_of(&opened, blue)), (None, blue0));
 }
 
+/// Another profile loaded under the working space's name changes the question too, though it reads
+/// the same: the answer is refused until the file asks again, and then converts to the new profile.
+#[test]
+fn a_profile_answer_waits_when_the_working_profile_is_replaced_under_its_name() {
+    const NAME: &str = "Swap RGB";
+    let _g = restored_settings();
+    let ProfileFiles { tagged, blue, .. } = &profile_files("profile-swapped");
+    let dir = fresh_dir("swapped-working-rgb");
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let mut s = session();
+    let load = |s: &mut Session, builtin: &str| {
+        let path = dir.join("working.icc");
+        std::fs::write(&path, icc_profile_named(builtin, NAME).unwrap()).unwrap();
+        assert_eq!(exec(s, "color.loadProfile", json!({"path": path}))["name"], NAME);
+    };
+    let bytes = std::fs::read(tagged).unwrap();
+    let name = tagged.to_str().unwrap();
+    let read = || vectorcraft_engine::cmd::fileio::read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    let converted = |mut file: vectorcraft_engine::cmd::fileio::ReadFile| {
+        file.answer(ProfileChoice::Convert).unwrap();
+        let mut opened = session();
+        vectorcraft_engine::cmd::fileio::open_read(&mut opened, file).unwrap();
+        fill_of(&opened, *blue)
+    };
+    load(&mut s, cms::DISPLAY_P3);
+    exec(&mut s, "edit.colorSettings", json!({"rgb": NAME, "askMismatchOpen": true}));
+    let in_p3 = converted(read());
+    let mut waiting = read();
+    let asked = waiting.question().unwrap();
+    assert_eq!(asked.working, NAME);
+    load(&mut s, cms::DISPLAY_P3);
+    assert!(!waiting.question_changed(), "the same file again");
+    load(&mut s, cms::PROPHOTO_RGB);
+    assert_eq!(waiting.question().unwrap(), asked, "it reads the same");
+    assert!(waiting.question_changed());
+    let err = waiting.answer(ProfileChoice::Convert).unwrap_err().to_string();
+    assert!(err.contains("the profile question changed since it was asked"), "{err}");
+    assert_eq!(waiting.ask().unwrap(), asked);
+    assert!(!waiting.question_changed(), "asked again");
+    assert_ne!(converted(waiting), in_p3, "converted to the new profile");
+}
+
 /// Swatch conflicts are checked against the colors as the paste brings them: a global swatch whose
 /// name and color match the destination's conflicts once the paste converts it, and pasting back
 /// into its own document with conversion compares its swatches too.
@@ -2281,8 +2374,8 @@ fn near_rgb(got: [i32; 3], want: [i32; 3]) -> bool {
 /// shows its inks through the CMYK profile it embeds, as the color settings convert with that
 /// profile, and keeps its bytes, inks and profile; the document is not assigned the profile. The
 /// choice is saved and read back, and copied with the image. The same file opened with Preserve
-/// Numbers, an untagged one, a placed one and one whose profile can't convert show the inks
-/// through the working CMYK profile. Both ways of showing one image's pixels are kept apart, and
+/// Numbers, an untagged one and one whose profile can't convert show the inks through the working
+/// CMYK profile. Both ways of showing one image's pixels are kept apart, and
 /// a new working CMYK profile changes only the images that show through it.
 #[test]
 fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its_profile() {
@@ -2340,12 +2433,6 @@ fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its
     let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("CMYK profile the image embeds"));
     assert!(warned, "{r}");
 
-    // Place keeps the working profile.
-    let mut placed = session();
-    exec(&mut placed, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
-    exec(&mut placed, "file.place", json!({"path": tagged.to_str().unwrap()}));
-    assert_eq!(embedded(&placed), [false]);
-
     // New from Template reads the file as opening does.
     let mut from_template = session();
     exec(&mut from_template, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
@@ -2397,6 +2484,672 @@ fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its
     let own_now = rgb8(cms::working().with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false));
     assert!(near_rgb(middle_color(&mut r, &unflagged), other), "{:?} vs {other:?}", middle_color(&mut r, &unflagged));
     assert!(near_rgb(middle_color(&mut r, &flagged), own_now), "{:?} vs {own_now:?}", middle_color(&mut r, &flagged));
+}
+
+/// The image of [`magenta_cmyk_tiff`] with the ICC profile `icc` as a TIFF, a JPEG and a PSD file,
+/// each with its file name.
+#[allow(clippy::unwrap_used, reason = "a test helper: a JPEG that can't be written fails the test")]
+fn magenta_cmyk_files(icc: &[u8]) -> [(&'static str, Vec<u8>); 3] {
+    use vectorcraft_render::encode::jpeg::{ColorModel, JpegOptions, encode};
+    let options = JpegOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..Default::default() };
+    let jpeg = encode(&[0, 255, 0, 0].repeat(256), 16, 16, 100, None, &options).unwrap();
+    let mut resource = [b"8BIM".as_slice(), &1039u16.to_be_bytes(), &[0; 2], &u32::try_from(icc.len()).unwrap().to_be_bytes(), icc].concat();
+    resource.resize(resource.len().next_multiple_of(2), 0);
+    // One layer record would be read as a layer; this file has its merged image only, stored raw
+    // with 255 for no ink.
+    let psd = [
+        b"8BPS\0\x01\0\0\0\0\0\0\0\x04".as_slice(),
+        &16u32.to_be_bytes(),
+        &16u32.to_be_bytes(),
+        &[0, 8, 0, 4, 0, 0, 0, 0],
+        &u32::try_from(resource.len()).unwrap().to_be_bytes(),
+        &resource,
+        &[0; 4],
+        &[0; 2],
+        &[255; 256],
+        &[0; 256],
+        &[255; 512],
+    ]
+    .concat();
+    [("magenta.tif", magenta_cmyk_tiff(Some(icc))), ("magenta.jpg", vectorcraft_doc::cmyk::jpeg_with_icc(&jpeg, icc).unwrap()), ("magenta.psd", psd)]
+}
+
+/// Whether each image of the document in front shows its inks through its own profile.
+fn shown_through_own(s: &Session) -> Vec<bool> {
+    image_nodes(s).iter().map(|n| n.extras().embedded_profile).collect()
+}
+
+/// The color the middle of the one 16 × 16 pixel image of the document in front draws in.
+#[allow(clippy::unwrap_used, reason = "a test helper: a session without a document fails the test")]
+fn drawn_image(s: &Session) -> [i32; 3] {
+    let nodes = image_nodes(s);
+    assert_eq!(nodes.len(), 1, "one image object");
+    let to_pixels = match &nodes[0].kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.xf.inverse(),
+        _ => Affine::IDENTITY,
+    };
+    let px = Renderer::new().render(&s.doc().unwrap().doc, 16, 16, to_pixels, &RenderOptions::default()).pixels;
+    let at = (8 * 16 + 8) * 4;
+    [px[at], px[at + 1], px[at + 2]].map(i32::from)
+}
+
+/// The CMYK policy decides which profile a CMYK image's inks show through whatever format its file
+/// has and however an RGB document takes it in: opened, as a template, placed embedded and placed
+/// linked. Preserve Embedded Profiles shows them through the file's profile and Preserve Numbers
+/// through the working one.
+#[test]
+fn cmyk_images_of_every_format_show_through_the_profile_the_policy_keeps() {
+    let _g = settings();
+    let dir = fresh_dir("embedded-cmyk-formats");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    let working = cms::working();
+    let (own, plain) = (rgb8(working.with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false)), rgb8(working.cmyk_to_srgb(magenta, false)));
+    assert!(own.iter().zip(plain).any(|(a, b)| (a - b).abs() > 10), "the profiles differ: {own:?} vs {plain:?}");
+    for (name, bytes) in magenta_cmyk_files(&icc) {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let path = path.to_str().unwrap();
+        for (policy, through_own, color) in [("preserveEmbedded", true, own), ("preserveNumbers", false, plain)] {
+            for (command, p) in [
+                ("document.open", json!({"path": path})),
+                ("file.newFromTemplate", json!({"path": path})),
+                ("file.place", json!({"path": path, "link": false})),
+                ("file.place", json!({"path": path, "link": true})),
+            ] {
+                let mut s = session();
+                exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+                exec(&mut s, command, p.clone());
+                assert_eq!(shown_through_own(&s), [through_own], "{command} {p}, {policy}");
+                let got = drawn_image(&s);
+                assert!(near_rgb(got, color), "{command} {p}, {policy}: {got:?}, not {color:?}");
+            }
+        }
+    }
+}
+
+/// An image whose profile can't convert shows its inks through the document's CMYK profile under
+/// Preserve Embedded Profiles, and each command that takes it in says so once. Embedding it with a
+/// policy that leaves profiles alone says nothing.
+#[test]
+fn a_cmyk_profile_that_cant_show_the_inks_is_reported_once() {
+    const SHOWN: &str = "so its inks show through the document's CMYK profile";
+    let _g = settings();
+    let dir = fresh_dir("unusable-cmyk-formats");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let said = |r: &serde_json::Value| {
+        let warnings = r.get("warnings").and_then(|w| w.as_array()).cloned().unwrap_or_default();
+        warnings.iter().filter(|w| w.as_str().unwrap().contains(SHOWN)).count()
+    };
+    for (name, bytes) in magenta_cmyk_files(&broken_cmyk_icc()) {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let path = path.to_str().unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+        for link in [false, true] {
+            let r = exec(&mut s, "file.place", json!({"path": path, "link": link}));
+            assert_eq!(said(&r), 1, "{name}, link {link}: {r}");
+        }
+        let ids: Vec<u64> = image_nodes(&s).iter().map(|n| n.id.0).collect();
+        let r = exec(&mut s, "links.replaceEmbedded", json!({"ids": ids, "dataBase64": b64(&bytes)}));
+        assert_eq!(said(&r), 1, "{name}, replaced: {r}");
+        let r = exec(&mut s, "links.relink", json!({"ids": ids, "path": path}));
+        assert_eq!(said(&r), 1, "{name}, relinked: {r}");
+        let r = exec(&mut s, "links.embed", json!({"ids": ids}));
+        assert_eq!(said(&r), 1, "{name}, embedded: {r}");
+        // A data set's file, shown by both images.
+        exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+        exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": ids}));
+        exec(&mut s, "dataset.new", json!({"name": "Row", "values": {"Photo": path}}));
+        let r = exec(&mut s, "dataset.select", json!({"name": "Row"}));
+        assert_eq!((&r["applied"], said(&r)), (&json!(2), 1), "{name}, from a data set: {r}");
+        assert!(r["warnings"][0].as_str().unwrap().starts_with(name), "{r}");
+        assert_eq!(shown_through_own(&s), [false; 2], "{name}");
+
+        exec(&mut s, "links.relink", json!({"ids": ids, "path": path}));
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "off"}));
+        let r = exec(&mut s, "links.embed", json!({"ids": ids}));
+        assert_eq!(said(&r), 0, "{name}, embedded with the policy off: {r}");
+    }
+}
+
+/// Two files of one name in different folders, each with a profile that can't convert: a data set and
+/// Relink warn of both, named by their paths, and once of a file that several objects show, also through
+/// another spelling of its path and another name of it (a hard link).
+#[test]
+fn unusable_cmyk_profiles_of_files_of_one_name_are_reported_for_each_file() {
+    let _g = settings();
+    let dir = fresh_dir("unusable-cmyk-names");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let bytes = magenta_cmyk_tiff(Some(&broken_cmyk_icc()));
+    let paths = ["a", "b"].map(|folder| {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        let path = dir.join(folder).join("photo.tif");
+        std::fs::write(&path, &bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+    // The second file, spelled otherwise.
+    let again = dir.join("a").join("..").join("b").join("photo.tif").to_str().unwrap().to_owned();
+    let alias = dir.join("b").join("alias.tif").to_str().unwrap().to_owned();
+    std::fs::hard_link(&paths[1], &alias).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+    for _ in 0..4 {
+        exec(&mut s, "file.place", json!({"name": "photo.tif", "dataBase64": b64(&bytes)}));
+    }
+    let ids: Vec<u64> = image_nodes(&s).iter().map(|n| n.id.0).collect();
+    let files = [&paths[0], &paths[1], &again, &alias];
+    let mut values = serde_json::Map::new();
+    for ((id, path), name) in ids.iter().zip(files).zip(["One", "Two", "Three", "Four"]) {
+        exec(&mut s, "variable.define", json!({"name": name, "kind": "image"}));
+        exec(&mut s, "variable.bind", json!({"variable": name, "ids": [id]}));
+        values.insert(name.into(), json!(path));
+    }
+    exec(&mut s, "dataset.new", json!({"name": "Row", "values": values}));
+    let picks: Vec<_> = ids.iter().zip(files).map(|(id, path)| json!({"ids": [id], "path": path})).collect();
+    for (command, p) in [("dataset.select", json!({"name": "Row"})), ("links.relink", json!({"scope": "each", "paths": picks}))] {
+        let r = exec(&mut s, command, p);
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{command}: {r}");
+        for (warning, path) in warnings.iter().zip(&paths) {
+            assert!(warning.as_str().unwrap().starts_with(&format!("{path}: ")), "{command}: {r}");
+        }
+    }
+}
+
+/// An image object that is given other pixels shows them as the policy says then: Replace Image,
+/// Relink, a data set's image and Embed Image. Update Links reads the same file again and keeps the
+/// choice the object has.
+#[test]
+fn a_replaced_cmyk_image_shows_through_the_profile_the_policy_keeps() {
+    let _g = settings();
+    let dir = fresh_dir("embedded-cmyk-replaced");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let [_, (_, tagged), _] = magenta_cmyk_files(&icc);
+    let untagged = magenta_cmyk_tiff(None);
+    let (tagged_path, untagged_path) = (dir.join("tagged.jpg"), dir.join("untagged.tif"));
+    std::fs::write(&tagged_path, &tagged).unwrap();
+    std::fs::write(&untagged_path, &untagged).unwrap();
+    let (tagged_path, untagged_path) = (tagged_path.to_str().unwrap(), untagged_path.to_str().unwrap());
+    let policy = |s: &mut Session, policy: &str| drop(exec(s, "edit.colorSettings", json!({"cmykPolicy": policy})));
+    let mut s = session();
+    policy(&mut s, "preserveEmbedded");
+    exec(&mut s, "file.place", json!({"path": untagged_path, "link": false}));
+    let id = image_nodes(&s)[0].id.0;
+    assert_eq!(shown_through_own(&s), [false], "it has no profile");
+
+    exec(&mut s, "links.replaceEmbedded", json!({"ids": [id], "dataBase64": b64(&tagged)}));
+    assert_eq!(shown_through_own(&s), [true], "replaced with a tagged image");
+    exec(&mut s, "links.replaceEmbedded", json!({"ids": [id], "dataBase64": b64(&untagged)}));
+    assert_eq!(shown_through_own(&s), [false], "replaced with an untagged image");
+
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": tagged_path}));
+    assert_eq!(shown_through_own(&s), [true], "relinked to a tagged file");
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": untagged_path}));
+    assert_eq!(shown_through_own(&s), [false], "relinked to an untagged file");
+
+    exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+    exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": [id]}));
+    exec(&mut s, "dataset.new", json!({"name": "Tagged", "values": {"Photo": tagged_path}}));
+    exec(&mut s, "dataset.select", json!({"name": "Tagged"}));
+    assert_eq!(shown_through_own(&s), [true], "a data set's tagged file");
+
+    // The file is read again under another policy, and then embedded under it.
+    policy(&mut s, "preserveNumbers");
+    let icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    std::fs::write(tagged_path, vectorcraft_doc::cmyk::jpeg_with_icc(&tagged, &icc).unwrap()).unwrap();
+    assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+    assert_eq!(only_image(&s).0.cmyk_icc_profile().as_deref(), Some(&*icc), "the file as it is now");
+    assert_eq!(shown_through_own(&s), [true], "Update Links keeps the choice");
+    exec(&mut s, "links.embed", json!({"ids": [id]}));
+    assert_eq!(shown_through_own(&s), [false], "embedded with Preserve Numbers");
+
+    // Linked under one policy, embedded under the other.
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": tagged_path}));
+    assert_eq!(shown_through_own(&s), [false], "relinked with Preserve Numbers");
+    policy(&mut s, "preserveEmbedded");
+    exec(&mut s, "links.embed", json!({"ids": [id]}));
+    assert_eq!(shown_through_own(&s), [true], "embedded with Preserve Embedded Profiles");
+}
+
+/// The preview kept of a linked CMYK image has the color its inks show in when the file is read:
+/// through its own profile, or through the document's. Place, Relink under another policy, Update
+/// Links, Unembed and opening the document make it so, and a document whose linked file is gone shows
+/// that color.
+#[test]
+fn the_preview_of_a_linked_cmyk_image_shows_its_inks_through_the_chosen_profile() {
+    let _g = settings();
+    let dir = fresh_dir("linked-cmyk-preview");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    let working = cms::working();
+    let (own, plain) = (rgb8(working.with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false)), rgb8(working.cmyk_to_srgb(magenta, false)));
+    assert!(own.iter().zip(plain).any(|(a, b)| (a - b).abs() > 10), "the profiles differ: {own:?} vs {plain:?}");
+    let policy = |s: &mut Session, policy: &str| drop(exec(s, "edit.colorSettings", json!({"cmykPolicy": policy})));
+    let preview = |s: &Session| {
+        let nodes = image_nodes(s);
+        let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("an image") };
+        let png = s.doc().unwrap().doc.images[&im.key].proxy.clone().expect("a preview");
+        let img = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (256, 256));
+        img.get_pixel(128, 128).0.map(i32::from)
+    };
+    let path = dir.join("magenta.tif");
+    let file = path.to_str().unwrap();
+    for (before, after, first, second) in [("preserveEmbedded", "preserveNumbers", own, plain), ("preserveNumbers", "preserveEmbedded", plain, own)] {
+        let document = dir.join(format!("{after}.vectorcraft"));
+        let document = document.to_str().unwrap();
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+        let mut s = session();
+        policy(&mut s, before);
+        exec(&mut s, "file.place", json!({"path": file, "link": true}));
+        assert!(near_rgb(preview(&s), first), "{before}: {:?}, not {first:?}", preview(&s));
+        let id = image_nodes(&s)[0].id.0;
+
+        // The same file, linked again as another policy has it.
+        policy(&mut s, after);
+        exec(&mut s, "links.relink", json!({"ids": [id], "path": file}));
+        assert!(near_rgb(preview(&s), second), "relinked, {after}: {:?}, not {second:?}", preview(&s));
+
+        // Update Links keeps the choice the object has, whatever the policy.
+        policy(&mut s, before);
+        std::fs::write(&path, cmyk_tiff(320, [0, 255, 0, 0], Some(&icc))).unwrap();
+        assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+        assert!(near_rgb(preview(&s), second), "updated, {after}: {:?}, not {second:?}", preview(&s));
+
+        exec(&mut s, "file.saveAs", json!({"path": document}));
+        let mut opened = session();
+        exec(&mut opened, "document.open", json!({"path": document}));
+        assert!(near_rgb(preview(&opened), second), "opened, {after}: {:?}, not {second:?}", preview(&opened));
+        std::fs::remove_file(&path).unwrap();
+        let mut missing = session();
+        exec(&mut missing, "document.open", json!({"path": document}));
+        assert!(near_rgb(drawn_image(&missing), second), "without its file, {after}: {:?}, not {second:?}", drawn_image(&missing));
+
+        // Embedded as the first policy has it, then written to a file and linked to it.
+        exec(&mut s, "links.embed", json!({"ids": [id]}));
+        let unembedded = dir.join(format!("{before}.tif"));
+        exec(&mut s, "links.unembed", json!({"id": id, "path": unembedded.to_str().unwrap()}));
+        assert!(near_rgb(preview(&s), first), "unembedded, {before}: {:?}, not {first:?}", preview(&s));
+    }
+}
+
+/// Update Links warns once of a file whose new CMYK profile can't show the inks when any image it
+/// reads again shows through that profile: the second of two objects, or one in a symbol that shows
+/// the content of the object updated. Images shown through the document's profile have no warning.
+#[test]
+fn updating_a_link_reports_a_cmyk_profile_that_cant_show_the_inks_any_more() {
+    let _g = settings();
+    let dir = fresh_dir("unusable-cmyk-update");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let path = dir.join("magenta.tif");
+    for (own, symbol) in [(false, false), (true, false), (true, true)] {
+        std::fs::write(&path, cmyk_tiff(16, [0, 255, 0, 0], Some(&icc))).unwrap();
+        let mut s = session();
+        let place = |s: &mut Session| exec(s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}))["ids"][0].as_u64().unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveNumbers"}));
+        let first = place(&mut s);
+        let policy = if own { "preserveEmbedded" } else { "preserveNumbers" };
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+        let second = place(&mut s);
+        let through_own = |id: u64| s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().extras().embedded_profile;
+        assert_eq!([through_own(first), through_own(second)], [false, own]);
+        assert_eq!(s.doc().unwrap().doc.images.len(), 1);
+        let ids = if symbol {
+            exec(&mut s, "symbol.new", json!({"name": "Linked Image", "ids": [second]}));
+            vec![first]
+        } else {
+            vec![first, second]
+        };
+
+        std::fs::write(&path, cmyk_tiff(20, [0, 255, 0, 0], Some(&broken_cmyk_icc()))).unwrap();
+        let r = exec(&mut s, "links.update", json!({"ids": ids}));
+        assert_eq!(r["updated"], json!(ids), "{r}");
+        let warnings = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(warnings.len(), usize::from(own), "{r}");
+        assert!(warnings.iter().all(|w| w.as_str().unwrap().starts_with("magenta.tif: the CMYK profile the image embeds can't be used")), "{r}");
+        let mut images = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, _| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push((im.width, n.extras().embedded_profile));
+            }
+        });
+        images.sort_unstable();
+        assert_eq!(images, [(20, false), (20, own)], "both read again, each with its choice");
+    }
+}
+
+/// A recovered document that updates its links says that an image's CMYK profile can't be used any more.
+#[test]
+fn recovering_updates_a_link_and_reports_its_unusable_cmyk_profile() {
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    // The folder is removed when `dir` is dropped.
+    let dir = fresh_dir("unusable-cmyk-recovered");
+    let image = dir.join("magenta.tif");
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    std::fs::write(&image, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+    let store = std::sync::Arc::new(MemoryStore::default());
+    let mut s = session();
+    s.recovery.set_store(store.clone());
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "cmykPolicy": "preserveEmbedded"}));
+    exec(&mut s, "file.place", json!({"path": image, "link": true}));
+    assert_eq!(shown_through_own(&s), [true]);
+    exec(&mut s, "file.recovery.save", json!({}));
+    drop(s);
+    std::fs::write(&image, cmyk_tiff(320, [0, 255, 0, 0], Some(&broken_cmyk_icc()))).unwrap();
+
+    let mut s = session();
+    s.recovery.set_store(store);
+    exec(&mut s, "prefs.set", json!({"key": "updateLinks", "value": "automatically"}));
+    let r = exec(&mut s, "file.recovery.restore", json!({}));
+    let restored = &r["restored"][0];
+    assert_eq!(restored["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+    let warnings = restored["warnings"].as_array().unwrap();
+    let notes = warnings.iter().filter(|w| w.as_str().unwrap().starts_with("magenta.tif: the CMYK profile the image embeds can't be used"));
+    assert_eq!(notes.count(), 1, "{r}");
+}
+
+/// Automatic link updates report an unusable CMYK profile once, even after a second read.
+#[test]
+fn opening_updates_a_link_and_reports_its_unusable_cmyk_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open};
+
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("unusable-cmyk-open");
+    let (image, document) = (dir.join("magenta.tif"), dir.join("linked.vectorcraft"));
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    std::fs::write(&image, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "cmykPolicy": "preserveEmbedded"}));
+    exec(&mut s, "file.place", json!({"path": image, "link": true}));
+    assert_eq!(shown_through_own(&s), [true]);
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    std::fs::write(&image, cmyk_tiff(320, [0, 255, 0, 0], Some(&broken_cmyk_icc()))).unwrap();
+
+    let mut opened = session();
+    exec(&mut opened, "prefs.set", json!({"key": "updateLinks", "value": "automatically"}));
+    let check = |r: serde_json::Value, count: usize| {
+        assert_eq!(r["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+        let warnings = r["warnings"].as_array().unwrap();
+        let notes = warnings.iter().filter(|w| w.as_str().unwrap().starts_with("magenta.tif: the CMYK profile the image embeds can't be used"));
+        assert_eq!(notes.count(), count, "{r}");
+    };
+    check(exec(&mut opened, "document.open", json!({"path": document})), 1);
+    check(exec(&mut opened, "document.open", json!({"path": document, "colorMode": "cmyk"})), 0);
+
+    let bytes = std::fs::read(&document).unwrap();
+    let read = read_for_open("linked.vectorcraft", &bytes, document.to_str().map(str::to_owned), &json!({}), true, false).unwrap();
+    assert!(!read.read_left());
+    exec(&mut opened, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    assert!(read.read_left(), "the opaque image's preview needs the new CMYK profile");
+    let r = open_read(&mut opened, read).unwrap();
+    assert!(!r.to_string().contains("couldn't be converted again"), "{r}");
+    check(r, 1);
+    let d = &opened.doc().unwrap().doc;
+    let nodes = image_nodes(&opened);
+    let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("an image") };
+    let proxy = d.images[&im.key].proxy.as_ref().unwrap();
+    let preview = image::load_from_memory(proxy).unwrap().to_rgb8();
+    assert!(near_rgb(preview.get_pixel(128, 128).0.map(i32::from), [255, 0, 255]));
+}
+
+/// A prepared linked CMYK image uses the current document profile for its preview.
+#[test]
+fn a_linked_cmyk_image_read_ahead_uses_the_new_document_profile_for_its_preview() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("prepared-cmyk-preview");
+    let path = dir.join("magenta.tif");
+    std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], None)).unwrap();
+    let place = json!({"path": path, "link": true});
+    let mut s = session();
+    exec(
+        &mut s,
+        "edit.colorSettings",
+        json!({
+            "cmyk": cms::GENERIC_CMYK, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"
+        }),
+    );
+    let read = s.prepare_place(&place).unwrap().read().unwrap();
+    let preview = |s: &Session| s.doc().unwrap().doc.images.values().next().unwrap().proxy.clone().unwrap();
+    let mut reference = session();
+    exec(&mut reference, "file.place", place.clone());
+    let before = preview(&reference);
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK}));
+    let mut reference = session();
+    exec(&mut reference, "edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK}));
+    exec(&mut reference, "file.place", place);
+    let after = preview(&reference);
+    assert_ne!(before, after);
+
+    std::fs::remove_file(&path).unwrap();
+    s.place_read(read).unwrap();
+    assert_eq!(preview(&s), after);
+}
+
+/// A prepared linked CMYK preview uses the current black-point compensation.
+#[test]
+fn a_linked_cmyk_image_read_ahead_uses_the_new_black_point_compensation() {
+    let _g = restored_settings();
+    let dir = fresh_dir("prepared-cmyk-preview-bpc");
+    let path = dir.join("black.tif");
+    let place = json!({"path": path, "link": true});
+    let preview = |s: &Session| s.doc().unwrap().doc.images.values().next().unwrap().proxy.clone().unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    for (cmyk, embedded) in [(cms::GENERIC_CMYK, None), (cms::DEVICE_CMYK, Some(&icc[..]))] {
+        std::fs::write(&path, cmyk_tiff(300, [0, 0, 0, 255], embedded)).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cmyk, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "bpc": false}));
+        let read = s.prepare_place(&place).unwrap().read().unwrap();
+        let mut reference = session();
+        exec(&mut reference, "file.place", place.clone());
+        let before = preview(&reference);
+        exec(&mut s, "edit.colorSettings", json!({"bpc": true}));
+        let mut reference = session();
+        exec(&mut reference, "file.place", place.clone());
+        let after = preview(&reference);
+        assert_ne!(before, after, "{cmyk}");
+
+        std::fs::remove_file(&path).unwrap();
+        s.place_read(read).unwrap();
+        assert_eq!(preview(&s), after, "{cmyk}");
+    }
+}
+
+/// Embedding a file from its saved preview keeps the preview of another link to the same image.
+#[test]
+fn embedding_a_file_keeps_the_preview_shared_with_another_link() {
+    let _g = restored_settings();
+    let dir = fresh_dir("shared-cmyk-preview-embed");
+    let (one, two, document) = (dir.join("one.tif"), dir.join("two.tif"), dir.join("linked.vectorcraft"));
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let bytes = cmyk_tiff(300, [0, 255, 0, 0], Some(&icc));
+    let mut placed = session();
+    exec(&mut placed, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "cmykPolicy": "preserveEmbedded"}));
+    let place = |s: &mut Session, path: &std::path::Path| {
+        std::fs::write(path, &bytes).unwrap();
+        exec(s, "file.place", json!({"path": path, "link": true}))["ids"][0].as_u64().unwrap()
+    };
+    let first = place(&mut placed, &one);
+    let second = place(&mut placed, &two);
+    assert_eq!(placed.doc().unwrap().doc.images.len(), 1);
+    exec(&mut placed, "file.saveAs", json!({"path": document}));
+    for path in [&one, &two] {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document}));
+    let linked_blob = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(im) = &d.node(vectorcraft_doc::NodeId(second)).unwrap().kind else { panic!("an image") };
+        assert!(im.link.is_some());
+        d.images[&im.key].clone()
+    };
+    let saved = linked_blob(&s);
+    assert!(saved.is_proxy());
+    std::fs::write(&one, bytes).unwrap();
+    assert_eq!(exec(&mut s, "links.embed", json!({"ids": [first]}))["embedded"], json!([first]));
+    let kept = linked_blob(&s);
+    assert!(!kept.is_proxy());
+    assert_eq!(kept.proxy, saved.proxy);
+}
+
+/// Embed Image names each linked file whose CMYK profile can't show the inks, also when the files
+/// hold the same image, whether they were read before the command, by it or when they were placed.
+#[test]
+fn embedding_files_with_unusable_cmyk_profiles_names_each_file() {
+    let _g = settings();
+    let dir = fresh_dir("unusable-cmyk-embed");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let document = dir.join("linked.vectorcraft");
+    let document = document.to_str().unwrap();
+    let paths = ["one.tif", "two.tif"].map(|name| dir.join(name));
+    // Larger than a preview, so that the document saves one.
+    let bytes = cmyk_tiff(300, [0, 255, 0, 0], Some(&broken_cmyk_icc()));
+    let write_files = || paths.iter().for_each(|path| std::fs::write(path, &bytes).unwrap());
+    write_files();
+    let mut placed = session();
+    exec(&mut placed, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+    for path in &paths {
+        exec(&mut placed, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+    }
+    assert_eq!(placed.doc().unwrap().doc.images.len(), 1, "both files are stored as one image");
+    exec(&mut placed, "file.saveAs", json!({"path": document}));
+    let embed = |s: &mut Session, ahead: bool, what: &str| {
+        let of = json!({"ids": image_nodes(s).iter().map(|n| n.id.0).collect::<Vec<_>>()});
+        if ahead {
+            let read = s.prepare_embed(&of).unwrap().read().unwrap();
+            s.hand_in_embed(Some(read));
+        }
+        let r = exec(s, "links.embed", of);
+        assert_eq!(r["embedded"].as_array().unwrap().len(), 2, "{what}: {r}");
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert_eq!(warnings.len(), 2, "{what}: {warnings:?}");
+        for name in ["one.tif: ", "two.tif: "] {
+            assert!(warnings.iter().any(|w| w.starts_with(name)), "{what}: {warnings:?}");
+        }
+    };
+    for policy in ["preserveEmbedded", "convert"] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmykPolicy": policy}));
+        exec(&mut s, "document.open", json!({"path": document}));
+        embed(&mut s, false, policy);
+        for ahead in [false, true] {
+            // Opened without its files, the document shows their preview.
+            paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
+            let mut s = session();
+            exec(&mut s, "document.open", json!({"path": document}));
+            write_files();
+            embed(&mut s, ahead, if ahead { "read ahead" } else { "read by the command" });
+        }
+    }
+}
+
+/// The policy in force when an image is placed or pasted decides which profile its inks show
+/// through, not the one in force when its file was read or copied.
+#[test]
+fn a_cmyk_image_read_ahead_shows_through_the_profile_the_policy_keeps_when_it_is_placed() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let [_, (name, jpeg), _] = magenta_cmyk_files(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    let data = b64(&jpeg);
+    for (before, after, through_own) in [
+        ("preserveEmbedded", "preserveNumbers", false),
+        ("preserveNumbers", "preserveEmbedded", true),
+        ("preserveEmbedded", "preserveEmbedded", true),
+    ] {
+        for paste in [false, true] {
+            let what = format!("{before} then {after}, paste {paste}");
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": before}));
+            let read = if paste {
+                exec(&mut s, "clipboard.importImage", json!({"dataBase64": data}));
+                None
+            } else {
+                Some(s.prepare_place(&json!({"name": name, "dataBase64": data})).unwrap().read().unwrap())
+            };
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": after}));
+            match read {
+                Some(read) => drop(s.place_read(read).unwrap()),
+                None => drop(exec(&mut s, "edit.paste", json!({}))),
+            }
+            assert_eq!(shown_through_own(&s), [through_own], "{what}");
+        }
+    }
+}
+
+/// A CMYK document shows every image's inks through its own profile, so an image it takes in under
+/// Preserve Embedded Profiles gets no choice of its own, which would change its colors when the
+/// document becomes RGB, and no warning when its profile can't convert.
+#[test]
+fn an_image_taken_into_a_cmyk_document_keeps_showing_through_the_documents_profile() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for icc in [cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec(), broken_cmyk_icc()] {
+        let [_, (name, jpeg), _] = magenta_cmyk_files(&icc);
+        let data = b64(&jpeg);
+        for paste in [false, true] {
+            let what = format!("profile of {} bytes, paste {paste}", icc.len());
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+            if paste {
+                // Copied while the document is still RGB.
+                exec(&mut s, "clipboard.importImage", json!({"dataBase64": data}));
+            }
+            exec(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+            let r = if paste { exec(&mut s, "edit.paste", json!({})) } else { exec(&mut s, "file.place", json!({"name": name, "dataBase64": data})) };
+            assert!(!r.to_string().contains("so its inks show through"), "{what}: {r}");
+            assert_eq!(shown_through_own(&s), [false], "{what}");
+            exec(&mut s, "file.documentColorMode", json!({"mode": "rgb"}));
+            assert_eq!(shown_through_own(&s), [false], "{what}, in RGB");
+        }
+    }
+}
+
+/// An image file opened in CMYK mode is an image in a CMYK document, so opening it chooses no
+/// profile and warns of none, also when Color Settings change after the file is read.
+#[test]
+fn a_cmyk_image_opened_in_cmyk_mode_keeps_showing_through_the_documents_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open};
+    let _g = settings();
+    let dir = fresh_dir("embedded-cmyk-opened-in-cmyk");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for icc in [cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec(), broken_cmyk_icc()] {
+        for (name, bytes) in magenta_cmyk_files(&icc) {
+            let what = format!("{name}, profile of {} bytes", icc.len());
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let path = path.to_str().unwrap();
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+            let r = exec(&mut s, "document.open", json!({"path": path, "colorMode": "cmyk"}));
+            assert_eq!(s.doc().unwrap().doc.color_mode, vectorcraft_doc::ColorMode::Cmyk, "{what}");
+            assert!(!r.to_string().contains("so its inks show through"), "{what}: {r}");
+            assert_eq!(shown_through_own(&s), [false], "{what}");
+            exec(&mut s, "file.documentColorMode", json!({"mode": "rgb"}));
+            assert_eq!(shown_through_own(&s), [false], "{what}, in RGB");
+
+            // Read under one policy and opened under the other.
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveNumbers"}));
+            let read = read_for_open(path, &bytes, Some(path.into()), &json!({"colorMode": "cmyk"}), false, false).unwrap();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+            assert!(read.read_left(), "{what}: its images are taken in again");
+            let r = open_read(&mut s, read).unwrap();
+            assert!(!r.to_string().contains("so its inks show through"), "{what}, read ahead: {r}");
+            assert_eq!(shown_through_own(&s), [false], "{what}, read ahead");
+        }
+    }
 }
 
 /// `img` as a PNG with the ICC profile `icc`.
@@ -4119,8 +4872,9 @@ fn a_cmyk_image_file_opens_as_the_question_about_its_profile_is_answered() {
     }
 }
 
-/// Use Embedded Profile keeps a CMYK JPEG as the file has it. As under Preserve Embedded Profiles,
-/// its inks show through the working space, which the warning says. Discard takes the profile off.
+/// Use Embedded Profile keeps a CMYK JPEG as the file has it, whatever the policy, and shows its inks
+/// through that profile. A file opened in CMYK mode shows them through the working space, which the
+/// warning says. Discard takes the profile off.
 #[test]
 fn a_cmyk_jpeg_keeps_its_profile_when_the_answer_uses_it() {
     use vectorcraft_render::encode::jpeg::{self, ColorModel, JpegOptions};
@@ -4131,21 +4885,26 @@ fn a_cmyk_jpeg_keeps_its_profile_when_the_answer_uses_it() {
     let options = JpegOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..Default::default() };
     let plain = jpeg::encode(&[0, 255, 0, 0].repeat(16 * 16), 16, 16, 100, None, &options).unwrap();
     let file = vectorcraft_doc::cmyk::jpeg_with_icc(&plain, &icc).unwrap();
-    for (choice, says) in [
-        ("useEmbedded", "the CMYK profile the image embeds was kept, and its inks show through the working CMYK profile"),
-        ("discard", "the CMYK profile the file embeds was discarded, as chosen when it was opened"),
+    for (choice, mode, says) in [
+        ("useEmbedded", "rgb", None),
+        ("useEmbedded", "cmyk", Some("the CMYK profile the image embeds was kept, and its inks show through the working CMYK profile")),
+        ("discard", "rgb", Some("the CMYK profile the file embeds was discarded, as chosen when it was opened")),
     ] {
-        let (r, s) = open_bytes_with("magenta.jpg", &file, &json!({"profileChoice": choice}));
+        let what = format!("{choice}, {mode}");
+        let (r, s) = open_bytes_with("magenta.jpg", &file, &json!({"profileChoice": choice, "colorMode": mode}));
         let r = r.unwrap();
-        assert_eq!(r["profileChoice"], json!({"issue": "mismatch", "model": "cmyk", "choice": choice}));
+        assert_eq!(r["profileChoice"], json!({"issue": "mismatch", "model": "cmyk", "choice": choice}), "{what}");
         let warnings = r["warnings"].as_array().unwrap();
-        assert_eq!(warnings.len(), 1, "{choice}: {warnings:?}");
-        assert!(warnings[0].as_str().unwrap().contains(says), "{choice}: {warnings:?}");
+        assert_eq!(warnings.len(), usize::from(says.is_some()), "{what}: {warnings:?}");
+        for warning in warnings {
+            assert!(says.is_some_and(|says| warning.as_str().unwrap().contains(says)), "{what}: {warning}");
+        }
+        assert_eq!(shown_through_own(&s), [says.is_none()], "{what}: shown through its own profile");
         let images = &s.doc().unwrap().doc.images;
-        assert_eq!(images.len(), 1, "{choice}");
+        assert_eq!(images.len(), 1, "{what}");
         let blob = images.values().next().unwrap();
-        assert_eq!(blob.bytes.as_slice() == file.as_slice(), choice == "useEmbedded", "{choice}: the file's bytes");
-        assert_eq!(blob.cmyk_icc_profile().is_some(), choice == "useEmbedded", "{choice}: the profile");
+        assert_eq!(blob.bytes.as_slice() == file.as_slice(), choice == "useEmbedded", "{what}: the file's bytes");
+        assert_eq!(blob.cmyk_icc_profile().is_some(), choice == "useEmbedded", "{what}: the profile");
     }
 }
 
@@ -4365,13 +5124,14 @@ fn the_question_about_an_image_file_is_about_its_image() {
     // A header that reads as one of a known version, still without a transform.
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
-    // A press profile without its tables from Lab to inks, so a TIFF's inks can't show through it.
+    // A press profile without its tables from Lab to inks, so an image's inks can't show through it.
     let mut one_way = press.to_vec();
     let tags = u32::from_be_bytes(one_way[128..132].try_into().unwrap()) as usize;
     for tag in one_way[132..132 + tags * 12].as_chunks_mut::<12>().0.iter_mut().filter(|tag| tag.starts_with(b"B2A")) {
         tag[0] = b'x';
     }
     assert!(one_way != *press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
+    let [_, (_, one_way_jpeg), _] = magenta_cmyk_files(&one_way);
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
     for (name, bytes, want) in [
@@ -4399,6 +5159,7 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("broken.tif", magenta_cmyk_tiff(Some(&broken_cmyk_icc())), Some((missing, Cmyk, None, "leave"))),
         ("empty.tif", magenta_cmyk_tiff(Some(&empty)), Some((missing, Cmyk, None, "leave"))),
         ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((missing, Cmyk, None, "leave"))),
+        ("one-way.jpg", one_way_jpeg, Some((missing, Cmyk, None, "leave"))),
         ("see-through.tif", see_through, None),
         ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
         ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
@@ -5147,6 +5908,137 @@ fn a_placed_document_reads_linked_inks_through_the_document_it_is_placed_in() {
         exec(&mut s, "file.place", json!({"path": document.to_str().unwrap(), "link": false}));
         assert_eq!(stored_color(&s), front.map_or(working, |_| UNCALIBRATED_MAGENTA), "own: {own:?}, in front: {front:?}");
     }
+}
+
+/// The colors of the swatch, of the symbol's art and of the fill of the graphic style that are named Mark in
+/// the document in front.
+#[allow(clippy::unwrap_used, reason = "a test helper: a missing swatch, symbol or style fails the test")]
+fn mark_colors(s: &Session) -> [Color; 3] {
+    let d = &s.doc().unwrap().doc;
+    let filled = |a: &vectorcraft_doc::Appearance| a.fill().and_then(|f| f.paint.color());
+    let swatch = d.swatches_iter().find(|w| w.name == "Mark").and_then(|w| w.paint.color());
+    let mut art = None;
+    d.symbols.iter().find(|y| y.name == "Mark").unwrap().art.walk(&mut |n| art = art.or_else(|| filled(&n.appearance)));
+    let style = d.graphic_styles.iter().find(|g| g.name == "Mark").and_then(|g| filled(&g.appearance));
+    [swatch, art, style].map(Option::unwrap)
+}
+
+/// A new document in another color mode than its New Document profile's has the profile's colors
+/// converted through its own color settings, whatever document was in front.
+#[test]
+fn a_new_document_in_another_color_mode_converts_its_profile_through_its_own_settings() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("profile-color-mode");
+    let modes = [("cmyk", "rgb", cms::Model::Rgb, json!({"c": 10, "m": 70, "y": 60, "k": 10})), ("rgb", "cmyk", cms::Model::Cmyk, json!("#cc3319"))];
+    for (i, (own, front)) in OWN_AND_FRONT.into_iter().enumerate() {
+        for (from, to, model, color) in &modes {
+            let mut s = session();
+            s.attach_new_doc_profiles(dir.join(format!("profiles-{i}-{from}")));
+            exec(&mut s, "file.newProfiles.edit", json!({"name": "Print"}));
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+            exec(&mut s, "file.documentColorMode", json!({"mode": from}));
+            exec(&mut s, "swatch.new", json!({"name": "Mark", "color": color}));
+            let mark = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            exec(&mut s, "paint.setFill", json!({"ids": [mark.0], "color": color}));
+            select(&mut s, &[mark]);
+            exec(&mut s, "graphicStyle.new", json!({"name": "Mark"}));
+            exec(&mut s, "symbol.new", json!({"name": "Mark"}));
+            let before = mark_colors(&s);
+            exec(&mut s, "document.save", json!({}));
+            exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+            assert_eq!(exec(&mut s, "file.new", json!({"preset": "A4", "colorMode": to}))["profile"], "Print");
+            assert_eq!(doc_profiles(&s.doc().unwrap().doc).1.as_deref(), own);
+            let through = |cmyk: Option<&str>| {
+                let c = cms::for_document(None, cmyk);
+                before.map(|color| c.convert(&color, *model, c.settings().intent))
+            };
+            let after = mark_colors(&s);
+            assert_eq!(after, through(own), "{from} to {to}, own: {own:?}, in front: {front:?}");
+            // The settings of the document that was in front give each color other numbers.
+            for (color, other) in after.into_iter().zip(through(front)) {
+                assert_ne!(color, other, "{from} to {to}");
+            }
+        }
+    }
+}
+
+/// A profile whose Default Graphic Style is the shipped one, converted when the profile changed color
+/// mode, gives the shipped fill and stroke of the color mode asked for, whatever document is in front.
+#[test]
+fn a_profiles_converted_shipped_style_is_known_whatever_document_is_in_front() {
+    use vectorcraft_doc::{Appearance, ColorMode};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("profile-shipped-style");
+    let default_look = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE).unwrap().appearance.clone()
+    };
+    let black_inks = |cmyk: Option<&str>| {
+        let c = cms::for_document(None, cmyk);
+        c.convert(&Color::BLACK, cms::Model::Cmyk, c.settings().intent)
+    };
+    let (device, coated) = (Some(cms::DEVICE_CMYK), Some(cms::FOGRA51_CMYK));
+    let [working_black, coated_black] = [None, coated].map(black_inks);
+    assert_ne!(working_black, coated_black);
+    // The CMYK profile of the New Document profile, when it is assigned, and that of the document in front.
+    let cases = [(None, false, device), (device, false, None), (device, false, device), (coated, true, None), (coated, true, device)];
+    for (i, (own, assigned_first, front)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        s.attach_new_doc_profiles(dir.join(format!("profiles-{i}")));
+        exec(&mut s, "file.newProfiles.edit", json!({"name": "Web"}));
+        if assigned_first {
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        }
+        exec(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+        // The black stroke has the inks of the settings in use now, not black alone. A profile assigned
+        // afterward leaves them.
+        let look = default_look(&s);
+        assert_ne!(look, Appearance::default_art_for_mode(ColorMode::Cmyk));
+        let stroke = look.stroke().and_then(|l| l.paint.color());
+        assert_eq!(stroke, Some(if assigned_first { coated_black } else { working_black }));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        // The document itself knows the shipped style too: its default stroke is black alone.
+        exec(&mut s, "paint.default", json!({}));
+        assert_eq!(s.paint.stroke.color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), "own: {own:?}");
+        exec(&mut s, "document.save", json!({}));
+        exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+        exec(&mut s, "file.newProfiles.applyDefaults", json!({"name": "Web"}));
+        assert_eq!(default_look(&s), Appearance::default_art_for_mode(ColorMode::Cmyk), "own: {own:?}, in front: {front:?}");
+        assert_eq!(exec(&mut s, "file.new", json!({"preset": "A4", "profile": "Web", "colorMode": "rgb"}))["profile"], "Web");
+        assert_eq!(default_look(&s), Appearance::default_art_for_mode(ColorMode::Rgb), "own: {own:?}, in front: {front:?}");
+    }
+}
+
+/// `document.open` with `linkPages` and `colorMode` converts the new document's swatches through its own
+/// color settings, whatever document is in front.
+#[test]
+fn a_document_of_linked_pages_takes_a_color_mode_through_its_own_settings() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("linked-pages-color-mode");
+    let path = dir.join("page.pdf");
+    std::fs::write(&path, pdf(&[PdfPage::new(100.0, 50.0, "1 0 0 rg 0 0 100 50 re f")], None)).unwrap();
+    let red = |s: &Session| s.doc().unwrap().doc.swatches_iter().find(|w| w.name == "Red").and_then(|w| w.paint.color()).unwrap();
+    let mut s = session_through(Some(cms::DEVICE_CMYK));
+    exec(&mut s, "document.open", json!({"path": path.to_str().unwrap(), "linkPages": true}));
+    let rgb = red(&s);
+    assert_eq!(rgb.model(), cms::Model::Rgb);
+    let mut s = session_through(Some(cms::DEVICE_CMYK));
+    exec(&mut s, "document.open", json!({"path": path.to_str().unwrap(), "linkPages": true, "colorMode": "cmyk"}));
+    let through = |cmyk: Option<&str>| {
+        let c = cms::for_document(None, cmyk);
+        c.convert(&rgb, cms::Model::Cmyk, c.settings().intent)
+    };
+    assert_eq!(red(&s), through(None));
+    assert_ne!(red(&s), through(Some(cms::DEVICE_CMYK)));
 }
 
 /// A CMYK image converts without black-point compensation when a profile's black point can't be

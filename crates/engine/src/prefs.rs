@@ -224,6 +224,11 @@ pub struct Prefs {
     /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
     /// in the document keep their values.
     pub whole_ink_percents: bool,
+    /// General › Show Selection Count in Control Bar (off by default; #15375). On, when two or
+    /// more objects are selected, the Control bar prefixes its object label with the selection
+    /// count in parentheses (e.g. `(2) Mixed Objects`, `(5) Polygon`), counting each group as one
+    /// object. Off, the label omits the count.
+    pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -1069,6 +1074,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             whole_ink_percents: false,
+            show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,

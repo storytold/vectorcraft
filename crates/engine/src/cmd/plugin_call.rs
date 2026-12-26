@@ -69,6 +69,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.colorSettings",
     "edit.dropSelection",
     "symbol.placeFromDocument",
+    "pattern.addFromDocument",
     "artboard.copy",
     "artboard.cut",
     "text.rescanFonts",

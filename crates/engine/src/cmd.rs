@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names};
+pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
 pub mod actionstudio;
 mod attributes;
 pub mod bevels;
@@ -46,6 +46,7 @@ pub mod findfiles;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
+pub mod fontfromart;
 pub(crate) mod fonts;
 pub(crate) mod freeform;
 pub mod globaledit;
@@ -395,6 +396,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
+        v.extend(fontfromart::specs());
         v.extend(create::specs());
         v.extend(dimension::specs());
         v.extend(object::specs());
@@ -1064,6 +1066,7 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
+pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
 #[cfg(test)]

@@ -97,6 +97,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "wholeInkPercents",
         "CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.",
     ),
+    (
+        "showSelectionCountInControlBar",
+        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses.",
+    ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
@@ -652,7 +656,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
     ("copyAsPdf", "On the desktop, Copy and Cut also give other apps a PDF of the art."),
-    ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
+    ("copyAicb", "VectorCraft stores this choice. Windows Copy and Cut offer simple paths independently of it."),
     (
         "aicbMode",
         "Preserve Paths or Preserve Appearance and Overprints for the legacy vector clipboard; VectorCraft stores the choice but does not use it yet.",

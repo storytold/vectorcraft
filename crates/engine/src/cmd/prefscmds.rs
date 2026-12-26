@@ -245,6 +245,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
+    p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -448,20 +449,34 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[
             ("en-US", "English: USA"),
             ("en-GB", "English: UK"),
+            ("en-CA", "English: Canadian"),
             ("de", "German"),
             ("de-CH", "German: Swiss"),
             ("fr", "French"),
+            ("fr-CA", "French: Canadian"),
             ("it", "Italian"),
             ("es", "Spanish"),
             ("ca", "Catalan"),
             ("pt", "Portuguese"),
+            ("pt-BR", "Portuguese: Brazilian"),
             ("nl", "Dutch"),
             ("da", "Danish"),
             ("sv", "Swedish"),
             ("fi", "Finnish"),
             ("nb", "Norwegian"),
+            ("nn", "Norwegian: Nynorsk"),
+            ("is", "Icelandic"),
+            ("et", "Estonian"),
+            ("lv", "Latvian"),
+            ("lt", "Lithuanian"),
             ("pl", "Polish"),
             ("cs", "Czech"),
+            ("sk", "Slovak"),
+            ("sl", "Slovenian"),
+            ("hu", "Hungarian"),
+            ("ro", "Romanian"),
+            ("el", "Greek"),
+            ("uk", "Ukrainian"),
             ("ru", "Russian"),
             ("bg", "Bulgarian"),
             ("sr-Cyrl", "Serbian: Cyrillic"),
@@ -1274,14 +1289,17 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
-/// left out. An empty value (the default folder) and a scratch
+/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
+/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
     if let Some(all) = all.as_object_mut() {
         all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+        // Also for a script's command, which `webExport.settings` answers by the same rule.
+        super::webexport::leave_out_hidden_backgrounds(all);
     }
     if crate::file_access::current().is_none() {
         return all;

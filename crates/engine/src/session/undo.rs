@@ -748,7 +748,10 @@ impl Session {
         let repeater_last = self.repeater_last.clone();
         let menu = self.menu.clone();
         let start = scope.journal;
+        // The replayed steps start from the weight new art had, which their undo puts back.
+        let weight = scope.paint.stroke_width;
         self.end_undo_scope(scope, true);
+        self.paint.stroke_width = weight;
         // Entries left after rollback belong to other documents, or rollback could not take
         // the scope back. Matching command text cannot establish which edits were removed.
         let success = self.journal.since(start).is_empty()

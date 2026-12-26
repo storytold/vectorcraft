@@ -184,6 +184,8 @@ pub(super) struct LegacyText {
     clips: bool,
     /// Characters were set with Japanese layout rules ([`TypeState::japanese_layout`]).
     japanese_layout: bool,
+    /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
+    near_cmap: bool,
     /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -725,6 +727,9 @@ pub(super) struct TypeState {
     font: Option<String>,
     /// How strings in that font decode, when it is a composite font ([`composite_font`]).
     cmap: Option<Arc<CMapCodes>>,
+    /// That font's CMap is read by a stand-in that may give other characters
+    /// ([`predefined_cmap::read_by_near`]).
+    near_cmap: bool,
     /// The encoding strings in that font are in, when it is a plain Chinese font
     /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
@@ -755,6 +760,7 @@ impl Default for TypeState {
             paired_fonts: vec![],
             font: None,
             cmap: None,
+            near_cmap: false,
             multibyte: None,
             cmaps: vec![],
             tabs: None,
@@ -1194,6 +1200,7 @@ impl Reader<'_> {
                         Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
                         None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
                     };
+                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1396,9 +1403,9 @@ impl Reader<'_> {
     /// `(…) Tx` (`Tj`, overflow `TX`): characters in the current style and paint.
     pub(super) fn text_body(&mut self, w: &str, vals: &[V]) {
         let Some(bytes) = vals.iter().rev().find_map(|v| if let V::Str(s) = v { Some(s.clone()) } else { None }) else { return };
-        if self.text.is_none() {
-            return;
-        }
+        let Some(t) = self.text.as_mut() else { return };
+        // Control codes are the same characters in the stand-in.
+        t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
         let decoded = self.type_state.decode(&bytes);
         self.add_chars(w == "TX", decoded);
     }
@@ -1601,6 +1608,9 @@ impl Reader<'_> {
             }
             if t.japanese_layout {
                 self.warn(JAPANESE_LAYOUT_LEFT_OUT);
+            }
+            if t.near_cmap {
+                self.warn(super::super::super::text::NEAR_CMAP);
             }
         }
         // A story that ends with a paragraph break has an empty last paragraph, which no character

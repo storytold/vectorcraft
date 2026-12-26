@@ -674,14 +674,14 @@ pub(super) struct Story {
     tabs_left_out: std::cell::Cell<bool>,
 }
 
-/// Spend `budget` on the tab stops `tabs`: when there aren't enough left, they're left out (the
-/// default stops apply). Whether they were.
+/// Spend `budget` on the tab stops `tabs`: when there aren't enough left, they're left out and freed
+/// (the default stops apply). Whether they were.
 fn spend_tabs(tabs: &mut Vec<TabStop>, budget: &mut usize) -> bool {
     if tabs.len() <= *budget {
         *budget -= tabs.len();
         false
     } else {
-        tabs.clear();
+        *tabs = Vec::new();
         true
     }
 }
@@ -1307,12 +1307,19 @@ impl Texts {
             }
         }
         let mut paras = vec![];
+        let mut budget = MAX_STORY_TABS;
+        let mut tabs_left_out = false;
+        // Each paragraph copies its style's stops, so those past the budget are freed as it is read.
+        let mut bounded = |mut p: Para| {
+            tabs_left_out |= p.tabs_truncated | spend_tabs(&mut p.tabs, &mut budget);
+            p
+        };
         for run in s.get("0")?.get("5").map(|p| p.get("0").map(Val::list).unwrap_or_default()).unwrap_or_default() {
             let n = run.get("1").and_then(Val::num)? as usize;
-            paras.push((n, self.para(run.get("0").and_then(|r| r.get("0")))));
+            paras.push((n, bounded(self.para(run.get("0").and_then(|r| r.get("0"))))));
         }
         if paras.is_empty() {
-            paras.push((text.chars().count(), self.para(None)));
+            paras.push((text.chars().count(), bounded(self.para(None))));
         }
         let mut runs = vec![];
         for run in s.get("0")?.get("6").map(|p| p.get("0").map(Val::list).unwrap_or_default()).unwrap_or_default() {
@@ -1323,11 +1330,6 @@ impl Texts {
             runs.push((text.chars().count(), self.style(None)));
         }
         let kerns = manual_kerning(s.get("0")?.get("8"));
-        let mut budget = MAX_STORY_TABS;
-        let mut tabs_left_out = false;
-        for (_, p) in &mut paras {
-            tabs_left_out |= p.tabs_truncated | spend_tabs(&mut p.tabs, &mut budget);
-        }
         Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
@@ -3559,6 +3561,37 @@ mod tests {
         assert!(s.tabs_left_out());
         assert_eq!(styles.iter().map(|p| p.tabs.len()).sum::<usize>(), MAX_STORY_TABS);
         assert!(styles.last().is_some_and(|p| p.tabs.is_empty()));
+    }
+
+    /// A story read from a text document whose paragraphs take a style's stops holds at most
+    /// [`MAX_STORY_TABS`] of them: the paragraphs past those hold no memory for stops.
+    #[test]
+    fn a_story_holds_no_memory_for_the_tab_stops_past_its_limit() {
+        let stops: String = (0..MAX_TABS).map(|i| format!("<< /0 {i} >> ")).collect();
+        let (full, count) = (MAX_STORY_TABS / MAX_TABS, MAX_STORY_TABS / MAX_TABS + 8);
+        let paras = "<< /0 << /0 1 >> /1 2 >> ".repeat(count);
+        let story = format!("/0 << /0 ({}) /5 << /0 [ {paras}] >> >> /1 << /0 [ << /0 0 >> ] >>", "a\r".repeat(count));
+        let texts = Texts {
+            stories: vec![read(story.as_bytes()).unwrap()],
+            fonts: vec![],
+            defaults: Val::Dict(BTreeMap::new()),
+            para_defaults: Val::Dict(BTreeMap::new()),
+            char_sheets: vec![],
+            char_style_names: vec![],
+            para_sheets: vec![read(b"/5 << >>").unwrap(), read(format!("/5 << /30 << /0 [ {stops}] >> >>").as_bytes()).unwrap()],
+            para_style_names: vec![],
+            frames: vec![read(b"/0 << /0 [ 10 20 ] /2 << /0 0 >> >>").unwrap()],
+            paints: HashMap::new(),
+            default_black: Color::BLACK,
+            kinsoku_sets: vec![],
+            mojikumi_sets: vec![],
+            scripts: Scripts::default(),
+        };
+        let s = texts.story(0).unwrap();
+        assert_eq!(s.paras.len(), count);
+        assert!(s.tabs_left_out());
+        assert!(s.paras[..full].iter().all(|(_, p)| p.tabs.len() == MAX_TABS));
+        assert!(s.paras[full..].iter().all(|(_, p)| p.tabs.capacity() == 0));
     }
 
     /// Where point type lies runs along its baseline: a label turned a quarter (as a vertical
