@@ -42,7 +42,10 @@ pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, obj
 pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
 pub use compound::selection_has_clipping_release_target;
-pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_kind, make_clipping_path, release_clip};
+pub(super) use compound::{
+    as_clipping_path, compound_look, copy_transparency, give_compound_look, is_clipping_path_kind, make_clipping_path, release_clip,
+    take_compound_look,
+};
 #[cfg(test)]
 pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;

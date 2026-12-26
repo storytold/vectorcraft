@@ -1545,6 +1545,157 @@ fn make_from_a_group_takes_the_groups_transparency() {
     assert_eq!(mask(&s, compound), Some((art, true, true)));
 }
 
+/// A compound path of two rectangles with a red fill, a blue 5 pt stroke, transparency, an opacity
+/// mask, the even-odd rule and pixel alignment, and a loose rectangle → (compound, members, loose, the
+/// mask's art).
+fn looked_compound() -> (Session, NodeId, [NodeId; 2], NodeId, NodeId) {
+    let (mut s, compound, members, loose) = compound_with_unused_paint("object.compoundPath.make");
+    let set = json!({"ids": [compound.0], "opacity": 50, "blend": "multiply", "isolate": true, "knockout": "on", "knockoutShape": true});
+    run(&mut s, "object.setProps", set);
+    run(&mut s, "path.setFillRule", json!({"rule": "evenOdd", "ids": [compound.0]}));
+    run(&mut s, "object.setPixelAligned", json!({"on": true, "ids": [compound.0]}));
+    let art = give_mask(&mut s, compound);
+    run(&mut s, "select.none", json!({}));
+    (s, compound, members, loose, art)
+}
+
+fn fill_rule(s: &Session, id: NodeId) -> craft_geom::FillRule {
+    match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        _ => panic!("{id:?} is not a path"),
+    }
+}
+
+/// Checks that path `path` has the look of [`looked_compound`]'s compound path, whose mask has the art
+/// `art`, and that the compound path `compound` still has it.
+fn check_look(s: &Session, compound: NodeId, path: NodeId, art: NodeId, by: &str) {
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(paint(s, path, true), solid("#ff0000"), "{by}: fill");
+    assert_eq!(paint(s, path, false), solid("#0000ff"), "{by}: stroke");
+    let (n, c) = (d.node(path).unwrap(), d.node(compound).unwrap());
+    assert_eq!(n.appearance, c.appearance, "{by}");
+    assert_eq!(transparency(s, path), (0.5, BlendMode::Multiply, true, Knockout::On, true), "{by}");
+    assert_eq!(fill_rule(s, path), craft_geom::FillRule::EvenOdd, "{by}");
+    assert!(n.extras().pixel_aligned, "{by}");
+    // Stored art is in the document once, so the path's mask has a copy of the art.
+    assert_eq!(mask(s, compound), Some((art, true, true)), "{by}: the compound path keeps its mask");
+    let (copy, clip, invert) = mask(s, path).unwrap();
+    assert_eq!((clip, invert), (true, true), "{by}");
+    assert_ne!(copy, art, "{by}");
+    let bounds = |id: NodeId| d.node(id).unwrap().extras().mask.as_deref().unwrap().art.geometric_bounds();
+    let expected = bounds(compound);
+    assert_eq!(bounds(path), expected, "{by}");
+}
+
+/// The commands that take a path out of a compound path into a layer.
+const TAKE_OUT: [&str; 4] = ["layer.move", "layer.collectInNew", "layer.merge", "node.move"];
+
+/// Runs `command`, one of [`TAKE_OUT`], for `path`, a path of a compound path on the first layer.
+fn take_out(s: &mut Session, command: &str, path: NodeId) {
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let params = match command {
+        "layer.move" => json!({"ids": [path.0], "target": layer.0, "place": "inside"}),
+        "layer.collectInNew" => json!({"ids": [path.0]}),
+        "layer.merge" => json!({"ids": [path.0, layer.0]}),
+        _ => json!({"id": path.0, "parent": layer.0}),
+    };
+    run(s, command, params);
+}
+
+/// A path that a command takes out of a compound path into a layer is painted on the canvas.
+#[test]
+fn a_path_taken_out_of_a_compound_path_is_painted() {
+    for command in TAKE_OUT {
+        let (mut s, compound, members, _) = compound();
+        take_out(&mut s, command, members[1]);
+        // The second path reaches from x 10 to 50, the first only to 40.
+        let hit = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(45.0, 20.0), Default::default());
+        assert!(hit.is_some(), "{command}");
+        assert_eq!(paint(&s, compound, true), solid("#000000"), "{command}");
+    }
+}
+
+/// A path that a command takes out of a compound path into a layer has the look the compound path drew
+/// it with. The compound path keeps its look and its other path, and one Undo puts everything back.
+#[test]
+fn a_path_taken_out_of_a_compound_path_keeps_its_look() {
+    for command in TAKE_OUT {
+        let (mut s, compound, members, _, art) = looked_compound();
+        let path = members[1];
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        take_out(&mut s, command, path);
+        let d = &s.doc().unwrap().doc;
+        assert!(d.parent_of(path).and_then(|p| d.node(p)).unwrap().is_layer(), "{command}");
+        check_look(&s, compound, path, art, command);
+        let left: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(left, members[..1], "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{command}: undone");
+    }
+}
+
+/// A copy that Alt-dragging the row of a compound path's path makes in a layer has the compound path's
+/// look, with mask art of its own, and the path stays as it was.
+#[test]
+fn a_row_copied_out_of_a_compound_path_has_its_look() {
+    let (mut s, compound, members, loose, art) = looked_compound();
+    let before = s.doc().unwrap().doc.node(compound).unwrap().clone();
+    let out = run(&mut s, "layer.move", json!({"ids": [members[1].0], "target": loose.0, "place": "above", "copy": true}));
+    check_look(&s, compound, NodeId(out["ids"][0].as_u64().unwrap()), art, "copy");
+    assert_eq!(s.doc().unwrap().doc.node(compound), Some(&before));
+}
+
+/// Two paths taken out in one step each get mask art of their own, and the compound path stays, empty.
+#[test]
+fn all_paths_taken_out_of_a_compound_path_keep_its_look() {
+    let (mut s, compound, members, loose, art) = looked_compound();
+    run(&mut s, "layer.move", json!({"ids": [members[0].0, members[1].0], "target": loose.0, "place": "above"}));
+    for path in members {
+        check_look(&s, compound, path, art, "both");
+    }
+    assert_ne!(mask(&s, members[0]).unwrap().0, mask(&s, members[1]).unwrap().0);
+    assert_eq!(s.doc().unwrap().doc.node(compound).unwrap().children().map(Vec::len), Some(0));
+}
+
+/// A path keeps its own opacity mask when the compound path it leaves has none.
+#[test]
+fn a_path_taken_out_of_an_unmasked_compound_path_keeps_its_own_mask() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let (back, front, loose) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 100.0));
+    let art = give_mask(&mut s, front);
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [compound.0]}));
+    run(&mut s, "layer.move", json!({"ids": [front.0], "target": loose.0, "place": "above"}));
+    assert_eq!(paint(&s, front, true), solid("#ff0000"));
+    assert_eq!(mask(&s, front), Some((art, true, true)));
+}
+
+/// The paths of a compound shape have paint of their own: one moved out of it keeps that.
+#[test]
+fn a_path_taken_out_of_a_compound_shape_keeps_its_own_paint() {
+    let (mut s, _, members, loose) = compound_with_unused_paint("object.compoundShape.make");
+    let own = s.doc().unwrap().doc.node(members[1]).unwrap().appearance.clone();
+    run(&mut s, "layer.move", json!({"ids": [members[1].0], "target": loose.0, "place": "above"}));
+    assert_eq!(paint(&s, members[1], true), solid("#ffff00"));
+    assert_eq!(s.doc().unwrap().doc.node(members[1]).unwrap().appearance, own);
+}
+
+/// Release Compound Path gives each path the fill rule the compound path drew it with.
+#[test]
+fn release_gives_each_path_the_compound_paths_fill_rule() {
+    let (mut s, compound, members, _, _) = looked_compound();
+    let own = members.map(|id| fill_rule(&s, id));
+    assert_eq!(own, [craft_geom::FillRule::NonZero; 2]);
+    run(&mut s, "select.set", json!({"ids": [compound.0]}));
+    run(&mut s, "object.compoundPath.release", json!({}));
+    let released = members.map(|id| fill_rule(&s, id));
+    assert_eq!(released, [craft_geom::FillRule::EvenOdd; 2]);
+}
+
 #[test]
 fn release_of_an_unmasked_compound_path_keeps_a_front_paths_own_mask() {
     let mut s = Session::new();
