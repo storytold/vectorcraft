@@ -1089,6 +1089,8 @@ struct Reader<'a> {
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
     clip_fills: HashSet<NodeId>,
+    /// Clipping flags cleared when a clipping group's paths join a compound path that does not clip.
+    cleared_group_clips: HashSet<NodeId>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
@@ -1529,6 +1531,7 @@ impl<'a> Reader<'a> {
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
+            cleared_group_clips: HashSet::new(),
             looks: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
