@@ -2093,7 +2093,7 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
 }
 
 /// Does `n` hold type, itself included? Type in a placed document is not seen.
-fn holds_type(n: &Node) -> bool {
+pub(crate) fn holds_type(n: &Node) -> bool {
     let mut text = false;
     n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
     text

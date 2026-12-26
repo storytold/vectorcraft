@@ -4019,6 +4019,62 @@ fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
     assert_eq!(baked(copies.anchors - 1), (1, BakedCopies { anchors: 0, left_out: true }));
 }
 
+/// Type copied with crop marks around each copy, or around all of them, stays type with room for what
+/// its copies hold as type. Without that room, the marks go around the original alone.
+#[test]
+fn copied_type_with_crop_marks_takes_the_room_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let copying = || fx("distort.transform", json!({"moveV": 200, "copies": 1}));
+    let marks = || fx("cropMarks", json!({}));
+    let own = |effects: Vec<Effect>| {
+        let mut n = type_node(50);
+        n.appearance.effects = effects;
+        n
+    };
+    for (case, n, sets) in [
+        ("type, marks on each copy", own(vec![marks(), copying()]), 2),
+        ("type, marks around the copies", own(vec![copying(), marks()]), 1),
+        ("a group, marks on each copy", type_group(vec![marks(), copying()]), 2),
+        ("a group, marks around the copies", type_group(vec![copying(), marks()]), 1),
+    ] {
+        let d = doc_with(n);
+        // How many labels are type, the heights of the sets of marks, and the copies.
+        let baked = |limit: usize| {
+            let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+            let mut heights = vec![];
+            baked.walk(|m| {
+                if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                    heights.extend(m.geometric_bounds().map(|b| b.height()));
+                }
+            });
+            (type_origins(&baked).len(), heights, copies)
+        };
+        let (labels, heights, copies) = baked(usize::MAX);
+        assert_eq!((labels, heights.len(), copies.left_out), (2, sets, false), "{case}");
+        assert_eq!(heights.iter().all(|h| *h > 200.0), sets == 1, "{case}: {heights:?}");
+        // GUARDS: the outlines measured to place the marks were counted, and the copies left out.
+        assert_eq!(baked(copies.anchors), (labels, heights, copies), "{case}");
+        if let Some(less) = copies.anchors.checked_sub(1) {
+            let (labels, heights, copies) = baked(less);
+            assert_eq!((labels, heights.len(), copies.left_out), (1, 1, true), "{case}");
+            assert!(heights.iter().all(|h| *h < 200.0), "{case}: {heights:?}");
+        }
+    }
+    // Marks that meet: the outlines of the original are no copy, and it is outlined without copies too.
+    let meeting = fx("distort.transform", json!({"moveV": 50, "copies": 1}));
+    let d = doc_with(own(vec![marks(), meeting]));
+    let baked = |limit: usize| with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+    let anchors = |d: &Document| {
+        let held = |n: &Node| crate::written_anchors(d, n, &HashSet::new(), usize::MAX);
+        d.layers.iter().map(|l| held(l)).sum::<usize>()
+    };
+    let (whole, copies) = baked(usize::MAX);
+    assert_eq!((type_origins(&whole).len(), anchors(&whole)), (0, 2 * copies.anchors), "half of the art is the copy");
+    assert_eq!(baked(copies.anchors).1, copies);
+}
+
 /// Each fill and stroke of a group's own that paints counts the anchors of the group's members again,
 /// as a writer makes art of it; a hidden one doesn't.
 #[test]

@@ -136,6 +136,12 @@ fn keeps_shape(n: &Node) -> bool {
         && n.children().into_iter().flatten().all(|c| !c.visible || keeps_shape(c))
 }
 
+/// Whether an object whose effects copy it is drawn with copies here: not where it is baked again
+/// without any, to count what they hold ([`vectorcraft_doc::live::without_copies`]).
+fn draws_copies() -> bool {
+    vectorcraft_doc::live::copies_fit(0)
+}
+
 /// How many copies with marks of their own ([`with_marks`]) the effects before and at `t`, a
 /// Transform effect that makes copies, make in all.
 fn marked_copies(effects: &[Effect], t: usize) -> usize {
@@ -326,13 +332,16 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// ([`paints_past_marks`]), the art has every copy, and the marks around each copy are as large and
 /// clear of those around the others. The symbols of instances are found in `d`. `None` otherwise.
 /// Only the marks of that art are used, and the art is made again where `n` is drawn, so the symbol
-/// art, images and Repeaters in it do not count toward the limits on them here.
+/// art, images and Repeaters in it do not count toward the limits on them here. A writer's room for
+/// copies ([`vectorcraft_doc::live::with_copy_room`]) neither limits its copies nor is taken by them:
+/// the type outlined here is drawn as type. Where `n` is drawn without copies, the marks are those of
+/// the original alone, when those of every copy can be drawn so.
 pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Arc<Node>>> {
     if raster_before(n, t) || paints_past_marks(&d.symbol_boxes(), n) {
         return None;
     }
     let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
-    let art = art();
+    let art = vectorcraft_doc::live::without_copy_room(art);
     PlacedTotal::restore(placed);
     crate::bake::restore_nested(nested);
     repeaters.take_back();
@@ -344,7 +353,11 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     let alike = |b: &Rect| (b.width() - first.width()).abs() < 1e-6 && (b.height() - first.height()).abs() < 1e-6;
     let offsets: Vec<_> = boxes.iter().map(|b| b.origin() - first.origin()).collect();
     let every = marks.len() == marked_copies(&n.appearance.effects, t) && boxes.len() == marks.len();
-    (every && boxes.iter().all(alike) && crate::bake::apart(&offsets, first)).then_some(marks)
+    if !every || !boxes.iter().all(alike) || !crate::bake::apart(&offsets, first) {
+        return None;
+    }
+    // The original is above its copies.
+    Some(if draws_copies() { marks } else { marks.pop().into_iter().collect() })
 }
 
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
@@ -366,7 +379,11 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let copies = crate::geometry_makes_copies(before) && !crate::has_solid(n) && !crate::has_revolve(n);
     let drawn = doc.filter(|_| copies).and_then(|d| {
         let symbols = d.symbol_boxes();
-        crate::preview::drawn_art(&symbols, &object)?.visual_bounds_with(&symbols)
+        let art = || crate::preview::drawn_art(&symbols, &object);
+        // Outlines of type that is drawn as type take no room for copies.
+        let outlines = crate::bake::holds_type(&object) && draws_copies();
+        let art = if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() };
+        art?.visual_bounds_with(&symbols)
     });
     let marks = marks_around(n, at, drawn.or_else(|| n.visual_bounds())?);
     let mut g = Node::group(n.id, vec![]);
