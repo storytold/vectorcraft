@@ -497,9 +497,13 @@ fn in_one_swatch(g: &vectorcraft_color::Gradient, inks: &[Vec<f32>], name: &str)
     g.stops.iter().zip(inks).all(|(s, v)| alone(s) || bare(v))
 }
 
-/// Whether a stop linked to a spot swatch named for a process plate contributes any ink.
-fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, inks: &[Vec<f32>]) -> bool {
-    g.stops.iter().zip(inks).any(|(s, v)| v.iter().any(|&t| t > 0.0) && spot_link(doc, s).and_then(process_plate).is_some())
+/// Whether a stop that colors a stretch is linked to a spot swatch named for a process plate and
+/// has a positive tint or process plate amount.
+fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, reached: &[bool]) -> bool {
+    g.stops.iter().zip(reached).any(|(s, &r)| {
+        let has_ink = unit(s.tint) > 0.0 || s.plates.is_some_and(|p| p.into_iter().any(|v| unit(v) > 0.0));
+        r && has_ink && spot_link(doc, s).and_then(process_plate).is_some()
+    })
 }
 
 pub(crate) struct Scene<'a> {
@@ -1808,22 +1812,23 @@ impl<'a> Scene<'a> {
         (space, out)
     }
 
-    /// The stops of a gradient with a spot ink as tints of its inks: a Separation space when every
-    /// stop is a tint of one spot ink or paper white, or (at Level 3) a DeviceN space for other
+    /// The stops of a gradient linked to spot swatches as tints of its inks: a Separation space
+    /// when every stop is a tint of one spot ink or paper white, or (at Level 3) a DeviceN space for other
     /// mixes with spot plates. DeviceN lists process inks in CMYK order, then spot inks in the order
     /// the stops name them. Paper white adds no ink, a gray stop is black ink, and a spot stop's
     /// process plates print with its ink. A spot ink named for a process plate is that process ink in a gradient
     /// with other inks, its tint layered over the stop's amount of it
     /// ([`vectorcraft_doc::inks::stop_inks`]); a mix of it with process inks alone is in CMYK at
     /// both levels. A stop whose color is otherwise written in RGB is separated into the
-    /// process inks, with a warning, except where the colors shown are kept, with a warning for a
-    /// gradient that mixes such a color or ink from a stop linked to a spot swatch named for a process plate
-    /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
-    /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
-    /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
-    /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
-    /// spot ink, and, with a warning, for one whose inks can't be kept or that is mixed by the
-    /// Perceptual method or around the hue wheel; it is then written in process colors. At Level 2,
+    /// process inks, with a warning, when needed to keep spot inks. When
+    /// [`Self::process_rgb_mixes`] applies, the stored colors are used, with a warning for mixes
+    /// that use spot inks. An off-center midpoint is a stop with the inks halfway between
+    /// its two stops. Stop opacity is left out. The stops that color a stretch
+    /// ([`vectorcraft_color::Gradient::reached_stops`]) name the spot inks above a tint of 0 or with
+    /// process plates; the other stops are written with no ink. A gradient with zero coverage and
+    /// only process-named spot links yields zero CMYK stops. `None` keeps stored colors when no
+    /// spot links apply or CMYK conversion would preserve no spot ink. It also keeps them, with a warning,
+    /// when spot inks can't be kept or when the gradient mixes by the Perceptual method or around the hue wheel. At Level 2,
     /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
     /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
@@ -1844,9 +1849,15 @@ impl<'a> Scene<'a> {
         }
         let (inks, separated) = self.stop_coverage(g, &reached, &names)?;
         let mut process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|v| v[i] > 0.0)).collect();
-        if names.is_empty() && process.is_empty() {
-            // Tints of 0% alone print no ink, whatever colors the stops store.
-            return Some((GradientSpace::Process(Space::Cmyk), g.stops.iter().map(|s| (s.offset, vec![0.0; 4])).collect()));
+        let process_named_ink = has_process_named_ink(self.doc, g, &reached);
+        if names.is_empty() {
+            if process.is_empty() {
+                // Tints of 0% alone print no ink, whatever colors the stops store.
+                return Some((GradientSpace::Process(Space::Cmyk), g.stops.iter().map(|s| (s.offset, vec![0.0; 4])).collect()));
+            }
+            if separated && !process_named_ink {
+                return None;
+            }
         }
         // The one spot ink of a gradient that prints nothing else.
         let one = match (names.as_slice(), process.as_slice()) {
@@ -1854,7 +1865,7 @@ impl<'a> Scene<'a> {
             ([name], []) => Some(name.as_str()),
             _ => None,
         };
-        if one.is_none() && self.process_rgb_mixes && has_process_named_ink(self.doc, g, &inks) {
+        if one.is_none() && self.process_rgb_mixes && process_named_ink {
             self.warn(SPOT_GRADIENTS_RGB);
             return None;
         }
@@ -1911,9 +1922,9 @@ impl<'a> Scene<'a> {
 
     /// The ink coverage of each stop of `g`: the four process inks, then a tint of each spot ink in
     /// `names`. `reached` tells which stops color a stretch; the others have no ink. The flag tells
-    /// whether a color otherwise written in RGB was separated into the process inks. `None`, with a
-    /// warning, for a gradient with such a color where the colors shown are kept
-    /// ([`Self::process_rgb_mixes`]).
+    /// whether a color otherwise written in RGB was separated into the process inks. `None` for a
+    /// gradient with such a color where the colors shown are kept ([`Self::process_rgb_mixes`]), with
+    /// a warning if the gradient uses spot plates or has ink from a process-named spot stop.
     fn stop_coverage(&mut self, g: &vectorcraft_color::Gradient, reached: &[bool], names: &[String]) -> Option<(Vec<Vec<f32>>, bool)> {
         let doc = self.doc;
         let intent = self.cms.settings().intent;
@@ -1949,7 +1960,9 @@ impl<'a> Scene<'a> {
                     Ink::Process(Space::Cmyk, c) => v[..4].copy_from_slice(&c),
                     Ink::Process(Space::Gray, [lightness, ..]) => v[3] = unit(1.0 - lightness),
                     _ if self.process_rgb_mixes => {
-                        self.warn(SPOT_GRADIENTS_RGB);
+                        if !names.is_empty() || has_process_named_ink(doc, g, reached) {
+                            self.warn(SPOT_GRADIENTS_RGB);
+                        }
                         return None;
                     }
                     _ => {

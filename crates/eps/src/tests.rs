@@ -1645,6 +1645,17 @@ fn rgb_and_lab_stops_mixed_with_a_spot_ink_named_for_a_process_plate_are_written
     }
 }
 
+/// A stop without ink linked to such a swatch leaves an RGB export's gradient in RGB.
+#[test]
+fn rgb_export_keeps_stored_colors_beside_a_zero_coverage_cyan_stop() {
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let d = plate_named_doc("Cyan", vec![cyan, GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [1 1 1] /C1 [0.2 0.7 0.4]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
 /// A gradient of that ink alone is a Separation shading with the ink's own color, as its fills are.
 #[test]
 fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_ink() {
