@@ -496,8 +496,8 @@ fn keep_limit(asked: u64, cells: usize) {
 fn showing(k: u64, cells: Cells) -> Option<ContourArt> {
     PICTURES.with(|pictures| {
         let mut cache = pictures.borrow_mut();
-        let tick = cache.tick();
-        (0..PARTS).find_map(|part| cache.get_if(&k.wrapping_add(part), tick, |art| art.cells.intersect(cells) == cells).cloned())
+        let frame = FRAME.get();
+        (0..PARTS).find_map(|part| cache.get_if(&k.wrapping_add(part), frame, |art| art.cells.intersect(cells) == cells).cloned())
     })
 }
 
@@ -508,13 +508,13 @@ fn showing(k: u64, cells: Cells) -> Option<ContourArt> {
 fn replaced(k: u64, cells: Cells) -> (u64, Option<ContourArt>, Option<ContourArt>) {
     PICTURES.with(|pictures| {
         let mut cache = pictures.borrow_mut();
-        let tick = cache.tick();
+        let frame = FRAME.get();
         let (mut any, mut free) = (None, None);
         let mut best: Option<((bool, usize), u64, ContourArt)> = None;
         for part in (0..PARTS).map(|part| k.wrapping_add(part)) {
             let mut art = None;
             // Refused, so that looking at a picture does not keep it longer.
-            cache.get_if(&part, tick, |kept| {
+            cache.get_if(&part, frame, |kept| {
                 art = Some(kept.clone());
                 false
             });
@@ -522,7 +522,7 @@ fn replaced(k: u64, cells: Cells) -> (u64, Option<ContourArt>, Option<ContourArt
                 free = free.or(Some(part));
                 continue;
             };
-            let rank = (art.drawn.get() != FRAME.get(), count(art.cells.intersect(cells)));
+            let rank = (art.drawn.get() != frame, count(art.cells.intersect(cells)));
             any = any.or_else(|| Some(art.clone()));
             if best.as_ref().is_none_or(|(most, ..)| rank > *most) {
                 best = Some((rank, part, art));
@@ -592,9 +592,7 @@ fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling, max_w
     let bytes = std::mem::size_of_val(pixels.data()) + field.bytes() + outer_edge.as_deref().map_or(0, lru::path_bytes);
     let art = ContourArt { field, outer_edge, cells, pixels: Arc::new(pixels), drawn: Rc::new(FRAME.get().into()), _cms: Arc::downgrade(&cms) };
     PICTURES.with(|pictures| {
-        let mut cache = pictures.borrow_mut();
-        let tick = cache.tick();
-        cache.insert(k, art.clone(), bytes, tick);
+        pictures.borrow_mut().insert(k, art.clone(), bytes, FRAME.get());
     });
     Ok(Some(art))
 }
@@ -695,6 +693,38 @@ mod tests {
     /// Cells sampled so far.
     fn sampled_cells() -> usize {
         SAMPLED_CELLS.with(std::cell::Cell::get)
+    }
+
+    /// A frame that fills the cache keeps its first two pictures for the next frame.
+    #[test]
+    fn a_frame_past_the_picture_budget_samples_only_the_missing_picture() {
+        let paint = paint(ContourDirection::Inward);
+        let target = Rect::new(0.0, 0.0, 160.0, 40.0);
+        let squares = [4.0, 54.0, 104.0].map(|x| {
+            let bounds = Rect::from_origin_size((x, 4.0), (32.0, 32.0));
+            let grid = Grid::new(Affine::IDENTITY, bounds, target, MAX_CELLS).unwrap();
+            (bounds.to_path(0.1), grid)
+        });
+        let (path, grid) = &squares[0];
+        let cells = count(grid.cells);
+        let field = ContourField::new(&paint, path, false, grid.scale, true, &Color::to_rgb).unwrap().unwrap();
+        let bytes = cells * std::mem::size_of::<PremulRgba8>() + field.bytes();
+        let context = Arc::new(cms::Cms::default());
+        let [a, b, c] = squares.each_ref().map(|(path, grid)| key(&paint, path, grid, SAMPLING, &context));
+        assert!(a != b && b != c && a != c);
+        let usual = PICTURES.with(|c| c.replace(FrameCache::new(2 * bytes, usize::MAX)));
+        let draw = || {
+            begin_frame();
+            let before = sampled_cells();
+            for (path, grid) in &squares {
+                art(&paint, path, grid, SAMPLING, MAX_WORK).unwrap().unwrap();
+            }
+            sampled_cells() - before
+        };
+        let (first, second) = cms::with_active(context, || (draw(), draw()));
+        PICTURES.with(|c| c.replace(usual));
+        assert_eq!(first, 3 * cells);
+        assert_eq!(second, cells);
     }
 
     /// The grid of a view of a 300 pt square, 16 times enlarged and panned by `x` pixels, on a target
