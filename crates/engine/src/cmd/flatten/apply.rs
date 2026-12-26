@@ -1603,6 +1603,12 @@ fn flatten_group(
     }
     // Art that opaque art covers shows nowhere: its outline would only cut what covers it.
     let covered = b.leave_out_hidden(&elems);
+    // Art without opacity paints nothing, but knocks out art that does where the two overlap. In the
+    // document type still runs around its image.
+    let leaves: Vec<bool> = b.painting(&elems).iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
+    if !leaves.contains(&true) {
+        return Some((vec![], None, covered));
+    }
     // An unclipped full raster needs no regions.
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
@@ -1624,23 +1630,18 @@ fn flatten_group(
     let mut complex: Vec<usize> = vec![];
     let mut gradients_only = !all;
     for (k, r) in regions.iter().enumerate() {
-        // Art outside the clipping path of its clip group draws nothing there.
-        let shown = |i: &&usize| b.kinds[**i] == Kind::Vector || !(clips_count() && b.hidden(**i, &r.sources));
-        let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
-        let fill = match unflat.as_slice() {
-            _ if all => Filled::Complex,
-            [] => region_fill(&elems, &r.sources, o, cmyk),
-            // The one gradient there composites with constant art: its colors make a gradient.
-            [i] if smooth_region(&elems, &r.sources) => {
-                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, o, cmyk))
-            }
-            _ => Filled::Complex,
+        let fill = if !r.sources.iter().any(|&i| leaves[i]) {
+            Filled::Nothing
+        } else if all {
+            Filled::Complex
+        } else {
+            region_filled(&b, &elems, &leaves, &r.sources, &r.path, o)
         };
         match fill {
             Filled::Paint(f) => vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), ..f })),
             Filled::Nothing => {}
             Filled::Complex => {
-                gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i].is_gradient());
+                gradients_only &= r.sources.iter().filter(|&&i| shown_in(&b, i, &r.sources)).all(|&i| b.kinds[i].is_gradient());
                 complex.push(k);
             }
         }
@@ -1666,7 +1667,9 @@ fn flatten_group(
             gradients_only = false;
         }
     }
-    let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    // Without an arrangement, or with regions to rasterize, a full raster takes in all of the art.
+    let full = all && (regions.is_empty() || !complex.is_empty());
+    let raster_rect = if full { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
     let paths: Vec<Vec<PathData>> = if silhouette.is_some() { vec![] } else { (0..b.shapes.len()).map(|i| b.gradients(i)).collect() };
     let gradients = if silhouette.is_some() {
         b.gradient_extents()
@@ -1787,6 +1790,26 @@ enum Filled {
     Nothing,
     /// It is rasterized.
     Complex,
+}
+
+/// Whether shape `i` of `b` counts in the region covered by `sources`: art outside the clipping path
+/// of its clip group draws nothing there. The compositor leaves out clipped solid fills itself.
+fn shown_in(b: &Builder<'_>, i: usize, sources: &[usize]) -> bool {
+    b.kinds[i] == Kind::Vector || !(clips_count() && b.hidden(i, sources))
+}
+
+/// What the region `path` of the art `elems` of `b`, covered by `sources`, becomes. `leaves`: per
+/// shape, whether its art leaves something in the output.
+fn region_filled(b: &Builder<'_>, elems: &[Elem], leaves: &[bool], sources: &[usize], path: &PathData, o: &FlattenOptions) -> Filled {
+    let unflat: Vec<usize> = sources.iter().copied().filter(|&i| b.kinds[i] != Kind::Vector && shown_in(b, i, sources)).collect();
+    match unflat.as_slice() {
+        [] => region_fill(elems, sources, o, b.cmyk),
+        // Only art without opacity is there, beside art that its clip group hides.
+        _ if !sources.iter().any(|&i| leaves[i] && !(clips_count() && b.hidden(i, sources))) => Filled::Nothing,
+        // The one gradient there composites with constant art: its colors make a gradient.
+        [i] if smooth_region(elems, sources) => b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(elems, sources, path, g, o, b.cmyk)),
+        _ => Filled::Complex,
+    }
 }
 
 /// What the region `c` composites.

@@ -874,6 +874,69 @@ fn painted_clipping_gradients_give_raster_warnings() {
     }
 }
 
+/// Art at 0% opacity over bare paper gives no flattening warning and no image, in EPS and in a
+/// PostScript job, also when it is an image, a gradient mesh, a pattern fill or has a drop shadow, or
+/// when the preset rasterizes everything. At 50% opacity it gives the warning.
+#[test]
+fn clear_art_over_bare_paper_is_not_flattened_into_an_image() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in ["image", "mesh", "pattern", "shadow", "rectangle"] {
+        let mut s = session(400.0, 200.0, 1);
+        let mut square = |x: u32| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"ids": [id], "color": "#20c040"})).unwrap();
+            id
+        };
+        let opaque = square(20);
+        let art = if kind == "image" { place_red(&mut s, &red_png(40, 40, |_| 255), [200.0, 40.0, 40.0, 40.0]) } else { square(200) };
+        match kind {
+            "mesh" => {
+                s.execute("object.mesh.create", &json!({"ids": [art], "rows": 2, "cols": 2})).unwrap();
+            }
+            "pattern" => {
+                s.execute("object.pattern.make", &json!({"ids": [opaque], "name": "Tile", "edit": false})).unwrap();
+                s.execute("paint.setFill", &json!({"ids": [art], "swatch": "Tile"})).unwrap();
+            }
+            "shadow" => {
+                s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [art]})).unwrap();
+            }
+            _ => {}
+        }
+        for opacity in [0, 50] {
+            s.execute("transparency.set", &json!({"ids": [art], "opacity": opacity})).unwrap();
+            for flattener in [json!({}), json!({"balance": 0, "clipComplexRegions": false}), json!({"balance": 0, "clipComplexRegions": true})] {
+                let (_, code, w) = flat_eps_with(&mut s, "medium", json!({ "flattener": flattener }));
+                assert_eq!(image_notes(&w).0, opacity > 0, "EPS, {kind} at {opacity}%, {flattener}: {w:?}");
+                assert!(opacity > 0 || !code.contains("/ImageType"), "EPS, {kind} at {opacity}%, {flattener}: {code}");
+            }
+            let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+            assert_eq!(image_notes(&warnings(&printed)).0, opacity > 0, "PostScript, {kind} at {opacity}%: {}", printed["warnings"]);
+        }
+    }
+}
+
+/// An image at 0% opacity in a knockout group erases the art under it: the file shows paper there.
+#[test]
+fn a_clear_image_in_a_knockout_group_erases_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let under = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [under], "color": "#ffdd00"})).unwrap();
+    let image = place_red(&mut s, &red_png(120, 60, |_| 255), [40.0, 40.0, 120.0, 60.0]);
+    s.execute("transparency.set", &json!({"ids": [image], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, image]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let (bytes, _, w) = flat_eps(&mut s, "medium");
+    assert!(image_notes(&w).0, "{w:?}");
+    let back = vectorcraft_eps::import_with(&bytes, false).unwrap().document;
+    let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
+    let drawn = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    // The rectangle has no blue, and paper has all of it.
+    let (inside, beside) = (drawn.pixel(100, 70), drawn.pixel(190, 120));
+    assert!(inside[2] > 250, "paper under the image: {inside:?}");
+    assert!(beside[2] < 40, "the rectangle beside it: {beside:?}");
+}
+
 /// A file without transparency says that transparency is flattened when see-through art became opaque,
 /// not when the only see-through art is a layer at 0% opacity, also when strokes are outlined.
 #[test]

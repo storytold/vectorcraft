@@ -210,6 +210,29 @@ fn see_through_art_off_the_printed_artboards_gives_no_flattening_warning_in_post
     }
 }
 
+/// Flattening removes a gradient mesh at 0% opacity before laying out the print job. Skip Blank
+/// Artboards skips the artboard that held the mesh, and ignoring artboards lays out one sheet for
+/// the remaining art. The job reports one flattening warning after a half-transparent object is added.
+#[test]
+fn the_flattening_warning_follows_the_sheets_laid_out_after_flattening_in_postscript() {
+    for settings in [json!({"skipBlank": true}), json!({"artboards": "ignore"})] {
+        let mut s = session(2);
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        let rect = s.execute("shape.rectangle", &json!({"x": second.x0 + 50.0, "y": second.y0 + 50.0, "width": 40, "height": 30})).unwrap();
+        let id = rect["id"].as_u64().unwrap();
+        s.execute("object.mesh.create", &json!({"ids": [id], "rows": 2, "cols": 2})).unwrap();
+        s.execute("transparency.set", &json!({"ids": [id], "opacity": 0})).unwrap();
+        for (warnings, added) in [(0, false), (1, true)] {
+            if added {
+                rectangle_in_layer(&mut s, [150.0, 100.0], 0.5, 1.0);
+            }
+            let (_, v) = print_ps(&mut s, json!({ "settings": settings }));
+            assert_eq!(flattening_warnings(&v), warnings, "{settings}: {v}");
+            assert_eq!(v["pages"], 1, "{settings}: {v}");
+        }
+    }
+}
+
 /// A print job says that transparency is flattened when a blend draws a step between hidden keys at half
 /// opacity, and does not when the hidden keys are opaque.
 #[test]
