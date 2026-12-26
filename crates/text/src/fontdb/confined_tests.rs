@@ -163,8 +163,8 @@ fn a_link_made_in_the_place_of_a_missing_confined_folder_gives_no_font() {
     assert_eq!(db.catalog().styles(FAMILY).len(), 1);
 }
 
-/// Font folders put back later ([`put_back_user_font_dirs`]) are handed to the catalog without a confined
-/// one whose place a link took meanwhile, and with one that is where it was. Ordinary folders are not
+/// Font folders in force again after a later one was taken back ([`take_back_user_font_dirs`]) are handed to
+/// the catalog without a confined one whose place a link took meanwhile, and with one that is where it was. Ordinary folders are not
 /// looked up.
 #[test]
 fn a_confined_folder_put_back_is_left_out_once_it_is_elsewhere() {

@@ -22,6 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use craft_proof::ProofLang;
 use vectorcraft_doc::HyphenationOptions;
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting, Setter};
 
 mod bundled;
 mod indic;
@@ -99,13 +100,11 @@ impl Exception {
 struct Exceptions {
     source: String,
     map: HashMap<String, Exception>,
-    /// The number of the [`set_hyphenation_exceptions`] that made the list (0 when none did).
-    write: u64,
 }
 
-fn store() -> MutexGuard<'static, Exceptions> {
-    static LOCK: OnceLock<Mutex<Exceptions>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(Exceptions::default())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn store() -> MutexGuard<'static, ProcessSetting<Exceptions>> {
+    static LOCK: OnceLock<Mutex<ProcessSetting<Exceptions>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(ProcessSetting::new(Exceptions::default()))).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn parse_list(source: &str) -> Exceptions {
@@ -121,51 +120,53 @@ fn parse_list(source: &str) -> Exceptions {
         }
         map.insert(word, ex);
     }
-    Exceptions { source: source.to_string(), map, write: 0 }
+    Exceptions { source: source.to_string(), map }
 }
 
 /// Preferences › Hyphenation › Exceptions: comma-separated words. A word with no hyphens is never
 /// hyphenated; hyphens mark the only allowed break points (`ty-pog-ra-phy`). Matching is
 /// case-insensitive. Empty clears the list. With the `test-fonts` feature, the change waits while
 /// another thread holds `test_fonts::steady_fonts`.
-///
-/// Returns the number of this write, which [`put_back_hyphenation_exceptions`] takes.
-pub fn set_hyphenation_exceptions(source: &str) -> u64 {
+pub fn set_hyphenation_exceptions(source: &str) {
+    set_exceptions(source, None);
+}
+
+/// [`set_hyphenation_exceptions`] by `setter`, which can take them back
+/// ([`take_back_hyphenation_exceptions`]).
+pub fn set_hyphenation_exceptions_by(source: &str, setter: Setter) {
+    set_exceptions(source, Some(setter));
+}
+
+fn set_exceptions(source: &str, setter: Option<Setter>) {
     let list = parse_list(source);
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
     let mut held = store();
-    let write = EXCEPTIONS_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
-    *held = Exceptions { write, ..list };
+    held.set(list, setter);
     CHANGES.fetch_add(1, Ordering::Relaxed);
-    write
 }
 
-/// The last string passed to [`set_hyphenation_exceptions`] (empty when none) and the number of that
-/// write, for [`put_back_hyphenation_exceptions`].
-pub fn saved_hyphenation_exceptions() -> (String, u64) {
-    let held = store();
-    (held.source.clone(), held.write)
+/// This time, for [`take_back_hyphenation_exceptions`] of those that `setter` sets from now on.
+pub fn save_hyphenation_exceptions(setter: Setter) -> SavedSetting {
+    store().save(setter, |saved| store().close(saved))
 }
 
-/// Puts the exceptions `saved` back as the write they were ([`saved_hyphenation_exceptions`]), only
-/// while the write numbered `write` is the one in force → whether it was; otherwise the exceptions
-/// stay.
-pub fn put_back_hyphenation_exceptions(saved: &(String, u64), write: u64) -> bool {
-    let list = Exceptions { write: saved.1, ..parse_list(&saved.0) };
+/// Takes back the exceptions that the setter of `saved` set since ([`ProcessSetting::take_back`]) →
+/// whether others are in force now.
+pub fn take_back_hyphenation_exceptions(saved: &SavedSetting) -> bool {
+    // Checked first, so that a rollback with nothing to take back does not wait for the fonts.
+    if !store().is_set_since(saved) {
+        return false;
+    }
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
     let mut held = store();
-    let ours = held.write == write;
-    if ours {
-        *held = list;
+    let changed = held.take_back(saved);
+    if changed {
         CHANGES.fetch_add(1, Ordering::Relaxed);
     }
-    ours
+    changed
 }
-
-/// The number of the last [`set_hyphenation_exceptions`].
-static EXCEPTIONS_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Runs `change`, which makes craft-proof read other Language packs, and has type laid out again
 /// with their break points: [`crate::layout_inputs`] changes. With the `test-fonts` feature, the
@@ -177,19 +178,19 @@ pub fn change_language_packs(change: impl FnOnce()) {
     CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How many times the exceptions were set or put back and [`change_language_packs`] has run.
+/// How many times the exceptions were set or taken back and [`change_language_packs`] has run.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// A number that changes whenever the hyphenation exceptions are set
-/// ([`set_hyphenation_exceptions`]) or put back ([`put_back_hyphenation_exceptions`]), or the
+/// ([`set_hyphenation_exceptions`]) or taken back ([`take_back_hyphenation_exceptions`]), or the
 /// Language packs change ([`change_language_packs`]).
 pub(crate) fn generation() -> u64 {
     CHANGES.load(Ordering::Relaxed)
 }
 
-/// The last string passed to [`set_hyphenation_exceptions`] (empty when none).
+/// The last string passed to [`set_hyphenation_exceptions`] and not taken back (empty when none).
 pub fn hyphenation_exceptions() -> String {
-    store().source.clone()
+    store().get().source.clone()
 }
 
 fn parse_exception(entry: &str) -> (String, Exception) {
@@ -246,7 +247,7 @@ fn normalize_word(word: &str) -> String {
 /// the whole list.
 #[cfg(not(test))]
 fn exception_for(word: &str) -> Option<Exception> {
-    store().map.get(&normalize_word(word)).cloned()
+    store().get().map.get(&normalize_word(word)).cloned()
 }
 
 /// Unit tests read only their own thread's list: tests running in parallel set the process-wide

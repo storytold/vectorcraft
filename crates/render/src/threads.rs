@@ -1,4 +1,6 @@
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting, Setter};
 
 use super::{RenderContext, vello_cpu};
 
@@ -8,44 +10,40 @@ pub(crate) fn single_threaded_context(w: u16, h: u16) -> RenderContext {
     RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() })
 }
 
-/// Preferred rasterizer thread count set by the app (Preferences → Performance; `None` = automatic),
-/// and the number of the write that made it.
-static THREADS_OVERRIDE: Mutex<(Option<u16>, u64)> = Mutex::new((None, 0));
+/// Preferred rasterizer thread count set by the app (Preferences → Performance; `None` = automatic).
+static THREADS_OVERRIDE: Mutex<ProcessSetting<Option<u16>>> = Mutex::new(ProcessSetting::new(None));
 
-/// The number of the last [`set_default_threads`].
-static THREADS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`THREADS_OVERRIDE`], locked.
+fn threads_override() -> MutexGuard<'static, ProcessSetting<Option<u16>>> {
+    THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The cores the process may run on, as the app read them from the system; 0 = not known.
 static USABLE_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Override the worker-thread count used by renderers created from now on (`None` = automatic) →
-/// the number of this write, which [`put_back_default_threads`] takes.
-pub fn set_default_threads(n: Option<u16>) -> u64 {
-    let mut threads = THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    let write = THREADS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    *threads = (n, write);
-    write
+/// Override the worker-thread count used by renderers created from now on (`None` = automatic).
+pub fn set_default_threads(n: Option<u16>) {
+    threads_override().set(n, None);
 }
 
-/// The count in force and the number of the write that made it, for [`put_back_default_threads`].
-pub fn saved_default_threads() -> (Option<u16>, u64) {
-    *THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner)
+/// [`set_default_threads`] by `setter`, which can take it back ([`take_back_default_threads`]).
+pub fn set_default_threads_by(n: Option<u16>, setter: Setter) {
+    threads_override().set(n, Some(setter));
 }
 
-/// Puts the count `saved` back as the write it was ([`saved_default_threads`]), only while the write
-/// numbered `write` is the one in force → whether it was; otherwise the count stays.
-pub fn put_back_default_threads(saved: (Option<u16>, u64), write: u64) -> bool {
-    let mut threads = THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    let ours = threads.1 == write;
-    if ours {
-        *threads = saved;
-    }
-    ours
+/// This time, for [`take_back_default_threads`] of the counts that `setter` sets from now on.
+pub fn save_default_threads(setter: Setter) -> SavedSetting {
+    threads_override().save(setter, |saved| threads_override().close(saved))
 }
 
-/// The count [`set_default_threads`] set last (`None` = automatic).
+/// Takes back the counts that the setter of `saved` set since ([`ProcessSetting::take_back`]).
+pub fn take_back_default_threads(saved: &SavedSetting) {
+    threads_override().take_back(saved);
+}
+
+/// The count set last ([`set_default_threads`]) and not taken back (`None` = automatic).
 pub fn default_threads_override() -> Option<u16> {
-    THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner).0
+    *threads_override().get()
 }
 
 /// The number of cores the process may run on, when the app knows a smaller number than

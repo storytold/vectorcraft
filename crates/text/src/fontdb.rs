@@ -58,8 +58,8 @@ use craft::font_catalog::Catalog;
 use craft::font_catalog::LocalizedName;
 pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
-    PlatformFontFiles, SavedFontDirs, app_font_dir, put_back_user_font_dirs, saved_user_font_dirs, set_app_font_dir, set_platform_font_files,
-    set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
+    PlatformFontFiles, SavedFontDirs, app_font_dir, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, take_back_user_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};

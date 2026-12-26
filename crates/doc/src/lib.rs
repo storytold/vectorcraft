@@ -80,6 +80,7 @@ pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALL
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
+pub mod process_setting;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;

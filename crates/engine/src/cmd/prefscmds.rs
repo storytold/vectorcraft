@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
+use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
@@ -1008,7 +1009,7 @@ impl Session {
         }
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
         if publish {
-            self.stroke_trimming_write = Some(vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes));
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(p.trim_inner_stroke_lobes, self.setter);
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
         }
@@ -1025,12 +1026,11 @@ impl Session {
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.
         if lock_guides_changed {
-            self.guide_locks_by_default += 1;
             self.set_guides_locked(self.prefs.lock_guides_by_default);
         }
         self.follow_prefs(&was);
         self.publish_type_prefs(&was);
-        self.render_threads_write = Some(vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok()));
+        vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
@@ -1094,12 +1094,12 @@ impl Session {
                 log::warn!("the Additional Fonts Folder is not read: {e}");
             }
             let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
-            self.fonts_folder_write = Some(vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some()));
+            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some(), Some(self.setter));
             self.fonts_folder_changed();
         }
         if self.prefs.hyphenation_exceptions != was.hyphenation_exceptions {
             // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
-            self.hyphenation_write = Some(vectorcraft_text::set_hyphenation_exceptions(&self.prefs.hyphenation_exceptions));
+            vectorcraft_text::set_hyphenation_exceptions_by(&self.prefs.hyphenation_exceptions, self.setter);
             self.hyphenation_changed();
         }
     }
@@ -1121,40 +1121,35 @@ impl Session {
     }
 }
 
-/// The process-wide fonts folder and hyphenation exceptions before commands that may be taken back.
-/// Another session can have set them since this one read its own copy.
-struct SavedType {
+/// A time that a session can take what it sets from then on back to, of the settings the whole process shares: the
+/// stroke trimming, the render thread count, the fonts folder and the hyphenation exceptions. Another session can have
+/// changed them since this one read its own copies.
+struct SavedShared {
+    stroke_trimming: SavedSetting,
+    render_threads: SavedSetting,
     fonts_folder: vectorcraft_text::SavedFontDirs,
-    fonts_folder_write: Option<u64>,
-    hyphenation_exceptions: (String, u64),
-    hyphenation_write: Option<u64>,
+    hyphenation_exceptions: SavedSetting,
 }
 
-impl SavedType {
+impl SavedShared {
     fn now(s: &Session) -> Self {
         Self {
-            fonts_folder: vectorcraft_text::saved_user_font_dirs(),
-            fonts_folder_write: s.fonts_folder_write,
-            hyphenation_exceptions: vectorcraft_text::saved_hyphenation_exceptions(),
-            hyphenation_write: s.hyphenation_write,
+            stroke_trimming: vectorcraft_render::effects::stroke::save_trim_inner_lobes(s.setter),
+            render_threads: vectorcraft_render::save_default_threads(s.setter),
+            fonts_folder: vectorcraft_text::save_user_font_dirs(s.setter),
+            hyphenation_exceptions: vectorcraft_text::save_hyphenation_exceptions(s.setter),
         }
     }
 
-    /// Each goes back only when `s` set it meanwhile, and one that another session set after that stays. What goes back
-    /// is again the write of the session that made it, which can take it back itself.
-    fn put_back(self, s: &mut Session) {
-        if s.fonts_folder_write != self.fonts_folder_write
-            && let Some(write) = s.fonts_folder_write
-            && vectorcraft_text::put_back_user_font_dirs(self.fonts_folder, write)
-        {
-            s.fonts_folder_write = self.fonts_folder_write;
+    /// Takes back what `s`, whose settings these are, set since, and nothing that another session set. What is in force
+    /// then stays the setting of the session that made it, which can take it back itself.
+    fn take_back(&self, s: &mut Session) {
+        vectorcraft_render::effects::stroke::take_back_trim_inner_lobes(&self.stroke_trimming);
+        vectorcraft_render::take_back_default_threads(&self.render_threads);
+        if vectorcraft_text::take_back_user_font_dirs(&self.fonts_folder) {
             s.fonts_folder_changed();
         }
-        if s.hyphenation_write != self.hyphenation_write
-            && let Some(write) = s.hyphenation_write
-            && vectorcraft_text::put_back_hyphenation_exceptions(&self.hyphenation_exceptions, write)
-        {
-            s.hyphenation_write = self.hyphenation_write;
+        if vectorcraft_text::take_back_hyphenation_exceptions(&self.hyphenation_exceptions) {
             s.hyphenation_changed();
         }
     }
@@ -1178,15 +1173,9 @@ pub(crate) struct SavedPrefs {
     deleted_export_presets: std::collections::BTreeSet<String>,
     /// View › Guides › Lock Guides, which Lock Guides by Default sets when it changes.
     guides_locked: bool,
-    guide_locks_by_default: u64,
-    /// The process-wide stroke trimming, which another session can have changed since this one read
-    /// its own copy.
-    trims_inner_lobes: (bool, u64),
-    stroke_trimming_write: Option<u64>,
-    /// The process-wide render thread count, as the trimming.
-    render_threads: (Option<u16>, u64),
-    render_threads_write: Option<u64>,
-    type_settings: SavedType,
+    /// How many times `view.guides.lock` had set it.
+    guide_locks_by_view: u64,
+    shared: SavedShared,
     /// The plug-in folder last loaded.
     plugin_folder: super::plugin::SavedFolder,
     trace_presets_revision: u64,
@@ -1201,12 +1190,8 @@ impl SavedPrefs {
             resets: s.prefs_resets.clone(),
             deleted_export_presets: s.deleted_export_presets.clone(),
             guides_locked: s.menu.guides_locked,
-            guide_locks_by_default: s.guide_locks_by_default,
-            trims_inner_lobes: vectorcraft_render::effects::stroke::saved_trim_inner_lobes(),
-            stroke_trimming_write: s.stroke_trimming_write,
-            render_threads: vectorcraft_render::saved_default_threads(),
-            render_threads_write: s.render_threads_write,
-            type_settings: SavedType::now(s),
+            guide_locks_by_view: s.menu.guides_locked_by_view.0,
+            shared: SavedShared::now(s),
             plugin_folder: super::plugin::SavedFolder::now(s),
             trace_presets_revision: s.trace_presets_revision(),
         }
@@ -1219,40 +1204,22 @@ impl SavedPrefs {
     ///
     /// Ones still loading are not installed.
     ///
-    /// Returns the preferences this replaced when they differed, for
-    /// [`Session::put_back_tool_settings`] once the documents are back.
-    pub(crate) fn restore(self, s: &mut Session) -> Option<ReplacedPrefs> {
+    /// Returns the preferences this replaced, for [`Session::put_back_tool_settings`] once the documents
+    /// are back.
+    pub(crate) fn restore(self, s: &mut Session) -> ReplacedPrefs {
         s.prefs_resets = self.resets;
         s.deleted_export_presets = self.deleted_export_presets;
         s.trace_preset_changes.forget_since(self.trace_presets_revision);
-        // Each change of Lock Guides by Default set the lock, also when a later one changed it back.
-        if s.guide_locks_by_default != self.guide_locks_by_default {
-            s.menu.guides_locked = self.guides_locked;
-        }
-        // The process's trimming and render threads, not the session's copies: the two can differ. Each goes back only
-        // when this session set it meanwhile, and one that another session set after that stays. What goes back is again
-        // the write of the session that made it, which can take it back itself.
-        if s.stroke_trimming_write != self.stroke_trimming_write
-            && let Some(write) = s.stroke_trimming_write
-            && vectorcraft_render::effects::stroke::put_back_trim_inner_lobes(self.trims_inner_lobes, write)
-        {
-            s.stroke_trimming_write = self.stroke_trimming_write;
-        }
-        if s.render_threads_write != self.render_threads_write
-            && let Some(write) = s.render_threads_write
-            && vectorcraft_render::put_back_default_threads(self.render_threads, write)
-        {
-            s.render_threads_write = self.render_threads_write;
-        }
+        // Each change of Lock Guides by Default set the lock, also when a later one changed it back. The last lock that
+        // `view.guides.lock` set meanwhile stays.
+        let (by_view, locked) = s.menu.guides_locked_by_view;
+        s.menu.guides_locked = if by_view == self.guide_locks_by_view { self.guides_locked } else { locked };
         // A press that is still under way is dropped to the options it began with. One that ended meanwhile has none.
         if s.press_options.is_some() {
             (s.press_options, s.press_options_stored) = self.press_options;
         }
-        if s.prefs == self.prefs {
-            self.type_settings.put_back(s);
-            self.plugin_folder.put_back(s);
-            return None;
-        }
+        // Also when the preferences are equal: the commands can have changed one and changed it back, which leaves the
+        // tools without the options they had not stored.
         s.note_export_presets(&self.prefs);
         let was = std::mem::replace(&mut s.prefs, self.prefs);
         if s.prefs.trace_presets != was.trace_presets {
@@ -1260,9 +1227,9 @@ impl SavedPrefs {
         }
         s.put_back_pdf_presets(&was.pdf_presets);
         s.follow_prefs(&was);
-        self.type_settings.put_back(s);
+        self.shared.take_back(s);
         self.plugin_folder.put_back(s);
-        Some(ReplacedPrefs { prefs: was, tool_options: self.tool_options })
+        ReplacedPrefs { prefs: was, tool_options: self.tool_options }
     }
 }
 

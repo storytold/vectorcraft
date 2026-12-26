@@ -75,7 +75,7 @@ fn a_kind_put_back_keeps_its_count() {
         let saved = SavedPrefs::of(&s);
         s.set_tool_option_cmd(&json!({"key": "kind", "value": "star"})).unwrap();
         s.set_tool_option_cmd(&json!({"key": "count", "value": 8})).unwrap();
-        let was = saved.restore(&mut s).unwrap();
+        let was = saved.restore(&mut s);
         s.put_back_tool_settings(&was);
         assert_eq!(s.tool_options(), before);
         let stored = &s.prefs.tool_settings["parametricShape"];
@@ -193,7 +193,7 @@ fn smooth_options_put_back_are_those_alt_smoothing_uses() {
                 assert_eq!(want["fidelity"] == 4.0, stored, "the stored options differ from the defaults");
                 let saved = SavedPrefs::of(&s);
                 s.set_tool_option_cmd(&json!({"tool": "smooth", "values": {"fidelity": 7.5, "smoothness": 90}})).unwrap();
-                let was = saved.restore(&mut s).unwrap();
+                let was = saved.restore(&mut s);
                 s.put_back_tool_settings(&was);
                 if lent {
                     s.pointer(&PointerEvent::new(PointerKind::Up, 400.0, 400.0).with_mods(cmd), v).unwrap();

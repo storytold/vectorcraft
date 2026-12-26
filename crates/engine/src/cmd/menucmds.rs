@@ -27,6 +27,9 @@ use super::{
 pub struct MenuState {
     /// View → Guides → Lock Guides.
     pub guides_locked: bool,
+    /// How many times `view.guides.lock` set Lock Guides, and what it set last: Lock Guides by Default
+    /// can have changed the lock since.
+    pub(crate) guides_locked_by_view: (u64, bool),
     /// Transparency panel menu: "New Opacity Masks Are Clipping" turned off.
     pub new_masks_unclipped: bool,
     /// Transparency panel menu: "New Opacity Masks Are Inverted".

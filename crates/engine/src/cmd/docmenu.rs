@@ -780,6 +780,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let v = switch_or(p, "locked", !s.menu.guides_locked, "view.guides.lock")?;
     s.set_guides_locked(v);
+    s.menu.guides_locked_by_view = (s.menu.guides_locked_by_view.0 + 1, v);
     Ok(json!({ "locked": v }))
 }
 

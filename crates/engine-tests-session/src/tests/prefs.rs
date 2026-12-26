@@ -1428,7 +1428,26 @@ fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
     let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
     let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
     s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
-    assert!(s.menu.guides_locked);
+    assert!(s.guides_locked());
+}
+
+/// The lock a `view.guides.lock` step set stays when the batch fails, also when steps before and after it changed Lock
+/// Guides by Default and with it the lock.
+#[test]
+fn a_failed_batch_keeps_the_guide_lock_set_between_changes_of_the_preference() {
+    for by_view in [true, false] {
+        let mut s = new_doc();
+        s.execute("view.guides.lock", &json!({"locked": !by_view})).unwrap();
+        let steps = json!([
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": true}},
+            {"command": "view.guides.lock", "params": {"locked": by_view}},
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": false}},
+            {"command": "select.set", "params": {"ids": [999_999]}},
+        ]);
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!(s.guides_locked(), by_view);
+        assert!(!s.prefs.lock_guides_by_default);
+    }
 }
 
 /// Steps that change Lock Guides by Default and change it back unlock the guides. When the batch then fails, they
@@ -1440,7 +1459,7 @@ fn a_failed_batch_locks_the_guides_again_when_the_preference_ends_as_it_was() {
     let set = |on: bool| json!({"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": on}});
     let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
     s.execute("command.batch", &json!({"commands": [set(true), set(false), fails]})).unwrap_err();
-    assert!(s.menu.guides_locked);
+    assert!(s.guides_locked());
 }
 
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and

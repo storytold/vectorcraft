@@ -875,8 +875,8 @@ fn a_stored_file_replaced_with_the_same_stamp_while_it_loaded_is_skipped() {
     }
 }
 
-/// Another session's folder load that ends while a batch's step has set another folder is not
-/// reported as loading once the batch's preferences are taken back.
+/// Another session's folder load that ends while a batch's step has set another folder is reported
+/// with what it installed, not as loading, once the batch's preferences are taken back.
 #[test]
 fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
     // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
@@ -896,7 +896,37 @@ fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
     saved.restore(&mut s);
     let listed = run(&mut s, "plugin.list", json!({}));
     assert!(vectorcraft_plugins::registry::remove(loading) && vectorcraft_plugins::registry::remove(set));
-    assert_eq!(listed["folder"]["loading"], Value::Null, "{listed}");
+    assert_eq!((&listed["folder"]["loading"], &listed["folder"]["loaded"]), (&Value::Null, &json!([loading])), "{listed}");
+}
+
+/// Two sessions that both set the plug-ins folder and both take their preferences back leave no folder
+/// reported, whichever goes back first: the one that goes back last doesn't bring the other's back.
+#[test]
+fn plugin_folders_taken_back_by_two_sessions_leave_none_reported() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("plugin_folders_taken_back_by_two_sessions_leave_none_reported") {
+        return;
+    }
+    let ids = ["test.engine.batchoverlap.first", "test.engine.batchoverlap.second"];
+    let folders = [store_with("plugin-batch-overlap-first", ids[0]).0, store_with("plugin-batch-overlap-second", ids[1]).0];
+    for goes_first in [0, 1] {
+        let mut kept = vec![];
+        for folder in &folders {
+            let mut s = session();
+            let saved = crate::cmd::prefscmds::SavedPrefs::of(&s);
+            run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": folder.0.display().to_string()}}));
+            kept.push((s, saved));
+        }
+        let (mut s, saved) = kept.remove(goes_first);
+        saved.restore(&mut s);
+        let listed = run(&mut s, "plugin.list", json!({}));
+        assert_eq!(listed["folder"]["loaded"], json!([ids[1 - goes_first]]), "{listed}");
+        let (mut s, saved) = kept.remove(0);
+        saved.restore(&mut s);
+        let listed = run(&mut s, "plugin.list", json!({}));
+        assert!(ids.iter().all(|id| vectorcraft_plugins::registry::remove(id)), "both stay installed");
+        assert_eq!(listed["folder"], Value::Null, "{listed}");
+    }
 }
 
 /// A file that another session loads with `plugin.retry` after a batch began stays loaded in the folder's
@@ -924,6 +954,77 @@ fn preferences_taken_back_keep_what_a_retry_loaded_since() {
     let listed = run(&mut s, "plugin.list", json!({}));
     assert!(vectorcraft_plugins::registry::remove(retried) && vectorcraft_plugins::registry::remove(set));
     assert_eq!((&listed["folder"]["loaded"], &listed["folder"]["failed"]), (&json!([retried]), &json!([])), "{listed}");
+}
+
+/// A retry updates a covered report for the same folder spelled with a dot component.
+#[test]
+fn a_retry_updates_the_report_a_batch_covers() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_retry_updates_the_report_a_batch_covers") {
+        return;
+    }
+    let id = "test.engine.retrycovered";
+    let (folder, file) = store_with("plugin-retry-covered", id);
+    let module = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"\0asm?").unwrap();
+    let set = json!({"values": {"pluginsFolder": folder.0.display().to_string()}});
+    let (mut background, mut s) = (session(), session());
+    background.load_plugins_in_background(true);
+    run(&mut background, "prefs.set", json!({"values": {"pluginsFolder": folder.0.join(".").display().to_string()}}));
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&s);
+    run(&mut s, "prefs.set", set);
+    background.finish_plugin_loads();
+    assert_eq!(failed_rows(&mut s).len(), 1);
+    std::fs::write(&file, module).unwrap();
+    let r = run(&mut s, "plugin.retry", json!({}));
+    assert_eq!(r["retried"][0]["loaded"], json!(true), "{r}");
+    saved.restore(&mut s);
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(id));
+    assert_eq!((&listed["folder"]["loaded"], &listed["folder"]["failed"]), (&json!([id]), &json!([])), "{listed}");
+}
+
+/// A pending folder load applies clears and keeps a successful retry when a batch covers its report.
+#[test]
+fn a_retry_updates_a_pending_report_a_batch_covers() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_retry_updates_a_pending_report_a_batch_covers") {
+        return;
+    }
+    let id = "test.engine.retrypendingcovered";
+    let (folder, file) = store_with("plugin-retry-pending-covered", id);
+    let module = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"broken").unwrap();
+    let cleared = folder.0.join("z-cleared.wasm");
+    std::fs::write(&cleared, b"broken").unwrap();
+    let path = folder.0.display().to_string();
+    let set = json!({"values": {"pluginsFolder": path}});
+    let (mut background, mut s) = (session(), session());
+    background.load_plugins_in_background(true);
+    run(&mut background, "prefs.set", set.clone());
+    let Some(crate::store::PluginLoad::Folder(load)) = background.plugin_loads.front_mut() else {
+        panic!("the folder load is pending");
+    };
+    load.wait();
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert_eq!(listed["folder"], json!({"folder": path, "loading": true}), "{listed}");
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&s);
+    run(&mut s, "prefs.set", set);
+    assert_eq!(failed_rows(&mut s).len(), 2);
+    std::fs::write(&file, module).unwrap();
+    let r = run(&mut s, "plugin.retry", json!({"file": file.display().to_string()}));
+    assert_eq!(r["retried"][0]["loaded"], json!(true), "{r}");
+    crate::cmd::plugin::clear_folder_failure(&cleared);
+    crate::cmd::plugin::clear_folder_failure(&file);
+    let pending = background.plugin_loads.pop_front().unwrap();
+    let original = background.finish_plugin_load(pending);
+    let failures = original["failed"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{original}");
+    assert!(failures.iter().all(|row| row["error"].as_str().unwrap().contains(r"missing \0asm header")), "{original}");
+    saved.restore(&mut s);
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(id));
+    assert_eq!(listed["folder"], json!({"folder": path, "loaded": [id], "failed": [], "leftOut": 0}), "{listed}");
 }
 
 /// When another session reloads the folder while a `plugin.retry` loads one of its files, the reload's report lists the

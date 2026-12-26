@@ -215,8 +215,8 @@ fn preferences_taken_back_leave_the_type_settings_another_session_set_since() {
     assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0));
 }
 
-/// Process-wide settings that one session's rollback put back are again those of the session that set them, whose own
-/// rollback then takes them back.
+/// Two sessions that both set the process-wide settings and both take their preferences back leave them as they were
+/// before either, whichever goes back first.
 #[test]
 fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
     // All are the whole process's: other tests lay out type, outline strokes and render through them.
@@ -241,17 +241,26 @@ fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
             vectorcraft_render::default_threads_override(),
         )
     };
-    let (mut outer, mut inner) = (session(), session());
-    let before = now();
-    let saved_outer = SavedPrefs::of(&outer);
-    set(&mut outer, "ty-pog", &first.0, true, 1);
-    let of_outer = now();
-    let saved_inner = SavedPrefs::of(&inner);
-    set(&mut inner, "hap-pen", &second.0, false, 2);
-    saved_inner.restore(&mut inner);
-    assert_eq!(now(), of_outer);
-    saved_outer.restore(&mut outer);
-    assert_eq!(now(), before);
+    for outer_goes_first in [false, true] {
+        let (mut outer, mut inner) = (session(), session());
+        let before = now();
+        let saved_outer = SavedPrefs::of(&outer);
+        set(&mut outer, "ty-pog", &first.0, true, 1);
+        let of_outer = now();
+        let saved_inner = SavedPrefs::of(&inner);
+        set(&mut inner, "hap-pen", &second.0, false, 2);
+        let of_inner = now();
+        if outer_goes_first {
+            saved_outer.restore(&mut outer);
+            assert_eq!(now(), of_inner, "the later settings stay");
+            saved_inner.restore(&mut inner);
+        } else {
+            saved_inner.restore(&mut inner);
+            assert_eq!(now(), of_outer);
+            saved_outer.restore(&mut outer);
+        }
+        assert_eq!(now(), before, "the outer one goes first: {outer_goes_first}");
+    }
 }
 
 /// Taking the preferences back leaves the stroke trimming and the render thread count that another session set after

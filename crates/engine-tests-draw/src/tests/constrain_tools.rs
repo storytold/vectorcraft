@@ -430,24 +430,24 @@ fn corner_radius_is_the_rounded_rectangle_tools_radius() {
 }
 
 /// A failed batch during a drag keeps the radius that ↑ set in it, which is not the preference until the drag ends:
-/// a dropped drag still takes it back.
+/// a dropped drag still takes it back. That holds also when the steps set the preference back to what it was.
 #[test]
 fn a_failed_batch_keeps_the_radius_a_key_set() {
     use PointerKind::{Down, Drag};
-    let mut s = new_doc();
-    set_pref(&mut s, "cornerRadius", json!(7));
-    s.select_tool("roundedRectangle", ViewInfo::default()).unwrap();
-    gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 150.0, 130.0), (Drag, 200.0, 160.0)]);
-    s.tool_key(ToolKey::Up, Mods::default(), ViewInfo::default()).unwrap();
-    let steps = json!([
-        {"command": "prefs.set", "params": {"key": "cornerRadius", "value": 30}},
-        {"command": "select.set", "params": {"ids": [999_999]}},
-    ]);
-    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
-    assert_eq!(s.tool_options()["cornerRadius"], json!(8.0));
-    assert_eq!(s.prefs.corner_radius, 7.0);
-    s.drop_tool_press(ViewInfo::default()).unwrap();
-    assert_eq!((s.tool_options()["cornerRadius"].clone(), s.prefs.corner_radius), (json!(7.0), 7.0));
+    for radii in [&[30.0][..], &[30.0, 7.0]] {
+        let mut s = new_doc();
+        set_pref(&mut s, "cornerRadius", json!(7));
+        s.select_tool("roundedRectangle", ViewInfo::default()).unwrap();
+        gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 150.0, 130.0), (Drag, 200.0, 160.0)]);
+        s.tool_key(ToolKey::Up, Mods::default(), ViewInfo::default()).unwrap();
+        let mut steps: Vec<_> = radii.iter().map(|r| json!({"command": "prefs.set", "params": {"key": "cornerRadius", "value": r}})).collect();
+        steps.push(json!({"command": "select.set", "params": {"ids": [999_999]}}));
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!(s.tool_options()["cornerRadius"], json!(8.0), "{radii:?}");
+        assert_eq!(s.prefs.corner_radius, 7.0, "{radii:?}");
+        s.drop_tool_press(ViewInfo::default()).unwrap();
+        assert_eq!((s.tool_options()["cornerRadius"].clone(), s.prefs.corner_radius), (json!(7.0), 7.0), "{radii:?}");
+    }
 }
 
 /// General › Corner Radius set for the Rounded Rectangle tool by name (`tool.setOption {tool}`)

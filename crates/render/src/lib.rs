@@ -651,8 +651,8 @@ pub(crate) use text_geom::is_opentype_alternate;
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
 pub use threads::{
-    MAX_THREADS, automatic_default_threads, default_threads, default_threads_override, put_back_default_threads, saved_default_threads,
-    set_default_threads, set_usable_cores, usable_threads,
+    MAX_THREADS, automatic_default_threads, default_threads, default_threads_override, save_default_threads, set_default_threads,
+    set_default_threads_by, set_usable_cores, take_back_default_threads, usable_threads,
 };
 #[cfg(test)]
 mod tests;

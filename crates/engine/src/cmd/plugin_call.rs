@@ -809,9 +809,8 @@ impl Saved {
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
-        if let Some(was) = self.prefs.restore(s) {
-            s.put_back_tool_settings(&was);
-        }
+        let replaced_prefs = self.prefs.restore(s);
+        s.put_back_tool_settings(&replaced_prefs);
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
         s.gradient_mid = self.gradient_mid;

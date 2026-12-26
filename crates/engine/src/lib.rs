@@ -247,23 +247,9 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
-    /// How many times a change of the Lock Guides by Default preference set Lock Guides.
-    guide_locks_by_default: u64,
-    /// The number of the last write of the process-wide stroke trimming that this session made
-    /// ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
-    stroke_trimming_write: Option<u64>,
-    /// The number of the last write of the process-wide render thread count that this session made
-    /// ([`vectorcraft_render::set_default_threads`]).
-    render_threads_write: Option<u64>,
-    /// The number of the last write of the process-wide Additional Fonts Folder that this session made
-    /// ([`vectorcraft_text::set_user_font_dirs_confined`]).
-    fonts_folder_write: Option<u64>,
-    /// The number of the last write of the process-wide hyphenation exceptions that this session made
-    /// ([`vectorcraft_text::set_hyphenation_exceptions`]).
-    hyphenation_write: Option<u64>,
-    /// The number of the last write of the plug-in folder last loaded that this session's preference
-    /// made ([`cmd::plugin::SavedFolder`]), not a `plugin.reload`.
-    plugin_folder_write: Option<u64>,
+    /// This session, as the one that sets a preference the whole process shares: a failed batch takes back
+    /// only what its own session set ([`cmd::prefscmds::SavedPrefs`]).
+    setter: vectorcraft_doc::process_setting::Setter,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).

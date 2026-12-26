@@ -29,9 +29,10 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::arrow;
+use crate::process_setting::{ProcessSetting, SavedSetting, Setter};
 use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
@@ -70,12 +71,8 @@ pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
-/// The stroke trimming setting and the number of the write that made it, locked while a change is
-/// published to readers.
-static TRIM_INNER_LOBES: Mutex<(bool, u64)> = Mutex::new((false, 0));
-
-/// The number of the last [`set_trim_inner_lobes`].
-static TRIM_WRITES: AtomicU64 = AtomicU64::new(0);
+/// The stroke trimming setting, locked while a change is published to readers.
+static TRIM_INNER_LOBES: Mutex<ProcessSetting<bool>> = Mutex::new(ProcessSetting::new(false));
 
 /// The published stroke trimming setting and its generation. Odd generations trim inner lobes.
 static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -190,37 +187,39 @@ pub fn note_baked_compound_lobe_fallback(n: &crate::Node) {
 /// paint a lobe there. With trimming on, the inner side of a qualifying turn stops at
 /// the center of curvature. Outlining can still retain the full stroke if a trimmed
 /// outline cannot be filled.
-///
-/// Returns the number of this write, which [`put_back_trim_inner_lobes`] takes.
-pub fn set_trim_inner_lobes(on: bool) -> u64 {
-    let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
-    let write = TRIM_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
-    write_trim_inner_lobes(&mut trim, (on, write));
-    write
+pub fn set_trim_inner_lobes(on: bool) {
+    change_trim_inner_lobes(|trim| trim.set(on, None));
 }
 
-/// The published setting and the number of the write that made it, for [`put_back_trim_inner_lobes`].
-pub fn saved_trim_inner_lobes() -> (bool, u64) {
-    *TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner)
+/// [`set_trim_inner_lobes`] by `setter`, which can take it back ([`take_back_trim_inner_lobes`]).
+pub fn set_trim_inner_lobes_by(on: bool, setter: Setter) {
+    change_trim_inner_lobes(|trim| trim.set(on, Some(setter)));
 }
 
-/// Puts the setting `saved` back as the write it was ([`saved_trim_inner_lobes`]), only while the
-/// write numbered `write` is the one in force → whether it was; otherwise the setting stays.
-pub fn put_back_trim_inner_lobes(saved: (bool, u64), write: u64) -> bool {
-    let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
-    let ours = trim.1 == write;
-    if ours {
-        write_trim_inner_lobes(&mut trim, saved);
-    }
-    ours
+/// This time, for [`take_back_trim_inner_lobes`] of what `setter` sets from now on.
+pub fn save_trim_inner_lobes(setter: Setter) -> SavedSetting {
+    locked_trim_inner_lobes().save(setter, |saved| locked_trim_inner_lobes().close(saved))
 }
 
-/// Writes the locked setting `trim` and publishes a change.
-fn write_trim_inner_lobes(trim: &mut (bool, u64), to: (bool, u64)) {
-    if trim.0 != to.0 {
+/// Takes back what the setter of `saved` set since ([`ProcessSetting::take_back`]).
+pub fn take_back_trim_inner_lobes(saved: &SavedSetting) {
+    change_trim_inner_lobes(|trim| {
+        trim.take_back(saved);
+    });
+}
+
+fn locked_trim_inner_lobes() -> MutexGuard<'static, ProcessSetting<bool>> {
+    TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `change` on the locked setting and publishes what it changed.
+fn change_trim_inner_lobes(change: impl FnOnce(&mut ProcessSetting<bool>)) {
+    let mut trim = locked_trim_inner_lobes();
+    let before = *trim.get();
+    change(&mut trim);
+    if *trim.get() != before {
         TRIM_GENERATION.fetch_add(1, Ordering::Release);
     }
-    *trim = to;
 }
 
 /// Whether stroke outlines on this thread leave out the inner lobes of tight turns.

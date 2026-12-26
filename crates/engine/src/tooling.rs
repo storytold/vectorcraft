@@ -873,7 +873,10 @@ impl Session {
         for (id, opts) in &was.tool_options {
             if let Some(t) = std::iter::once(&mut self.tool).chain(self.lender.as_mut()).find(|t| t.id() == *id) {
                 for (k, v) in opts {
-                    t.set_option(k, v);
+                    // One it has already is not set: a press can be under way.
+                    if t.options().get(k) != Some(v) {
+                        t.set_option(k, v);
+                    }
                 }
             } else {
                 let mut t = self.make_tool(id);
