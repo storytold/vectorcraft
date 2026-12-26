@@ -2353,9 +2353,7 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object. The opacity also
-/// stays on one with a raster effect that paints more than the fill or stroke, such as the white of
-/// a Rasterize, which that opacity does not fade.
+/// its shadows and outer glows show through it, and would not through the object.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
@@ -2368,6 +2366,8 @@ fn hoist_transparency(mut p: Node) -> Node {
             AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
             AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
         };
+        // Other effects can paint more than the fill or stroke, such as the white of a Rasterize,
+        // which its opacity does not fade.
         if fx.iter().all(|fx| matches!(fx, crate::RasterFx::GaussianBlur { .. } | crate::RasterFx::Feather { .. })) {
             p.opacity = std::mem::replace(opacity, 1.0);
         }

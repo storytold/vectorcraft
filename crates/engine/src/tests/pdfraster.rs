@@ -555,6 +555,16 @@ fn over_budget_type_rows_stay_in_one_image_and_warn_about_blends() {
         let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(pdf.warnings, [BLENDS_LOST]);
     });
+
+    // The image holds the painted frame that the fill blends with.
+    let n = d.node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0)));
+    vectorcraft_doc::live::with_copy_room(1, || {
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+    });
 }
 
 #[test]

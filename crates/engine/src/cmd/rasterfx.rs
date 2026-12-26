@@ -1039,7 +1039,9 @@ fn inner_glow_blends(n: &Node) -> bool {
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
         let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
-        return (characters || rows.peek().is_some()) && rows.all(|i| !i.is_fill() || translucent(i));
+        if (characters || rows.peek().is_some()) && rows.all(|i| !i.is_fill() || translucent(i)) {
+            return true;
+        }
     }
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
@@ -1066,6 +1068,12 @@ fn draws_rows_directly(n: &Node) -> bool {
 /// one with a shadow or glow in a blend mode and a blur too can't blend with a frame under it.
 pub(crate) fn image_needs_frame(n: &Node) -> bool {
     effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && (mixes_blends(n) || inner_glow_blends(n))
+}
+
+/// Would type `n`, whose fills and strokes keep their blend modes as objects of their own, copy too
+/// many outlines for them? One image then holds them, with the frame or path they blend with.
+pub(crate) fn rows_over_budget(doc: &Document, n: &Node) -> bool {
+    effects::has_type_row_raster(n) && splits_for_blends(n) && !effects::type_row_split_fits(doc, n)
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -1395,7 +1403,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     }
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
-        && !(framed_rows && image_needs_frame(n))
+        && !(framed_rows && (image_needs_frame(n) || rows_over_budget(out, n)))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
