@@ -2516,7 +2516,9 @@ fn hidden_svgs_nested_too_deeply_are_left_out_with_a_warning() {
     let (d, w) = vectorcraft_svg::import_with_report(&nested(20)).unwrap();
     let hidden = outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count();
     assert_eq!((hidden, w), (20, vec![]));
-    let (d, w) = vectorcraft_svg::import_with_report(&nested(200)).unwrap();
+    let deep = nested(200);
+    let read = move || vectorcraft_svg::import_with_report(&deep).unwrap();
+    let (d, w) = std::thread::Builder::new().stack_size(8 << 20).spawn(read).unwrap().join().unwrap();
     let warning = "hidden art was left out: it is nested too deeply".to_string();
     assert_eq!((outline(&d), w), (["Layer Layer 1", "  Path"].map(String::from).to_vec(), vec![warning]));
 }
