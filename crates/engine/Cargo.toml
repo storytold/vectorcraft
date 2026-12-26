@@ -157,7 +157,7 @@ keyring-core = "1.1"
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
 
 [dev-dependencies]
 # Generate independent Word fixtures and damaged compound files for the reader tests.
