@@ -54,7 +54,7 @@ pub use ai_editing::{
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
-pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
+pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, print_preparing};
 /// The reader's function, without its module of the same name.
 pub use vectorcraft_eps_read::import::import;
 pub use vectorcraft_eps_read::{

@@ -1787,6 +1787,7 @@ impl GradientPaint {
             Some(f) if !f.points.is_empty() => Cow::Borrowed(f),
             f => Cow::Owned(Freeform {
                 mode: f.as_ref().map_or_else(Default::default, |f| f.mode),
+                clears_paper: self.clears_paper(),
                 ..Freeform::auto(bounds, &self.gradient, &|_| true)
             }),
         }
@@ -1795,12 +1796,18 @@ impl GradientPaint {
     pub fn has_freeform_points(&self) -> bool {
         self.freeform.as_ref().is_some_and(|f| !f.points.is_empty())
     }
+    /// Is it a freeform gradient that paints nothing where it is paper white
+    /// ([`Freeform::clears_paper`])?
+    pub fn clears_paper(&self) -> bool {
+        self.gradient.kind == GradientKind::Freeform && self.freeform.as_ref().is_some_and(|f| f.clears_paper)
+    }
     /// Give a freeform gradient without points its automatic ones on `bounds`, kept `inside` the
     /// shape (the Draw mode stays).
     pub fn seed_freeform(&mut self, bounds: Rect, inside: &dyn Fn(Point) -> bool) {
         if self.gradient.kind == GradientKind::Freeform && !self.has_freeform_points() {
             let mode = self.freeform.as_ref().map_or_else(Default::default, |f| f.mode);
-            self.set_freeform(Freeform { mode, ..Freeform::auto(bounds, &self.gradient, inside) });
+            let clears_paper = self.clears_paper();
+            self.set_freeform(Freeform { mode, clears_paper, ..Freeform::auto(bounds, &self.gradient, inside) });
         }
     }
     /// Set the freeform points, with the stops following their colours (what swatch chips,

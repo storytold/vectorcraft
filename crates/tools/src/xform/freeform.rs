@@ -482,7 +482,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let pt = |x, y| FreeformPoint { spread: 0.2, ..FreeformPoint::new(Point::new(x, y), vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)) };
-        g.freeform = Some(Freeform { points: vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)], lines: vec![vec![0, 1]], mode });
+        let points = vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)];
+        g.freeform = Some(Freeform { points, lines: vec![vec![0, 1]], mode, ..Default::default() });
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
         let mut s = Selection::default();
         s.add(id);

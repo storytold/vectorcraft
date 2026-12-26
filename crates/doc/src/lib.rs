@@ -236,13 +236,15 @@ pub struct SvgSourceId {
 pub struct BrushPlate {
     data: Arc<BrushPlateData>,
     spot_ink: bool,
+    postscript: bool,
+    /// Made by [`Self::drawn`].
+    drawn: bool,
 }
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
-    postscript: bool,
 }
 
 impl BrushPlate {
@@ -257,8 +259,8 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false };
-        Self { data: Arc::new(data), spot_ink: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
     }
 
     /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
@@ -287,12 +289,31 @@ impl BrushPlate {
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true };
-        Self { data: Arc::new(data), spot_ink: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
     }
 
+    /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
     pub fn is_postscript(&self) -> bool {
-        self.data.postscript
+        self.postscript && !self.drawn
+    }
+
+    /// Whether overprinting art that puts some of the ink down replaces the ink below it, as on
+    /// every PostScript plate, drawn ([`Self::drawn`]) or not.
+    pub fn replaces_ink(&self) -> bool {
+        self.postscript
+    }
+
+    /// Whether this is a PostScript plate that is drawn before it is written ([`Self::drawn`]).
+    pub fn is_drawn(&self) -> bool {
+        self.drawn
+    }
+
+    /// The same conversion for drawing a PostScript plate where its transparency is flattened: the
+    /// drawn art shows the ink its overprints leave as it is
+    /// ([`overprint::darken_uneven_overprints`]).
+    pub fn drawn(&self) -> Self {
+        Self { drawn: true, ..self.clone() }
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
@@ -312,7 +333,8 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && self.spot_ink == other.spot_ink
+        Arc::ptr_eq(&self.data, &other.data)
+            && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
     }
 }
 

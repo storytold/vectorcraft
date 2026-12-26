@@ -521,6 +521,40 @@ fn copies_on_a_sheet_draw_the_art_and_marks_once_each() {
     assert_eq!(single, text(&print(&[page(&d, Some(&mark))], &[0], &PrintJob::default()).unwrap()));
 }
 
+/// The sheets of one document share its prepared copy, which is dropped before the next document is
+/// prepared, and the pages keep the order of the job.
+#[test]
+fn documents_are_prepared_one_at_a_time() {
+    let [cyan, black, unprinted] = [doc(), doc(), doc()];
+    let wide = |d| PrintPage { size: (792.0, 612.0), ..page(d, None) };
+    let pages = [page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)];
+    let order = [0, 1, 2, 4, 0];
+    let prepared = |first: usize| {
+        let mut d = doc();
+        let look = Appearance::basic(Paint::solid(Color::gray(if first == 0 { 0.25 } else { 0.75 })), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        d
+    };
+    let job = PrintJob::default();
+    let (mut firsts, mut last) = (vec![], std::sync::Weak::new());
+    let out = print_preparing(&pages, &order, &job, |first| {
+        assert!(last.upgrade().is_none(), "the document prepared before sheet {first} is still held");
+        firsts.push(first);
+        let d = prepared(first);
+        last = std::sync::Arc::downgrade(&d.layers[0]);
+        Ok(Some(d))
+    })
+    .unwrap();
+    assert_eq!(firsts, [0, 1]);
+    let [cyan, black] = [prepared(0), prepared(1)];
+    let whole = print(&[page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)], &order, &job).unwrap();
+    assert_eq!(text(&out), text(&whole));
+    let failed = print_preparing(&pages, &order, &job, |_| Err("no room".into()));
+    assert_eq!(failed.err().as_deref(), Some("no room"));
+}
+
 #[test]
 fn separations_screens_flatness_negatives_and_tiles() {
     let d = doc();
