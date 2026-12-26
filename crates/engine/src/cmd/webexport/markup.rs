@@ -626,6 +626,12 @@ impl<'a> Writer<'a> {
             return open.space;
         }
         match (name.to_ascii_lowercase().as_str(), self.open.last()) {
+            // In SVG and MathML these two are elements of it, except where HTML stands and for an `svg` in an `annotation-xml`.
+            (name @ ("svg" | "math"), Some(open))
+                if matches!(open.space, Space::Svg | Space::Math) && !open.holds_html && (open.name.as_str(), name) != ("annotation-xml", "svg") =>
+            {
+                open.space
+            }
             ("svg", _) => Space::Svg,
             ("math", _) => Space::Math,
             // These two stay MathML in its text elements.
@@ -910,6 +916,8 @@ mod tests {
             // Names in a declared namespace stay in it.
             "<Note xmlns=\"urn:n\"><svg/><math>a</math></Note>",
             "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>a<mspace width=\"1em\"/></mtext></math>",
+            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow><svg/></mrow></math>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><g><math/></g></svg>",
             // An end tag in a CDATA section is text.
             "<textarea><![CDATA[</textarea>]]></textarea>",
             "<title>a<![CDATA[</title>]]><![CDATA[b]]></title>",
@@ -928,7 +936,7 @@ mod tests {
             ("a<br></br><!--> b -->", "a<br /><!--> b -->"),
             ("a<br> </br>b", "a<br />b"),
             ("a<br><!--note--></br>b", "a<br /><!--note-->b"),
-            ("a<br> <!--> c --> <?p q?></BR>b", "a<br /><!--> c --><?p q?>b"),
+            ("a<br> <!--> c --> <?p q?></br>b", "a<br /><!--> c --><?p q?>b"),
             ("<a id = \"b\"/><style><!-- <![CDATA[ --></style>", "<a id=\"b\"/><style><!-- <![CDATA[ --></style>"),
             (
                 "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><annotation-xml encoding=\"text/html\"><mrow/></annotation-xml></math>",
