@@ -10,6 +10,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
+use vectorcraft_engine::cmd::fileio::OLD_INK_COLORS;
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
@@ -4760,7 +4761,7 @@ fn a_placed_or_pasted_image_whose_inks_became_rgb_takes_the_cmyk_space_of_the_do
                     None => exec(&mut s, "edit.paste", json!({})),
                 };
                 assert!(only_image(&s).0.bytes == want, "{case}: the pixels of a place under the new settings");
-                assert!(!r.to_string().contains("keeps the colors it was read with"), "{case}: {r}");
+                assert!(!r.to_string().contains(OLD_INK_COLORS), "{case}: {r}");
                 exec(&mut s, "edit.undo", json!({}));
                 assert_eq!(image_nodes(&s).len(), 0, "{case}: undone in one step");
             }
@@ -4865,7 +4866,7 @@ fn an_embedded_image_whose_inks_became_rgb_takes_the_cmyk_space_in_force() {
         let want = if gone { &generic } else { &device };
         assert!(pixels(&s) == *want, "gone: {gone}");
         let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
-        let kept = notes.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("keeps the colors it was read with"))).count();
+        let kept = notes.iter().filter(|w| *w == OLD_INK_COLORS).count();
         assert_eq!(kept, usize::from(gone), "gone: {gone}: {r}");
         std::fs::write(&path, &tiff).unwrap();
     }
@@ -5503,6 +5504,36 @@ fn a_dimension_keeps_its_inks_when_opened_as_cmyk() -> Result<(), &'static str> 
     assert_ne!(separated_in(&s, red)?, separated);
     exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, red)}));
     assert_eq!(dimension_inks(&s, dim)?, drawn);
+    Ok(())
+}
+
+/// A CMYK document with RGB dimensions has them separated as it is read, and again when Color Settings
+/// changed before it opens: it opens as it does when it is read after the change.
+#[test]
+fn a_redrawn_dimension_follows_color_settings_changed_before_it_opens() -> Result<(), &'static str> {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open};
+    let _g = restored_settings();
+    let mut s = session();
+    let red = [255, 0, 0];
+    exec(&mut s, "file.new", json!({"width": 600, "height": 500, "colorMode": "rgb"}));
+    let dim = id_of(&exec(&mut s, "dimension.create", json!({"a": [100, 100], "b": [172, 100], "options": dimension_options(2, red)})));
+    let mut doc = (*s.doc().map_err(|_| "the test session has no active document")?.doc).clone();
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let bytes = vectorcraft_format::save(&doc, false);
+
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let mut read = read_for_open("dimension.vectorcraft", &bytes, None, &json!({}), false, false).unwrap();
+    assert!(!read.read_left());
+    let before = separated(red);
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert!(read.read_left());
+    read.finish_read().unwrap();
+    assert!(!read.read_left());
+    open_read(&mut s, read).unwrap();
+    let drawn = dimension_inks(&s, dim)?;
+    let now = separated_in(&s, red)?;
+    assert_ne!(now, before);
+    assert!(drawn.contains(&now) && !drawn.contains(&before), "{drawn:?}");
     Ok(())
 }
 

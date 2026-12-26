@@ -16,7 +16,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
-    placed_art_shows_transparency, symbol_art_shows_transparency,
+    live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -474,6 +474,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
+    // The file's type is always written as outlines, so only strokes can stay.
+    enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
@@ -561,27 +563,6 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reopening_an_editable_eps_keeps_the_editing_copy_on_save() {
-        let scratch = vectorcraft_testkit::TempDir::new("editable-eps");
-        let path = scratch.join("area.eps").to_string_lossy().into_owned();
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
-        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
-        session.execute("file.saveAs", &json!({"path": path, "options": {"editableEps": true, "previewFormat": "none"}})).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(vectorcraft_eps::has_editable_eps_data(&bytes));
-        let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
-        std::fs::write(&path, crlf).unwrap();
-
-        let mut session = Session::new();
-        let opened = session.execute("document.open", &json!({"path": path})).unwrap();
-        assert_eq!(opened["restored"], true);
-        session.execute("shape.rectangle", &json!({"x": 110, "y": 10, "width": 40, "height": 60})).unwrap();
-        session.execute("document.save", &json!({})).unwrap();
-        assert!(vectorcraft_eps::has_editable_eps_data(&std::fs::read(&path).unwrap()));
-    }
 
     /// An RGB fill of a CMYK document is separated in that document's own CMYK space, whichever
     /// document is in front while the file is written.

@@ -201,8 +201,12 @@ pub(super) fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::re
 
 /// Records for the ranges of `w`, its text as it was before the edit, that `removed` bytes at byte
 /// `at` of the story's text became `inserted`. A frame that did not hold those bytes records
-/// nothing: its ranges are stale when the edit changed its text all the same.
+/// nothing: its ranges are stale when the edit changed its text all the same. The ranges of the
+/// story `w` is a frame of record the edit too.
 pub(super) fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
+    if !w.story {
+        threads::record_from_frame(h, w, at, removed, inserted, how)?;
+    }
     let text = &w.index.text;
     let Some(at) = at.checked_sub(w.before) else { return Ok(()) };
     let (Some(kept), Some(gone)) = (text.get(..at), text.get(at..at + removed)) else { return Ok(()) };

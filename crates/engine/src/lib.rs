@@ -764,8 +764,7 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 #[cfg(test)]
 use tests::{
     adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
-    menucmds as tests_menucmds, outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport,
-    typeclip as tests_typeclip,
+    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
 };
 
 mod command_sets;
@@ -783,8 +782,8 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{
-    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_plugin_loads,
-    waits_for_tool_edit,
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_fonts,
+    waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};

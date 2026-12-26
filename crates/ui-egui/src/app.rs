@@ -43,7 +43,7 @@ use super::{
 mod commands;
 mod control;
 mod files;
-mod fonts;
+pub(crate) mod fonts;
 mod frame;
 mod input;
 mod links;
@@ -209,6 +209,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
+                typed_first_text: false,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -301,6 +302,8 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_retry: Default::default(),
             font_preview_owner: None,
             background: Default::default(),
             opening: Default::default(),
@@ -646,6 +649,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
+            self.canvas.typed_first_text = false;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
@@ -771,6 +775,7 @@ impl VectorcraftApp {
         if self.font_watch.is_none() {
             self.watch_fonts(ctx);
         }
+        self.retry_font_scan(ctx, now);
         self.follow_fonts();
         #[cfg(not(target_arch = "wasm32"))]
         crate::font_library::poll(self, ctx, now);
@@ -853,6 +858,8 @@ impl VectorcraftApp {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // The copies written below hold type laid out in the fonts now.
+        self.session.poll_fonts();
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -1145,6 +1152,7 @@ impl VectorcraftApp {
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }

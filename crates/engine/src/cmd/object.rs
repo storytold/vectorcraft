@@ -55,7 +55,7 @@ pub(crate) use pixelgrid::{
 pub(crate) use props::check_props;
 pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
-    ROTATE_TRANSFORM_SWITCHES, RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent,
+    ExtentUse, ROTATE_TRANSFORM_SWITCHES, RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent,
     repeater_extent_option, resolve_relative_pivot, rotation_from_matrix, scaling, transform_character_tiles, transform_node,
     transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects, with_pattern_tiles,
 };

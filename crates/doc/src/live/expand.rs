@@ -535,9 +535,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
-            if let Some(d) = deeper
-                && let Some(o) = w.hooks.outline_node(n)
-            {
+            if let Some(d) = deeper {
+                // An instance of a symbol in that symbol's own art bends without end, so it is left
+                // out, as the canvas leaves it out.
+                let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
+                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
@@ -1695,6 +1697,40 @@ pub fn generation_left() -> Option<usize> {
 /// again. Every use must be followed by at most one more evaluation of that art.
 pub fn restore_generation(left: Option<usize>) {
     GENERATED_LEFT.set(left);
+}
+
+std::thread_local! {
+    /// The symbols whose art envelopes are bending on this thread, the outermost first, each with
+    /// the address of its document: a live object in that art starts an evaluation of its own, whose
+    /// [`Warper::depth`] starts again.
+    static BENDING_SYMBOLS: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Puts the symbol of an instance in [`BENDING_SYMBOLS`] until it is dropped.
+struct BendingSymbol(bool);
+
+impl BendingSymbol {
+    /// For `n`, an object whose art is about to bend, with the symbols of `doc`. `None` when `n` is
+    /// an instance of a symbol whose art is bending already. For other objects it does nothing.
+    fn enter(n: &Node, doc: Option<&crate::Document>) -> Option<Self> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(Self(false)) };
+        let doc = doc.map_or(0, |d| std::ptr::from_ref(d) as usize);
+        BENDING_SYMBOLS.with_borrow_mut(|bending| {
+            if bending.iter().any(|(of, name)| *of == doc && name == symbol) {
+                return None;
+            }
+            bending.push((doc, symbol.clone()));
+            Some(Self(true))
+        })
+    }
+}
+
+impl Drop for BendingSymbol {
+    fn drop(&mut self) {
+        if self.0 {
+            BENDING_SYMBOLS.with_borrow_mut(Vec::pop);
+        }
+    }
 }
 
 std::thread_local! {

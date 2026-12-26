@@ -1390,6 +1390,9 @@ pub struct UiState {
     /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
     #[serde(skip)]
     pub(crate) popup_views: crate::panels::popup_view::PopupViews,
+    /// The popovers open in the Control bar. Not saved.
+    #[serde(skip)]
+    pub(crate) bar_popovers: crate::chrome::BarPopovers,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
@@ -2041,6 +2044,7 @@ impl Default for UiState {
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
+            bar_popovers: Default::default(),
             paint_popover: None,
             paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),

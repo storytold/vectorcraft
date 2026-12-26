@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, TextObject};
+use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::stroke;
 
 use super::{
@@ -13,6 +14,16 @@ use super::{
 pub(super) struct HistoryFontPoll {
     document: u64,
     range: (NodeId, usize, usize),
+}
+
+/// An open document replaced by a copy laid out in the fonts now ([`Session::lend_layout`]).
+struct LentLayout {
+    /// Its uid.
+    document: u64,
+    /// The document as it was.
+    kept: Arc<Document>,
+    /// The copy in its place.
+    lent: Arc<Document>,
 }
 
 impl Session {
@@ -539,6 +550,136 @@ impl Session {
         format!("Untitled-{}", self.untitled_counter)
     }
 
+    /// Lay out `doc`, a copy about to be written, in the fonts now, as [`Session::poll_fonts`] does an
+    /// open document: its type when it was measured before the fonts last changed, and the font names
+    /// it still has as its file gave them ([`Document::unresolved_fonts`]). The open document and its
+    /// interaction stay as they are. A save has waited for the installed fonts by now
+    /// ([`Session::finish_fonts`]); a recovery copy made without them (as the app closes, say) keeps
+    /// the names the file gave, and its details list them. `threads_wait` is the open document's
+    /// [`DocState::threads_wait_for_packs`].
+    pub(crate) fn lay_out_to_write(doc: &mut Arc<Document>, threads_wait: bool) {
+        Self::lay_out_copy(doc, |doc| {
+            measure_type(doc, threads_wait);
+            sample_repeaters(doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts)
+        });
+    }
+
+    /// [`Session::lay_out_to_write`] with the layout itself (`lay_out` → the document with its Repeater
+    /// backdrops sampled again, if they changed) given, so that a test can change the fonts during it.
+    pub(crate) fn lay_out_copy(doc: &mut Arc<Document>, lay_out: impl FnOnce(&mut Arc<Document>) -> Result<Option<Arc<Document>>>) {
+        // Read before measuring: a copy the fonts changed under is not marked as laid out in them.
+        let now = cmd::fonts::generation();
+        let fonts = vectorcraft_text::FontDb::global();
+        let unresolved = !doc.unresolved_fonts.is_empty() && !fonts.answers_without_installed();
+        if !unresolved && doc.type_measured.get() == now {
+            return;
+        }
+        let kept = doc.clone();
+        // It can be a document in the back, which has composite fonts of its own.
+        let _lent = fonts.lend_document_composite_fonts(&kept.composite_fonts);
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(kept.coord_limit());
+        match crate::guard::catch_panic(|| lay_out(doc)) {
+            Ok(Ok(Some(sampled))) => *doc = sampled,
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => log::warn!("Repeater backdrops are written with their previous samples: {e}"),
+            // A panic (a bug) leaves the copy as it was.
+            Err(_) => *doc = kept.clone(),
+        }
+        // The open document may still be `kept`: it is marked when it is laid out itself.
+        if !Arc::ptr_eq(doc, &kept) {
+            doc.type_measured.set(now);
+        }
+    }
+
+    /// Run `read`, which writes, prints or copies out the active document, with the document laid out
+    /// in the fonts now, also while something under way keeps the open one from being
+    /// ([`Session::finish_fonts`]). `read` then finds a laid-out copy in its place, and the document is
+    /// put back afterward, with the export settings that `read` left in the copy, also when `read`
+    /// panics.
+    pub fn with_layout_now<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(layout) = self.lend_layout() else { return read(self) };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self)));
+        self.return_layout(layout);
+        r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// Put a copy of the active document laid out in the fonts now in its place. `None` when it is laid
+    /// out in them already; else [`Session::return_layout`] puts the document back.
+    fn lend_layout(&mut self) -> Option<LentLayout> {
+        let st = self.active_mut()?;
+        let mut lent = st.doc.clone();
+        Self::lay_out_to_write(&mut lent, st.threads_wait_for_packs);
+        if Arc::ptr_eq(&lent, &st.doc) {
+            return None;
+        }
+        let kept = std::mem::replace(&mut st.doc, lent.clone());
+        Some(LentLayout { document: st.uid, kept, lent })
+    }
+
+    /// Put back the document that [`Session::lend_layout`] replaced. An export may have kept its
+    /// settings in the copy: the document takes them. A copy with any other change stays.
+    fn return_layout(&mut self, layout: LentLayout) {
+        let LentLayout { document, mut kept, mut lent } = layout;
+        let Some(st) = self.document_mut(document) else { return };
+        if !Arc::ptr_eq(&st.doc, &lent) {
+            Arc::make_mut(&mut lent).export_settings = st.doc.export_settings.clone();
+            if *lent != *st.doc {
+                return;
+            }
+            Arc::make_mut(&mut kept).export_settings = st.doc.export_settings.clone();
+        }
+        st.doc = kept;
+    }
+
+    /// Look up the font names that `doc` still has as its file gave them
+    /// ([`Document::unresolved_fonts`]) → whether there were some and the installed fonts could be
+    /// looked in.
+    pub(crate) fn resolve_fonts_if_read(doc: &mut Document) -> bool {
+        let looks = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
+        if looks {
+            resolve_fonts(doc);
+        }
+        looks
+    }
+
+    /// Look up the font names that `runs`, copied out of `doc`, still have as its file gave them
+    /// ([`Document::unresolved_fonts`]). A copy does not carry the list of those names, so this waits
+    /// for the installed fonts when `runs` have some.
+    pub(crate) fn resolve_copied_fonts(doc: &Document, runs: &mut [TextRun]) {
+        if !doc.unresolved_fonts.is_empty() {
+            let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+            NamedFonts::of(&doc.unresolved_fonts).resolve(runs);
+        }
+    }
+
+    /// Resolve copied font names, carry their composite definitions, and refresh cached text bounds.
+    pub(crate) fn resolve_clipboard_fonts(doc: &Document, mut clip: Clipboard) -> Clipboard {
+        if doc.unresolved_fonts.is_empty() {
+            return clip;
+        }
+        let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+        let mut d = clip.measuring_document();
+        let names = NamedFonts::of(&doc.unresolved_fonts);
+        let mut found = names.resolve_in_trees(&mut d);
+        // The type in brush art gets its fonts but, as in a document, no measured bounds.
+        for art in clip.brushes.iter_mut().flat_map(vectorcraft_brush::Brush::art_mut) {
+            let mut root = Arc::new(art.clone());
+            if names.resolve_tree(&mut root) {
+                *art = Arc::unwrap_or_clone(root);
+                found = true;
+            }
+        }
+        if !found {
+            return clip;
+        }
+        // Measured at the coordinates `doc` allows.
+        let source_canvas = clip.source_canvas;
+        let mut named = Clipboard { source_canvas: doc.canvas, ..clip.with_type_of(d) };
+        named.refresh_composite_fonts_from(doc);
+        let measured = clipboard_in_fonts_now(&named).unwrap_or(named);
+        Clipboard { source_canvas, ..measured }
+    }
+
     /// Text layout bounds are a cache (not saved): compute them after its fonts are registered, or
     /// selection boxes and hit testing would use the rough estimate until each text is edited, and
     /// what is fitted to type's bounds (an envelope warping it) would come out differently. That
@@ -629,6 +770,55 @@ impl Session {
         self.poll_fonts_with_selection_remap(true).1
     }
 
+    /// Whether an open document has type that may be laid out without the installed fonts, whose
+    /// first scan has not ended yet ([`vectorcraft_text::FontWait::not_waiting`]).
+    pub fn awaits_fonts(&self) -> bool {
+        self.docs.iter().any(DocState::awaits_fonts)
+    }
+
+    /// Before the documents are written out: wait for the installed fonts when some type may be laid
+    /// out without them ([`Session::awaits_fonts`]), and lay out the type measured before the fonts
+    /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
+    /// first, as one undo step; under another interaction, the document on show is laid out. While a
+    /// script, a plug-in call or a tool holds the documents, they stay as they are, and a copy laid out
+    /// in the fonts now is written ([`Session::with_layout_now`]).
+    pub fn finish_fonts(&mut self) -> Result<()> {
+        if self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        self.poll_fonts();
+        if self.holds_type_layout() {
+            return Ok(());
+        }
+        if self.type_out_of_date() && cmd::typing_in_progress(self) {
+            cmd::settle_interaction(self)?;
+            self.poll_fonts();
+        }
+        if self.type_out_of_date() {
+            self.measure_type_in_fonts_now(false);
+        }
+        Ok(())
+    }
+
+    /// Whether the active document's type was measured before the fonts last changed. Laying it out
+    /// again waits while something is under way in it ([`Session::poll_fonts`]).
+    pub fn type_out_of_date(&self) -> bool {
+        self.fonts_not_laid_out_in().is_some()
+    }
+
+    /// While the active document's type is out of date ([`Session::type_out_of_date`]): the count of
+    /// font changes now. What is made of a copy laid out in the fonts now
+    /// ([`Session::with_layout_now`]) is out of date once this is another.
+    pub fn fonts_not_laid_out_in(&self) -> Option<u64> {
+        let now = cmd::fonts::generation();
+        self.active().is_some_and(|st| st.doc.type_measured.get() != now).then_some(now)
+    }
+
+    /// Whether something under way needs every document's type left as it is.
+    fn holds_type_layout(&self) -> bool {
+        self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy()
+    }
+
     /// History restores its own selected objects. Keep the current Type frame until the
     /// history notification places its caret in the restored text. An ordinary batch that
     /// fails can still need the story range from before this poll.
@@ -707,7 +897,7 @@ impl Session {
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) && type_is_measured(&self.clipboard, now) {
             return (false, false, false);
         }
-        if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
+        if self.holds_type_layout() {
             return (false, true, false);
         }
         let before = remap_selection.then(|| cmd::font_reflow_selection(self)).flatten();
@@ -1046,13 +1236,13 @@ fn measured_before_packs(doc: &Document) -> bool {
     doc.type_measured.get() < cmd::fonts::packs_generation()
 }
 
-/// The threads of `st`'s document that may break between their frames elsewhere since the Language
-/// packs changed, as a frame of each: those with type in a language that reads a pack's patterns,
-/// when the document was measured before that change or measuring it since then failed. A word that
-/// moves to another frame can leave every frame measuring as before.
-fn threads_pack_changes_reach(st: &DocState) -> Vec<NodeId> {
-    let doc = &st.doc;
-    if !st.threads_wait_for_packs && !measured_before_packs(doc) {
+/// The threads of `doc` that may break between their frames elsewhere since the Language packs
+/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
+/// the document was measured before that change or measuring it since then failed (`threads_wait`:
+/// [`DocState::threads_wait_for_packs`]). A word that moves to another frame can leave every frame
+/// measuring as before.
+fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId> {
+    if !threads_wait && !measured_before_packs(doc) {
         return vec![];
     }
     let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
@@ -1067,88 +1257,12 @@ fn threads_pack_changes_reach(st: &DocState) -> Vec<NodeId> {
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
-    let mut trees = vec![];
-    for (i, tree) in text_trees(&st.doc).enumerate() {
-        let mut tree = tree.clone();
-        if remeasure_tree(&mut tree) {
-            trees.push((i, tree));
-        }
-    }
-    // Cancel in pattern editing mode puts back the pattern's art from before editing.
-    let mut original = vec![];
-    for (i, art) in st.doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
-        let mut art = art.clone();
-        if remeasure_tree(&mut art) {
-            original.push((i, art));
-        }
-    }
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let flowing = threads_pack_changes_reach(st);
-    let changed = !(trees.is_empty() && original.is_empty() && flowing.is_empty());
-    let before = st.doc.clone();
-    st.change_unsaved(|doc| {
-        if !changed {
-            return;
-        }
-        let d = Arc::make_mut(doc);
-        let mut trees = trees.into_iter().peekable();
-        for (i, tree) in text_trees_mut(d).enumerate() {
-            if let Some((_, measured)) = trees.next_if(|(j, _)| *j == i) {
-                *tree = measured;
-            }
-        }
-        if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
-            for (i, art) in original {
-                if let Some(slot) = p.art.get_mut(i) {
-                    *slot = art;
-                }
-            }
-        }
-        // Inline graphics take their size from their symbols' art, measured above.
-        d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-        // As after an edit: area type follows its wrap objects, threads with a frame that changed
-        // flow again, and the symbol or opacity mask being edited takes what its editing layer
-        // has now.
-        cmd::textwrap::refresh(&before, d);
-        // A thread flows again when a frame of it is another node than in `before`.
-        for id in flowing {
-            let _ = d.node_mut(id);
-        }
-        if !d.text_threads.is_empty() {
-            cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
-        }
-        // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
-        // step back.
-        let edited = d.symbol_edit.as_ref().map(|e| e.changed);
-        let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
-        let old_art = symbol_art(d);
-        if d.symbol_edit.is_some() {
-            let mut staged = d.clone();
-            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
-                Ok(_) => *d = staged,
-                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
-            }
-        }
-        // When that changes the symbol (its area type took new wrap shapes), its inline graphics
-        // follow it and the threads they are in flow again, as after an edit.
-        if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
-            && !Arc::ptr_eq(old, new)
-        {
-            let synced = d.clone();
-            d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-            if !d.text_threads.is_empty() {
-                cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
-            }
-        }
-        if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
-            e.changed = edited;
-        }
-        if d.mask_edit.is_some() {
-            cmd::maskedit::sync(d);
-        }
-    });
+    let mut changed = false;
+    let threads_wait = st.threads_wait_for_packs;
+    st.change_unsaved(|doc| changed = measure_type(doc, threads_wait));
     let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
@@ -1156,6 +1270,210 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
     changed || sampled_changed
+}
+
+/// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
+/// still has as its file gave them looked up first ([`Document::unresolved_fonts`]) → whether it
+/// changed ([`measure_document`]). `threads_wait` as in [`threads_pack_changes_reach`].
+fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
+    let resolves = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
+    if resolves {
+        resolve_fonts(Arc::make_mut(doc));
+    }
+    let mut trees = vec![];
+    for (i, tree) in text_trees(doc).enumerate() {
+        let mut tree = tree.clone();
+        if remeasure_tree(&mut tree) {
+            trees.push((i, tree));
+        }
+    }
+    // Cancel in pattern editing mode puts back the pattern's art from before editing.
+    let mut original = vec![];
+    for (i, art) in doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
+        let mut art = art.clone();
+        if remeasure_tree(&mut art) {
+            original.push((i, art));
+        }
+    }
+    let flowing = threads_pack_changes_reach(doc, threads_wait);
+    if trees.is_empty() && original.is_empty() && flowing.is_empty() {
+        return resolves;
+    }
+    let before = doc.clone();
+    let d = Arc::make_mut(doc);
+    let mut trees = trees.into_iter().peekable();
+    for (i, tree) in text_trees_mut(d).enumerate() {
+        if let Some((_, measured)) = trees.next_if(|(j, _)| *j == i) {
+            *tree = measured;
+        }
+    }
+    if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
+        for (i, art) in original {
+            if let Some(slot) = p.art.get_mut(i) {
+                *slot = art;
+            }
+        }
+    }
+    // Inline graphics take their size from their symbols' art, measured above.
+    d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    // As after an edit: area type follows its wrap objects, threads with a frame that changed
+    // flow again, and the symbol or opacity mask being edited takes what its editing layer
+    // has now.
+    cmd::textwrap::refresh(&before, d);
+    // A thread flows again when a frame of it is another node than in `before`.
+    for id in flowing {
+        let _ = d.node_mut(id);
+    }
+    if !d.text_threads.is_empty() {
+        cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
+    }
+    // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
+    // step back.
+    let edited = d.symbol_edit.as_ref().map(|e| e.changed);
+    let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
+    let old_art = symbol_art(d);
+    if d.symbol_edit.is_some() {
+        let mut staged = d.clone();
+        match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+            Ok(_) => *d = staged,
+            Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
+        }
+    }
+    // When that changes the symbol (its area type took new wrap shapes), its inline graphics
+    // follow it and the threads they are in flow again, as after an edit.
+    if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
+        && !Arc::ptr_eq(old, new)
+    {
+        let synced = d.clone();
+        d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+        if !d.text_threads.is_empty() {
+            cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
+        }
+    }
+    if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
+        e.changed = edited;
+    }
+    if d.mask_edit.is_some() {
+        cmd::maskedit::sync(d);
+    }
+    true
+}
+
+impl DocState {
+    /// Whether the document has type that may be laid out without the installed fonts, whose first
+    /// scan has not ended yet ([`vectorcraft_text::FontWait::not_waiting`]).
+    pub fn awaits_fonts(&self) -> bool {
+        vectorcraft_text::FontDb::global().stands_in() && text_trees(&self.doc).any(|tree| has_text_where(tree, &mut |_| true))
+    }
+}
+
+type FontStyles<'a> = HashMap<&'a str, OnceCell<(String, String)>>;
+
+/// File font names and their styles, with resolutions cached on first use.
+struct NamedFonts<'a>(HashMap<&'a str, FontStyles<'a>>);
+
+impl<'a> NamedFonts<'a> {
+    fn of(names: &'a BTreeSet<(String, String)>) -> Self {
+        let mut fonts = HashMap::<&str, FontStyles<'_>>::new();
+        for (name, style) in names {
+            fonts.entry(name).or_default().insert(style, OnceCell::new());
+        }
+        Self(fonts)
+    }
+
+    /// The font of `run`, when it has one of the names.
+    fn of_run(&self, run: &TextRun) -> Option<&OnceCell<(String, String)>> {
+        self.0.get(run.style.font_family.as_str())?.get(run.style.font_style.as_str())
+    }
+
+    /// Give the `runs` that have one of the names its family and style.
+    fn resolve(&self, runs: &mut [TextRun]) {
+        for run in runs {
+            if let Some(font) = self.of_run(run) {
+                let (family, style) = font.get_or_init(|| cmd::fileio::freehand_font(&run.style.font_family, &run.style.font_style));
+                run.style.font_family.clone_from(family);
+                run.style.font_style.clone_from(style);
+            }
+        }
+    }
+
+    /// Resolve the names in a tree and report whether it held any.
+    fn resolve_tree(&self, tree: &mut Arc<Node>) -> bool {
+        let mut found = false;
+        each_text_where(tree, &mut |t| t.runs.iter().any(|r| self.of_run(r).is_some()), &mut |t| {
+            self.resolve(&mut t.runs);
+            found = true;
+        });
+        found
+    }
+
+    /// Resolve font names in the document's trees and in the original art of an edited pattern.
+    fn resolve_in_trees(&self, doc: &mut Document) -> bool {
+        let mut found = false;
+        for tree in text_trees_mut(doc) {
+            found |= self.resolve_tree(tree);
+        }
+        let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
+        for tree in art {
+            found |= self.resolve_tree(tree);
+        }
+        found
+    }
+
+    /// Resolve font names in the document's art, including brushes stored as JSON.
+    fn resolve_in(&self, doc: &mut Document) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.resolve_in_trees(doc);
+        if let Some(entries) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+            for entry in entries {
+                let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+                for (key, art) in cmd::repeater::brush_roots(&brush) {
+                    let mut root = Arc::new(art.clone());
+                    if self.resolve_tree(&mut root)
+                        && let Some(raw) = entry.get_mut(key)
+                        && let (Ok(before), Ok(after)) = (serde_json::to_value(art), serde_json::to_value(root))
+                    {
+                        write_font_changes(raw, &before, after);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write changed font fields into the original art JSON, preserving fields the decoder skips.
+fn write_font_changes(raw: &mut Value, before: &Value, after: Value) {
+    if *before == after {
+        return;
+    }
+    match (raw, before, after) {
+        (Value::Object(raw), Value::Object(before), Value::Object(after)) => {
+            for (key, value) in after {
+                match before.get(&key) {
+                    Some(old) if *old != value => write_font_changes(raw.entry(key).or_insert(Value::Null), old, value),
+                    None => {
+                        raw.insert(key, value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Value::Array(raw), Value::Array(before), Value::Array(after)) if raw.len() == before.len() && before.len() == after.len() => {
+            for ((raw, old), new) in raw.iter_mut().zip(before).zip(after) {
+                write_font_changes(raw, old, new);
+            }
+        }
+        (raw, _, after) => *raw = after,
+    }
+}
+
+/// Give the type of `doc` that still has a font name as its file gave it
+/// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
+fn resolve_fonts(doc: &mut Document) {
+    let names = std::mem::take(&mut doc.unresolved_fonts);
+    NamedFonts::of(&names).resolve_in(doc);
 }
 
 /// Whether `clip` holds no type measured before the fonts changed to those of count `now`
@@ -1194,25 +1512,37 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
-/// whether the document changed. Stage sampling and everything it invalidates together, outside
-/// edit history.
+/// whether the document changed, outside edit history.
 pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::RenderInputs) -> Result<bool> {
-    let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
-    super::edit::refresh_repeater_dependents(&mut sampled, &mut selection, &mut inline, &st.doc, &HashSet::new(), &mut wrap, Some(inputs))?;
-    if Arc::ptr_eq(&sampled, &st.doc) {
-        return Ok(false);
-    }
-    cmd::refresh_symbol_variants(&st.doc, &mut sampled, &mut wrap)?;
-    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
-        after.changed = before.changed;
-    }
+    let Some(sampled) = sample_repeaters(&st.doc, &mut selection, &mut inline, inputs)? else { return Ok(false) };
     st.change_unsaved(|doc| *doc = sampled);
     st.selection = selection;
     st.inline_resolved = inline;
     Ok(true)
+}
+
+/// `doc` with what its Repeaters store of their boundaries refreshed after `inputs` changed, `None`
+/// when that is as it was. Stage sampling and everything it invalidates together. `selection` and
+/// `inline` are what the document's state holds of it ([`DocState::selection`]).
+fn sample_repeaters(
+    doc: &Arc<Document>,
+    selection: &mut crate::Selection,
+    inline: &mut Option<cmd::inline::Resolved>,
+    inputs: cmd::repeater::RenderInputs,
+) -> Result<Option<Arc<Document>>> {
+    let mut sampled = doc.clone();
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+    if Arc::ptr_eq(&sampled, doc) {
+        return Ok(None);
+    }
+    cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+    if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    Ok(Some(sampled))
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
