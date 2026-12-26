@@ -894,6 +894,13 @@ proptest! {
         prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
     }
 
+    // Whatever name and path a linked file has, the drawing around it opens.
+    #[test]
+    fn freehand_linked_files_render_and_export(name in any::<String>(), path in prop::collection::vec(any::<u8>(), 0..64), version in 8u8..=11) {
+        let bytes = vectorcraft_freehand::synth::linked_image(&name, &path, version);
+        prop_assert_eq!(freehand_artboards("FreeHand linked file", &bytes)?, Some(1));
+    }
+
     // Tiles of any size and place, from ones too small to draw to ones larger than the page.
     #[test]
     fn freehand_tile_fills_render_and_export(

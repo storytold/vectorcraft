@@ -299,7 +299,7 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, Stroke, rect_sub};
+    use super::super::{FillRec, IDENTITY, ImageFile, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, Stroke, rect_sub};
     use super::*;
     use crate::records::{ColorRec, Node3, PerspectiveRec};
 
@@ -955,7 +955,7 @@ mod tests {
         let square = |b| Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
         let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
         assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
-        let file = Arc::new(vec![]);
+        let file = ImageFile::Stored(Arc::new(vec![]));
         let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, file });
         assert_eq!(items_box(std::slice::from_ref(&image)), Some(Rect::new(3.0, 5.0, 5.0, 9.0)));
         let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None };

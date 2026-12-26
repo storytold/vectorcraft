@@ -26,6 +26,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
+| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a see-through placeholder, a frame with a cross, and is listed as a missing link, which can be relinked. A shape with such an image inside keeps its own fill under it. A color given to the image is left off, with a warning. As for any linked image, a photo's orientation tag turns it |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -36,8 +37,8 @@ These are skipped or approximated. Each kind is named once in the warnings, with
 Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
-Placed images are left out when the drawing only links to them, when they have no size, or when
-they are damaged or in a format VectorCraft does not read. A shape with such an image inside shows
+Placed images are left out when the drawing neither holds nor names their file, when they have no size, or when
+the file in the drawing is damaged or in a format VectorCraft does not read. A shape with such an image inside shows
 its own fill and stroke. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
 it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
@@ -210,6 +211,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   (<https://www.adobe.com/support/freehand/learning/fhmx_tutorial02/fhmx_tutorial0211.html>), where
   the art pasted inside a shape is its Contents property, listed beside its fill. The order of
   that list is not read: the fill always goes under the art and the stroke over it.
+* **Linked images.** The reference gives the sizes in the `FileDescriptor` record and does not say what its
+  text holds. Read from stored records, it is the name of a platform and the full path, each ended by a zero. The first id is the file name in Unicode. The path is used only when it is
+  plain ASCII and ends in that name, because its code page is not stored.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
@@ -302,7 +306,7 @@ allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
-run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
+run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each linked image. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is

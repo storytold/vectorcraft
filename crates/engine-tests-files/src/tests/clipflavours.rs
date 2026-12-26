@@ -179,6 +179,13 @@ fn a_read_tells_a_preview_and_a_picture_from_art() {
     assert!(!drawing.is_preview() && !drawing.is_picture());
 }
 
+/// The clipboard has no folder to look for the file in, so its name is said once.
+#[test]
+fn a_linked_picture_in_freehand_data_is_named() {
+    let read = read_art(FREEHAND_9, &vectorcraft_freehand::synth::linked_image("logo.tif", b"", 9)).unwrap();
+    assert!(matches!(read.warnings(), [w] if w.contains("'logo.tif'")), "{:?}", read.warnings());
+}
+
 /// FreeHand clipboard data and legacy `.ai` paths paste as paths.
 #[test]
 fn freehand_data_and_legacy_paths_paste_as_paths() {

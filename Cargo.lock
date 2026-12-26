@@ -10101,6 +10101,7 @@ dependencies = [
  "craft-cdr",
  "craft-codepage",
  "craft-doc",
+ "craft-docpath",
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",

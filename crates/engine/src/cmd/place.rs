@@ -529,7 +529,7 @@ fn load_into(
         vectorcraft_doc::cancel::check()?;
         l.clear_resolved_link_warnings();
         l.warnings.extend(links.warnings);
-        if matches!(format.id, "dxf" | "dwg") {
+        if matches!(format.id, "dxf" | "dwg" | "freehand") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
         }

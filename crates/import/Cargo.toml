@@ -27,6 +27,7 @@ craft-cdr = { workspace = true }
 craft-codepage = { workspace = true }
 # `.pcraft` documents opened and placed as images (pcraftread.rs).
 craft-doc = { workspace = true }
+craft-docpath = { workspace = true }
 craft-geom = { workspace = true }
 craft-image-codecs = { workspace = true }
 craft-pathops = { workspace = true }

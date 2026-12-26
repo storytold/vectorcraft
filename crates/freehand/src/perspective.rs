@@ -897,7 +897,8 @@ mod tests {
     fn text_and_images_take_the_slant_at_their_center() {
         let map = slanted();
         let center = shown(&map, BOX.center());
-        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], color: None, file: Arc::new(vec![1]) };
+        let file = crate::ImageFile::Stored(Arc::new(vec![1]));
+        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], color: None, file };
         let words = text(40.0, 20.0, None);
         assert_eq!(art_box(&[Item::Text(words.clone())]), Some(BOX));
         assert_eq!(art_box(&[Item::Image(image.clone())]), Some(BOX));
