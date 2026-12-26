@@ -9212,6 +9212,8 @@ fn a_sheared_graph_keeps_its_shear_when_drawn_again() {
         let path = dir.join("sheared.vectorcraft");
         s.execute("document.save", &json!({"path": path})).unwrap();
         s.execute("document.open", &json!({"path": path})).unwrap();
+        // The opened file has nothing selected, and Graph Data needs a selection.
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
         assert_same_shapes(&sheared, &shapes(&s), &format!("at {turn}°, opened from a file"));
     }
