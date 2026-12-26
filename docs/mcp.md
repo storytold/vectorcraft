@@ -22883,8 +22883,8 @@ keep theirs. Release gives the object's options to every shown object it gives b
 when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
 takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
 objects, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
-copied out of it, or put in a new group or live object outside it, has its options; art drawn in a Live Paint group has
-them too, and the group's faces and edges have none. The path on top in Make with Top Object, the boundary of a
+copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
+options, which it keeps. Art drawn in a Live Paint group takes them too, and the group's faces and edges do not. The path on top in Make with Top Object, the boundary of a
 Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
@@ -22902,10 +22902,13 @@ every layer. A shape that `shaper.releaseSource` takes out of a Shaper Group has
 without its own that is moved out in the Layers panel. The group keeps them.
 
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
-or redefined symbol, have the options that all the objects they are made of have, or else none. An object that leaves a
-live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break Link to
-Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has none.
-These commands and Make Compound Path also look in groups that have no text wrap of their own.
+or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
+leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
+Link to Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has
+none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
+does not count, so the result can have the options of the clipped objects when the clipping path has none or different
+ones, and Break Link to Symbol leaves the clipping path its own. Make Compound Path looks in such groups too, and counts
+the clipping path like the other paths.
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
