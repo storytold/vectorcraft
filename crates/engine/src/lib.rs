@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
+pub mod font_auto_kern;
 pub mod font_collection;
 mod font_components;
 mod font_design;
@@ -22,8 +23,10 @@ mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
+pub mod font_letters;
 mod font_metadata;
 mod font_opentype;
+pub mod font_sample;
 mod font_spacing;
 pub mod font_specimen;
 pub mod guard;
@@ -48,6 +51,7 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
+pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::{constrain_click, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
@@ -66,7 +70,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -225,6 +229,10 @@ pub struct Session {
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
     pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
+    /// The document the next press was made on ([`Session::set_press_shown`]).
+    press_shown: Option<ShownDocument>,
+    /// The points and segments picked on the art the held press was made on ([`Session::put_back_shown_picks`]).
+    shown_picks: Option<tooling::ShownPicks>,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
     pub(crate) preview_memo: vectorcraft_tools::select::PreviewMemo,
@@ -342,9 +350,6 @@ pub struct Session {
     /// Whether the loads of the stored plug-ins and of the plug-ins folder go on after the call
     /// that starts them ([`Session::load_plugins_in_background`]).
     plugin_loads_in_background: bool,
-    /// The Language packs' generation the documents were last laid out for
-    /// ([`Session::poll_language_packs`]).
-    packs_seen: u64,
     /// The Scripts folder, whose scripts File › Scripts lists; `None`: no folder
     /// ([`Session::attach_scripts_dir`]).
     scripts_dir: Option<std::path::PathBuf>,
@@ -388,8 +393,9 @@ pub struct Session {
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,
     /// The run of a filter that calls commands that holds the documents while the web build's
-    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]).
-    plugin_calling: Option<cmd::plugin::Calling>,
+    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]). Boxed, as
+    /// `held_interaction` is.
+    plugin_calling: Option<Box<cmd::plugin::Calling>>,
     /// What a person approved for the next `plugin.install` ([`Session::approve_plugin_install`]);
     /// that install spends it, whatever it does.
     plugin_install_approval: Option<cmd::plugin::InstallApproval>,
@@ -483,6 +489,10 @@ pub struct Session {
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// While [`Session::import_art_read`] runs the command that loads vector art another app
+    /// copied: the art read for it, which the command loads instead of reading `dataBase64`;
+    /// `None` otherwise.
+    pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
     /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
     pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
@@ -510,6 +520,12 @@ pub struct Session {
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// While [`Session::prepare_mesh_export`] runs `assets.export3D`: the export the command
+    /// prepared, which it leaves here instead of making its files; `None` otherwise.
+    pub(crate) mesh_hand_off: Option<Option<cmd::MeshExport>>,
+    /// While [`Session::prepare_print`] runs `file.print`: the job the command prepared, which it
+    /// leaves here instead of composing it; `None` otherwise.
+    pub(crate) print_hand_off: Option<Option<cmd::print::PrintTask>>,
     /// The check the app makes of the files an export it runs is about to write: when it holds for
     /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
     /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
@@ -522,6 +538,11 @@ pub struct Session {
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).
     pub(crate) script_key: Option<script::JobKey>,
+    /// The text the person had selected when the running script started ([`script::user_text`]).
+    pub(crate) script_user_text: Option<script::user_text::UserText>,
+    /// The tool's options as the run that ended last left text in edit, until the person types,
+    /// presses a key, copies or clicks ([`Session::script_left_text`]).
+    pub(crate) script_text_left: Option<Value>,
     /// The named script engines this session keeps ([`script`]).
     pub(crate) script_engines: script::EnginesKey,
     /// Stops the running script at its next instruction; the same flag for every run.
@@ -600,8 +621,8 @@ pub struct Session {
     /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
     settled_warnings: Option<Vec<String>>,
     /// The interaction a command from outside the tool set aside while it runs
-    /// ([`Session::outside_interaction`]).
-    held_interaction: Option<HeldInteraction>,
+    /// ([`Session::outside_interaction`]). Boxed: it is large, and a session can lie on the stack.
+    held_interaction: Option<Box<HeldInteraction>>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
     /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
@@ -623,6 +644,9 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// The active tool, or the tool it lends for the press, took the press the pointer holds. A tool
+    /// chosen or started afresh since the press took none ([`Session::tool_holds_press`]).
+    pub(crate) tool_pressed: bool,
     /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
     /// held in [`Self::sampled_preview`] instead of being applied.
     pub(crate) holds_previews: bool,
@@ -735,9 +759,8 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 
 #[cfg(test)]
 use tests::{
-    adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
-    links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+    adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
+    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
 };
 
 mod command_sets;

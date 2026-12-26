@@ -710,10 +710,10 @@ impl Selection {
             self.key_anchor = None;
         }
         // A selected part needs its instance selected alone, with no guides, its symbol dynamic
-        // and the object still in the symbol's art as a path, compound path or type, where neither
-        // it nor a group or layer around it is hidden, locked or a template.
+        // and the object still in the symbol's art as a path, compound path, type or symbol
+        // instance, where neither it nor a group or layer around it is hidden, locked or a template.
         let editable_part = |art: &crate::Node, path: &[u32]| {
-            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::takes_part_paint)
+            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::selectable_part)
                 && (0..=path.len())
                     .all(|k| crate::symbol_overrides::part(art, &path[..k]).is_some_and(|n| n.visible && !n.locked && !n.is_template()))
         };

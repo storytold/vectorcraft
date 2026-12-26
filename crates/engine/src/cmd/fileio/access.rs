@@ -290,8 +290,8 @@ pub(crate) fn carried_names_hidden_file(format: &str, copied: bool, d: &vectorcr
 /// ([`names_linked_scripts`]) also hold the art of placed documents with the files of the linked
 /// images in it? A native file or template does in a version without placed documents, and a copy of
 /// the art for other apps does: a `.ai` or `.ait` file has one unless its `editingData` is off or its
-/// form is version 14's, which embeds the images, an EPS file has one with `editableEps`, and a PDF
-/// can have one. Options the encoder refuses count as holding it.
+/// form is an older version's, which embeds the images, an EPS file has one with `editableEps`, and a
+/// PDF can have one. Options the encoder refuses count as holding it.
 pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
     match format {
         "vectorcraft" | "template" => {
@@ -299,7 +299,7 @@ pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
         }
         "ai" | "ait" => {
             let version = super::format(format).and_then(|f| super::legacy_ai::editing_version(cmd, f, p).ok());
-            p.get("editingData").and_then(Value::as_bool) != Some(false) && version != Some(vectorcraft_eps::AiVersion::V14)
+            p.get("editingData").and_then(Value::as_bool) != Some(false) && version.is_none_or(|v| v.number().is_none())
         }
         "eps" => p.get("editableEps").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
         "pdf" => true,
@@ -359,6 +359,11 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
     f()
+}
+
+/// The limit [`with_read_limit`] set on the calling thread, to set on a thread that reads for it.
+pub(crate) fn read_limit() -> Option<usize> {
+    READ_LIMIT.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

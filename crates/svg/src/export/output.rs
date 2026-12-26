@@ -232,10 +232,11 @@ impl Writer<'_> {
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker.
+    /// as `data-*` attributes. Sublayers also retain their import marker. An element written without
+    /// the object's identity still says that it blends with the art below ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
         if self.anonymous || self.suppress_identity {
-            return String::new();
+            return self.mixes(n).to_string();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
         if self.opts.editor_markers {
@@ -383,9 +384,13 @@ impl Writer<'_> {
         }
     }
 
+    /// `m` as an SVG `matrix(…)`. Its scale and skew multiply coordinates (an image's pixels among
+    /// them), so they take four more decimals than a coordinate: art up to 10,000 units wide keeps
+    /// its size within the rounding of one.
     pub(super) fn matrix(&self, m: Affine) -> String {
-        let c = m.as_coeffs();
-        format!("matrix({} {} {} {} {} {})", self.num(c[0]), self.num(c[1]), self.num(c[2]), self.num(c[3]), self.num(c[4]), self.num(c[5]))
+        let [a, b, c, d, e, f] = m.as_coeffs();
+        let [a, b, c, d] = [a, b, c, d].map(|v| fmt_num(v, self.decimals.saturating_add(4)));
+        format!("matrix({a} {b} {c} {d} {} {})", self.num(e), self.num(f))
     }
 
     /// How style properties are written: the styling option, but SVG Tiny has presentation

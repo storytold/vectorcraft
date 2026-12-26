@@ -3,11 +3,13 @@ use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::stretched::same_ctm;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
+    LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
+use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
 
@@ -43,11 +45,217 @@ pub(super) struct Frame {
     /// The group each child was drawn in, where the frame's art goes when the frame dissolves
     /// into its parent (a layer's form drawing its sublayers' forms).
     pub(super) child_groups: Vec<Option<usize>>,
+    /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
+    pub(super) painted: Painted,
+    pub(super) measured: usize,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![] }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+    }
+}
+
+/// Boxes that hold all of some art.
+#[derive(Clone, Default)]
+pub(super) struct Painted(Vec<Rect>);
+
+impl Painted {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    const MAX: usize = 64;
+
+    pub(super) fn add(&mut self, r: Rect) {
+        match self.0.get_mut(Self::MAX - 1) {
+            Some(last) => *last = last.union(r),
+            None => self.0.push(r),
+        }
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        other.0.iter().for_each(|r| self.add(*r));
+    }
+
+    /// May some of the art be in `r`?
+    pub(super) fn meets(&self, r: Rect) -> bool {
+        self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
+    }
+}
+
+/// What a copy of a soft mask holds: its objects, with those of the masks in its art, and their points.
+#[derive(Clone, Copy)]
+pub(super) struct MaskCopy {
+    pub(super) objects: usize,
+    pub(super) points: usize,
+}
+
+/// The text object that an object drawn through a soft mask is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OfText {
+    /// It is no line of type.
+    No,
+    /// A line of type whose text object is not told from the others.
+    Untold,
+    /// A line of type of the text object with this number.
+    Object(usize),
+}
+
+impl OfText {
+    /// May the two be of one text object, whose type is one element, in which nothing shows through (ISO
+    /// 32000-1, 9.3.8)?
+    pub(super) fn may_be_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => self != Self::No && other != Self::No,
+        }
+    }
+}
+
+/// The objects drawn one after another through a soft mask of the graphics state that get one mask
+/// together ([`Builder::push_masked`]).
+#[derive(Default)]
+pub(super) struct MaskedRun {
+    pub(super) art: Vec<Arc<Node>>,
+    /// Boxes that hold all the first `measured` of `art` paint, each with the text object it is of.
+    boxes: Vec<(Rect, OfText)>,
+    measured: usize,
+}
+
+impl MaskedRun {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    pub(super) const MAX_BOXES: usize = 1024;
+
+    /// The objects not measured yet.
+    pub(super) fn unmeasured(&self) -> &[Arc<Node>] {
+        self.art.get(self.measured..).unwrap_or_default()
+    }
+
+    /// Takes the boxes of all the objects not measured yet.
+    pub(super) fn measure(&mut self, boxes: Vec<(Rect, OfText)>) {
+        self.measured = self.art.len();
+        for (r, text) in boxes {
+            match self.boxes.get_mut(Self::MAX_BOXES - 1) {
+                Some((last, of)) => {
+                    *last = last.union(r);
+                    if *of != text {
+                        *of = OfText::No;
+                    }
+                }
+                None => self.boxes.push((r, text)),
+            }
+        }
+    }
+
+    /// May an object that is of `text` and paints in `r` paint over a measured one that is not of its text
+    /// object? Not where they only touch, within a hundredth of a point.
+    pub(super) fn meets(&self, r: Rect, text: OfText) -> bool {
+        let over = |a: &Rect| a.x0 + 0.01 < r.x1 && r.x0 + 0.01 < a.x1 && a.y0 + 0.01 < r.y1 && r.y0 + 0.01 < a.y1;
+        self.boxes.iter().any(|(a, of)| over(a) && !of.may_be_with(text))
+    }
+}
+
+/// A convex polygon in opaque colors, as its corners: nothing below shows through it.
+pub(super) struct Cover(Vec<Point>);
+
+impl Cover {
+    /// How many anchors a path that is looked at has at most: enough for a circle drawn as lines.
+    pub(super) const MAX_ANCHORS: usize = 64;
+
+    /// The convex polygon that `path` is. `None`: it is not one, or has too many anchors to be read.
+    pub(super) fn new(path: &PathData) -> Option<Self> {
+        let [outline] = path.subpaths.as_slice() else { return None };
+        if outline.anchors.is_empty() || outline.anchors.len() > Self::MAX_ANCHORS {
+            return None;
+        }
+        let mut corners: Vec<Point> = outline.anchors.iter().map(|a| a.p).collect();
+        let middle = (corners.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / corners.len() as f64).to_point();
+        // Every convex polygon holds the middle of its corners.
+        if !craft_geom::hit::polygon_covers_rect(&path.to_bezpath(), Rect::from_points(middle, middle), 0.0) {
+            return None;
+        }
+        if sides(&corners).map(|(a, b)| (b - a).cross(middle - a)).sum::<f64>() < 0.0 {
+            corners.reverse();
+        }
+        Some(Self(corners))
+    }
+
+    /// How many corners a test ([`Self::hides`]) reads.
+    pub(super) fn corners(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Does the polygon cover all of `r`, but for a hundredth of a point?
+    pub(super) fn hides(&self, r: Rect) -> bool {
+        let r = r.inflate(-0.01, -0.01);
+        let all = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        sides(&self.0).all(|(a, b)| all.iter().all(|p| (b - a).cross(*p - a) >= 0.0))
+    }
+}
+
+/// The sides of the polygon of `corners`, each from a corner to the next.
+fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
+    corners.iter().copied().zip(corners.iter().copied().cycle().skip(1))
+}
+
+/// The transparency groups open now, as far as knockout goes.
+#[derive(Default)]
+pub(super) struct OpenGroups {
+    /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
+    groups: Vec<(bool, bool)>,
+    /// The interpreter asked about a group in a knockout group ([`Self::ask`]) and has not begun it.
+    asked: bool,
+    /// The groups drawn without a layer that have a frame of their own: how many clips were open round
+    /// each.
+    pub(super) layerless: Vec<usize>,
+}
+
+impl OpenGroups {
+    /// The groups for a reading of its own whose art goes in the innermost group: one that is no
+    /// knockout group, in a knockout group if these are.
+    pub(super) fn inside(&self) -> Self {
+        Self { groups: vec![(false, self.in_knockout())], ..Self::default() }
+    }
+
+    pub(super) fn push(&mut self) {
+        self.asked = false;
+        let inside = self.in_knockout();
+        self.groups.push((false, inside));
+    }
+
+    pub(super) fn pop(&mut self) {
+        self.groups.pop();
+    }
+
+    /// The innermost group is a knockout group.
+    pub(super) fn set_knockout(&mut self) {
+        if let Some((knockout, _)) = self.groups.last_mut() {
+            *knockout = true;
+        }
+    }
+
+    /// Is the innermost group a knockout group, so that what is drawn now is an element of it?
+    pub(super) fn draws_elements(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, _)| *knockout)
+    }
+
+    /// Is one of the groups a knockout group?
+    pub(super) fn in_knockout(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
+    }
+
+    /// Are these the groups of a reading whose art goes in a knockout group outside it ([`Self::inside`])?
+    pub(super) fn read_in_knockout(&self) -> bool {
+        self.groups.first().is_some_and(|(_, inside)| *inside)
+    }
+
+    /// The interpreter is about to draw a transparency group (`Device::knockout_erase_wanted`).
+    pub(super) fn ask(&mut self) {
+        self.asked = self.draws_elements();
+    }
+
+    /// Is the clip that begins now the box of the group asked about ([`Self::ask`])? The interpreter
+    /// then draws it straight onto its parent: it tells a group with a layer before its box.
+    pub(super) fn begins_layerless(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 }
 
@@ -286,12 +494,21 @@ pub(super) struct PatternReading {
     pub(super) size: Option<f64>,
     /// How often the pattern was read and drew this art.
     pub(super) times: u32,
+    /// The blend mode that all of the art has ([`Builder::tiling`]), or Normal.
+    pub(super) blend: BlendMode,
+    /// Whether the objects painted with the swatch have that blend mode rather than its art.
+    pub(super) lifted: bool,
 }
 
 impl PatternReading {
     /// Is its art as it would be drawn for a pattern shown `enlarged` times larger?
     pub(super) fn fits(&self, enlarged: f64) -> bool {
         self.size.is_none_or(|s| s == enlarged)
+    }
+
+    /// The blend mode of an object painted with the swatch.
+    pub(super) fn object_blend(&self) -> BlendMode {
+        if self.lifted { self.blend } else { BlendMode::Normal }
     }
 }
 
@@ -310,6 +527,7 @@ pub(super) struct OpenType {
     parked: Vec<(TextLine, Vec<GlyphRun>)>,
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
+    fill_pass: crate::import_text::FillPass,
     /// The glyphs of a span that wait for its end.
     waiting: Vec<SpanGlyph>,
     /// How many of the import's objects are set aside for all of it.
@@ -331,6 +549,7 @@ impl Builder<'_> {
             parked: std::mem::take(&mut self.parked),
             held: std::mem::take(&mut self.held),
             lost: self.lost.take(),
+            fill_pass: std::mem::take(&mut self.fill_pass),
         }
     }
 
@@ -349,9 +568,13 @@ impl Builder<'_> {
     pub(super) fn give_back_type(&mut self, t: OpenType) {
         self.objects_left += t.objects;
         self.actual.give_back_waiting(t.waiting);
-        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost) = (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost);
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost, self.fill_pass) =
+            (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost, t.fill_pass);
     }
 }
+
+/// The node of a filled path, its outline, and the optional content group it was drawn in.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>);
 
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
@@ -359,9 +582,13 @@ pub(super) struct Saved {
     pub(super) root_groups: Vec<Option<usize>>,
     pub(super) blend: BlendMode,
     pub(super) mask: Option<Arc<MaskSpec>>,
+    pub(super) masked: MaskedRun,
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
+    pub(super) open_groups: OpenGroups,
+    /// `None` for the reading of a type 3 glyph, which draws on the page.
+    pub(super) last_fill: Option<LastFill>,
 }
 
 pub(super) struct Builder<'p> {
@@ -435,6 +662,8 @@ pub(super) struct Builder<'p> {
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
+    /// Whether this app wrote the file ([`crate::file_info::written_here`]).
+    pub(super) written_here: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
@@ -476,18 +705,45 @@ pub(super) struct Builder<'p> {
     pub(super) versions: HashMap<u128, Option<String>>,
     /// The soft mask of the graphics state, the art drawn through it so far, and the masks read.
     pub(super) mask: Option<Arc<MaskSpec>>,
-    pub(super) masked: Vec<Arc<Node>>,
+    pub(super) masked: MaskedRun,
+    /// The masks read that are not only black and white, by their art ([`Builder::note_gray`]).
+    pub(super) gray_masks: HashSet<NodeId>,
+    /// What a copy of each mask holds, by its art ([`Builder::fresh_mask`]).
+    pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
     /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
     pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
-    /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
+    /// Pattern swatches made, and per (pattern, stroke) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
     pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
+    /// The swatches of `patterns` whose cells blend with what is below the pattern.
+    pub(super) cell_blends: CellBlends,
+    /// The swatches of `patterns` whose art hides what is below each of its objects.
+    pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    pub(super) clip_anchors_left: usize,
+    /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
+    pub(super) mask_points_left: usize,
+    /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
+    pub(super) cover_corners_left: usize,
+    /// How many more open frames may be looked through ([`Builder::art_below`]).
+    pub(super) below_frames_left: usize,
+    pub(super) open_groups: OpenGroups,
+    /// The groups with nothing of their own that are among the art of the open knockout groups because
+    /// their objects may show through each other, and the optional content group of each object
+    /// ([`Builder::knockout_elements`]).
+    pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
+    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
+    /// not a soft mask of the graphics state.
+    pub(super) image_masks: HashSet<NodeId>,
+    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
+    /// ([`Builder::fill_stencil`]).
+    pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
@@ -509,8 +765,13 @@ pub(super) struct Builder<'p> {
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
     pub(super) white_images: bool,
-    /// The last filled path: its node and its outline (a stroke of the same outline joins it).
-    pub(super) last_fill: Option<(NodeId, BezPath)>,
+    /// Reading the art of a soft mask whose colors are then changed object by object: an alpha mask turns
+    /// white, and a transfer function maps each color. The cells of patterns, which stay as they are,
+    /// keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
+    pub(super) keeps_cells: bool,
+    /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
+    /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
+    pub(super) last_fill: Option<LastFill>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
     /// Which page each object is on, and which are clipped to it.

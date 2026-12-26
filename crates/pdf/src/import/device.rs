@@ -10,7 +10,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
+    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
+    tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -61,6 +62,24 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
     (!off_page(outline.bounding_box())).then_some(outline)
 }
 
+/// Adds the stroke `st` along `path` to `fill`, the object filled with that path. The two are objects
+/// drawn one after the other in the file, each with the blend mode that `fill` has, so (`rows`) the fill
+/// and the stroke take it, and the stroke blends with the fill ([`Builder::blends_rows`]). Else the stroke
+/// replaces the fill, and the object keeps the blend mode.
+fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: bool) {
+    // The stroke's outline: closing it changes the stroke, not the fill.
+    if let Some(p) = fill.path_data_mut() {
+        *p = path;
+    }
+    if rows {
+        st.blend = std::mem::replace(&mut fill.blend, BlendMode::Normal);
+        if let Some(f) = fill.appearance.fill_mut() {
+            f.blend = st.blend;
+        }
+    }
+    fill.appearance.items.push(AppearanceItem::Stroke(st));
+}
+
 impl Builder<'_> {
     /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
     /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
@@ -72,19 +91,21 @@ impl Builder<'_> {
         !self.scan.shadings.is_empty() && [self.view, self.clipped_view()].iter().any(|fill| same_rect(area, *fill, 0.1))
     }
 
-    /// The object just filled with the path `bp` itself, unstroked and under the same mask and blend
-    /// mode, which a stroke along `bp` belongs to. The fill is forgotten.
+    /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
+    /// under the same mask and blend mode, which a stroke along `bp` belongs to. The fill is forgotten.
     fn take_filled(&mut self, bp: &BezPath) -> Option<&mut Node> {
-        let (id, outline) = self.last_fill.take()?;
+        let current = self.current_group();
+        let (id, outline, _) = self.last_fill.take().filter(|(_, _, group)| *group == current)?;
         let blend = self.blend;
         let last = match self.mask {
-            Some(_) => self.masked.last_mut(),
+            Some(_) => self.masked.art.last_mut(),
             None => self.stack.last_mut().and_then(|f| f.children.last_mut()),
         }?;
-        // Opacity or a mask of its own came from a transparency group the fill was drawn in and the
-        // stroke wasn't.
+        // Opacity, isolation or a mask of its own came from a transparency group the fill was drawn in
+        // and the stroke wasn't.
         let same = last.id == id
             && last.blend == blend
+            && !last.isolate
             && last.opacity == 1.0
             && last.extras().mask.is_none()
             && last.appearance.stroke().is_none()
@@ -96,6 +117,30 @@ impl Builder<'_> {
     /// draws.
     fn clipped_view(&self) -> craft_geom::Rect {
         self.clips.last().map_or(self.view, |(area, _)| *area)
+    }
+
+    /// The innermost clip ends.
+    fn close_clip(&mut self) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
+            return;
+        }
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
     }
 
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
@@ -231,7 +276,18 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         let pd = PathData::from_bezpath(&bp);
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
-        let (paint, opacity) = self.paint(paint, stroke, walked);
+        let tiled = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(_)));
+        let (paint, opacity, cell_blend) = self.path_paint(paint, stroke, walked);
+        // A stroke in a see-through or blending tiling pattern blends with the fill of its path or replaces
+        // it, so the two stay apart. A cell that only shows what is below it does so on the fill of one
+        // object too, but in a knockout group it replaces the fill. A soft mask applies to the two one after
+        // the other.
+        let in_knockout = self.open_groups.draws_elements();
+        let shows = |cell: &String| self.cell_blends.contains_key(cell) || (in_knockout && !self.opaque_cells.contains(cell));
+        let apart = self.masks_stroke_apart()
+            || (tiled
+                && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern))));
+        let rows = self.blends_rows();
         // How large the stroke is, or the area it paints instead.
         let mean = mean_scale(transform);
         let (scales, mut outline) = match draw_mode {
@@ -243,7 +299,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     if self.follows_glyph(&bp) {
                         let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
                         st.overprint = overprint;
-                        let n = self.unpainted_line(bp, st);
+                        let mut n = self.unpainted_line(bp, st);
+                        n.blend = cell_blend;
                         self.push_node(n);
                     }
                     return;
@@ -282,7 +339,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                     *r = fill_rule(*rule);
                 }
-                self.last_fill = Some((n.id, bp));
+                n.blend = cell_blend;
+                self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group()));
                 let n = wrap(self, n);
                 self.push_node(n);
             }
@@ -297,22 +355,21 @@ impl<'a> Device<'a> for Builder<'_> {
                     }
                     // The type's stroke of the mean weight would not reach the page as the strip does.
                     let along = (!strip).then_some(bp);
-                    let n = self.line_outline(&outline, along, st);
+                    let mut n = self.line_outline(&outline, along, st);
+                    n.blend = cell_blend;
                     let n = wrap(self, n);
                     self.push_node(n);
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
                 // of the same outline) becomes one object: a path with a fill and a live stroke.
-                if let Some(last) = filled {
-                    // The stroke's outline: closing it changes the stroke, not the fill.
-                    if let Some(p) = last.path_data_mut() {
-                        *p = pd;
-                    }
-                    last.appearance.items.push(AppearanceItem::Stroke(st));
+                if let Some(last) = filled.filter(|_| !apart) {
+                    stroke_filled(last, pd, st, rows);
+                    self.warn_shared_mask();
                     return;
                 }
-                let n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+                let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+                n.blend = cell_blend;
                 let n = wrap(self, n);
                 self.push_node(n);
             }
@@ -320,6 +377,11 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        if self.open_groups.begins_layerless() {
+            let clips = self.clips.len();
+            self.open_groups.layerless.push(clips);
+            self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
         let path = &clip_path.path;
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
@@ -361,6 +423,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
         let opacity = opacity_in_range(opacity);
+        self.open_groups.push();
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
@@ -651,33 +714,25 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
-        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
-        // no unpainted path.
-        if !to_box || self.clip_pair.ended_empty() {
-            self.flush();
-        }
-        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
-            // The inner clip of a pair: the outer one closes next.
-            self.pop_frame();
-            return;
-        }
-        let unpainted = self.clip_pair.closes(self.frame_len());
-        if !to_box {
-            self.pop_frame();
-        }
-        if let Some((path, rule)) = unpainted {
-            let path = PathData::from_bezpath(&path);
-            let id = self.id();
-            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        self.close_clip();
+        if self.open_groups.layerless.last() == Some(&self.clips.len()) {
+            self.open_groups.layerless.pop();
+            self.pop_transparency_group();
         }
     }
 
-    // The interpreter tells the flags of a form's group right after pushing it. (It draws a group
-    // that adds nothing straight onto its parent, without pushing it.)
+    // The interpreter draws a group that adds nothing to the page straight onto its parent, without
+    // pushing it. In a knockout group it is one element all the same, so it gets a frame of its own.
+    fn knockout_erase_wanted(&mut self) -> bool {
+        self.open_groups.ask();
+        false
+    }
+
+    // The interpreter tells the flags of a form's group right after pushing it.
     fn set_knockout(&mut self) {
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
             *knockout = true;
+            self.open_groups.set_knockout();
         }
     }
 
