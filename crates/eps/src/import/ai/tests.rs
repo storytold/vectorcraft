@@ -18086,16 +18086,21 @@ fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
         symbols(&symbol("Blend", &near.replacen(&red, &format!("{red}{mask}"), 1), 5))
     };
     // After a layer, instances of the symbol may be made already: the layers aren't read.
-    // Beside a page that is read in their place, the symbols aren't read either.
+    // Beside a page that is read in their place, the symbols aren't read either, unless the page is
+    // drawn at the size of the data: the blend stays live there.
     let after_layer = |shown: &str| {
         let data = stream(&format!("{DOTS}{}{}%AI24_LargeCanvasScale: 10\n", defs_with(shown), layer(&dot())));
-        let beside = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut Names::default(), |_| None);
-        (super::read(data.as_bytes(), false).map(|s| s.doc.symbols.len()), beside.is_some())
+        let beside = |scaled: bool| {
+            let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut Names::default(), |k| scaled.then_some(k));
+            read.map(|s| s.symbols.iter().map(|(s, _)| blends_and_steps(&s.art).0).collect::<Vec<_>>())
+        };
+        (super::read(data.as_bytes(), false).map(|s| s.doc.symbols.len()), beside(true), beside(false))
     };
-    assert_eq!(after_layer(&dot()), (Ok(1), true));
-    let (layers, beside) = after_layer(&dotted);
+    assert_eq!(after_layer(&dot()), (Ok(1), Some(vec![0]), Some(vec![1])));
+    let (layers, beside, unscaled) = after_layer(&dotted);
     let e = layers.err().unwrap_or_default();
-    assert!(e.contains("large canvas scale") && !beside, "{e}, {beside}");
+    assert!(e.contains("large canvas scale") && beside.is_none(), "{e}, {beside:?}");
+    assert_eq!(unscaled, Some(vec![1]), "drawn at the size of the data");
     for (what, shown, declared, late, kept, drawn) in [
         ("a pattern", &dotted, 10, false, 0, false),
         ("a pattern, then the scale", &dotted, 10, true, 0, false),
