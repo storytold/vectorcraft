@@ -96,7 +96,7 @@ pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask or an instance written as its symbol's art, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has geometry effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -582,6 +582,8 @@ pub(super) struct Writer<'a> {
     instance_entries: Option<(vectorcraft_doc::NodeId, String)>,
     /// The objects that may be written with an art style, as they were before baking, by id
     /// ([`styles::styled_objects`]).
+    /// Those of an instance's art and of an envelope's contents are among them while these are written
+    /// ([`Self::lend_styles`]).
     pub(super) styled: HashMap<NodeId, Arc<Node>>,
     /// The type in each symbol's art and the objects of the opacity masks' art there and in each
     /// pattern's tile art that may be written with an art style, by the symbol's or pattern's name
@@ -671,6 +673,9 @@ pub(super) struct Writer<'a> {
     /// Writing a graph's art with its records ([`Self::graph_records`]): a graph inside it is written
     /// as its art.
     in_graph: bool,
+    /// The value of [`Self::nest`] in the art of a symbol whose instance on the layers is written as
+    /// that art ([`Self::instance_art`]).
+    instance_nest: Option<u32>,
     /// The `Go` line the next object, a graph's series group, is followed by.
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
@@ -886,6 +891,7 @@ impl<'a> Writer<'a> {
             shown: vec![],
             windowed: None,
             in_graph: false,
+            instance_nest: None,
             series_tag: None,
             graph_tags: vec![],
             designs: crate::ai_graph::Designs::new(doc),
@@ -1428,7 +1434,8 @@ impl<'a> Writer<'a> {
     /// One object ([`Self::object`]). An object that baking made of a symbol instance is a copy of the
     /// symbol's art ([`Self::copied`]) with the instance's own name and opacity mask, which are no
     /// part of the copy. When the art is left out, they stay on an empty group, as an instance's that
-    /// is written as its art do.
+    /// is written as its art do. On the layers, type in the copy that baking left as it is keeps its art
+    /// styles ([`styles::styled_copies`]).
     fn node(&mut self, n: &Node) {
         let around = self.copied;
         let baked = !matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.instances.contains(&n.id);
@@ -1439,7 +1446,10 @@ impl<'a> Writer<'a> {
         if self.made_art_left_out(n) {
             self.object(&copies::emptied(n), around);
         } else {
+            let lent = if self.on_live_layers() { styles::styled_copies(&[Arc::new(n.clone())]) } else { HashMap::new() };
+            let lent = self.lend_styles(lent);
             self.object(n, around);
+            self.styles_back(lent);
         }
         self.copied = around;
     }
@@ -1466,8 +1476,9 @@ impl<'a> Writer<'a> {
         }
         // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
         // outside art cut to a clipping object: with its art style, when it has one (type on the
-        // layers only, and nothing of a graph written as a graph but its opacity masks' art). So is
-        // type of its own in a symbol's art.
+        // layers only, and nothing of a graph written as a graph but its type and its opacity masks'
+        // art). So is type of its own in a symbol's art, in an instance written as its art and in an
+        // envelope's contents.
         if !self.in_look && self.clip.is_none() {
             let placed = (self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest));
             let drawn_graph = graph.is_some() || (self.in_graph && self.mask_level.is_none());
@@ -1583,12 +1594,13 @@ impl<'a> Writer<'a> {
                         art.visible = true;
                         art.locked = false;
                         art.name = None;
+                        let on_layers = self.on_live_layers();
                         self.nest += 1;
                         self.drawn += 1;
                         self.copied += 1;
                         let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                         let copy = self.copy_start();
-                        self.node(&art);
+                        self.instance_art(art, on_layers);
                         self.copy_whole(copy);
                         self.expanded_mask_art = expanded_mask_art;
                         self.copied -= 1;
@@ -1664,8 +1676,8 @@ impl<'a> Writer<'a> {
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
     /// graph, and without an art style anywhere in it but on type, on objects whose style only
     /// holds their fills and strokes ([`styles::only_stacked`]) and on images with other effects than
-    /// a Warp alone ([`styles::live_effects_image`]): these are written without one there
-    /// ([`Self::with_style`]). `None` when it is written as its art.
+    /// a Warp alone ([`styles::live_effects_image`]): all of these but type are written without one
+    /// there ([`Self::with_style`]). `None` when it is written as its art.
     /// They come with the definitions of its graph designs ([`Self::design_texts`]).
     fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {

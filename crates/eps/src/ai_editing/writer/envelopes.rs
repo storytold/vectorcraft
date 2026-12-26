@@ -24,6 +24,7 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{Node, NodeKind};
 
+use super::styles::{StyledMap, styled_contents};
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
 use crate::ps;
@@ -452,8 +453,12 @@ impl Writer<'_> {
     }
 
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
-    /// they are in its dictionary, where the reader reads a copy of each text object.
+    /// they are in its dictionary, where the reader reads a copy of each text object. Outside symbols'
+    /// art and large canvases, type with solid fills and strokes of its own is written with its art
+    /// style ([`styled_contents`]).
     fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
+        let lent = if self.in_symbol || !self.symbols_live { StyledMap::new() } else { styled_contents(content) };
+        let lent = self.lend_styles(lent);
         let previous = self.contents_level;
         let level = (self.hidden, self.nest);
         for c in content {
@@ -461,6 +466,7 @@ impl Writer<'_> {
             self.node(c);
         }
         self.contents_level = previous;
+        self.styles_back(lent);
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its

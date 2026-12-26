@@ -74,6 +74,9 @@ pub(in crate::ai_editing) fn styled_layer_type(doc: &Document) -> StyledMap {
 /// The objects that may be written with an art style, by id, as they are before baking.
 pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 
+/// The ids of the objects that [`Writer::lend_styles`] added, each with the object it took the place of.
+pub(super) type LentStyles = Vec<(NodeId, Option<Arc<Node>>)>;
+
 /// The type in each of `doc`'s symbols' art, by symbol name, and the objects of the opacity masks' art
 /// there and in each of its patterns' tile art, by pattern name, that may be written with an art
 /// style, as [`styled_objects`] finds them on the layers. A definition's other objects outside its
@@ -127,6 +130,33 @@ fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> Styled
     }
     let mut out = HashMap::new();
     walk(nodes, own, masks, false, &mut out);
+    out
+}
+
+/// The type of `nodes`, a copy of a symbol's art, that may be written with an art style
+/// ([`styled_objects`]), by id. Type that baking would change is left out, because its drawn look
+/// isn't baked, and so is type whose id other objects there have, as the pieces that 9-slice guides
+/// cut it into do.
+pub(super) fn styled_copies(nodes: &[Arc<Node>]) -> StyledMap {
+    let mut out = styled_in(nodes, is_type, false);
+    out.retain(|_, n| !vectorcraft_effects::needs_bake(n));
+    let (mut seen, mut stack) = (HashSet::new(), nodes.iter().collect::<Vec<_>>());
+    while let Some(n) = stack.pop().filter(|_| !out.is_empty()) {
+        if !seen.insert(n.id) {
+            out.remove(&n.id);
+        }
+        stack.extend(n.children().into_iter().flatten());
+    }
+    out
+}
+
+/// The type of `nodes`, an envelope's contents, that may be written with an art style: type whose own
+/// fills and strokes are solid colors, without effects. The reader compares the envelope with its
+/// drawn art, which holds no shadow, glow, feather or blur, and draws gradients as one color.
+pub(super) fn styled_contents(nodes: &[Arc<Node>]) -> StyledMap {
+    let solid = |i: &AppearanceItem| i.effects().is_empty() && (i.paint().is_none() || i.paint().color().is_some());
+    let mut out = styled_copies(nodes);
+    out.retain(|_, n| n.appearance.effects.is_empty() && n.appearance.items.iter().all(solid));
     out
 }
 
@@ -1302,8 +1332,8 @@ impl Writer<'_> {
     /// ([`Self::applied_style`]). `false`, with nothing written, when it has neither style, or when
     /// such a group doesn't fit within the object limit with its style, which writes its pieces
     /// twice ([`Self::with_applied_style`]). With `in_graph`, `n` is a graph written with its
-    /// records, or in the art of one, which holds no styled object but type, written without its
-    /// style there ([`Self::graph_records`]).
+    /// records, or in the art of one, where only type has its style ([`Self::graph_records`],
+    /// [`Self::keeps_type_styles`]).
     pub(super) fn with_any_style(&mut self, n: &Node, in_graph: bool) -> bool {
         if let Some(orig) = self.styled.get(&n.id).cloned() {
             let left = self.check_left(n, &orig);
@@ -1312,7 +1342,7 @@ impl Writer<'_> {
             }
             // The images its effects made of it have its id: a style isn't looked for on each. It is
             // looked for again when the art it is in is taken out and written once more. In a graph
-            // written as a graph none is looked for at all.
+            // written as a graph none is looked for on images.
             if shaped_image(&orig) && !(self.in_graph && self.hidden == 0) {
                 let entry = self.styled.remove(&orig.id);
                 self.node(n);
@@ -1501,14 +1531,14 @@ impl Writer<'_> {
     /// warning ([`Self::check_left`]), or the type's look or stub is
     /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
     /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
-    /// effects is its [`pieces`]. Type is written with a style on the layers, outside the art of a
-    /// graph written as a graph, and in a symbol's own art ([`Self::in_symbols_own_art`]), but not in
-    /// opacity masks, and only when the text document
+    /// effects is its [`pieces`]. Type is written with a style on the layers, in a symbol's own art
+    /// ([`Self::in_symbols_own_art`]) and, outside threads, where [`Self::keeps_type_styles`] tells, but
+    /// not in opacity masks, and only when the text document
     /// holds its story ([`Self::styled_type`]), which is taken out again when it isn't written with a
     /// style, or that of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines
     /// the type is written as without one have its id. Type that baking made into its outlines warns
-    /// here when it is written as them. Other objects of a graph written as a graph have no style
-    /// either, outside its opacity masks' art.
+    /// here when it is written as them. Other objects of a graph written as a graph have no style,
+    /// outside its opacity masks' art.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             if self.in_graph && self.hidden == 0 {
@@ -1554,7 +1584,15 @@ impl Writer<'_> {
         }
         self.styled.remove(&orig.id);
         let mut name = None;
-        if (on_layers || self.in_symbols_own_art()) && type_style_reads(orig) {
+        let lent = self.keeps_type_styles() && self.thread_of(orig.id).is_none();
+        let placed = on_layers || self.in_symbols_own_art() || lent;
+        if placed && type_style_reads(orig) {
+            // Type that baking leaves with an appearance of its own takes two objects at least, as type
+            // with a style and as outlines: without room for them it is left out before it is laid out.
+            // A copy of art that holds it keeps what fits, as it does when outlines have no room.
+            if lent && !self.has_room(2) && !texts::plain(n) {
+                return !self.take_objects(2);
+            }
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
             // As for the objects above.
@@ -1587,12 +1625,73 @@ impl Writer<'_> {
         self.in_symbol && self.symbols_live && self.hidden == 0 && self.nest == 1
     }
 
+    /// Is the art being written on the layers that of the document or of a symbol whose instance is
+    /// written as its art ([`Self::instance_art`]), outside graphs written as graphs, art cut to a
+    /// clipping object and drawn looks, and not on a large canvas?
+    pub(super) fn on_live_layers(&self) -> bool {
+        let level = self.nest == 0 || self.instance_nest == Some(self.nest);
+        level && self.hidden == 0 && !self.in_symbol && !self.in_graph && !self.in_look && self.clip.is_none() && self.symbols_live
+    }
+
+    /// Is the art being written that of an instance on the layers written as its symbol's art, or the
+    /// contents of a live envelope outside symbols' art, whose type with a style is in
+    /// [`Self::styled`] while they are written ([`Self::lend_styles`])?
+    fn in_lent_art(&self) -> bool {
+        let level = (self.hidden, self.nest);
+        let instance = self.hidden == 0 && self.instance_nest == Some(self.nest);
+        !self.in_symbol && (instance || self.contents_level.is_some_and(|contents| contents.level == level))
+    }
+
+    /// The copies the reader makes of a text object written here: one in the contents that an
+    /// envelope's dictionary holds.
+    fn contents_copies(&self) -> usize {
+        let level = (self.hidden, self.nest);
+        usize::from(self.contents_level.is_some_and(|contents| contents.level == level && contents.copied))
+    }
+
+    /// Does type that isn't on the layers themselves nor in a symbol's own art keep its art style
+    /// where the art is being written: in lent art ([`Self::in_lent_art`]), and in a graph written as a
+    /// graph? A graph whose records give the style of its labels has no such type
+    /// ([`Self::graph_records`]).
+    fn keeps_type_styles(&self) -> bool {
+        let in_graph = self.in_graph && self.hidden == 0 && self.nest == 0 && !self.in_symbol;
+        in_graph || self.in_lent_art()
+    }
+
+    /// Add `lent` to the objects that may be written with an art style ([`Self::styled`]). Returns what
+    /// was there by the same ids, for [`Self::styles_back`].
+    pub(super) fn lend_styles(&mut self, lent: StyledMap) -> LentStyles {
+        lent.into_iter().map(|(id, n)| (id, self.styled.insert(id, n))).collect()
+    }
+
+    /// Take the objects of [`Self::lend_styles`] out again.
+    pub(super) fn styles_back(&mut self, lent: LentStyles) {
+        for (id, before) in lent {
+            match before {
+                Some(n) => self.styled.insert(id, n),
+                None => self.styled.remove(&id),
+            };
+        }
+    }
+
+    /// Write `art`, the art of a symbol as an instance places it, one level deeper than the instance:
+    /// when the instance is `on_layers` ([`Self::on_live_layers`]), its type keeps its art styles.
+    pub(super) fn instance_art(&mut self, art: Node, on_layers: bool) {
+        let art = Arc::new(art);
+        let lent = if on_layers { styled_copies(std::slice::from_ref(&art)) } else { StyledMap::new() };
+        let lent = self.lend_styles(lent);
+        let around = std::mem::replace(&mut self.instance_nest, on_layers.then_some(self.nest));
+        self.node(&art);
+        self.instance_nest = around;
+        self.styles_back(lent);
+    }
+
     /// Write `n` as type with its art style ([`Self::with_style`]) when it is type of its own in the art
     /// of the symbol being defined ([`Self::in_symbols_own_art`]) and is among the
-    /// [`styled_definitions`]. False, writing nothing, when it isn't, or has no style. The art is no
-    /// part of the graph that may first place the symbol.
+    /// [`styled_definitions`], or type in lent art ([`Self::in_lent_art`]). False, writing nothing, when
+    /// it isn't, or has no style. A symbol's art is no part of the graph that may first place it.
     pub(super) fn styled_symbol_type(&mut self, n: &Node) -> bool {
-        if !self.in_symbols_own_art() {
+        if !self.in_symbols_own_art() && !self.in_lent_art() {
             return false;
         }
         let orig = self.styled.get(&n.id).filter(|orig| is_type(orig)).cloned();
@@ -1783,8 +1882,10 @@ impl Writer<'_> {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
-            _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
+            _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text) + self.contents_copies()),
         };
+        // The type's text counts in a copy of art, as [`Self::text`] counts it.
+        let text = typed.map_or(0, |typed| texts::stub_anchors(&typed.text).saturating_add(vectorcraft_brush::type_size(&typed.text)));
         let (copied, linked_file) = if let NodeKind::Image(im) = &orig.kind {
             let im = self.doc.shown_image(orig, im);
             let placed = self.image_placed(&im);
@@ -1793,7 +1894,7 @@ impl Writer<'_> {
             (false, false)
         };
         let charges = self.charges();
-        if !self.take_art(1 + own, long_text(name.len())) {
+        if !self.take_art(1 + own, long_text(name.len()).saturating_add(text)) {
             return Styling::NoRoom;
         }
         let shaped = shaped_image(orig);
@@ -1821,7 +1922,8 @@ impl Writer<'_> {
             .and_then(|i| self.styles.known.get(*i))
             .is_some_and(|(p, _)| p == name);
         if linked {
-            self.styles.links_written += 1;
+            // [`style_links`] counts the links in a symbol's art once, for its definition.
+            self.styles.links_written += usize::from(self.copied == 0);
         } else if brushed(orig) {
             self.brush_set.live_written += 1;
         }

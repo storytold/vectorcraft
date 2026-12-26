@@ -244,7 +244,8 @@ private editing data. VectorCraft:
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers, those of a large canvas
-  included, and type in a symbol's art outside its opacity masks, with fills, strokes
+  included, in a graph, in a symbol's art outside its opacity masks, in a symbol instance on the layers that is written as
+  that art, and in an envelope's contents (there with solid fills and strokes and without effects), with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
   object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
@@ -410,7 +411,8 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a graph, an envelope, an opacity mask or an instance written as its symbol's art or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has geometry
+  effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
