@@ -99,7 +99,7 @@ pub(super) fn landed(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewIn
     let drawing = !app.session.tool_wants_text()
         && (app.session.tool_busy()
             || app.session.tool_ends_on_escape(view)
-            || (app.session.tool_id() == "tangentCircle" && app.session.tool_claims_key(ToolKey::Escape, view)));
+            || (matches!(app.session.tool_id(), "tangentCircle" | "parallelOffset") && app.session.tool_claims_key(ToolKey::Escape, view)));
     app.canvas.touch_hold.landed = Some(Landed { step: newest_step(app), drawing });
 }
 

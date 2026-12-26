@@ -476,6 +476,7 @@ mod tests {
             "measureInspect",
             "parametricShape",
             "tangentCircle",
+            "parallelOffset",
         ];
         for id in tools {
             let name = tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);

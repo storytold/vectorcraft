@@ -372,6 +372,8 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("addon.pathtools.expandDashes", "dc-expand-dashes"),
     ("addon.pathtools.shape.convert", "dc-convert-parametric"),
     ("addon.pathtools.tangentCircle", "dc-tangent-circle-between"),
+    ("addon.pathtools.parallelOffset", "dc-parallel-offset"),
+    ("addon.pathtools.parallelOffsetTool", "dc-parallel-offset"),
     ("addon.pathtools.commonTangents", "dc-common-tangents"),
     ("addon.pathtools.boundingRectangle", "dc-bounding-rectangle"),
     ("addon.pathtools.boundingCircle", "dc-bounding-circle"),
