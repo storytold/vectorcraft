@@ -18726,16 +18726,17 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
         (vec![bloat(50.0), slant(0)], false),
     ] {
         // A fill's own effects are drawn after the whole style's, so a style warns alike with its
-        // last effect on the fill.
+        // last effect on the fill. A Convert to Shape there isn't read, so that style is left out.
         let (last, first) = effects.split_last().unwrap();
         for (whole, own) in [(effects.clone(), vec![]), (first.to_vec(), vec![last.clone()])] {
             let what = format!("{whole:?}, on the fill {own:?}");
+            let left_out = own.iter().any(|e| e.id.starts_with("convertToShape."));
             let mut doc = Document::new(200.0, 100.0);
             let fill = AppearanceItem::Fill(FillLayer { effects: own, ..FillLayer::new(black_fill()) });
             let ap = Appearance { items: vec![fill], effects: whole, ..Appearance::default() };
             *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Two", ap)];
             let out = export_ai_editing(&doc, &opts()).unwrap();
-            assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{what}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_STYLES), left_out, "{what}: {:?}", out.warnings);
             assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), apart, "{what}: {:?}", out.warnings);
         }
     }
@@ -24274,7 +24275,8 @@ fn a_threaded_frame_with_crop_marks_has_no_text_variable() {
         t.xf = Affine::IDENTITY;
         t
     };
-    let (first, second) = (frame("First\n", 10.0), frame("Second", 110.0));
+    // The rest of the thread is written as its outlines, one path for this letter.
+    let (first, second) = (frame("First\n", 10.0), frame("L", 110.0));
     let second = text_node(&mut doc, second);
     doc.text_threads.push(vec![id, second.id]);
     put(&mut doc, second);

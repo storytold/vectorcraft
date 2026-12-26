@@ -1330,10 +1330,16 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// Glyph outline `o` added to the current path, unless the path would pass its most points.
+    /// Glyph outline `o` added to the current path, unless the path would pass its most points. A
+    /// `moveto` right before it only says where the type starts: the outline's own first move
+    /// replaces it (PLRM 3rd ed., `moveto`), so it leaves no lone point in the path.
     fn extend_path(&mut self, o: craft_geom::BezPath) -> Res {
+        use craft_geom::PathEl::MoveTo;
         if self.g.path.elements().len().saturating_add(o.elements().len()) > super::graphics::MAX_PATH {
             return Err(PsError::Limit("a path has too many points"));
+        }
+        if let (Some(MoveTo(_)), Some(MoveTo(_))) = (self.g.path.elements().last(), o.elements().first()) {
+            self.g.path.pop();
         }
         self.g.path.extend(o);
         Ok(())
