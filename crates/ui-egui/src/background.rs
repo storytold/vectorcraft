@@ -273,6 +273,12 @@ struct Queued {
     /// It runs the write of its document's save flow ([`Background::has_flow`]).
     #[cfg(not(target_arch = "wasm32"))]
     flow: bool,
+    /// Tells it apart from the other work in the queue, wherever it moves there.
+    #[cfg(not(target_arch = "wasm32"))]
+    id: u64,
+    /// Something follows the save it goes on with ([`Background::holds_followed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    followed: bool,
     /// The file-access scope of the request.
     scope: ScopeHandle,
     /// A control client asked for it.
@@ -302,6 +308,12 @@ pub struct Background {
     /// Jobs in the order they were started (the lane runs them in that order).
     pub jobs: Vec<Job>,
     next_id: u64,
+    /// The [`Queued::id`] of the work asked for last that waits or waited in the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_queued: u64,
+    /// How many saves and exports were put in the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_count: u64,
     /// Work started while this is set runs at once, whatever the preferences ([`in_foreground`]).
     foreground: bool,
     /// [`crate::state::UiState::status_sets`] right after Cancel Save set its line, or after a save
@@ -423,6 +435,22 @@ impl Background {
             before.into_iter().partition(|q| Some(q.doc) == doc && !q.key.is_empty() && q.key != "copy");
         self.from_queue = self.from_queue.map(|at| at.saturating_sub(waiting.len()));
         self.queue = before.into_iter().chain(queued).chain(waiting).chain(behind).collect();
+    }
+
+    /// Notes that something follows the save asked for last, which waits in the queue ([`Self::holds_followed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn follow_queued(&mut self) {
+        let last = self.last_queued;
+        if let Some(queued) = self.queue.iter_mut().find(|q| q.id == last) {
+            queued.followed = true;
+        }
+    }
+
+    /// Does a save of document `uid` that something follows still wait in the queue? Another save of the document that
+    /// ends or fails to start meanwhile is not the one it follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_followed(&self, uid: u64) -> bool {
+        self.queue.iter().any(|q| q.doc == uid && q.followed)
     }
 
     /// Notes that the copy just queued also waits while a save before it compares its file or asks about it.
@@ -746,7 +774,7 @@ pub(crate) fn ahead<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraft
         return f(app);
     }
     app.background.from_queue = Some(0);
-    // A panic caught further up still leaves the queue as it was.
+    // After a panic that is caught further up, later work waits behind the queued work again.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
     app.background.from_queue = None;
     r.unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -773,8 +801,10 @@ pub(crate) fn queue_once(
 ) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document")?.uid;
     may_queue(app)?;
-    let repeats = !app.automation_asked() && app.background.queue.iter().any(|q| q.doc == doc && q.key == key && !q.automated);
-    if !repeats {
+    let same = app.background.queue.iter().find(|q| q.doc == doc && q.key == key && !q.automated).map(|q| q.id);
+    if let Some(id) = same.filter(|_| !app.automation_asked()) {
+        app.background.last_queued = id;
+    } else {
         queue_for(app, doc, waits, kind, label, start);
         if let Some(added) = app.background.just_queued() {
             added.key = key;
@@ -797,6 +827,12 @@ pub(crate) fn queue_for(
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
     let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
+    #[cfg(not(target_arch = "wasm32"))]
+    let id = {
+        app.background.queued_count += 1;
+        app.background.last_queued = app.background.queued_count;
+        app.background.queued_count
+    };
     let queued = Queued {
         waits,
         kind,
@@ -807,6 +843,10 @@ pub(crate) fn queue_for(
         key: String::new(),
         #[cfg(not(target_arch = "wasm32"))]
         flow: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        id,
+        #[cfg(not(target_arch = "wasm32"))]
+        followed: false,
         scope,
         automated,
         after_reply,
@@ -852,7 +892,9 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
     // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it, and one
     // whose question a package waits for.
     #[cfg(not(target_arch = "wasm32"))]
-    let busy = busy || (!queued.key.is_empty() && (crate::io::save::flow_asks(app, queued.doc) || crate::io::save::asked(app, queued.doc)));
+    let busy = busy
+        || !queued.key.is_empty()
+            && (crate::io::save::flow_asks(app, queued.doc) || crate::io::save::asked(app, queued.doc) || app.file_asks.holds_save(queued.doc));
     !busy && !crate::io::save::held(app, queued.doc)
 }
 

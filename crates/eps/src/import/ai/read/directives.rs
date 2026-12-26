@@ -153,6 +153,9 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
+                // Art read so far may paint with the patterns of the styles this section replaces.
+                let painted: Vec<String> = self.style_patterns().cloned().collect();
+                self.painted_patterns.extend(painted);
                 self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
@@ -570,6 +573,10 @@ impl<'a> Reader<'a> {
         // Both open rasters and images dropped earlier leave the tile incomplete.
         let whole = whole && sub.raster.is_none() && !sub.images_incomplete && !without_foreign;
         let Some(head) = sub.pattern.take() else { return };
+        // A graph after this one that names it as its design takes the design this one defines.
+        self.graph_designs.remove(&head.name);
+        self.design_art.remove(&head.name);
+        self.built_designs.remove(&head.name);
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
         let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
             // A later definition owns the name even when its artwork cannot be kept.
@@ -606,6 +613,8 @@ impl<'a> Reader<'a> {
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
+        // A graph's design draws what reaches past the tile too.
+        self.design_art.insert(head.name.clone(), (art.clone(), tile));
         let art = self.cut_to_tile(art, tile);
         let mut def = PatternDef::new(&self.global_names.define(Global::Pattern, &head.name), art);
         def.tile = tile;
@@ -664,6 +673,7 @@ impl<'a> Reader<'a> {
             return art;
         }
         if self.nodes > MAX_NODES - 2 {
+            self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
             self.warn("a pattern's tile could not clip its art within the object limit");
             return art;
         }
@@ -1063,8 +1073,9 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
     /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
-    /// with drawn looks put back in them, listing the type beside type that lost its look, keeping
-    /// placed PDFs in symbols, cutting type into horizontal blocks and the styles of its runs
+    /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
+    /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
+    /// horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1075,14 +1086,19 @@ impl<'a> Reader<'a> {
         sub.dash_checks = self.dash_checks;
         sub.copy_checks = self.copy_checks;
         sub.look_comparisons = self.look_comparisons;
+        sub.type_cut_work = self.type_cut_work;
         sub.member_looks.left = self.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
-    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with whether it
-    /// left out a paint that waited for the color mode, which blacks it set and in which modes the
-    /// definitions left out for their clipping paths can be read.
+    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
+    /// the patterns its art paints with, whether it left out a paint that waited for the color mode,
+    /// which blacks it set and in which modes the definitions left out for their clipping paths can be
+    /// read.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
+        // The objects `sub` counted go on from this reader's, its designs among them.
+        self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));
         self.unset_black_dropped |= sub.unset_black_dropped;
         self.left_out_shared.merge(sub.left_out_shared);
         self.cmyk_black_set |= sub.cmyk_black_set;
@@ -1095,6 +1111,7 @@ impl<'a> Reader<'a> {
         self.dash_checks = sub.dash_checks;
         self.copy_checks = sub.copy_checks;
         self.look_comparisons = sub.look_comparisons;
+        self.type_cut_work = sub.type_cut_work;
         self.member_looks.left = sub.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }

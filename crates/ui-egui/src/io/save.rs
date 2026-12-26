@@ -744,6 +744,10 @@ pub(crate) fn run_followed(
             let asked = r.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| question(app, uid, v));
             let stage = if queued { Some(Stage::Queue) } else { asked.map(Stage::Asked) };
             if let Some(stage) = stage.or_else(|| flow_busy(app, uid).then_some(Stage::Flow)) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if stage == Stage::Queue {
+                    app.background.follow_queued();
+                }
                 app.saves.follows.insert(uid, Follow { then: follow, stage });
             }
         }
@@ -752,22 +756,27 @@ pub(crate) fn run_followed(
 }
 
 /// Document `uid`'s queued save has started and replied `r`: what follows it waits for the question that the save left
-/// behind or for the document's flow when that asks now, and is dropped when the save failed.
+/// behind or for the document's flow when that asks now, and is dropped when the save failed. What follows another save
+/// that still waits in the queue stays with that one.
 #[cfg(not(target_arch = "wasm32"))]
 fn left_queue(app: &mut VectorcraftApp, uid: u64, r: &Result<Value, String>) {
     let Ok(reply) = r else { return unfollow(app, uid) };
     let stage = question(app, uid, reply).map(Stage::Asked).or_else(|| flow_asks(app, uid).then_some(Stage::Flow));
     if let Some(stage) = stage
+        && !app.background.holds_followed(uid)
         && let Some(follow) = app.saves.follows.get_mut(&uid).filter(|f| f.stage == Stage::Queue)
     {
         follow.stage = stage;
     }
 }
 
-/// Drops what follows document `uid`'s queued save, which will not run.
+/// Drops what follows document `uid`'s queued save, which will not run. What follows another save that still waits in
+/// the queue stays.
 #[cfg(not(target_arch = "wasm32"))]
 fn unfollow(app: &mut VectorcraftApp, uid: u64) {
-    drop(take_follow(app, uid, Stage::Queue));
+    if !app.background.holds_followed(uid) {
+        drop(take_follow(app, uid, Stage::Queue));
+    }
 }
 
 /// A written file's stamp, with the digest of the bytes written to it.
@@ -862,9 +871,11 @@ fn finish(
         return;
     }
     // The write of another save's flow still waits in the queue. A save that wrote nothing leaves that one there.
-    let other_waits = !own_write && app.background.has_flow(uid);
-    let flow_waits = other_waits && !wrote_file;
-    let follow = if retargets && !flow_waits { take_follow(app, uid, Stage::Queue) } else { None };
+    let flow_waits = !own_write && !wrote_file && app.background.has_flow(uid);
+    // What follows a save that still waits in the queue, as the write of a picked file does, stays with it, whether this
+    // one wrote its file or not.
+    let follow_waits = app.background.holds_followed(uid);
+    let follow = if retargets && !follow_waits { take_follow(app, uid, Stage::Queue) } else { None };
     // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open, and that
     // save's comparison or save panel too, unless the write was that flow's own.
     let question = app.saves.done.get(&uid).and_then(|d| d.question);
@@ -897,14 +908,9 @@ fn finish(
         terminate(app, uid, ended);
     }
     // A save that asks about files it would replace ends here: what follows it waits for that question's OK, with the
-    // save's own file access, whichever request takes its result in. What followed another save does not take that access.
+    // save's own file access, whichever request takes its result in.
     if let Some(follow) = follow {
-        let run = || run_followed(app, uid, follow, |_| Some(out.clone()));
-        if other_waits {
-            run()
-        } else {
-            scope.run(run)
-        };
+        scope.run(|| run_followed(app, uid, follow, |_| Some(out.clone())));
     }
 }
 
@@ -1304,7 +1310,8 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     if portal_renamed(&answered, &path) {
         let name = confirm_portal_name(app, &answered, &path);
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
-        return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
+        // The picker opens again before the document's work that waited for this save.
+        return background::ahead(app, |app| ask_again(app, mode, &params, ask, target, retrying, (name, folder)));
     }
     replaces_unasked(app, &answered, &path, move |app, path| {
         // A control request can bring another document to the front while the replace question is open.
@@ -1611,7 +1618,7 @@ pub(crate) fn write_named_over(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, WriteContext { owner: Owner::Document, over: Some(parent) }, path, name, file_types(&fileio::extension(name)), bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::MadeFile, over: Some(parent) }, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
 /// [`write_named`] with a save panel that shows `filters`, for a file whose extension names no one
@@ -1624,7 +1631,7 @@ pub(crate) fn write_named_as(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, WriteContext { owner: Owner::Document, over: None }, path, name, filters, bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::MadeFile, over: None }, path, name, filters, bytes, then)
 }
 
 /// The picker lifetime and the dialog over which a failed write is reported.
@@ -1695,6 +1702,9 @@ fn ask_path(
 
 /// Asks for a save path, settles its extension and confirms replacement if the settled path exists.
 /// `on_failure` sees picker, path-name and continuation errors before they go to the status bar.
+/// With [`Owner::Document`], `then` runs on the document that was active when asked, also when another
+/// one was made active while the replace question was open; when that document was closed or reverted
+/// meanwhile, `then` does not run.
 pub(crate) fn ask_save_path(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -1706,6 +1716,7 @@ pub(crate) fn ask_save_path(
 ) -> Value {
     let report_picker_failure = on_failure.is_some();
     let pick_request = request.clone();
+    let source = app.session.active().filter(|_| owner == Owner::Document).map(|d| (d.uid, d.reverts));
     let on_pick = move |app: &mut VectorcraftApp, picked| {
         let picked = match picked {
             Picked::Saved { path, .. } => path_name(&path),
@@ -1728,6 +1739,14 @@ pub(crate) fn ask_save_path(
             return Ok(ask_save_path(app, request, owner, (ext, keeps), path_name, on_failure, then));
         }
         replaces_unasked(app, &picked, &path, move |app, path| {
+            // A control request can make another document active, or close this one, while the question is open.
+            if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
+                // The requester gets the English text and translates it where it draws it.
+                if let Some(on_failure) = on_failure {
+                    on_failure(app, &why);
+                }
+                return Err(tl!(&why).into());
+            }
             let result = then(app, path);
             if let Err(error) = &result
                 && let Some(on_failure) = on_failure
@@ -1855,6 +1874,8 @@ fn file_types(ext: &str) -> Vec<FileFilter> {
 /// active document with extension `ext`, filtered to its file type when it has one
 /// ([`file_types`]). A name typed with another format's extension gets `ext` instead
 /// ([`with_written_extension`]). While the panel is open the reply is `{pending: "fileDialog"}`.
+/// `then` runs with that document active, for example to ask what replacing its own file loses, and
+/// does not run once it was closed or reverted ([`Owner::Document`]).
 pub(crate) fn target_path(
     app: &mut VectorcraftApp,
     path: Option<String>,
@@ -1862,6 +1883,17 @@ pub(crate) fn target_path(
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     target_path_keeping(app, path, ext, |_| false, then)
+}
+
+/// [`target_path`] for a file whose bytes are made already ([`Owner::MadeFile`]): `then` does not
+/// read the active document, which can be another one after the replace question.
+pub(crate) fn made_file_path(
+    app: &mut VectorcraftApp,
+    ext: &str,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    let (name, folder) = suggested(app, ext);
+    ask_path(app, Owner::MadeFile, None, name, folder, file_types(ext), ext.to_string(), |_| false, then)
 }
 
 /// [`target_path`] for an export in format `f` (Export As's OK and [`export`]): a name typed with
@@ -2165,7 +2197,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
 /// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
-/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
+/// graphic or text item puts it back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -2181,8 +2213,8 @@ pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bo
     save_suggesting(app, mode, p, ask_options, None)
 }
 
-/// Puts the active document's art back into the library graphic it was opened from, without a file
-/// or a dialog.
+/// Puts the active document's art or text back into the library item it was opened from, without a
+/// file or a dialog.
 fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let r = app.run("document.save", p.clone())?;
     let name = r["name"].as_str().unwrap_or_default();
