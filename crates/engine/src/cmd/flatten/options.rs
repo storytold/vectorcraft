@@ -146,6 +146,9 @@ pub struct FlattenOptions {
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
     pub clip_layer_groups: Vec<NodeId>,
+    /// The clipping layers whose clipping paths are targets of this flattening.
+    #[serde(skip)]
+    pub target_clip_layers: Vec<NodeId>,
     /// The flat art of a layer goes in the layer, as Object › Flatten Transparency puts it, so a
     /// layer that paints nothing counts as the objects in it, and one that flattens with
     /// transparency of its own stays out of a layer that prints, shows or is a template where it
@@ -205,6 +208,7 @@ impl FlattenOptions {
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
+            target_clip_layers: vec![],
             in_layers: false,
         }
     }
@@ -495,7 +499,8 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, left: &mut LeftArt) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
-    let clip_layers = flattened_clip_layers(&src, &clip_layers, &named, &o)?;
+    o.target_clip_layers = clip_layers;
+    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o)?;
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;

@@ -431,13 +431,14 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
 
 /// What flattening `targets` of `doc` with `o` would do. Fails as [`report`] does.
 fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Result<FlattenReport> {
-    let layers = flattened_clip_layers(doc, &targets.clip_layers, &targets.roots, o)?;
+    let mut o = FlattenOptions { target_clip_layers: targets.clip_layers, ..o.clone() };
+    let layers = flattened_clip_layers(doc, &o.target_clip_layers, &targets.roots, &o)?;
     if layers.is_empty() {
-        return report(doc, &targets.roots, o);
+        return report(doc, &targets.roots, &o);
     }
     let mut prepared = doc.clone();
     let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
-    let o = FlattenOptions { clip_layer_groups: clip_groups.iter().map(|(group, _)| *group).collect(), ..o.clone() };
+    o.clip_layer_groups = clip_groups.iter().map(|(group, _)| *group).collect();
     let mut r = report(&prepared, &roots, &o)?;
     let prepared = r.prepared.get_or_insert(prepared);
     if !r.affected.is_empty() {
