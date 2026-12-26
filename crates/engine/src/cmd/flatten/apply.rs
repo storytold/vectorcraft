@@ -2681,14 +2681,19 @@ pub(crate) fn flatten_document_noting_undecoded(
     if let Some(expanded) = &expanded {
         if let Some(art) = art {
             expanded_on(doc, expanded, &mut |shape| {
+                if !shape.shows_on(None) {
+                    return false;
+                }
                 notes.flattened = true;
                 notes.flattened_on_pages |= shape.shows_on(pages);
                 art.0.push(shape.into_owned());
                 false // Visit every changed object.
             });
         } else {
-            notes.flattened |= expanded_on(doc, expanded, &mut |_| true);
-            notes.flattened_on_pages |= expanded_on(doc, expanded, &mut |shape| shape.shows_on(pages));
+            let on_pages = expanded_on(doc, expanded, &mut |shape| shape.shows_on(pages));
+            notes.flattened_on_pages |= on_pages;
+            // Art on the pages shows somewhere, so only a miss needs the second check.
+            notes.flattened = notes.flattened || on_pages || expanded_on(doc, expanded, &mut |shape| shape.shows_on(None));
         }
     }
     Ok((flat.or(expanded), notes))
@@ -3782,7 +3787,8 @@ fn bounds_show_on(bounds: Rect, pages: Option<&[Rect]>) -> bool {
     pages.is_none_or(|pages| pages.iter().any(|page| bounds.intersect(*page).area() > 1e-6))
 }
 
-/// Whether changed, visible art in `expanded` meets the geometry test.
+/// Whether changed, visible art in `expanded` meets the geometry test. A clipped outline is given
+/// with its clip, which may hide all of it: [`OpaqueArt::shows_on`] checks that.
 fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(OpaqueArt<'_>) -> bool) -> bool {
     fn differs(
         before: &Node,
@@ -3823,10 +3829,8 @@ fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Opaque
                     && let Some((outline, rule)) = children.first().and_then(|mask| effects::clip_outline(mask))
                 {
                     let path = PathData::from_bezpath(&outline);
-                    if let Some(clip) = clip.filter(|clip| path.bounds().is_some_and(|bounds| !clip.contains_rect(bounds))) {
-                        return covers_part_of(&path, rule, clip) && test(OpaqueArt::Path(Cow::Owned(path), rule, Some(clip)));
-                    }
-                    return test(OpaqueArt::Path(Cow::Owned(path), rule, None));
+                    let clip = clip.filter(|clip| path.bounds().is_some_and(|bounds| !clip.contains_rect(bounds)));
+                    return test(OpaqueArt::Path(Cow::Owned(path), rule, clip));
                 }
                 test(OpaqueArt::Bounds(bounds))
             }

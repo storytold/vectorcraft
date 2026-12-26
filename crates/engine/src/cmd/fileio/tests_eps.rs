@@ -485,7 +485,7 @@ fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
     for clipped in [false, true] {
         let mut doc = with_a_see_through_pattern_tile(&shape);
         if clipped {
-            let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 150.0)), Appearance::default());
+            let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(500.0, 0.0, 1000.0, 150.0)), Appearance::default());
             let id = doc.alloc_id();
             let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
             let mut members = vec![Arc::new(clip)];
@@ -496,7 +496,7 @@ fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
         }
         let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
         for (sheet, expected) in [
-            (Rect::new(10.0, 10.0, 210.0, 210.0), true),
+            (Rect::new(510.0, 10.0, 540.0, 40.0), true),
             (Rect::new(700.0, 10.0, 900.0, 210.0), false),
             (Rect::new(970.0, 100.0, 990.0, 130.0), false),
             (Rect::new(910.0, 10.0, 930.0, 50.0), true),
