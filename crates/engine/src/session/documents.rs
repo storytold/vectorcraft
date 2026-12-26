@@ -1203,13 +1203,18 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
             (cmd::textwrap::refresh_stored_alone_after_measurement(&before, d), None)
         }
     });
-    if let Some(warning) = stored.or(objects) {
+    let warning = stored.or(objects);
+    if let Some(warning) = warning {
         log::warn!("{warning}");
+    }
+    let mut read_warnings = clip.read_warnings.clone();
+    if let Some(warning) = warning.filter(|warning| !read_warnings.iter().any(|note| note.as_str() == *warning)) {
+        read_warnings.push(warning.into());
     }
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
-    Some(Clipboard { rewrapped_designs, ..clip.with_type_of(d) })
+    Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →

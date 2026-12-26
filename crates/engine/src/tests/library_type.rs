@@ -296,9 +296,8 @@ fn first_column(graph: &Node) -> &Node {
 }
 
 fn graph_with_saved_wrap(s: &mut Session) -> Clipboard {
-    let id = run(s, "graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 150, "height": 120, "rows": [[4], [8]]}))["id"]
-        .as_u64()
-        .unwrap();
+    let id =
+        run(s, "graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 150, "height": 120, "rows": [[4], [8]]}))["id"].as_u64().unwrap();
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     d.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(Node::group(NodeId(3000), wrapped_art(3001))) });
     run(s, "select.set", json!({"ids": [id]}));
@@ -615,4 +614,329 @@ fn patched_symbols_and_patterns_have_their_type_laid_out() {
     let mut fitted = patterns[0].clone();
     fitted.fit_tile_to_art(doc(&s));
     assert_eq!(patterns[0].tile, fitted.tile, "the tile is the laid out type's size");
+}
+
+#[test]
+fn an_imported_design_measures_a_symbols_wrap_after_its_inline_graphic() {
+    let bytes = file(|d| {
+        d.symbols.push(bar(4000));
+        let mut art = wrapped_art(2000);
+        let NodeKind::Text(label) = &mut Arc::make_mut(&mut art[1]).kind else { panic!("expected text") };
+        **label = showing(type_object(NARROW), "Bar");
+        d.symbols.push(Symbol { name: "Label".into(), art: Arc::new(Node::group(NodeId(1999), art)), dynamic: false });
+        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(3000, showing(type_object("b"), "Label")) });
+    });
+    let source = vectorcraft_format::load(&bytes).unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    cmd::clipboard::resources::import_graph_designs(&source, &mut d, &["Coin".into()]).unwrap();
+    let art = d.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
+    let shape = text_of(&art[0]).wrap[0].path.bounds().unwrap();
+    let sized = cmd::inline::symbols_sized(&d);
+    let label = sized.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
+    let bounds = text_of(&label[1]).bounds().unwrap();
+    assert!((shape.width() - bounds.width()).abs() < 1e-6, "{shape:?} around {bounds:?}");
+}
+
+#[test]
+fn library_text_redraws_the_graph_in_its_inline_symbol() {
+    check_library_text_symbol_redraw("copy");
+}
+
+#[test]
+fn library_text_put_into_a_frame_redraws_the_graph_in_its_inline_symbol() {
+    check_library_text_symbol_redraw("inline");
+}
+
+fn check_library_text_symbol_redraw(place: &str) {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let id = source.layers[0].children().unwrap()[0].id;
+    let mut graph = source.remove(id).unwrap();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let area = wrapped_art(9200).remove(0);
+    let art = Arc::new(Node::group(NodeId(9300), vec![area, graph]));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    let text = Node::new(NodeId(9000), NodeKind::Text(Box::new(showing(type_object("Chart"), "Chart"))));
+    source.insert(Some(source.layers[0].id), 0, text).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.insert(Some(d.layers[0].id), 0, (*node(9100, type_object("Target"))).clone()).unwrap();
+    run(&mut s, "library.use", json!({"kind": "text", "place": place, "id": 9100, "recorded": {"data": data}}));
+    let chart = doc(&s).symbols.iter().find(|s| s.name == "Chart").unwrap();
+    let art = chart.art.children().unwrap();
+    assert_ne!(first_column(&art[1]).name.as_deref(), Some("Saved column"));
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    assert!(!text_of(&art[0]).wrap.is_empty());
+    assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+}
+
+#[test]
+fn an_added_pattern_redraws_the_graph_in_its_tile() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let graph = source.layers[0].children().unwrap()[0].clone();
+    source.patterns.push(PatternDef::new("Chart tile", vec![graph]));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Chart tile"));
+    let painted = Node::path(NodeId(9000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+    source.insert(Some(source.layers[0].id), 0, painted).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Chart tile", "data": data}}));
+    assert_ne!(first_column(&doc(&s).patterns[0].art[0]).name.as_deref(), Some("Saved column"));
+    run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Chart tile", "data": data}}));
+    assert_eq!(doc(&s).patterns.len(), 1);
+}
+
+#[test]
+fn an_added_patterns_area_type_wraps_around_its_redrawn_graph() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let mut graph = source.layers[0].children().unwrap()[0].clone();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let area = wrapped_art(9001).remove(0);
+    source.patterns.push(PatternDef::new("Chart tile", vec![area, graph]));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Chart tile"));
+    source.insert(Some(source.layers[0].id), 0, Node::path(NodeId(9000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance)).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Chart tile", "data": data}}));
+    let art = &doc(&s).patterns[0].art;
+    assert_ne!(first_column(&art[1]).name.as_deref(), Some("Saved column"));
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.clone()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    let resolved = expected.layers[0].children().unwrap();
+    assert!(!text_of(&art[0]).wrap.is_empty());
+    assert_eq!(text_of(&art[0]).wrap, text_of(&resolved[0]).wrap);
+}
+
+#[test]
+fn library_text_put_into_a_frame_reports_read_wrap_warnings_once() {
+    let mut s = session();
+    let mut source = Document::new(200.0, 200.0);
+    source.symbols.push(Symbol { name: "Heavy".into(), art: Arc::new(Node::group(NodeId(1000), art_past_the_wrap_limit())), dynamic: false });
+    source.insert(Some(source.layers[0].id), 0, (*node(9000, showing(type_object("Heavy"), "Heavy"))).clone()).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.insert(Some(d.layers[0].id), 0, (*node(9100, type_object("Target"))).clone()).unwrap();
+    let reply = run(&mut s, "library.use", json!({"kind": "text", "place": "inline", "id": 9100, "recorded": {"data": data}}));
+    assert_eq!(reply["warning"].as_str().unwrap().matches("Text Wrap").count(), 1, "{reply}");
+}
+
+#[test]
+fn clipboard_font_refresh_keeps_one_wrap_warning_until_another_copy() {
+    let mut s = session();
+    let mut path = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    path.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(1000), art_past_the_wrap_limit()), true)));
+    let mut source = Document::new(200.0, 200.0);
+    source.insert(Some(source.layers[0].id), 0, path).unwrap();
+    for art in &mut source.layers {
+        crate::session::remeasure_tree(art);
+    }
+    let mask = Arc::make_mut(&mut source.layers[0]).children_mut().unwrap();
+    let art = &mut Arc::make_mut(&mut mask[0]).extras_mut().mask.as_mut().unwrap().art;
+    let object = Arc::make_mut(art).children_mut().unwrap().last_mut().unwrap();
+    let label = Arc::make_mut(object).children_mut().unwrap().last_mut().unwrap();
+    if let NodeKind::Text(t) = &mut Arc::make_mut(label).kind {
+        t.cached_bounds = Some(Rect::new(0.0, 0.0, 1.0, 1.0));
+    }
+    s.clipboard = Clipboard::from_document(&source);
+    run(&mut s, "text.rescanFonts", json!({}));
+    assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.contains("Text Wrap")).count(), 1);
+    run(&mut s, "text.rescanFonts", json!({}));
+    assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.contains("Text Wrap")).count(), 1);
+    let pasted = run(&mut s, "edit.pasteInPlace", json!({}));
+    let warnings = pasted["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("Text Wrap"))).count(), 1);
+    let mut smaller = s.clipboard.measuring_document();
+    let mask = Arc::make_mut(&mut smaller.layers[0]).children_mut().unwrap();
+    Arc::make_mut(&mut mask[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(1000), wrapped_art(1001)), true)));
+    for art in &mut smaller.layers {
+        crate::session::remeasure_tree(art);
+    }
+    s.clipboard = s.clipboard.with_type_of(smaller);
+    for _ in 0..3 {
+        run(&mut s, "text.rescanFonts", json!({}));
+        assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.contains("Text Wrap")).count(), 1);
+    }
+    assert_new_copy_clears_wrap_warning(&mut s);
+}
+
+/// A tile that fits one wrap refresh spends that work once after its graph redraws.
+#[test]
+fn a_redrawn_added_tile_spends_wrap_work_once() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let graph = source.layers[0].children().unwrap()[0].clone();
+    let mut art = art_past_the_wrap_limit();
+    art.drain(0..50);
+    art.push(graph);
+    source.patterns.push(PatternDef::new("Heavy tile", art));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Heavy tile"));
+    source.insert(Some(source.layers[0].id), 0, Node::path(NodeId(9000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance)).unwrap();
+    s.clipboard = Clipboard::from_document(&source);
+    let reply = run(&mut s, "edit.pasteInPlace", json!({}));
+    assert!(reply["warnings"].as_array().is_none_or(|warnings| warnings.is_empty()), "{reply}");
+    assert!(!text_of(&doc(&s).patterns[0].art[0]).wrap.is_empty());
+    assert_ne!(first_column(doc(&s).patterns[0].art.last().unwrap()).name.as_deref(), Some("Saved column"));
+}
+
+/// Numbered candidates share the incoming graph redraw during a pattern reuse check.
+#[test]
+fn numbered_pattern_candidates_share_the_incoming_redraw() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let graph = source.layers[0].children().unwrap()[0].clone();
+    source.patterns.push(PatternDef::new("Chart tile", vec![graph]));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Chart tile"));
+    source.insert(Some(source.layers[0].id), 0, Node::path(NodeId(9000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance)).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    let mut counts = vec![];
+    for candidates in [1, 4] {
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.graph_designs = source.graph_designs.clone();
+        d.graph_designs[0].art = node(8000, type_object("Destination column"));
+        for i in 0..candidates {
+            let name = if i == 0 { "Chart tile".into() } else { format!("Chart tile {}", i + 1) };
+            d.patterns.push(PatternDef { name, art: vec![], ..source.patterns[0].clone() });
+        }
+        MEASURED.with_borrow_mut(Vec::clear);
+        run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Chart tile", "data": data}}));
+        counts.push(MEASURED.take().len());
+        assert_eq!(doc(&s).patterns.len(), candidates + 1);
+    }
+    assert!(counts[0] > 0);
+    assert_eq!(counts[0], counts[1], "extra candidates do not measure the incoming graph again");
+}
+
+/// Inline graphs reserve label space in the composite fonts imported with the text.
+#[test]
+fn library_inline_graphs_measure_labels_in_the_imported_composite_font() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let mut font = vectorcraft_doc::CompositeFont::new("Wide graph labels", "sans-serif", "Regular");
+    font.parts.numerals.h_scale = 400.0;
+    source.composite_fonts = vec![font].into();
+    let id = source.layers[0].children().unwrap()[0].id;
+    let mut graph = source.remove(id).unwrap();
+    let spec = Arc::make_mut(&mut graph).extras_mut().graph.as_deref_mut().unwrap();
+    spec.label_styles.values = Some(CharStyle { font_family: "Wide graph labels".into(), ..Default::default() });
+    source.symbols.push(Symbol { name: "Chart".into(), art: graph, dynamic: false });
+    source.insert(Some(source.layers[0].id), 0, (*node(9000, showing(type_object("Chart"), "Chart"))).clone()).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.insert(Some(d.layers[0].id), 0, (*node(9100, type_object("Target"))).clone()).unwrap();
+    run(&mut s, "library.use", json!({"kind": "text", "place": "inline", "id": 9100, "recorded": {"data": data}}));
+    let mut expected = doc(&s).clone();
+    assert_eq!(expected.composite_fonts.len(), 1);
+    let before = first_column(&expected.symbols.iter().find(|s| s.name == "Chart").unwrap().art).geometric_bounds();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&expected.composite_fonts);
+    cmd::graph::redraw_symbols_with_designs(&mut expected, &["Chart".into()].into(), &["Bar".into()].into());
+    let after = first_column(&expected.symbols.iter().find(|s| s.name == "Chart").unwrap().art).geometric_bounds();
+    assert!(before.is_some());
+    assert_eq!(before, after, "redrawing in the imported font keeps the plot placement");
+}
+
+#[test]
+fn clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit() {
+    let mut s = session();
+    let mut source = Document::new(200.0, 200.0);
+    source.layers = vec![Arc::new(Node::group(NodeId(9999), art_past_the_wrap_limit()))];
+    for art in &mut source.layers {
+        crate::session::remeasure_tree(art);
+    }
+    s.clipboard = Clipboard::from_document(&source);
+    s.clipboard.read_warnings.push(cmd::textwrap::KEPT_SHAPES.into());
+    for _ in 0..2 {
+        run(&mut s, "text.rescanFonts", json!({}));
+        assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES).count(), 1);
+    }
+    let mut smaller = s.clipboard.measuring_document();
+    smaller.layers = vec![Arc::new(Node::group(NodeId(9999), wrapped_art(1001)))];
+    for art in &mut smaller.layers {
+        crate::session::remeasure_tree(art);
+    }
+    s.clipboard = s.clipboard.with_type_of(smaller);
+    for _ in 0..3 {
+        run(&mut s, "text.rescanFonts", json!({}));
+        assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES).count(), 1);
+    }
+    assert_new_copy_clears_wrap_warning(&mut s);
+}
+
+#[test]
+fn added_wrap_without_inline_art_leaves_unrelated_symbol_type_unmeasured() {
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "Unrelated".into(), art: node(8000, showing(type_object("Unrelated"), "Missing")), dynamic: false });
+    d.patterns.push(PatternDef::new("Card", wrapped_art(1001)));
+    for art in &mut d.patterns[0].art {
+        crate::session::remeasure_tree(art);
+    }
+    MEASURED.with_borrow_mut(Vec::clear);
+    cmd::textwrap::AddedWrap::new().resolve(&mut d, |d, visit| {
+        for art in &mut d.patterns[0].art {
+            visit(art);
+        }
+    });
+    assert!(!MEASURED.take().iter().any(|text| text.contains("Unrelated")));
+    assert_wraps_now(&d.patterns[0].art);
+}
+
+#[test]
+fn clipboard_font_refresh_keeps_warnings_for_unchanged_oversized_definitions() {
+    for kind in ["symbol", "pattern", "design"] {
+        let mut s = session();
+        let mut source = Document::new(200.0, 200.0);
+        let mut label = node(9000, type_object("Clipboard label"));
+        crate::session::remeasure_tree(&mut label);
+        source.insert(Some(source.layers[0].id), 0, (*label).clone()).unwrap();
+        let mut art = Arc::new(Node::group(NodeId(1000), art_past_the_wrap_limit()));
+        crate::session::remeasure_tree(&mut art);
+        match kind {
+            "symbol" => source.symbols.push(Symbol { name: "Heavy".into(), art, dynamic: false }),
+            "pattern" => source.patterns.push(PatternDef::new("Heavy", art.children().unwrap().to_vec())),
+            _ => source.graph_designs.push(GraphDesign { name: "Heavy".into(), art }),
+        }
+        s.clipboard = Clipboard::from_document(&source);
+        s.clipboard.read_warnings.push(cmd::textwrap::KEPT_SHAPES.into());
+        for _ in 0..2 {
+            run(&mut s, "text.rescanFonts", json!({}));
+            assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES).count(), 1, "{kind}");
+        }
+        let mut smaller = s.clipboard.measuring_document();
+        smaller.symbols.clear();
+        smaller.patterns.clear();
+        smaller.graph_designs.clear();
+        s.clipboard = s.clipboard.with_type_of(smaller);
+        for _ in 0..3 {
+            run(&mut s, "text.rescanFonts", json!({}));
+            assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES).count(), 1, "{kind}");
+        }
+        assert_new_copy_clears_wrap_warning(&mut s);
+    }
+}
+
+fn assert_new_copy_clears_wrap_warning(s: &mut Session) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.insert(Some(d.layers[0].id), 0, (*node(99000, type_object("New clipboard text"))).clone()).unwrap();
+    run(s, "select.set", json!({"ids": [99000]}));
+    run(s, "edit.copy", json!({}));
+    assert!(!s.clipboard.read_warnings.iter().any(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES));
+    run(s, "text.rescanFonts", json!({}));
+    assert!(!s.clipboard.read_warnings.iter().any(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES));
 }

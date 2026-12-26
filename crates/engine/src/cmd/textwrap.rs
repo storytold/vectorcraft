@@ -312,7 +312,7 @@ fn keep_shapes_made_elsewhere(art: &Arc<Node>, mut resolved: Arc<Node>) -> Arc<N
 }
 
 /// What a refresh after measuring says when it leaves wrap shapes as they were.
-const KEPT_SHAPES: &str = "Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.";
+pub(crate) const KEPT_SHAPES: &str = "Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.";
 
 /// [`refresh_stored_after_measurement`] with `before`, the document before its type was measured
 /// (`None`: its stored art has no wrap object), then [`refresh_after_measurement`]. A thread flows again
@@ -410,8 +410,24 @@ impl AddedWrap {
     /// keeps its shapes. If this call exceeds the limit, restore all its art and set a warning so
     /// inline layout sees the same symbol sizes as before the call.
     pub(crate) fn resolve(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
-        let mut wraps = false;
-        added(doc, &mut |art| vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| wraps |= n.extras().wrap.is_some()));
+        self.resolve_with_inline(doc, added, true);
+    }
+
+    /// Resolve comparison art whose inline sizes are known without looking up symbol definitions.
+    pub(crate) fn resolve_sized(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
+        self.resolve_with_inline(doc, added, false);
+    }
+
+    fn resolve_with_inline(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>)), size_inline: bool) {
+        let (mut wraps, mut inline) = (false, false);
+        added(doc, &mut |art| {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                wraps |= n.extras().wrap.is_some();
+                if let NodeKind::Text(t) = &n.kind {
+                    inline |= t.runs.iter().any(|run| run.inline.is_some());
+                }
+            });
+        });
         if !wraps || self.warning.is_some() {
             return;
         }
@@ -421,9 +437,25 @@ impl AddedWrap {
         added(&mut before, &mut |art| {
             each_text_where(art, &mut |_| true, &mut |_| {});
         });
-        if super::repeater::refresh_stored_inline_wrap(&before, doc, &mut self.budget).is_err() {
-            *doc = snapshot;
-            self.warning = Some(KEPT_SHAPES);
+        // Inline graphics take the sizes of symbols whose wrapping settled in the previous pass.
+        // Every wrap pass spends from this import's budget.
+        for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            if size_inline && inline {
+                let sized = super::inline::symbols_sized(doc);
+                let bounds = sized.inline_bounds();
+                added(doc, &mut |art| {
+                    bounds.resolve_tree_with(art, &mut refresh_bounds_for_first_frame);
+                });
+            }
+            match super::repeater::refresh_stored_inline_wrap(&before, doc, &mut self.budget) {
+                Ok((_, false)) => return,
+                Ok(_) => before = doc.clone(),
+                Err(_) => {
+                    *doc = snapshot;
+                    self.warning = Some(KEPT_SHAPES);
+                    return;
+                }
+            }
         }
     }
 }
@@ -691,6 +723,7 @@ mod tests {
             assert_eq!(wrap.warning, warning, "symbol {i}");
         }
         assert_eq!(shapes(&added), (100.0, 300.0));
+        assert_eq!(wrap.budget.0, each - 1);
 
         let mut added = measured.clone();
         let mut wrap = super::AddedWrap { budget: super::WrapRefreshBudget(2 * each - 1, super::Pass::Measured), warning: None };
