@@ -2503,11 +2503,12 @@ fn contrast_measures_the_selected_automatic_point_on_type() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 
     let mut s = session();
+    // The automatic points lie on the box of the type, not on its frame: this line is wide enough for four columns.
     let id = NodeId(
         s.execute(
             "text.create",
             &json!({
-                "x": 10, "y": 10, "text": "AB", "area": {"width": 240, "height": 40}
+                "x": 10, "y": 10, "text": "ABABABABAB", "area": {"width": 240, "height": 40}
             }),
         )
         .unwrap()["id"]

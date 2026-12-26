@@ -451,12 +451,21 @@ impl ArtClip {
 
     /// Keep the boxes of `parts`, in the space that `to_page` places as [`Self::placed`] does this one,
     /// that the clipping path fills some of. A box turned in the space of the path counts as the box
-    /// round it there.
+    /// round it there, and one that `to_page` may place beside where it is
+    /// ([`super::nodes::placed_off`]) as the box of all those places.
     pub(super) fn retain_filled(&self, parts: &mut Vec<Rect>, to_page: Affine) {
         if self.placed.determinant().abs() > 0.0 {
-            let to_clip = self.placed.inverse() * to_page;
+            let to_clip = self.placed.inverse();
+            let off = super::nodes::placed_off(to_page);
             let closed = self.closed.get_or_init(|| closed(&self.outline.0));
-            parts.retain(|part| fills_some_of(closed, self.outline.1, to_clip.transform_rect_bbox(*part)));
+            parts.retain(|part| {
+                let area = if off > 0.0 {
+                    to_clip.transform_rect_bbox(to_page.transform_rect_bbox(*part).inflate(off, off))
+                } else {
+                    (to_clip * to_page).transform_rect_bbox(*part)
+                };
+                fills_some_of(closed, self.outline.1, area)
+            });
         }
     }
 }

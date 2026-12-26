@@ -195,6 +195,14 @@ fn grown(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
+/// How far off the page's points art can seem placed by `to_page`, which holds `f32` numbers: 0 but for
+/// a transform so far away that they round off whole points, as that of art enlarged beyond measure.
+pub(super) fn placed_off(to_page: Affine) -> f64 {
+    let [.., x, y] = to_page.as_coeffs();
+    let off = x.abs().max(y.abs()) * f64::from(f32::EPSILON);
+    if off >= 1.0 { off } else { 0.0 }
+}
+
 /// Whether `b` is a box with an area.
 fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
@@ -1201,7 +1209,8 @@ impl Exporter<'_> {
             return Vec::from_iter(shows(&b).then_some(b));
         }
         let to_art = to_page.inverse();
-        self.art_parts.iter().map(|part| to_art.transform_rect_bbox(*part).intersect(b)).filter(shows).collect()
+        let off = placed_off(to_page);
+        self.art_parts.iter().map(|part| to_art.transform_rect_bbox(part.inflate(off, off)).intersect(b)).filter(shows).collect()
     }
 
     /// [`Self::shown_parts`] of the box `b` that the clipping paths around it ([`Exporter::art_clips`])

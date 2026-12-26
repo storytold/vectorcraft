@@ -1078,6 +1078,21 @@ fn places(map: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
+/// The blending mode of the one fill or stroke that path or compound path `n` paints, which the image
+/// of that fill or stroke takes: rendered alone, over nothing, it can't blend with the art below. `None`
+/// for a mode of Normal, for an object that blends or isolates itself or has raster effects around its
+/// fills and strokes, and with shadows and outer glows, which have modes of their own.
+fn row_blend(n: &Node) -> Option<BlendMode> {
+    let alone = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && n.blend == BlendMode::Normal
+        && !n.isolate
+        && effects::raster_effects(&n.appearance.effects).is_empty()
+        && !raster_fx(n).iter().any(RasterFx::is_below);
+    let mut painted = n.appearance.items.iter().filter(|i| effects::paints(i));
+    let item = painted.next().filter(|_| alone && painted.next().is_none())?;
+    Some(item.blend()).filter(|blend| *blend != BlendMode::Normal)
+}
+
 /// `v` (an object without its raster effects) replaced by `image` of the object with them: the
 /// image takes its place with its id, name and transparency (a layer keeps the image as its only
 /// member).
@@ -1534,6 +1549,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
         report.record_lost(n, undecoded);
         report.record(n, &image);
+        v.blend = row_blend(n).unwrap_or(v.blend);
         replace_with_image(v, image)
     };
     walk_mask(out, &mut m, report);
@@ -1653,7 +1669,7 @@ fn without_art(mut n: Node) -> Node {
 
 /// `v`, `n` without its raster effects, with the image of `n`, or the group of images its
 /// placements make, in place of its art. `None` when the image cannot be made.
-fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenReport) -> Option<Node> {
+fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenReport) -> Option<Node> {
     let undecoded = vectorcraft_render::decode_failures();
     let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
@@ -1670,6 +1686,7 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
             report.staged_images.push(blob.clone());
         }
     });
+    v.blend = row_blend(n).unwrap_or(v.blend);
     let mut m = replace_with_image(v, image);
     staged_mask(out, &mut m, report);
     Some(m)

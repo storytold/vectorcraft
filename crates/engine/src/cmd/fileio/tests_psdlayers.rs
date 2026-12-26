@@ -1560,7 +1560,9 @@ fn cmyk_layers_show_through_the_files_profile_when_it_is_preserved() {
                 }
             });
             assert_eq!(shown, [own; 2], "{what}");
-            let unused = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("so its inks show through")).count();
+            // The reader's note about a profile it can't read stands in for the one about its inks.
+            let says = |w: &str| w.starts_with(super::psdread::CMYK_PROFILE_NOTE_PREFIX) || w.contains("so its inks show through");
+            let unused = r["warnings"].as_array().unwrap().iter().filter(|w| says(w.as_str().unwrap())).count();
             assert_eq!(unused, notes, "{what}: {r}");
         }
     }
@@ -2245,21 +2247,22 @@ fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
     }
 }
 
-/// A CMYK profile that nothing converts into gives one warning when a layer comes in as RGB, and
-/// none when the layers keep their inks, a solid color fill's included, though a hidden layer that is
-/// left out was drawn as RGB first.
+/// A CMYK profile that nothing converts into gives one warning when a layer comes in as RGB. When the
+/// layers keep their inks, a solid color fill's included, the one warning is that the inks show through
+/// the working CMYK profile, though a hidden layer that is left out was drawn as RGB first.
 #[test]
 fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
     let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
     let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
     let color = descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]);
     let fill = L { blocks: vec![(*b"SoCo", color)], ..layer("Fill", [0, 0, 0, 0], [0; 4]) };
+    const SHOWN: &str = "the CMYK profile the image embeds can't be used (unsupported: Untitled Cmyk profile: no usable transform to/from sRGB), so its inks show through the working CMYK profile";
     let (_, r) = open(&cmyk_file(1, 1, &[fill, ink(255)], 8, &resources), json!({}));
-    assert_eq!(r["warnings"], json!([]), "kept inks");
+    assert_eq!(r["warnings"], json!([SHOWN]), "kept inks");
     let hidden = L { hidden: true, ..knockout(ink(255), 1, 255) };
     let layers = [group_end(), ink(255), hidden, group("Group", b"norm")];
     let (_, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({"hiddenLayers": true}));
-    assert_eq!(r["warnings"], json!([HIDDEN_1]), "a hidden knockout left out");
+    assert_eq!(r["warnings"], json!([HIDDEN_1, SHOWN]), "a hidden knockout left out");
     let (_, r) = open(&cmyk_file(1, 1, &[ink(128), ink(128)], 8, &resources), json!({}));
     assert_eq!(r["warnings"], json!([super::psdread::UNUSABLE_INK_PROFILE]), "transparent layers");
     // Clipped layers warn only when the merge includes ink colors.

@@ -1096,16 +1096,48 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Whether `n` is a group of only the pieces that a Warp effect cut from an image, where one is a
-/// distorted image.
-fn is_warped_image(n: &Node) -> bool {
-    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
-    children.iter().all(|c| c.warp_piece_image().is_some()) && children.iter().any(|c| c.warp_piece_image().is_some_and(Node::is_distorted_image))
+/// What `n`, a piece that a Warp effect or the drawing of a distorted image cut from an image, shows:
+/// itself, or what its clip group clips. `None` for other objects.
+fn piece_art(n: &Node) -> Option<&Node> {
+    if !n.extras().warp_piece {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Image(_) => Some(n),
+        NodeKind::Group { children, clip: true } => children.get(1).map(|c| &**c),
+        _ => None,
+    }
 }
 
-/// Whether `n` is a distorted image, or a group that [`is_warped_image`].
+/// Whether `n` is the art that draws a distorted image ([`vectorcraft_doc::image_quad::distorted_art`]),
+/// into which Expand cuts one under an effect: pieces of the image that a path with its four corners
+/// clips, in a group of its own or not.
+fn is_cut_image(n: &Node) -> bool {
+    let NodeKind::Group { children, clip } = &n.kind else { return false };
+    match (&children[..], clip) {
+        ([only], false) => is_cut_image(only),
+        ([edge, mesh], true) => {
+            let corners = edge.path_data().is_some_and(|p| matches!(&p.subpaths[..], [sub] if sub.closed && sub.anchors.len() == 4));
+            let NodeKind::Group { children: pieces, clip: false } = &mesh.kind else { return false };
+            corners && !pieces.is_empty() && pieces.iter().all(|c| c.warp_piece_image().is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `n` is a group of only the pieces that a Warp effect cut from an image, where one is a
+/// distorted image or the art that draws one ([`is_cut_image`]).
+fn is_warped_image(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    let distorted = |art: &Node| art.is_distorted_image() || is_cut_image(art);
+    children.iter().all(|c| piece_art(c).is_some_and(|art| matches!(art.kind, NodeKind::Image(_)) || is_cut_image(art)))
+        && children.iter().any(|c| piece_art(c).is_some_and(distorted))
+}
+
+/// Whether `n` is a distorted image, the art that draws one ([`is_cut_image`]), or a group that
+/// [`is_warped_image`].
 fn is_distorted(n: &Node) -> bool {
-    n.is_distorted_image() || is_warped_image(n)
+    n.is_distorted_image() || is_cut_image(n) || is_warped_image(n)
 }
 
 /// How many objects [`each_distorted_image`] visits in `n`.
@@ -1151,7 +1183,8 @@ fn holds_placed_document(n: &Node) -> bool {
 /// both the same way, and the images in a group can be found and drawn. Clipping paths, masks, an
 /// instance that is not complete on its perspective plane and one of the symbols `showing`, whose
 /// art `n` is in, stay. The fills and strokes that groups in that art have of their own are art too
-/// ([`paint_groups`]). Fails without room for the art in `symbols`, before that art is made.
+/// ([`paint_groups`]), and so is what the effects of its objects draw ([`draw_effects`]). Fails without
+/// room for the art in `symbols`, before that of the instances is made.
 pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<String>, symbols: &mut SymbolBudget) -> Result<(), NoRoom> {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         if showing.contains(symbol) {
@@ -1165,6 +1198,7 @@ pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<Str
                 showing.pop();
                 drawn?;
             }
+            draw_effects(&mut art, doc, symbols)?;
             // The art has the instance's own fills and strokes.
             n.appearance.items.clear();
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
@@ -1175,6 +1209,23 @@ pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<Str
     for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && holds_instance(c)) {
         draw_instances(Arc::make_mut(c), doc, showing, symbols)?;
     }
+    Ok(())
+}
+
+/// Make what the live geometry effects of the objects in `art`, art of a symbol of `doc`, draw into plain
+/// art, which Object › Expand did not see: a member with a 3D effect in Rendered mode becomes its image,
+/// with its pixels. What that adds counts against `symbols`, and this fails without room for it. Art
+/// that still holds a symbol instance stays.
+fn draw_effects(art: &mut Node, doc: &Document, symbols: &mut SymbolBudget) -> Result<(), NoRoom> {
+    if !effects::needs_bake(art) || holds_instance(art) {
+        return Ok(());
+    }
+    // Baking adds the images it makes to the document.
+    let mut baked = doc.clone();
+    let Some(mut drawn) = effects::bake_art(&mut baked, art) else { return Ok(()) };
+    symbols.spend(weight(&baked, &drawn).saturating_sub(weight(doc, art)))?;
+    hold_pixels(&mut drawn, &baked);
+    *art = drawn;
     Ok(())
 }
 

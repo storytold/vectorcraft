@@ -3400,7 +3400,7 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     let baking = Baking::of(n);
     let type_reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
     let mut reach = type_reach;
-    walk_shown_art(n, culls, baking, false, &mut |c, baked| {
+    walk_shown_art(n, culls, baking, false, None, &mut |c, baked, held| {
         let glyphs = if matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) { type_reach } else { 0.0 };
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
@@ -3408,8 +3408,8 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
                 _ => 0.0,
             },
             None => {
-                art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)).max(glyphs)
-                    + crate::brush_fx::pad(symbols, c)
+                let art = if held { 0.0 } else { art_effects_reach_in(symbols, c, culls, baked) };
+                art.max(path_effects_reach(symbols, c, culls)).max(glyphs) + crate::brush_fx::pad(symbols, c)
             }
         };
         reach = reach.max(own);
@@ -3481,10 +3481,13 @@ fn walk_baking(n: &Node, baking: Baking, f: &mut impl FnMut(&Node, bool)) {
 /// effects where that is outline, as [`as_layers_draw`] leaves them out. They stay in and around an
 /// envelope with Distort Appearance, as in [`member_effects_reach`], and when `kept`, in an object
 /// that draws in Preview by its evaluated art. `baking` is that of `n`, and `f` takes whether each
-/// object is measured as such an envelope bakes it, as in [`walk_baking`].
-fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, f: &mut impl FnMut(&Node, bool)) {
+/// object is measured as such an envelope bakes it, as in [`walk_baking`], and whether it is held:
+/// in an object with visible effects inside the one the walk starts at, which [`member_reach`]
+/// measures with everything in it. `held` is that of `n`, `None` where the walk starts. With `culls`,
+/// none is held.
+fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, held: Option<bool>, f: &mut impl FnMut(&Node, bool, bool)) {
     if culls {
-        walk_baking(n, baking, f);
+        walk_baking(n, baking, &mut |c, baked| f(c, baked, false));
         return;
     }
     let keeps = kept || baking.keeps_effects();
@@ -3492,13 +3495,15 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, f: &mut imp
     let _mode = mode.filter(|m| !(keeps && m.outline)).map(crate::placed_document::LayerMode::enter);
     let outline = draws_in_outline();
     let plain = if outline && !keeps { without_own_effects(n) } else { None };
-    f(plain.as_ref().unwrap_or(n), baking.keeps_effects());
+    let shown = plain.as_ref().unwrap_or(n);
+    f(shown, baking.keeps_effects(), held == Some(true));
     let kept = kept || !outline && (has_object_fx(n) || effects::has_pathfinder(n));
+    let held = Some(held.is_some_and(|held| held || has_visible_effects(shown)));
     for (_, c) in shown_members(n, culls) {
         if n.clips() && !outline {
-            walk_shown_art(&effects::without_clipped_raster(c), culls, baking.member(c), kept, f);
+            walk_shown_art(&effects::without_clipped_raster(c), culls, baking.member(c), kept, held, f);
         } else {
-            walk_shown_art(c, culls, baking.member(c), kept, f);
+            walk_shown_art(c, culls, baking.member(c), kept, held, f);
         }
     }
 }
