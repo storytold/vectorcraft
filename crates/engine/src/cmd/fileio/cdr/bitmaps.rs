@@ -9,6 +9,8 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::Cms;
+use vectorcraft_doc::source_icc::cmyk_source;
 use vectorcraft_doc::{ImageObject, Node, NodeKind};
 
 use super::shapes::{Builder, affine, blend};
@@ -77,16 +79,20 @@ impl Builder {
     }
 }
 
+/// Whether bitmap `r` shows any pixels: a 1-bit bitmap that `mono` gives no color shows none.
+pub(super) fn shows_pixels(r: &Raster, mono: Option<&cd::Mono>) -> bool {
+    !matches!((&r.pixels, mono), (Pixels::Mono(_), Some(cd::Mono { foreground: None, background: None })))
+}
+
 /// The colors of the pixels of 1-bit bitmap `r` that `mono` gives; both `None` for a bitmap of
 /// another color model. `None` when a 1-bit bitmap shows no pixels.
 pub(super) fn mono_colors(r: &Raster, mono: Option<&cd::Mono>) -> Option<MonoColors> {
-    let colors = match (&r.pixels, mono) {
+    shows_pixels(r, mono).then(|| match (&r.pixels, mono) {
         (Pixels::Mono(_), Some(m)) => [m.foreground.as_ref().map(rgb8), m.background.as_ref().map(rgb8)],
         // A 1-bit bitmap without colors shows black on white, as one with no fill or outline does.
         (Pixels::Mono(_), None) => [Some([0; 3]), Some([255; 3])],
-        _ => return Some([None, None]),
-    };
-    (colors != [None, None]).then_some(colors)
+        _ => [None, None],
+    })
 }
 
 /// Stored image `stored` placed by `xf`, from pixel space.
@@ -98,13 +104,18 @@ pub(super) fn image_kind((key, width, height): StoredImage, xf: Affine) -> NodeK
 fn rgb8(c: &cd::Color) -> [u8; 3] {
     let color = match c {
         cd::Color::Rgb([r, g, b]) => Color::rgb(*r, *g, *b),
-        cd::Color::Cmyk([c, m, y, k]) => Color::cmyk(*c, *m, *y, *k),
+        cd::Color::Cmyk(inks) => return inks_rgb8(&cmyk_source(None), *inks),
         cd::Color::Gray(k) => Color::Gray { k: *k },
-        cd::Color::Registration => Color::cmyk(1.0, 1.0, 1.0, 1.0),
+        cd::Color::Registration => return inks_rgb8(&cmyk_source(None), [1.0; 4]),
         cd::Color::Spot { tint, look, .. } => look.map_or(Color::BLACK, |[r, g, b]| Color::rgb(r, g, b)).tinted(tint.clamp(0.0, 1.0)),
     };
     let [r, g, b, _] = color.to_rgba8(1.0);
     [r, g, b]
+}
+
+/// Ink amounts from 0 to 1 as 8-bit sRGB in the color settings `cms`.
+fn inks_rgb8(cms: &Cms, inks: [f32; 4]) -> [u8; 3] {
+    cms.cmyk_to_srgb(inks, false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// Pixels `r` stored for embedding, 1-bit pixels in `colors`. Fails when the pixels as RGBA would
@@ -149,19 +160,14 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
         Pixels::Cmyk(px) => {
             samples(4, px.len())?;
             // Opaque inks are kept as they are; with transparency, or past the size kept as
-            // inks, the pixels become sRGB in the active color settings.
+            // inks, the pixels become sRGB in the active color settings, which are noted.
             if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
                 let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
                 let tiff = inks.into_cmyk_tiff(None, None).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
                 return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
             }
-            let cms = vectorcraft_color::cms::active();
-            let rgb: Vec<[u8; 3]> = px
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| cms.cmyk_to_srgb(c.map(|v| f32::from(v) / 255.0), false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                .collect();
+            let cms = cmyk_source(None);
+            let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.iter().map(|c| inks_rgb8(&cms, c.map(|v| f32::from(v) / 255.0))).collect();
             rgb_png(w, h, &rgb, alpha)
         }
         Pixels::Mono(bits) => {
