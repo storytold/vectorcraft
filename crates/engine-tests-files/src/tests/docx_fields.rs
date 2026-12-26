@@ -201,7 +201,7 @@ fn a_field_of_a_merged_cell_keeps_its_end_after_a_deleted_row() {
     let second = paragraph(&[words("code"), result(" second")].concat());
     let last = paragraph(&[words("last"), field("end"), words(" after")].concat());
     let rows = [row("", &[("", &paragraph(&words("b")))]), gone];
-    let body = [table(&[merged.clone()]), first, table(&[merged]), second, table(&rows), last].concat();
+    let body = [table(std::slice::from_ref(&merged)), first, table(std::slice::from_ref(&merged)), second, table(&rows), last].concat();
     assert_places(&body, "a\nfirst\na\n second\nb\nlast after");
 }
 
