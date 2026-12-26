@@ -1771,6 +1771,19 @@ fn identified(mut part: Node, name: Option<String>) -> Node {
     group
 }
 
+/// When `knocked_out` is true, preserve how a neutral clip group `n` draws after separation
+/// ([`crate::expand_clipping`]): the outer group `apart` keeps the clipping path's strokes and
+/// clipped art together as one element, and its inner clip group knocks out its members.
+pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
+    if n.knockout != Knockout::Neutral || apart.clips() || !knocked_out {
+        return;
+    }
+    apart.knockout = Knockout::Off;
+    if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
+        Arc::make_mut(inner).knockout = Knockout::On;
+    }
+}
+
 /// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {

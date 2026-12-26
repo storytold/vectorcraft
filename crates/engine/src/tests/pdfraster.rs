@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject,
+};
 use vectorcraft_render::{Rendered, Renderer, effects};
 
 use crate::*;
@@ -448,7 +450,9 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
 
 #[test]
 fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
-    for (stroke, layer) in [(false, false), (false, true), (true, false), (true, true)] {
+    for case in 0..8 {
+        let (stroke, layer, whole) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("stroke {stroke}, layer {layer}, on the type as a whole {whole}");
         let mut d = Document::new(200.0, 200.0);
         let text = TextObject::point(Point::new(35.0, 145.0), "H", CharStyle { size: 130.0, ..Default::default() });
         let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
@@ -456,7 +460,7 @@ fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
         let (fill, line) = if stroke { (Paint::None, red) } else { (red, Paint::None) };
         clip.appearance = Appearance::basic(fill, line, if stroke { 4.0 } else { 0.0 }).into();
         let effect = if stroke { shadow() } else { blur() };
-        clip.appearance.effects_mut(Some(usize::from(stroke))).unwrap().push(effect);
+        clip.appearance.effects_mut((!whole).then_some(usize::from(stroke))).unwrap().push(effect);
         let region = effects::clip_region_path(&clip).unwrap();
         let blue = rect(&mut d, Rect::new(75.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
         if layer {
@@ -477,9 +481,313 @@ fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
                 clips.push(effects::clip_outline(first));
             }
         });
-        assert_eq!(clips, vec![effects::clip_outline(&region)], "stroke {stroke}, layer {layer}");
+        assert_eq!(clips, vec![effects::clip_outline(&region)], "{what}");
         let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
         let imported = vectorcraft_pdf::import(&pdf).unwrap();
-        assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "stroke {stroke}, layer {layer}");
+        assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "{what}");
     }
+}
+
+/// A 200 pt page filled with `color`.
+fn page(color: Color) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let back = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), color);
+    add(&mut d, back);
+    d
+}
+
+fn dark_page() -> Document {
+    page(Color::rgb(0.1, 0.1, 0.3))
+}
+
+/// The square from 40 to 160 pt with a black stroke of `width`, or without a `width` a red fill at 50%
+/// opacity, whose own effects are `fx`.
+fn painted_square(d: &mut Document, width: Option<f64>, fx: Vec<Effect>) -> Node {
+    let mut look = match width {
+        Some(width) => Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width),
+        None => Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    };
+    look.fill_mut().unwrap().opacity = 0.5;
+    *look.effects_mut(Some(usize::from(width.is_some()))).unwrap() = fx;
+    Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), look)
+}
+
+/// A clip group with the clipping path `clip` and a blue rectangle.
+fn clipping_blue(d: &mut Document, clip: Node) -> Node {
+    let blue = rect(d, Rect::new(80.0, 80.0, 190.0, 190.0), Color::rgb(0.0, 0.0, 1.0));
+    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true })
+}
+
+/// A Rasterize effect on white with 10 pt around the art.
+fn on_white() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white", "addAround": 10.0}), visible: true }
+}
+
+fn effect(id: &str, params: serde_json::Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+/// What a clipping path paints with raster effects reads back from PDF as the canvas draws it, and the
+/// art stays clipped to the path, whether or not the path is marked as a clipping path.
+#[test]
+fn pdf_writes_the_raster_effects_of_a_clipping_paths_fill_and_strokes() {
+    for marked in [true, false] {
+        let cases = [
+            ("Drop Shadow on the fill", None, vec![shadow()]),
+            ("white Rasterize on a weighted stroke", Some(4.0), vec![on_white()]),
+            ("white Rasterize on a stroke of no weight", Some(0.0), vec![on_white()]),
+            // The bake makes a group of pieces of these clipping paths.
+            ("white Rasterize after Offset Path", Some(0.0), vec![effect("path.offsetPath", json!({"offset": -20})), on_white()]),
+            ("white Rasterize before a rotation", Some(0.0), vec![on_white(), effect("distort.transform", json!({"rotate": 30}))]),
+        ];
+        for (what, width, fx) in cases {
+            let mut d = if width.is_some() { dark_page() } else { page(Color::WHITE) };
+            let mut clip = painted_square(&mut d, width, fx);
+            clip.set_clipping_path(marked);
+            let group = clipping_blue(&mut d, clip);
+            add(&mut d, group);
+            assert_written(&format!("{what}, marked {marked}"), &d);
+        }
+    }
+}
+
+#[test]
+fn pdf_keeps_the_shadow_of_a_clipping_paths_fill_inside_a_knockout_group() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, None, vec![shadow()]);
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    around.knockout = Knockout::On;
+    add(&mut d, around);
+    assert_written("Drop Shadow on a clipping path's fill inside a knockout group", &d);
+}
+
+#[test]
+fn pdf_places_a_clipping_paths_rasterized_stroke_with_an_outline_stroke_on_its_fill() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(4.0), vec![on_white(), effect("distort.transform", json!({"rotate": 30}))]);
+    let fill = clip.appearance.fill_mut().unwrap();
+    fill.paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    fill.effects.push(effect("path.outlineStroke", json!({})));
+    let group = clipping_blue(&mut d, clip);
+    add(&mut d, group);
+    assert_written("Outline Stroke on the fill and rotated white Rasterize on the stroke", &d);
+}
+
+/// The image of a clipping path's own Rasterize effect moves with the Transform effect after it, as on
+/// the canvas.
+#[test]
+fn pdf_places_the_rasterize_image_of_a_clipping_path_by_its_transform() {
+    for marked in [true, false] {
+        let mut d = dark_page();
+        let mut clip = painted_square(&mut d, Some(4.0), vec![]);
+        clip.appearance.effects = vec![on_white(), effect("distort.transform", json!({"rotate": 30}))];
+        clip.set_clipping_path(marked);
+        let group = clipping_blue(&mut d, clip);
+        add(&mut d, group);
+        assert_written(&format!("marked {marked}"), &d);
+    }
+}
+
+#[test]
+fn pdf_keeps_the_hole_of_a_compound_clipping_path_with_a_drop_shadow() {
+    for marked in [true, false] {
+        let mut d = page(Color::WHITE);
+        let square = painted_square(&mut d, None, vec![shadow()]);
+        let children = [Rect::new(40.0, 40.0, 160.0, 160.0), Rect::new(83.0, 83.0, 150.0, 150.0)]
+            .into_iter()
+            .map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default())))
+            .collect();
+        let mut clip = Node::new(square.id, NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        clip.appearance = square.appearance.clone();
+        clip.set_clipping_path(marked);
+        let group = clipping_blue(&mut d, clip);
+        add(&mut d, group);
+        assert_written(&format!("marked {marked}"), &d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        let (hole, ring) = (written.pixel(120, 120), written.pixel(155, 120));
+        assert!(hole[0] > 240 && hole[2] > 240, "the hole shows the page: {hole:?}");
+        assert!(ring[0] < 15 && ring[2] > 240, "the blue art shows beside the hole: {ring:?}");
+    }
+}
+
+/// In a knockout group, a clip group and its clipping path's stroke are one element: the translucent
+/// stroke blends over the clipped art instead of knocking it out.
+#[test]
+fn pdf_keeps_a_clip_group_with_a_painted_clipping_path_one_knockout_element() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, Some(24.0), vec![shadow()]);
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let id = group.id;
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    around.knockout = Knockout::On;
+
+    // The same art in a symbol.
+    let mut in_symbol = page(Color::WHITE);
+    in_symbol.raise_next_id(d.peek_next_id());
+    in_symbol.symbols.push(Symbol { dynamic: false, name: "Knockout".into(), art: Arc::new(around.clone()) });
+    let instance = Node::new(in_symbol.alloc_id(), NodeKind::SymbolInstance { symbol: "Knockout".into(), xf: Affine::IDENTITY });
+    add(&mut in_symbol, instance);
+    let flat = crate::flatten_raster_effects(&in_symbol).unwrap();
+    let apart = &flat.symbols[0].art.children().unwrap()[0];
+    assert_eq!((apart.clips(), apart.knockout), (false, Knockout::Off), "in a symbol");
+
+    let mut in_mask = page(Color::WHITE);
+    in_mask.raise_next_id(d.peek_next_id());
+    let mut masked = rect(&mut in_mask, Rect::new(40.0, 40.0, 200.0, 200.0), Color::BLACK);
+    let masked_id = masked.id;
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(around.clone(), true)));
+    add(&mut in_mask, masked);
+    let flat = crate::flatten_raster_effects(&in_mask);
+    let apart = flat
+        .as_ref()
+        .and_then(|d| d.node(masked_id))
+        .and_then(|n| n.extras().mask.as_ref())
+        .and_then(|m| m.art.children()?.first());
+    assert_eq!(apart.map(|n| (n.clips(), n.knockout)), Some((false, Knockout::Off)), "in an opacity mask");
+
+    add(&mut d, around);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let apart = flat.node(id).unwrap();
+    assert!(!apart.clips(), "the stroke is taken apart from the clip");
+    assert_eq!(apart.knockout, Knockout::Off);
+    assert_eq!(apart.children().unwrap()[0].knockout, Knockout::On);
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    let written = render(&vectorcraft_pdf::import(&pdf).unwrap()).pixel(154, 120);
+    assert!(i32::from(written[2]) - i32::from(written[0]) > 60, "the stroke shows the blue art under it: {written:?}");
+    assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02);
+}
+
+/// The fill and the stroke of a clipping path become objects of their own: the fill has the data and
+/// events of the path, and both have its link.
+#[test]
+fn raster_preparation_writes_a_clipping_paths_attributes_once() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, None, vec![blur()]);
+    *clip.appearance.stroke_mut().unwrap() = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+    clip.edit_attrs(|a| {
+        a.url = "https://example.com/".into();
+        a.data = vec![("part".into(), "frame".into())];
+    });
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    add(&mut d, group);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let (mut data, mut links) = (0, 0);
+    flat.layers[0].walk(&mut |n| {
+        if let Some(attrs) = &n.extras().attrs {
+            data += usize::from(!attrs.data.is_empty());
+            links += usize::from(!attrs.url.is_empty());
+        }
+    });
+    assert_eq!((data, links), (1, 2));
+}
+
+/// A Pathfinder effect does not run on a clip group, nor on the group its clipping path's paint and
+/// its art become for the file.
+#[test]
+fn pdf_leaves_out_the_pathfinder_effect_of_a_clip_group_with_a_painted_clipping_path() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(0.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let mut group = clipping_blue(&mut d, clip);
+    group.appearance.effects.push(effect("pathfinder.intersect", json!({})));
+    let id = group.id;
+    add(&mut d, group);
+    assert_written("Pathfinder on the clip group", &d);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let apart = flat.node(id).unwrap();
+    assert!(!apart.clips() && apart.appearance.effects.is_empty(), "{:?}", apart.appearance.effects);
+}
+
+/// The result of a Pathfinder effect on a clipping layer, whose clipping path takes part in it, reads
+/// back from PDF as the canvas draws it.
+#[test]
+fn pdf_matches_the_canvas_for_a_clipping_layer_with_a_pathfinder_effect() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(0.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let blue = rect(&mut d, Rect::new(80.0, 80.0, 190.0, 190.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut layer = Node::layer(d.alloc_id(), "Clipping", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(blue)];
+    layer.set_clips(true);
+    layer.appearance.effects.push(effect("pathfinder.intersect", json!({})));
+    d.layers.push(Arc::new(layer));
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02);
+}
+
+#[test]
+fn pdf_writes_sublayers_when_rasterizing_a_clipping_layers_stroke() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut clip = painted_square(&mut d, Some(4.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let mut layer = Node::layer(d.alloc_id(), "Clipping", vectorcraft_doc::LayerColor::Preset(0));
+    let mut children = vec![Arc::new(clip)];
+    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
+        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        sub.visible = visible;
+        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
+        sub.children_mut().unwrap().push(Arc::new(art));
+        children.push(Arc::new(sub));
+    }
+    *layer.children_mut().unwrap() = children;
+    layer.set_clips(true);
+    d.layers = vec![Arc::new(layer)];
+
+    let mut opts = vectorcraft_pdf::PdfOptions::default();
+    opts.settings.create_layers = true;
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
+    let back = vectorcraft_pdf::import(&pdf).unwrap();
+    let layer = back.layers.iter().find(|n| n.name.as_deref() == Some("Clipping")).unwrap();
+    let sublayers: Vec<_> = layer
+        .children()
+        .unwrap()
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Layer { .. }))
+        .map(|n| (n.name.as_deref(), n.visible, !n.children().unwrap().is_empty()))
+        .collect();
+    assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
+}
+
+/// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so
+/// raster effects in it make no image, whose frame would become the region.
+#[test]
+fn raster_preparation_keeps_a_group_that_clips_as_it_is() {
+    for nested in [true, false] {
+        let mut d = dark_page();
+        let square = painted_square(&mut d, Some(0.0), vec![on_white()]);
+        let region = if nested { clipping_blue(&mut d, square) } else { Node::group(d.alloc_id(), vec![Arc::new(square)]) };
+        let outline = effects::clip_outline(&region);
+        assert!(outline.is_some());
+        let mut group = clipping_blue(&mut d, region);
+        Arc::make_mut(&mut group.children_mut().unwrap()[1]).appearance.effects.push(blur());
+        let id = group.id;
+        add(&mut d, group);
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let members = flat.node(id).unwrap().children().unwrap();
+        assert!(matches!(members[1].kind, NodeKind::Image(_) | NodeKind::Group { .. }), "nested {nested}: the blurred art is an image");
+        assert_eq!(effects::clip_outline(&members[0]), outline, "nested {nested}");
+        members[0].walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_)), "nested {nested}: no image in the region"));
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02, "nested {nested}");
+    }
+}
+
+#[test]
+fn raster_preparation_keeps_a_clip_group_without_raster_effects_as_it_is() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, Some(4.0), vec![]);
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let (id, before) = (group.id, group.clone());
+    add(&mut d, group);
+    let shadowed = rect(&mut d, Rect::new(5.0, 5.0, 25.0, 25.0), Color::BLACK);
+    add(&mut d, with(shadowed, shadow()));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!(*flat.node(id).unwrap(), before);
 }

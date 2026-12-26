@@ -26,7 +26,7 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 pub(crate) use vectorcraft_render::effects::raster_fx_below;
@@ -1072,8 +1072,8 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 }
 
 /// Does `n` hold raster effects that `which` turns into images: its own, its fills' and strokes',
-/// its opacity mask's or (groups and layers) its members'? Hidden objects, template layers and
-/// disabled opacity masks aren't drawn.
+/// its opacity mask's or (groups and layers) its members'? A clipping path counts by what it paints
+/// ([`clip_paint_needs`]). Hidden objects, template layers and disabled opacity masks aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
     n.visible && needs_shown(n, which)
 }
@@ -1085,7 +1085,40 @@ fn needs_shown(n: &Node, which: Which) -> bool {
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
             || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
-            || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
+            || (is_container(n) && members_need(n, which)))
+}
+
+/// [`needs`] of the members of group or layer `n`. The clipping path of one with a Pathfinder effect
+/// counts as the member it is in that effect, too.
+fn members_need(n: &Node, which: Which) -> bool {
+    let Some((first, rest)) = n.children().and_then(|ch| ch.split_first()) else { return false };
+    let first_needs = if n.clips() {
+        clip_paint_needs(first, which) || (effects::has_pathfinder(n) && needs(first, which))
+    } else {
+        needs(first, which)
+    };
+    first_needs || rest.iter().any(|c| needs(c, which))
+}
+
+/// Does what `clip`, the clipping path of a clip group or clipping layer, paints
+/// ([`Node::clip_paint`]) hold raster effects that `which` turns into images? The region it clips to
+/// has none, and an object that only gives a region, such as a nested clip group, paints nothing.
+fn clip_paint_needs(clip: &Node, which: Which) -> bool {
+    // Checked first: the painted parts are copies.
+    let effected = |n: &Node| {
+        !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            || !n.appearance.effects.is_empty()
+            || n.appearance.items.iter().any(|i| !i.effects().is_empty())
+            || n.extras().mask.is_some()
+    };
+    if !clip.visible || !effected(clip) {
+        return false;
+    }
+    let paint = clip.clip_paint();
+    [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|mut part| {
+        part.set_clipping_path(false);
+        needs(&part, which)
+    })
 }
 
 /// Whether [`flatten_pixel_effects_for`] without filters (SVG Tiny 1.2) draws visible object `n` of
@@ -1093,12 +1126,21 @@ fn needs_shown(n: &Node, which: Which) -> bool {
 /// object around it) a live object counts when any of its members has effects for an image, because
 /// it is a group by then. Other live objects are written without looking at those effects.
 pub(crate) fn tiny_svg_image(doc: &Document, n: &Node, baked: bool) -> bool {
+    // What a clipping path paints is taken apart from the region it clips to.
+    fn drawn(n: &Node, which: Which) -> bool {
+        if !matches!(n.kind, NodeKind::Path { clipping: true, .. }) {
+            return imaged(n, which);
+        }
+        let mut paint = n.clone();
+        paint.set_clipping_path(false);
+        effects::clip_paints(n) && imaged(&paint, which)
+    }
     fn holds(n: &Node, which: Which) -> bool {
-        imaged(n, which) || n.children().is_some_and(|ch| ch.iter().any(|c| holds(c, which)))
+        drawn(n, which) || n.children().is_some_and(|ch| ch.iter().any(|c| holds(c, which)))
     }
     let which = tiny_svg_effects(doc);
     if !is_container(n) {
-        return imaged(n, which) || baked && holds(n, which);
+        return drawn(n, which) || baked && holds(n, which);
     }
     // Baking takes a container's own fills and strokes apart from its members.
     let mut unpainted = n.clone();
@@ -1184,9 +1226,13 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = walk(out, &m.art, report)
     {
-        m.art = Arc::new(art);
+        let enclosing = std::mem::replace(&mut report.knocked_out, false);
+        let art = walk(out, &m.art, report);
+        report.knocked_out = enclosing;
+        if let Some(art) = art {
+            m.art = Arc::new(art);
+        }
     }
 }
 
@@ -1209,7 +1255,8 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !needs(n, which) {
         return None;
     }
-    if let Some(group) = separate_raster_type_clip(n, which) {
+    if let Some(mut group) = separate_raster_type_clip(n, which).or_else(|| separate_raster_clip(n, which)) {
+        effects::keep_knockout_element(n, report.knocked_out, &mut group);
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
         if !effects::needs_bake(&prepared) {
@@ -1231,11 +1278,20 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         let mut m = n.clone();
         walk_mask(out, &mut m, report);
-        if is_container(&m)
-            && let Some(ch) = walk_all(out, n.children()?, report)
-            && let Some(slot) = m.children_mut()
-        {
-            *slot = ch;
+        // The first member of a clip group gives the region it clips to: an image in its place would
+        // clip to the image's frame.
+        let clip = usize::from(n.clips());
+        if is_container(&m) {
+            let members = n.children()?.get(clip..).unwrap_or_default();
+            let enclosing = report.knocked_out;
+            report.knocked_out = n.knocks_out(enclosing);
+            let ch = walk_all(out, members, report);
+            report.knocked_out = enclosing;
+            if let Some(ch) = ch
+                && let Some(slot) = m.children_mut()
+            {
+                slot.splice(clip.., ch);
+            }
         }
         return Some(m);
     }
@@ -1260,9 +1316,20 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
             report.record(n, image);
         }
         let mut m = walk(out, &v, report).unwrap_or(v);
+        let wraps = !matches!(m.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
         // Each goes in first: the last one put is the lowest.
         for image in images.into_iter().rev() {
             put_below(out, &mut m, image);
+        }
+        if report.knocked_out && wraps {
+            // The shadow and the wrapped object form one knockout element.
+            m.knockout = Knockout::Off;
+            if let Some(inner) = m.children_mut().and_then(|children| children.last_mut())
+                && inner.knockout == Knockout::Neutral
+                && matches!(inner.kind, NodeKind::Group { clip: true, .. } | NodeKind::Blend { .. })
+            {
+                Arc::make_mut(inner).knockout = Knockout::On;
+            }
         }
         m
     } else {
@@ -1284,6 +1351,43 @@ fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
     let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
     let rows = first.visible && effects::has_type_row_raster(first) && imaged(first, which);
     (frame || rows).then(|| effects::separate_type_clip(n)).flatten()
+}
+
+/// Clip group or clipping layer `n` with the region it clips to and what its clipping path paints
+/// taken apart ([`effects::expand_clipping`]), when that paint becomes an image. `None` for a layer
+/// with a Pathfinder effect, whose members the effect replaces.
+fn separate_raster_clip(n: &Node, which: Which) -> Option<Node> {
+    let clip = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n))?.first()?;
+    clip_paint_needs(clip, which).then(|| effects::expand_clipping(n)).flatten()
+}
+
+/// Does the fill or stroke of the clipping path meet `placed` when it paints on its own?
+fn clip_paint_places(n: &Node, placed: impl FnMut(&Node) -> bool) -> bool {
+    let Some(clip) = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n)).and_then(|ch| ch.first()) else {
+        return false;
+    };
+    if !n.visible || !clip.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return false;
+    }
+    // Look for Rasterize before copying the clipping path's painted parts.
+    let appearance = &clip.appearance;
+    if !appearance.effects.iter().chain(appearance.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && e.id == effects::RASTERIZE) {
+        return false;
+    }
+    let paint = clip.clip_paint();
+    [paint.fill.as_ref(), paint.stroke.as_ref()].into_iter().flatten().any(placed)
+}
+
+/// [`separate_raster_clip`] before geometry effects are baked: when a part that the clipping path
+/// paints places a Rasterize image by its Transform effects, as the canvas draws that part. A part
+/// of a path marked as a clipping path does so for the effects of the object only.
+fn separate_staged_clip(out: &Document, n: &Node) -> Option<Node> {
+    clip_paint_places(n, |part| {
+        effects::placed_image_group(part).is_some()
+            || effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, part)).is_some()
+    })
+    .then(|| effects::expand_clipping(n))
+    .flatten()
 }
 
 /// `nodes` with their raster effects as images, `None` when none has any.
@@ -1311,7 +1415,8 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
 }
 
 fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
-    if let Some(group) = separate_raster_type_clip(n, report.which) {
+    if let Some(mut group) = separate_raster_type_clip(n, report.which).or_else(|| separate_staged_clip(out, n)) {
+        effects::keep_knockout_element(n, report.knocked_out, &mut group);
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
@@ -1357,15 +1462,30 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         return staged_image(out, n, v, report);
     }
     let mut m = n.clone();
-    let mut changed = staged_mask(out, &mut m, report);
-    if is_container(n)
-        && let Some(ch) = staged_all(out, n.children()?, report)
-        && let Some(slot) = m.children_mut()
-    {
-        *slot = ch;
+    let mask = staged_mask(out, &mut m, report);
+    let members = is_container(n) && staged_members(out, &mut m, report);
+    (mask || members).then_some(m)
+}
+
+/// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
+/// The first member of a clip group defines the clip region, so stage only its opacity mask and
+/// only when that member is visible.
+fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
+    let clip = usize::from(n.clips());
+    let enclosing = report.knocked_out;
+    let knocked_out = n.knocks_out(enclosing);
+    let Some(members) = n.children_mut() else { return false };
+    report.knocked_out = knocked_out;
+    let mut changed = false;
+    if let Some(first) = members.first_mut().filter(|c| clip == 1 && c.visible && c.extras().mask.is_some()) {
+        changed = staged_mask(out, Arc::make_mut(first), report);
+    }
+    if let Some(ch) = staged_all(out, members.get(clip..).unwrap_or_default(), report) {
+        members.splice(clip.., ch);
         changed = true;
     }
-    changed.then_some(m)
+    report.knocked_out = enclosing;
+    changed
 }
 
 /// Give the members of `group`, the images and paths of several fills and strokes of one object
@@ -1415,20 +1535,25 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = staged(out, &m.art, report)
     {
-        m.art = Arc::new(art);
-        return true;
+        let enclosing = std::mem::replace(&mut report.knocked_out, false);
+        let art = staged(out, &m.art, report);
+        report.knocked_out = enclosing;
+        if let Some(art) = art {
+            m.art = Arc::new(art);
+            return true;
+        }
     }
     false
 }
 
-/// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
-/// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
-/// effects after those ([`effects::placed_image_group`])?
+/// Does `n`, its drawable type path, its clipping path's paint, or anything inside it or its enabled
+/// opacity mask list a Rasterize effect that a later Transform moves ([`effects::rasterize_stage`]),
+/// with or without raster effects after the Transform ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
+        || clip_paint_places(n, |part| effects::rasterize_stage(part).is_some() || effects::placed_image_group(part).is_some())
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
@@ -1454,10 +1579,12 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     let mut out = doc.with_placed_art().into_owned();
     inks_for(&mut out, report.which);
     let mut changed = false;
+    report.knocked_out = doc.page_knockout;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
         out.layers = layers;
         changed = true;
     }
+    report.knocked_out = false;
     for i in 0..out.symbols.len() {
         if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| staged(&mut out, &a, report))
             && let Some(s) = out.symbols.get_mut(i)
@@ -1564,9 +1691,11 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     inks_for(&mut out, which);
+    report.knocked_out = doc.page_knockout;
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
+    report.knocked_out = false;
     for i in 0..out.symbols.len() {
         if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| walk(&mut out, &a, report))
             && let Some(s) = out.symbols.get_mut(i)
@@ -1693,6 +1822,7 @@ mod tests {
                 let before = doc.clone();
                 let mut out = doc.clone();
                 let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters: true }, &doc);
+                report.knocked_out = doc.layers[0].knocks_out(doc.page_knockout);
                 let source = doc.node(id).unwrap();
                 let prepared = if stage { super::staged(&mut out, source, &mut report) } else { super::walk(&mut out, source, &mut report) }.unwrap();
                 assert_eq!(prepared.id, id, "the wrapper retains the source identity");
@@ -1808,6 +1938,7 @@ mod tests {
             let doc = type_clip_fixture(layer, mask, false, true);
             let mut out = doc.clone();
             let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.knocked_out = doc.page_knockout;
             out.layers = doc.layers.iter().map(|n| std::sync::Arc::new(super::walk(&mut out, n, &mut report).unwrap())).collect();
             assert_type_clip_art(&doc, &out);
             let pdf = super::export_pdf(&doc, &Default::default()).unwrap();

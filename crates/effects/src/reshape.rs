@@ -3602,7 +3602,7 @@ fn separate_clip_with<E>(
     if !n.clips() {
         return Ok(None);
     }
-    let paint = first.clip_paint();
+    let mut paint = first.clip_paint();
     let mut background = paint.background.map(Arc::new);
     if let Some(frame) = &mut background {
         reserve(frame.count_with_masks())?;
@@ -3616,8 +3616,11 @@ fn separate_clip_with<E>(
         if let Some(stroke) = &mut stroke {
             visit(stroke)?;
         }
-        return Ok(Some(without_clip_region(m, background, stroke)));
+        let mut m = without_clip_region(m, background, stroke);
+        drop_clip_group_pathfinder(&mut m);
+        return Ok(Some(m));
     };
+    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let mut members = vec![Arc::new(clip)];
     members.extend(paint.fill.map(Arc::new));
     members.extend(rest.iter().cloned());
@@ -3635,7 +3638,9 @@ fn separate_clip_with<E>(
         return Ok(Some(m));
     }
     reserve(1)?;
-    Ok(Some(wrap_clip(n, m, members, background, stroke)))
+    let mut m = wrap_clip(n, m, members, background, stroke);
+    drop_clip_group_pathfinder(&mut m);
+    Ok(Some(m))
 }
 
 /// Clip group or clipping layer `n`, whose clipping path reveals nothing, as the art it still draws:
@@ -3900,7 +3905,8 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     drop_clip_group_pathfinder(n);
 }
 
-/// Remove the Pathfinder effects of `n`, a clip group that [`paint_type_clip`] made a plain group:
+/// Remove the Pathfinder effects of `n`, a clip group that became a plain group when its clipping
+/// path's paint was taken apart ([`paint_type_clip`], [`separate_clip`], [`separate_type_clip`]):
 /// they do not run on a clip group ([`crate::has_pathfinder`]), so they must not run over its parts.
 /// Those of a clipping layer stay, since they run on the layer.
 fn drop_clip_group_pathfinder(n: &mut Node) {

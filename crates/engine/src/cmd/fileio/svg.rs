@@ -486,6 +486,91 @@ fn tiny_reports_fallbacks_in_rasterized_child_masks() {
     }
 }
 
+/// The white background that a Rasterize paints on a clipping path's stroke reads back from SVG as the
+/// canvas draws it, in SVG 1.1 and SVG Tiny 1.2.
+#[test]
+fn svg_writes_the_white_rasterize_of_a_clipping_paths_stroke() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node, NodeKind};
+    use vectorcraft_render::{Renderer, effects};
+
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (width, params) in [(0.0, json!({})), (4.0, json!({})), (0.0, json!({"profile": "tiny12"}))] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let dark = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let background = Node::path(doc.alloc_id(), shapes::rectangle(page), dark);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        let white = Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white", "addAround": 5.0}), visible: true };
+        look.stroke_mut().unwrap().effects.push(white);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)), look);
+        clip.set_clipping_path(true);
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let content = Node::path(doc.alloc_id(), shapes::rectangle(page), blue);
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(content)], clip: true });
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, background).unwrap();
+        doc.insert(Some(layer), 1, group).unwrap();
+
+        let out = encode(&doc, &params, false, LinkBase::default()).unwrap();
+        let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+        assert!(svg.contains("<image"), "{width}, {params}");
+        let opened = vectorcraft_svg::import(svg).unwrap();
+        let canvas = Renderer::new().render_region(&doc, page, 1.0, true);
+        let written = Renderer::new().render_region(&opened, page, 1.0, true);
+        let diff: u64 = canvas.pixels.iter().zip(&written.pixels).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        assert!((diff as f64) < 0.02 * 255.0 * canvas.pixels.len() as f64, "{width}, {params}");
+    }
+}
+
+/// A Drop Shadow on a clipping path's fill is a filter in SVG 1.1. SVG Tiny 1.2 has no filters: the
+/// shadow is left out with a warning.
+#[test]
+fn svg_writes_the_drop_shadow_of_a_clipping_paths_fill() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node, NodeKind};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 6.0, "y": 6.0, "blur": 3.0, "opacity": 75.0}), visible: true };
+    let fill = look.fill_mut().unwrap();
+    fill.opacity = 0.5;
+    fill.effects.push(shadow);
+    let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)), look);
+    clip.set_clipping_path(true);
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let content = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(50.0, 50.0, 90.0, 90.0)), blue);
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(content)], clip: true });
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, group).unwrap();
+
+    let mut plain = doc.clone();
+    crate::cmd::rasterfx::strip_raster(Arc::make_mut(&mut plain.layers[0]), true);
+    let draw = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, true);
+    let (shadowed, bare) = (draw(&doc).pixel(40, 40), draw(&plain).pixel(40, 40));
+    assert!(bare[0].saturating_sub(shadowed[0]) > 30, "the shadow shows through the fill: {shadowed:?}, {bare:?}");
+    for (params, filter) in [(json!({}), true), (json!({"profile": "tiny12"}), false)] {
+        let out = encode(&doc, &params, false, LinkBase::default()).unwrap();
+        let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+        let warned = out.warnings.iter().any(|w| w.contains("SVG Tiny 1.2 has no filters"));
+        assert_eq!((svg.contains("<filter"), warned), (filter, !filter), "{params}: {:?}", out.warnings);
+        assert!(!svg.contains("<image"), "{params}");
+        let expected = draw(if filter { &doc } else { &plain });
+        let written = draw(&vectorcraft_svg::import(svg).unwrap());
+        // Beside the shadow, which is offset, on it, on the clipped art, and outside the clip where the
+        // shadow and that art would show without it.
+        for at in [27, 40, 60, 78, 85] {
+            let (expected, written) = (expected.pixel(at, at), written.pixel(at, at));
+            let close = expected.iter().zip(&written).filter(|(a, b)| a.abs_diff(**b) <= 8).count();
+            assert_eq!(close, 4, "{params}, ({at}, {at}): {written:?} instead of {expected:?}");
+        }
+    }
+}
+
 #[test]
 fn svg_and_emf_report_baked_fallback_only_when_its_raster_padding_is_written() {
     use craft_geom::{Rect, shapes};
