@@ -44,16 +44,9 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
-        || [
-            ART_LEFT_OUT,
-            SYMBOLS_LEFT_OUT,
-            LAYERS_UNREAD,
-            DREW_DIFFERENTLY,
-            crate::import::graphics::TOO_MUCH,
-            crate::import::graphics::FAR_AWAY,
-        ]
-        .iter()
-        .any(|n| note.starts_with(n))
+        || [ART_LEFT_OUT, SYMBOLS_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
+            .iter()
+            .any(|n| note.starts_with(n))
 }
 
 /// Most text objects in the layers, and most pieces of type in one place on the page, that are matched

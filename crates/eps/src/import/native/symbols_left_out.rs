@@ -14,7 +14,7 @@ use vectorcraft_doc::{Appearance, Knockout, SymbolBoxes, SymbolRegistration};
 use super::build::inside;
 use super::compare::{non_printing_in, on_page};
 use super::slots::{MAX_PAIRS, MAX_SLOTS, SYMBOLS_LEFT_OUT, collect_slots, extent, few};
-use super::symbol_type::SYMBOL_TYPE_PLACES;
+use super::symbol_type::{SYMBOL_TYPE_PLACES, holds_slot};
 use super::{Arc, BlendMode, Document, Node, NodeId, NodeKind, Rect, ai};
 
 /// Why a file isn't read from its layers when the page's art can't stand for an instance of a symbol
@@ -424,6 +424,8 @@ pub(super) struct LeftOut {
     pub(super) frames: Vec<(u32, usize)>,
     /// The replacement targets in order, with the boxes the page's art fills.
     targets: Vec<(NodeId, Rect)>,
+    /// The targets with text slots of the layers in them, whose boxes don't hold that type yet.
+    unfilled: HashSet<NodeId>,
     live: Vec<Rect>,
     hidden: bool,
     outlined: bool,
@@ -461,11 +463,16 @@ impl LeftOut {
             doc.drop_lookup_cache();
         }
         let mut targets = Vec::with_capacity(instances.tops.len());
+        let mut unfilled = HashSet::new();
         for id in instances.tops {
-            let bounds = doc.node(id).and_then(Node::visual_bounds).filter(|b| b.area().is_finite() && b.area() > 0.0).ok_or_else(|| why(outlined))?;
+            let target = doc.node(id).ok_or_else(|| why(outlined))?;
+            let bounds = target.visual_bounds().filter(|b| b.area().is_finite() && b.area() > 0.0).ok_or_else(|| why(outlined))?;
+            if holds_slot(target, 0) {
+                unfilled.insert(id);
+            }
             targets.push((id, bounds));
         }
-        Ok(Self { names, frames, targets, live: instances.live, hidden: instances.hidden, outlined })
+        Ok(Self { names, frames, targets, unfilled, live: instances.live, hidden: instances.hidden, outlined })
     }
 
     /// Does a hidden instance on a layer the page otherwise draws go with the symbols? The page's
@@ -478,30 +485,31 @@ impl LeftOut {
     /// the hidden layers miss to `hidden_unread`. Gives the note that names the symbols, if there are any.
     /// `page` has the page's text objects that show and its lone glyphs. An error when there is no page to
     /// take replacement art from, when visible text or a glyph straddles a target's box, or when a box
-    /// of drawn art with retained instances is inside a target's box or overlaps it with positive area.
+    /// of drawn art with retained instances is inside a target's box or overlaps it with positive area
+    /// ([`meets`]). The targets with text slots in them are given to be compared once these are filled.
     /// At most [`MAX_SLOTS`] replacement targets and [`MAX_PAIRS`] pairs are allowed.
     pub(super) fn settle(
         self,
         page: Option<[&Objects; 2]>,
         unread: &mut Vec<(NodeId, Vec<String>)>,
         hidden_unread: &mut BTreeSet<String>,
-    ) -> Result<Option<String>, &'static str> {
+    ) -> Result<(Option<String>, Unfilled), &'static str> {
         if self.names.is_empty() {
-            return Ok(None);
+            return Ok((None, Unfilled::default()));
         }
         if self.targets.len() > MAX_SLOTS {
             return Err(SYMBOL_TYPE_PLACES);
         }
+        let mut page_boxes = vec![];
         if !self.targets.is_empty() {
             let Some([shown, lone]) = page else { return Err(why(self.outlined)) };
             let compared = shown.len().saturating_add(lone.len()).saturating_add(self.live.len());
             if compared.saturating_mul(self.targets.len()) > MAX_PAIRS {
                 return Err(SYMBOL_TYPE_PLACES);
             }
-            let sticks_out = |r: Rect| self.targets.iter().any(|(_, b)| b.intersect(r).area() > 0.0 && !inside(r, *b));
-            if shown.iter().chain(lone).filter_map(|o| extent(o)).any(sticks_out)
-                || self.live.iter().any(|r| self.targets.iter().any(|(_, b)| inside(*r, *b) || b.intersect(*r).area() > 0.0))
-            {
+            let boxes: Vec<Rect> = self.targets.iter().filter(|(id, _)| !self.unfilled.contains(id)).map(|(_, b)| *b).collect();
+            page_boxes.extend(shown.iter().chain(lone).filter_map(|o| extent(o)));
+            if meets(&boxes, &page_boxes, &self.live) {
                 return Err(why(self.outlined));
             }
         }
@@ -516,8 +524,34 @@ impl LeftOut {
                 None => unread.push((id, vec![KIND.into()])),
             }
         }
-        Ok(Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))))
+        let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, outlined: self.outlined };
+        Ok((Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))), unfilled))
     }
+}
+
+/// The replacement targets whose boxes are known once the layers' text slots in them are filled.
+#[derive(Default)]
+pub(super) struct Unfilled {
+    targets: HashSet<NodeId>,
+    /// The boxes of the page's visible text objects and lone glyphs.
+    page: Vec<Rect>,
+    live: Vec<Rect>,
+    outlined: bool,
+}
+
+impl Unfilled {
+    /// Compares the boxes of the targets in `doc`, whose slots are filled, as [`LeftOut::settle`] does the
+    /// others. It has counted their pairs.
+    pub(super) fn check(&self, doc: &Document) -> Result<(), &'static str> {
+        let boxes: Vec<Rect> = self.targets.iter().filter_map(|id| doc.node(*id)?.visual_bounds()).collect();
+        if meets(&boxes, &self.page, &self.live) { Err(why(self.outlined)) } else { Ok(()) }
+    }
+}
+
+/// Does a box of `page`, of visible text or a lone glyph, straddle one of `boxes`, or art of `live` meet one?
+fn meets(boxes: &[Rect], page: &[Rect], live: &[Rect]) -> bool {
+    let sticks_out = |r: &Rect| boxes.iter().any(|b| b.intersect(*r).area() > 0.0 && !inside(*r, *b));
+    page.iter().any(sticks_out) || live.iter().any(|r| boxes.iter().any(|b| inside(*r, *b) || b.intersect(*r).area() > 0.0))
 }
 
 /// Why a file isn't read from its layers when symbols can't be left out alone, with type `outlined` or not.
@@ -611,6 +645,39 @@ mod tests {
         assert_eq!(left.live.len(), 1, "live boxes: {:?}", left.live);
         let width = left.live[0].width();
         assert!(width >= 300.0, "live blend width: {width}");
+    }
+
+    /// The box of a faded group doesn't hold the type of a text slot in it before the slot is filled. The
+    /// page's text and the art that stays are compared with the box that does.
+    #[test]
+    fn a_group_with_a_text_slot_is_compared_once_the_slot_is_filled() {
+        let filled = Rect::new(0.0, 0.0, 60.0, 20.0);
+        let within = Rect::new(10.0, 0.0, 50.0, 20.0);
+        let cases = [
+            ("text of the group", within, None, None),
+            ("text past the type", Rect::new(10.0, 0.0, 90.0, 20.0), None, Some(SYMBOL_TYPE_UNREAD)),
+            ("art that stays on the type", within, Some(Rect::new(50.0, 10.0, 90.0, 20.0)), Some(SYMBOL_TYPE_UNREAD)),
+            ("art that stays apart", within, Some(Rect::new(70.0, 10.0, 90.0, 20.0)), None),
+        ];
+        for (what, text, live, error) in cases {
+            let mut doc = with_bad_symbol();
+            let dropped = instance(&mut doc, "Bad");
+            let slot_id = doc.alloc_id();
+            let mut slot = Node::group(slot_id, vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(dropped), Arc::new(slot)]);
+            group.opacity = 0.5;
+            add(&mut doc, group);
+            let mut left = taken(&mut doc).unwrap();
+            left.live.extend(live);
+            let shown = vec![Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(text), Appearance::default()))];
+            let page: [&Objects; 2] = [&[shown], &[]];
+            let mut unread = vec![];
+            let (_, unfilled) = left.settle(Some(page), &mut unread, &mut BTreeSet::new()).unwrap();
+            assert_eq!(unread.len(), 1, "{what}");
+            *doc.node_mut(slot_id).unwrap() = Node::path(slot_id, shapes::rectangle(filled), Appearance::default());
+            assert_eq!(unfilled.check(&doc).err(), error, "{what}");
+        }
     }
 
     /// The page's art stands for an instance on a plain layer. It doesn't on a layer that changes how its

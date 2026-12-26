@@ -730,7 +730,8 @@ pub(super) fn build_weighing(
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
-    warnings.extend(left_out.settle(page_objects, &mut unread, &mut hidden_unread)?);
+    let (symbols_note, unfilled) = left_out.settle(page_objects, &mut unread, &mut hidden_unread)?;
+    warnings.extend(symbols_note);
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
@@ -807,6 +808,7 @@ pub(super) fn build_weighing(
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     if !unread.is_empty() {
         let Some(frame) = frame.as_ref() else { return Err(unread_error(&unread)) };
+        unfilled.check(&doc)?;
         let mut copied = BTreeSet::new();
         let kinds = replace_unread(&mut doc, frame, &unread, &unread_elsewhere, &held_frames(&infos, &stories, &threads), &mut copied)?;
         // With the text objects filled, the page art chosen can differ from the first try's: the

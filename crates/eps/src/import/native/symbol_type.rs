@@ -329,7 +329,8 @@ struct Plan {
 type Placed<'a> = (&'a Frames, Option<(f64, f64)>);
 
 /// What the text slots of each of `symbols` take ([`symbol_content`]), each symbol by itself, with one
-/// `budget` for all. Those named in `outlined` aren't looked at: their type is to come in as outlines. An
+/// `budget` for all. Those named in `outlined` aren't looked at: their type is to come in as outlines. A
+/// symbol whose stories aren't decoded takes nothing here ([`leave_out`] counts the ones it measures). An
 /// error when the slots take more than `budget`.
 fn plan_symbol_type(
     symbols: &[Symbol],
