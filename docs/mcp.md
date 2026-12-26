@@ -3062,7 +3062,8 @@ makes. Each copy in a repeat counts as a group and the objects in it, and each s
 Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
 inline graphic counts only in a blend, envelope or repeat, or in an Intertwine group or object with effects that holds
 one, and an instance with effects that holds one counts itself. The objects that effects make count as well, those of a
-blend, envelope or repeat twice. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
+blend, envelope or repeat twice. The art of a 3D effect on an object that can draw brush art counts with the copies that
+later Transform effects make of it. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
 it has an effect that reshapes it.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out

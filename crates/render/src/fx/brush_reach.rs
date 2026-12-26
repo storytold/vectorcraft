@@ -166,7 +166,15 @@ impl Measure<'_, '_> {
             return self.object(&effects::addons::halftone::split(n).0).map(|b| b.inflate(reach, reach));
         }
         if effects::has_revolve(n) || effects::has_solid(n) {
-            // This measures the art of the 3D effect, the brush art of its strokes included.
+            // The art of the 3D effect, with the copies its later Transform effects make, comes out of
+            // the budget. Without 3D art, the effects draw what they do for other objects.
+            if self.estimated.is_some() {
+                self.made(|| {
+                    let art = effects::three_d_bounds_art_in(Some(doc), n).map(|art| effects::finish_solids(Some(doc), art).0);
+                    art.or_else(|| effects::reshape(Some(doc), n, None)).or_else(|| effects::evaluate_container(Some(doc), n))
+                })?;
+            }
+            // This measures that art, the brush art of its strokes included.
             return painted_reach(self.symbols, n);
         }
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
@@ -1073,6 +1081,31 @@ mod tests {
             assert_eq!(made_brush_art_bounds(&symbols, &n, &left), None, "{what} past the budget");
             assert!(vectorcraft_doc::live::generation_refusals() > refusals, "{what}: the evaluation refuses its copies");
             assert!((10..17).contains(&left.get()), "{what}: refused work takes a little of the budget: {}", left.get());
+        }
+    }
+
+    /// The art that a 3D effect builds comes out of the budget with the nine copies that a Transform
+    /// effect makes of it. Each of the ten is a group of its own, as it carries the Drop Shadow, so they
+    /// do not fit in a budget of 15.
+    #[test]
+    fn copies_of_brushed_3d_art_come_out_of_the_budget() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let mut solid = (*doc.symbols[0].art).clone();
+        solid.appearance.items.insert(0, AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK))));
+        solid.kind = Node::path(NodeId(1), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Default::default()).kind;
+        solid.appearance.effects = vec![
+            effect("threeD.extrude", serde_json::json!({"depth": 20.0, "position": "isometricTop"})),
+            effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 0, "blur": 2})),
+            effect("distort.transform", serde_json::json!({"moveH": 30, "copies": 9})),
+        ];
+        for (what, n) in [("an object", solid.clone()), ("a member of a group", Node::group(NodeId(5), vec![Arc::new(solid)]))] {
+            let drawn = brush_art_bounds(&symbols, &n);
+            assert!(drawn.is_some(), "{what}");
+            let left = Cell::new(PLACEMENTS);
+            assert_eq!(made_brush_art_bounds(&symbols, &n, &left), Some(drawn), "{what} within the budget");
+            assert!(left.get() <= PLACEMENTS - 20, "{what} takes its ten groups and what they hold: {}", left.get());
+            assert_eq!(made_brush_art_bounds(&symbols, &n, &Cell::new(15)), None, "{what} past the budget");
         }
     }
 
