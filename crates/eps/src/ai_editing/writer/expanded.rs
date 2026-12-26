@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Effect, NineSliceMap, Node, NodeId, NodeKind, charge_symbol_art};
 use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
 
@@ -123,35 +122,39 @@ fn bakes_more_than_type(n: &Node) -> bool {
     }
 }
 
-/// Whether placement cuts an object or moving mask at a guide.
-fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, outer: MaskScope) -> bool {
+/// Whether placement cuts the art (`check_art`) or the art of a linked mask in `reshaped_masks`.
+fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, check_art: bool, reshaped_masks: &HashSet<NodeId>) -> bool {
     if map.one_cell(art, doc).is_some() {
         return false;
     }
-    let scope = outer.at(art);
     let plain = || art.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }));
-    let children = match &art.kind {
-        NodeKind::Path { .. } if plain() => return true,
+    let children: &[Arc<Node>] = match &art.kind {
+        NodeKind::Path { .. } if plain() => {
+            if check_art {
+                return true;
+            }
+            &[]
+        }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children,
         NodeKind::Compound { children, .. } if plain() => children,
-        _ => return map.most_placed(art, doc) > art.count_with_masks() as u64,
+        _ => return check_art && map.most_placed(art, doc) > art.count_with_masks() as u64,
     };
-    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, scope))
-        || art.extras().mask.as_ref().is_some_and(|m| scope.moves(m) && cut_by_guides(&m.art, map, doc, scope.mask_art()))
+    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, check_art, reshaped_masks))
+        || art
+            .extras()
+            .mask
+            .as_ref()
+            .is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, reshaped_masks.contains(&m.art.id), reshaped_masks))
 }
 
 impl Writer<'_> {
     /// Write an instance as the art it places when it fits in the symbol budget.
     pub(super) fn expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>) {
         let on_layers = self.on_live_layers();
-        let Some(mut art) = self.place_expanded_instance(n, symbol, xf, source, on_layers) else {
+        let Some((art, lent)) = self.place_expanded_instance(n, symbol, xf, source, on_layers) else {
             self.warn(SYMBOL_LIMIT);
             return;
         };
-        art.visible = true;
-        art.locked = false;
-        art.name = None;
-        let (art, lent) = self.placed_type(art, on_layers);
         self.nest += 1;
         self.drawn += 1;
         self.copied += 1;
@@ -165,16 +168,16 @@ impl Writer<'_> {
         self.nest -= 1;
     }
 
-    /// Place the stained art through the live symbol's guide box. Charge for its placed objects and
-    /// any extra objects beyond that charge that baking makes.
-    fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<Node> {
+    /// Place the stained art through the live symbol's guide box. For unbaked art, check the estimate
+    /// before placement and charge for the final art, including type baked in place.
+    fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<(Arc<Node>, StyledMap)> {
         let live = self.placing_doc(symbol);
         let map = live.symbol_slice_map(symbol, xf);
         let (stained, type_objects, unbaked) = self.instance_source(n, symbol, source, map.is_some());
         let count = |art: &Node| if map.is_some() { art.count_with_masks() as u64 } else { art.count() as u64 };
         let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, live)).saturating_add(type_objects);
-        let before = self.symbol_nodes;
-        let placed = charge_symbol_art(&mut self.symbol_nodes, most, || {
+        let mut used = self.symbol_nodes;
+        let placed = charge_symbol_art(&mut used, most, || {
             let art = if let Some(map) = map {
                 map.place(&stained, live)
             } else {
@@ -182,25 +185,39 @@ impl Writer<'_> {
                 art.transform(xf, false);
                 art
             };
-            let charged = count(&art).saturating_add(type_objects);
+            let charged = count(&art).saturating_add(if unbaked { 0 } else { type_objects });
             (art, charged)
         })?;
-        if unbaked {
-            let baked = self.baked_where_placed(placed, on_layers);
-            let extra = count(&baked).saturating_sub(self.symbol_nodes - before);
-            charge_symbol_art(&mut self.symbol_nodes, extra, || (baked, extra))
+        let mut art = if unbaked {
+            self.baked_where_placed(placed, on_layers)
         } else {
+            self.symbol_nodes = used;
             self.warn_sliced_effects(symbol, &stained, map, live);
-            Some(placed)
+            placed
+        };
+        art.visible = true;
+        art.locked = false;
+        art.name = None;
+        let (art, lent) = self.placed_type(art, on_layers);
+        if unbaked {
+            let actual = art.count_with_masks() as u64;
+            charge_symbol_art(&mut self.symbol_nodes, actual, || ((), actual))?;
         }
+        Some((art, lent))
     }
 
     /// Warn when the live guides cut reshaped art whose effects are applied before placement.
     fn warn_sliced_effects(&mut self, symbol: &str, art: &Node, map: Option<NineSliceMap>, live: &Document) {
-        if let Some(map) = map
-            && self.live.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| bakes_more_than_type(&s.art))
-            && cut_by_guides(art, map, live, MaskScope::default())
-        {
+        let Some(map) = map else { return };
+        let Some(source) = self.live.symbols.iter().find(|s| s.name == symbol) else { return };
+        let check_art = bakes_more_than_type(&source.art);
+        let mut reshaped_masks = HashSet::new();
+        vectorcraft_doc::swatches::walk_with_masks(&source.art, &mut |n| {
+            if let Some(m) = n.extras().mask.as_ref().filter(|m| m.linked && vectorcraft_effects::needs_reshaping(&m.art)) {
+                reshaped_masks.insert(m.art.id);
+            }
+        });
+        if (check_art || !reshaped_masks.is_empty()) && cut_by_guides(art, map, live, check_art, &reshaped_masks) {
             self.warn(SYMBOL_SLICE_EFFECTS);
         }
     }

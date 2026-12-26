@@ -100,6 +100,34 @@ fn nine_slice_warns_when_it_cuts_art_that_needs_its_effects_applied_first() {
     }
 }
 
+#[test]
+fn nine_slice_warns_when_it_cuts_a_linked_masks_reshaped_art() {
+    for (linked, offset, cut) in [(true, 10.0, true), (false, 10.0, false), (true, 2.0, false)] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let near = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), SKY);
+        put(&mut doc, near);
+        let far = square(&mut doc, Rect::new(90.0, 90.0, 100.0, 100.0), LEAF);
+        put(&mut doc, far);
+        // The masked path crosses the 25 pt guide. Only the larger offset takes its mask across the guide.
+        let mut masked = square(&mut doc, Rect::new(5.0, 5.0, 50.0, 20.0), LEAF);
+        let mut art = square(&mut doc, Rect::new(5.0, 5.0, 20.0, 20.0), SKY);
+        art.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": offset}))];
+        let mut mask = OpacityMask::new(art, true);
+        mask.linked = linked;
+        masked.extras_mut().mask = Some(Box::new(mask));
+        put(&mut doc, masked);
+        let mut doc = layer_as_symbol(doc, true);
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let one = doc.node_mut(id).unwrap();
+        one.isolate = true;
+        one.kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::new([2.0, 0.0, 0.0, 1.0, 20.0, 20.0]) };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::SYMBOL_SLICE_EFFECTS), cut, "linked {linked}, offset {offset}: {:?}", out.warnings);
+    }
+}
+
 /// Type in the art of an instance that a Transform moves, with a shadow beside it or not, is type where
 /// the canvas draws it, with the Offset Path on its fill.
 #[test]
