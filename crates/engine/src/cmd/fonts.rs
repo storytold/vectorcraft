@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
 use super::fileio::HiddenArtwork;
 use super::panelcmds::listed_artboards;
@@ -708,11 +708,13 @@ struct PaintArt<'a> {
     patterns: Vec<&'a str>,
     /// The symbols on the faces its 3D effects show.
     graphics: Vec<String>,
+    /// Whether a visible stroke of it has a brush.
+    brushed: bool,
 }
 
 impl PaintArt<'_> {
     fn is_empty(&self) -> bool {
-        self.patterns.is_empty() && self.graphics.is_empty()
+        self.patterns.is_empty() && self.graphics.is_empty() && !self.brushed
     }
 }
 
@@ -784,6 +786,16 @@ enum PrintAreas<'a> {
 }
 
 impl PrintAreas<'_> {
+    /// Whether an effect of a container moves the art that is asked about.
+    fn is_moved(&self) -> bool {
+        match *self {
+            Self::Sheet(_) => false,
+            Self::Clip(_, parent) => parent.is_some_and(Self::is_moved),
+            Self::Translated(..) => true,
+            Self::Knockout(_, _, parent) => parent.is_moved(),
+        }
+    }
+
     fn meets(&self, query: Rect) -> bool {
         let mut remaining = KNOCKOUT_INTERSECTION_LIMIT;
         self.meets_with_budget(query, &mut remaining)
@@ -884,6 +896,10 @@ thread_local! {
     static KNOCKOUT_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn has_visible_effects(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible)
+}
+
 /// The combined offset of visible effects that only translate their input.
 fn print_move(n: &Node) -> Option<Vec2> {
     n.appearance.effects.iter().filter(|effect| effect.visible).try_fold(Vec2::ZERO, |offset, effect| {
@@ -957,8 +973,8 @@ impl<'a> Printed<'a> {
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
     /// while [`Printed::own`] is set: those whose bounds meet one of `areas`, or with `None` (in the
-    /// art of a symbol, opacity mask, pattern or placed document, in brush pieces, or in a live
-    /// object) all of them but those outside the clipping path of a clip group.
+    /// art of a symbol, opacity mask, pattern or live object, for example) all of them but those
+    /// outside the clipping path of a clip group.
     fn node(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         let previous = self.owner;
         if self.own {
@@ -1102,12 +1118,15 @@ impl<'a> Printed<'a> {
             _ => (vec![], false, false),
         };
         let own_paint = n.appearance.items.iter().any(|i| paints(i) && !i.paint().is_none());
-        let paint = PaintArt { patterns: printed_patterns(n, &runs), graphics: vectorcraft_render::effects::shown_graphic_symbols(self.d, n) };
-        let frame = PaintArt { patterns: type_path_patterns(n), graphics: type_path_graphic_symbols(self.d, n) };
-        let brushed = vectorcraft_brush::has_brush(n);
-        let draws_art = !self.region_only && (mask.is_some() || !paint.is_empty() || !frame.is_empty() || brushed);
+        let paint = PaintArt {
+            patterns: printed_patterns(n, &runs),
+            graphics: vectorcraft_render::effects::shown_graphic_symbols(self.d, n),
+            brushed: vectorcraft_brush::has_brush(n),
+        };
+        let frame = PaintArt { patterns: type_path_patterns(n), graphics: type_path_graphic_symbols(self.d, n), brushed: type_path_has_brush(n) };
+        let draws_art = !self.region_only && (mask.is_some() || !paint.is_empty() || !frame.is_empty());
         if draws_art && areas.is_none_or(|a| !open || self.meets(n, a)) {
-            self.drawn_art(n, mask.map(|m| &*m.art), &paint, &frame, brushed);
+            self.drawn_art(n, mask.map(|m| &*m.art), &paint, &frame, areas);
         }
         match &n.kind {
             NodeKind::Text(t) => {
@@ -1352,9 +1371,9 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, the art of its
-    /// paints and of those of its frame or path of type, and the pieces its brushes draw.
-    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, paint: &PaintArt<'_>, frame: &PaintArt<'_>, brushed: bool) {
+    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, and the art of
+    /// its paints and brushes and of those of its frame or path of type.
+    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, paint: &PaintArt<'_>, frame: &PaintArt<'_>, areas: Option<&PrintAreas<'_>>) {
         if let Some(m) = mask {
             let own = std::mem::replace(&mut self.own, false);
             let overprints = self.skip_overprints.take();
@@ -1366,15 +1385,46 @@ impl<'a> Printed<'a> {
         if !frame.is_empty() {
             // The frame or path of type has raster effects of its own.
             let in_effect = self.in_effect;
-            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| !super::rasterfx::raster_fx(&shape).is_empty());
+            let shape = n.type_path_shape();
+            self.in_effect |= self.images.is_some() && shape.as_ref().is_some_and(|shape| !super::rasterfx::raster_fx(shape).is_empty());
             self.paint_art(frame);
+            if let Some(shape) = shape.filter(|_| frame.brushed) {
+                let overprints = self.skip_overprints;
+                if self.separations {
+                    // On plates, every image that a brush draws counts.
+                    self.skip_overprints = None;
+                }
+                // The type object's rows paint its characters. Its object effects also affect the path.
+                self.brush_art(&shape, areas.filter(|_| !has_visible_effects(&n.appearance.effects)));
+                self.skip_overprints = overprints;
+            }
             self.in_effect = in_effect;
         }
-        // The pieces its brushes draw along the path (art and pattern brushes leave type out).
-        if brushed {
-            for piece in vectorcraft_brush::node_pieces(self.d, n).unwrap_or_default() {
-                self.art(&piece);
-            }
+        if paint.brushed {
+            self.brush_art(n, areas);
+        }
+    }
+
+    /// Adds the art of the pieces that the brushes of path `n` draw along it (art and pattern brushes
+    /// leave type out). Strokes without a width draw none. Only the pieces that meet one of `areas`
+    /// count, when the output draws the path where the document has it: the random values of a brush
+    /// follow the place of its path, so the pieces of a path that is moved or changed can land elsewhere.
+    fn brush_art(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        let unpainted = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        let mut painted = std::borrow::Cow::Borrowed(n);
+        if n.appearance.items.iter().any(unpainted) {
+            painted.to_mut().appearance.items.retain(|i| !unpainted(i));
+        }
+        let areas = areas.filter(|a| {
+            self.own
+                && !a.is_moved()
+                && !has_visible_effects(&n.appearance.effects)
+                && !n.appearance.items.iter().any(|i| {
+                    matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.width > 0.0 && has_visible_effects(&s.effects))
+                })
+        });
+        for piece in vectorcraft_brush::node_pieces(self.d, &painted).unwrap_or_default() {
+            self.art(&piece, areas);
         }
     }
 
@@ -1544,12 +1594,10 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts of `art`, drawn for an object of the document but not one of its objects (the
-    /// art of a symbol, opacity mask, pattern or placed document, or a brush piece), with
-    /// [`Printed::node`]'s `None`.
-    fn art(&mut self, art: &Node) {
+    /// Walks generated `art` within `areas`, keeping findings attributed to the object that draws it.
+    fn art(&mut self, art: &Node, areas: Option<&PrintAreas<'_>>) {
         let own = std::mem::replace(&mut self.own, false);
-        self.node(art, None);
+        self.node(art, areas);
         self.own = own;
     }
 
@@ -1565,6 +1613,11 @@ fn drawn_type_path_appearance(n: &Node) -> Option<&vectorcraft_doc::Appearance> 
         NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
         _ => None,
     }
+}
+
+/// Whether the type path `n` draws has a visible stroke with a brush.
+fn type_path_has_brush(n: &Node) -> bool {
+    drawn_type_path_appearance(n).is_some_and(|a| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some())))
 }
 
 /// The symbols that the shown 3D effects of the type path of `n` draw on faces the viewer sees.
