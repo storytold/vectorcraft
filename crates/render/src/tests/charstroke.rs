@@ -574,10 +574,10 @@ fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_sha
 
 /// The drawn box of a blend, an envelope and a repeat ends at the pixels they paint, to within half the
 /// weight of the characters' strokes, over a clip group whose clipping path is a group with type and
-/// over a compound shape with type: neither paints those strokes. The strokes that are painted stay in
-/// the box: those of type that is the clipping path itself, those a clipping path or a compound shape has
-/// of its own, and those of type that is stretched in a compound shape, which are part of its area. A
-/// blend of compound shapes keeps the room for the strokes, as its steps paint them.
+/// over a compound shape with type: neither paints those strokes, and nor do the steps of a blend
+/// between two of them. The strokes that are painted stay in the box: those of type that is the clipping
+/// path itself, those a clipping path or a compound shape has of its own, and those of type that is
+/// stretched in a compound shape, which are part of its area.
 #[test]
 fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -672,8 +672,7 @@ fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
             if over == CompoundOfStretchedType {
                 assert!(ink.x1 > tip + 20.0, "{what}: the art ends past the tip of the wedge {tip}: {ink:?}");
             }
-            // The step between two compound shapes is a plain group. It paints a spike, which ends left of the last key's tip.
-            if paints_spike || (over == Compound && live == "blend") {
+            if paints_spike {
                 assert!(drawn.x1 > tip + 20.0, "{what}: {drawn:?} has room for the spike past the tip of the wedge {tip}");
             } else {
                 assert!(drawn.x1 < ink.x1 + 6.0, "{what}: {drawn:?} ends at the painted pixels {ink:?}");

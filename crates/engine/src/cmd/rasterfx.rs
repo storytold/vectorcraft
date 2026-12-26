@@ -223,19 +223,57 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
-/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
-/// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
-/// they can be missing.
-pub(crate) fn group_effects_warning<'a>(before: u64, mut given: impl Iterator<Item = &'a str>) -> Option<&'static str> {
-    let left_out = effects::group_effects_left_out() != before;
-    let told = given.any(|w| w == effects::REPEATER_UNDISTORTED || w == effects::GROUP_EFFECTS_LEFT_OUT);
-    (left_out && !told).then_some(effects::GROUP_EFFECTS_LEFT_OUT)
+/// What baking has left out on this thread so far, for [`left_out_warnings`].
+#[derive(Clone, Copy)]
+pub(crate) struct LeftOut {
+    group_effects: u64,
+    blend_steps: u64,
 }
 
-/// Add [`group_effects_warning`] to `warnings`.
-pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
-    let warning = group_effects_warning(before, warnings.iter().map(String::as_str));
-    warnings.extend(warning.map(str::to_owned));
+impl LeftOut {
+    pub(crate) fn so_far() -> Self {
+        Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out() }
+    }
+
+    /// Whether baking has left out the steps of a blend since then.
+    pub(crate) fn lost_blend_steps(self) -> bool {
+        effects::blend_steps_left_out() != self.blend_steps
+    }
+
+    /// `self`, with the blends left out so far forgotten when the art of `doc` that reaches any of
+    /// `regions`, the parts of it that a file shows, holds none of them
+    /// ([`super::fileio::shows_blend_left_out`]). A file that shows no part of `doc` holds none.
+    pub(crate) fn blend_steps_over(self, doc: &Document, regions: &[Rect], hidden: super::fileio::HiddenArtwork) -> Self {
+        // Too many to tell apart count as shown.
+        let shown = |doc: &Document| {
+            effects::blends_left_out_since(self.blend_steps).is_none_or(|lost| super::fileio::shows_blend_left_out(doc, regions, hidden, &lost))
+        };
+        if !self.lost_blend_steps() || !regions.is_empty() && shown(doc) {
+            return self;
+        }
+        Self { blend_steps: effects::blend_steps_left_out(), ..self }
+    }
+}
+
+/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
+/// `before`, unless one of the warnings `given` says that they can be missing, and
+/// [`effects::BLEND_STEPS_LEFT_OUT`] when it has left a blend to be blended from its baked keys, unless
+/// that is one of `given`.
+pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
+    let now = LeftOut::so_far();
+    let (mut group_effects, mut blend_steps) = (now.group_effects != before.group_effects, now.blend_steps != before.blend_steps);
+    for w in given {
+        group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
+        blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
+    }
+    let group_effects = group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT);
+    group_effects.into_iter().chain(blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT)).collect()
+}
+
+/// Add [`left_out_warnings`] to `warnings`.
+pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
+    let left_out = left_out_warnings(before, warnings.iter().map(String::as_str));
+    warnings.extend(left_out.into_iter().map(str::to_owned));
 }
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,

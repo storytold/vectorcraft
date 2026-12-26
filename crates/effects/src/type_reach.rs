@@ -309,8 +309,9 @@ fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape
 /// factor, contour margin and transform stretch among the keys. With `clips`, of a clip group only
 /// the clipping path counts: the steps between clip groups clip as well. The type in a compound shape
-/// counts with its strokes, as the steps between compound shapes are plain groups, which paint the
-/// strokes of their type. `joined` as in [`clipping_type_in`].
+/// counts with its strokes: a step between compound shapes can hold more than a live Pathfinder takes
+/// ([`crate::group::PATHFINDER_MAX_SEGMENTS`]), and then paints its members, strokes included. `joined`
+/// as in [`clipping_type_in`].
 pub fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;

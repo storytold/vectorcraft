@@ -96,6 +96,31 @@ fn clip_and_invert_masks_match_the_canvas() {
     }
 }
 
+/// The step next to a compound shape that blends to a group of squares is a copy of the compound shape
+/// in its own fill, with its hole, in the file as on the canvas.
+#[test]
+fn a_blend_from_a_compound_shape_to_a_group_is_written_as_the_canvas_draws_it() {
+    let mut d = Document::new(300.0, 40.0);
+    let outer = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), [0, 255, 0]);
+    let mut inner = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), [0, 255, 0]);
+    inner.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(d.alloc_id(), vec![outer.into(), inner.into()]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0).into();
+    let squares = [200.0, 260.0].map(|x| rect(&mut d, Rect::new(x, 0.0, x + 40.0, 40.0), [255, 0, 0]).into());
+    let group = Node::group(d.alloc_id(), squares.to_vec());
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![shape.into(), group.into()], spec: Box::new(spec) });
+    add(&mut d, blend);
+    let canvas = render_artboard(&d);
+    let written = resvg_render(&export(&d, &ExportOptions::default()), 300, 40);
+    // The first step goes from 50 to 105 across, and its hole from 63.75 to 91.25.
+    for (x, want) in [(20, [255; 3]), (56, [0, 0, 255]), (77, [255; 3]), (110, [255, 0, 0]), (280, [255, 0, 0])] {
+        let (c, w) = (canvas.over_white(x, 20), written.over_white(x, 20));
+        assert!(within(c, want, 2) && within(w, want, 2), "x {x}: canvas {c:?}, svg {w:?}, want {want:?}");
+    }
+}
+
 /// A knockout group of opaque art draws its elements plainly: each covers what it knocks out, and
 /// masks of their shapes would leave seams along the antialiased edges. An element below full
 /// opacity still knocks out through a mask.
