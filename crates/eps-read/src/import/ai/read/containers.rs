@@ -171,10 +171,7 @@ impl<'a> Reader<'a> {
         // after it, with no offset (the format gives none) unless its dictionary gives its options.
         // One before the text is below it, so the text flows around it only once it is moved above.
         if matches!(kind, Kind::Wrap) {
-            let graphics = kids.iter_mut().filter(|k| !matches!(k.kind, NodeKind::Text(_)) && slot_of(k.name.as_deref()).is_none());
-            for k in graphics.filter(|k| k.extras().wrap.is_none()) {
-                k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
-            }
+            wrap_text_around(&mut kids);
         }
         if self.is_type_part(&kind, &kids, &clips) {
             if let Some(parent) = self.frames.last_mut() {
@@ -3468,6 +3465,14 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
     plain(nodes, hidden, &mut stories);
     if !stories.is_empty() {
         drop(nodes, &|id| hidden.contains(&id) && !keys.contains(&id), &stories);
+    }
+}
+
+/// Make text flow around each of `kids`, other than type, that has no text wrap options yet.
+fn wrap_text_around(kids: &mut [Node]) {
+    let graphics = kids.iter_mut().filter(|k| !matches!(k.kind, NodeKind::Text(_)) && slot_of(k.name.as_deref()).is_none());
+    for k in graphics.filter(|k| k.extras().wrap.is_none()) {
+        k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
     }
 }
 
