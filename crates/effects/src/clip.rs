@@ -509,15 +509,25 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 
 /// Live object `n`, a clipping path or part of one, as a path of its region
 /// ([`vectorcraft_doc::live::Hooks::clip_region`]) when it has geometry effects of its own or its
-/// source has some ([`live_source_has_effects`]). The path keeps its id, name and visibility, with
-/// the effects in its geometry. `None` too when evaluation refuses to generate some of its art.
+/// source has some ([`live_source_has_effects`]). A compound shape, or a group or layer with a
+/// Pathfinder effect, that holds such a live object gives a path of its region too, as the operation
+/// takes what the live object draws and not its region. The path keeps its id, name and visibility,
+/// with the effects in its geometry. `None` too when evaluation refuses to generate some of its art.
 pub(crate) fn live_clip_region(n: &Node) -> Option<Node> {
     live_clip_region_reserving(n, None)
 }
 
 /// [`live_clip_region`] with generated live artwork charged to `reserve`.
 pub(crate) fn live_clip_region_reserving(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    if !crate::has_geometry(&n.appearance.effects) && !live_source_has_effects(n) {
+    use vectorcraft_doc::live::is_live;
+
+    let reshaped = |n: &Node| is_live(n) && (crate::has_geometry(&n.appearance.effects) || live_source_has_effects(n));
+    let holds_reshaped = || {
+        let mut holds = false;
+        n.walk(&mut |c| holds = holds || reshaped(c));
+        holds
+    };
+    if !reshaped(n) && !(crate::group::cuts_members(n) && holds_reshaped()) {
         return None;
     }
     let before = vectorcraft_doc::live::generation_refusals();
@@ -540,13 +550,8 @@ fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Opti
     use vectorcraft_doc::live::{Hooks, expanded_group_hooks, is_live};
 
     let expands = is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty());
-    let hooks = Hooks {
-        outline: Some(&crate::reshape::outline_text),
-        clipping: region,
-        without_masks: region,
-        reserve: Some(reserve),
-        ..Default::default()
-    };
+    let hooks =
+        Hooks { outline: Some(&crate::reshape::outline_text), clipping: region, without_masks: region, reserve: Some(reserve), ..Default::default() };
     expands.then(|| expanded_group_hooks(n, hooks))
 }
 

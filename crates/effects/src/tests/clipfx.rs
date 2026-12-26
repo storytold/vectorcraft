@@ -577,6 +577,11 @@ fn pathfinder_combines_clipped_repeat_contents_before_a_group_transform() {
                 let region = outline.expect("the united art clips").0.bounding_box();
                 assert!(near_rect(region, expected), "{case}, nested {nested}, reserving {reserving}: {region:?}, expected {expected:?}");
             }
+            // The group as the clipping path in a repeat, as an export writes its copies.
+            let clips = clips_in([&crate::expand_live_deep(None, &single_repeat(group.clone()))]);
+            let [clip] = clips.as_slice() else { panic!("{case}, nested {nested}: one clip group") };
+            let region = clip_outline(clip).expect("the united art clips in an export").0.bounding_box();
+            assert!(near_rect(region, expected), "{case}, nested {nested}, exported: {region:?}, expected {expected:?}");
         }
     }
 }
