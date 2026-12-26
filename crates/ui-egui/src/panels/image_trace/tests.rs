@@ -274,6 +274,20 @@ fn scroll_settings(panel: &mut Panel, dy: f32) {
     panel.frame();
 }
 
+/// Turns the wheel down until the settings stop moving. The settings are taller than one turn scrolls.
+fn scroll_to_last_setting(panel: &mut Panel) {
+    let mut top = panel.rect("Ignore Color").top();
+    for _ in 0..10 {
+        scroll_settings(panel, -1000.0);
+        let next = panel.rect("Ignore Color").top();
+        if next == top {
+            return;
+        }
+        top = next;
+    }
+    panic!("the settings still scroll after ten turns of the wheel");
+}
+
 #[test]
 fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     let mut app = traced_app();
@@ -302,7 +316,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
 
     let action = panel.rect("Trace");
     let first_preset = panel.rect("Auto Color").top();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     assert!(!panel.shows("Auto Color") || panel.rect("Auto Color").top() < first_preset, "the settings scroll");
     assert_eq!(panel.rect("Trace"), action, "scrolling settings leaves the action in place");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
@@ -338,7 +352,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     panel.click("Preview");
     assert_ne!(panel.app().ui.image_trace_preview, preview, "Preview starts in view in a very short panel");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     panel.click("Ignore Color");
     assert_ne!(shown(&panel).params["ignoreWhite"], ignore, "a very short panel still scrolls to the last setting");
 
@@ -1050,6 +1064,20 @@ fn create_strokes_traces_again_and_keeps_one_kind_on() {
 }
 
 #[test]
+fn variable_width_traces_again_with_strokes_on_only() {
+    let mut panel = panel_over(traced_app());
+    let on = |panel: &Panel| param(&panel.app(), "variableWidth");
+    // It is an option of the strokes: dimmed without them.
+    panel.click("Variable Width");
+    assert_ne!(on(&panel), Some(json!(true)));
+    panel.click("Strokes");
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(true)));
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(false)));
+}
+
+#[test]
 fn manage_presets_saves_renames_and_deletes_a_preset_of_the_panel_settings() {
     let mut app = traced_app_with_ink(100);
     trace_and_open(&mut app, "Sketched Art");
@@ -1085,6 +1113,96 @@ fn manage_presets_saves_renames_and_deletes_a_preset_of_the_panel_settings() {
     panel.click("Delete");
     assert!(panel.app().session.prefs.trace_presets.is_empty());
     assert_eq!(shown_preset(&panel), "Custom");
+}
+
+/// The menu of a saved preset in the open Preset list renames and deletes it; a built-in preset's menu offers neither.
+#[test]
+fn the_open_preset_list_renames_and_deletes_saved_presets_only() {
+    let mut app = traced_app_with_ink(100);
+    for name in ["Ink", "Wash"] {
+        app.session.execute("imageTrace.presets.save", &json!({ "name": name, "preset": "Sketched Art" })).unwrap();
+    }
+    trace_and_open(&mut app, "Sketched Art");
+    let mut panel = panel_over(app);
+    let saved = |panel: &Panel| panel.app().session.prefs.trace_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+
+    panel.open_preset_menu("Preset", preset_label("16 Colors"));
+    for command in ["Rename…", "Delete"] {
+        assert!(!panel.menu_item_enabled(command), "{command} on a built-in preset");
+    }
+    panel.open_preset_menu("Preset", "Ink");
+    for command in ["Rename…", "Delete"] {
+        assert!(panel.menu_item_enabled(command), "{command} on a saved preset");
+    }
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.rename_preset_row("Preset", "Ink", "Dark Ink");
+    assert_eq!(saved(&panel), ["Dark Ink", "Wash"]);
+    panel.rename_preset_row("Preset", "Dark Ink", "Wash");
+    assert_eq!(saved(&panel), ["Dark Ink", "Wash"], "Wash has the name");
+    panel.delete_preset_row("Preset", "Dark Ink");
+    assert_eq!(saved(&panel), ["Wash"]);
+    assert_eq!(shown_preset(&panel), "Sketched Art", "the panel's preset stays");
+}
+
+/// The name prompt renames the preset it was opened for after the open list renames that preset and gives its old name to
+/// another one, and no preset once the list deletes it.
+#[test]
+fn the_name_prompt_keeps_its_preset_while_the_open_list_renames() {
+    let mut app = traced_app_with_ink(100);
+    for name in ["Ink", "Wash"] {
+        app.session.execute("imageTrace.presets.save", &json!({ "name": name, "preset": "Sketched Art" })).unwrap();
+    }
+    trace_and_open(&mut app, "Ink");
+    let mut panel = panel_over(app);
+    let saved = |panel: &Panel| panel.app().session.prefs.trace_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let prompt = |panel: &mut Panel| {
+        panel.click(MANAGE);
+        panel.click_menu_item("Rename…");
+        assert!(panel.shows("Name"), "the name prompt opens");
+    };
+    prompt(&mut panel);
+    panel.rename_preset_row("Preset", "Ink", "Dark Ink");
+    panel.rename_preset_row("Preset", "Wash", "Ink");
+    panel.close_preset_list("Ink");
+    panel.type_into("Name", "Kept");
+    assert_eq!(saved(&panel), ["Kept", "Ink"], "the preset first named Ink");
+
+    assert_eq!(shown_preset(&panel), "Kept");
+    prompt(&mut panel);
+    panel.delete_preset_row("Preset", "Kept");
+    panel.rename_preset_row("Preset", "Ink", "Kept");
+    panel.close_preset_list("Kept");
+    panel.type_into("Name", "Lost");
+    assert_eq!(saved(&panel), ["Kept"], "the preset of the prompt is gone");
+    assert_eq!(panel.app().ui.status, "no such tracing preset");
+}
+
+/// Reset to Default sets the panel's settings back while the name prompt is open, and the prompt still renames its
+/// preset.
+#[test]
+fn the_name_prompt_keeps_its_preset_through_a_reset_of_the_panel() {
+    let mut app = traced_app_with_ink(100);
+    app.session.execute("imageTrace.presets.save", &json!({ "name": "Ink", "preset": "Sketched Art" })).unwrap();
+    trace_and_open(&mut app, "Ink");
+    let mut panel = panel_over(app);
+    panel.click(MANAGE);
+    panel.click_menu_item("Rename…");
+    panel.app().ui.image_trace_panel.reset();
+    panel.frame();
+    panel.type_into("Name", "Kept");
+    assert_eq!(panel.app().session.prefs.trace_presets[0].name, "Kept");
+}
+
+/// Reset to Default shows the Default preset, also when a preset was saved with its settings in the same frame.
+#[test]
+fn a_reset_of_the_panel_shows_default_after_a_preset_with_its_settings_is_saved() {
+    let mut panel = panel_over(traced_app());
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    panel.app().session.execute("imageTrace.presets.save", &json!({ "name": "Ink", "preset": "Default" })).unwrap();
+    panel.app().ui.image_trace_panel.reset();
+    panel.frame();
+    assert_eq!(shown_preset(&panel), "Default");
 }
 
 #[test]

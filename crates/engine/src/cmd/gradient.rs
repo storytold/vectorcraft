@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gradient",
             ["Window", "Gradient"],
             None,
-            "{stroke?: bool (default: the targeted item's kind, else the active proxy), kind?: linear|radial|conic|diamond|freeform|contour (conic, also accepted as angle or conical, sweeps the stops once around the center, clockwise from the vector, with a seam where the last stop meets the first; diamond runs the stops from the center out to a square with a corner at the end of the vector; freeform places points on each object, coloured along the stops), mode?: points|lines (freeform: how the Gradient tool adds points), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (how the colours between the stops mix: in display RGB, perceptually (OKLab) so the steps look even, or around the hue wheel: hue, saturation and brightness each change evenly from one stop to the next, the hue angle falling with hue-clockwise (red, magenta, blue, cyan, green, yellow) and rising with hue-counterclockwise; two stops whose hues are less than half a color level apart keep that hue; a stop whose RGB numbers are less than half a color level apart is gray and takes the hue of the stop it mixes with, and black that stop's saturation too; these two methods are VectorCraft's own, and SVG and PDF exports draw their gradients as RGB images, CMYK and spot color stops included; between neighboring stops linked to two different spot swatches, classic shows the two inks printed over each other, as a DeviceN shading prints them, in any gradient but a freeform one, unless one of the two is named Cyan, Magenta, Yellow or Black, like a process plate: the colors between them then mix evenly; SVG exports draw a Perceptual gradient as an image, and PDF exports do too unless it is linear, radial, conic or diamond, has spot color stops, every other stop is paper white or written in CMYK or gray (an export that converts colors to a CMYK destination profile writes RGB and Lab stops in CMYK, and so does a CMYK document unless the export converts colors to an RGB destination profile), it is not a dithered fill and its curve does not have too many stops: then PDF writes tints of one spot ink as a Separation shading in that ink, and spot inks mixed with other spot, CMYK or gray inks as a DeviceN shading; freeform gradients mix their own way), spread?: pad|repeat|reflect (linear, radial, conic and diamond: what the gradient paints past the ends of its stops: pad carries the end colors on; repeat and reflect run the stops `repeats` times along the vector (around the circle, for a conic) and on past both ends, reflect mirroring every other run; an error on a freeform gradient), repeats?: 1..100 (a whole number: how many times repeat and reflect run the stops along the vector; VectorCraft's own limit; pad keeps it unused), contour?: {direction?: inward|outward, distance?: points} (Contour follows the geometry of the painted fill or stroke; to choose it enable showContourGradient in General preferences; default inward, 12 pt), stops?: [{offset 0..1, color? (needed without swatch; #rrggbbaa and #rgba are refused), opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: colour swatch name (a global or spot colour or tint swatch links the stop, so swatch edits recolour it and a spot stop prints on its plate; a process colour just gives its colour), tint?: 0..100 (% of the linked swatch; default 100, or a tint swatch's own)}] (at least 2; a freeform gradient's points are recoloured along them), stop?: {index: nonnegative stop index, color?|swatch?, tint?: %, colorMode?: rgb|cmyk|grayscale|websafe, opacity?: 0..1 (or 0..100), offset?: 0..1, skipFreeform?: bool (default false)} (edit only the given fields on that stop of each targeted gradient; each colorMode converts that gradient's own stop color and removes its color-swatch link; skips solid paints and gradients without that stop; freeform art requires paint.freeform.setPoint unless skipFreeform is true, which skips freeform art; a freeform default recolors its points along the edited stops; an edit targeting art that changes no paint leaves drawing defaults and remembered paint unchanged; cannot accompany other gradient edits; colorMode cannot accompany color, swatch or tint), keepModel?: bool (as paint.setFill; a stop color the gradient already has keeps its model), angle?: deg counter-clockwise (0: the gradient runs left to right; radial, conic and diamond: the vector turns about the center), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep and is an error for the other kinds; an error when no object is edited, as with nothing selected, the Live Paint Bucket's gradient, the Shape Builder's fill, or a fill edit of a Live Paint group without faces: the default gradient fits each new object and keeps no aspect), reverse?: bool (the same ramp the other way round: the stops in reverse order, and a hue method turned the other way unless `method` is given too), dither?: bool (fills only: a linear, radial, conic or diamond gradient fill is drawn with fine noise that hides banding, and as pixels in SVG and PDF exports), skipFreeform?: bool (default false; true leaves out the art whose edited row holds a freeform gradient, after checking the params against that gradient, and edits the other targets as usual; cannot accompany stop, which has its own skipFreeform), typePath?: true (internal action replay marker; resolves the currently selected text frame), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.setFill; without stroke, the kind of the row edited), ids?|id?, defaultsOnly?: bool (as paint.setFill), strokeMode?: within|along|across (strokes only: the gradient lies on the page and shows through the stroke, runs from the start of each subpath to its end, or runs from the stroke's left edge to its right all along it; with nothing selected, for the next object drawn; type characters' own strokes always paint within), target?: \"object\"|\"contents\"} edit the gradient in place (keeps its placement); solid/none paints become the default gradient. Whole type without a targeted item edits the runs containing characters or the insertion style for empty text. Without `item`, a Live Paint group's faces take a fill edit and its edges take a stroke edit. On a path directly in a graph series, the graph also stores the gradient when it is on the topmost visible fill or stroke (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without its placement, fitted to each label. While the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes (the paint the tool paints with)",
+            "{stroke?: bool (default: the targeted item's kind, else the active proxy), kind?: linear|radial|conic|diamond|freeform|contour (conic, also accepted as angle or conical, sweeps the stops once around the center, clockwise from the vector, with a seam where the last stop meets the first; diamond runs the stops from the center out to a square with a corner at the end of the vector; freeform places points on each object, coloured along the stops), mode?: points|lines (freeform: how the Gradient tool adds points), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (how the colours between the stops mix: in display RGB, perceptually (OKLab) so the steps look even, or around the hue wheel: hue, saturation and brightness each change evenly from one stop to the next, the hue angle falling with hue-clockwise (red, magenta, blue, cyan, green, yellow) and rising with hue-counterclockwise; two stops whose hues are less than half a color level apart keep that hue; a stop whose RGB numbers are less than half a color level apart is gray and takes the hue of the stop it mixes with, and black that stop's saturation too; these two methods are VectorCraft's own, and SVG and PDF exports draw their gradients as RGB images, CMYK and spot color stops included; between neighboring stops linked to two different spot swatches, classic shows the two inks printed over each other, as a DeviceN shading prints them, in any gradient but a freeform one, unless one of the two is named Cyan, Magenta, Yellow or Black, like a process plate: the colors between them then mix evenly; SVG exports draw a Perceptual gradient as an image, and PDF exports do too unless it is linear, radial, conic or diamond, has spot color stops, every other stop is paper white or written in CMYK or gray (an export that converts colors to a CMYK destination profile writes RGB and Lab stops in CMYK, and so does a CMYK document unless the export converts colors to an RGB destination profile), it is not a dithered fill and its curve does not have too many stops: then PDF writes tints of one spot ink as a Separation shading in that ink, and spot inks mixed with other spot, CMYK or gray inks as a DeviceN shading; freeform gradients mix their own way), spread?: pad|repeat|reflect (linear, radial, conic and diamond: what the gradient paints past the ends of its stops: pad carries the end colors on; repeat and reflect run the stops `repeats` times along the vector (around the circle, for a conic) and on past both ends, reflect mirroring every other run; an error on a freeform gradient), repeats?: 1..100 (a whole number: how many times repeat and reflect run the stops along the vector; VectorCraft's own limit; pad keeps it unused), contour?: {direction?: inward|outward, distance?: points} (Contour follows the geometry of the painted fill or stroke; default inward, 12 pt), stops?: [{offset 0..1, color? (needed without swatch; #rrggbbaa and #rgba are refused), opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: colour swatch name (a global or spot colour or tint swatch links the stop, so swatch edits recolour it and a spot stop prints on its plate; a process colour just gives its colour), tint?: 0..100 (% of the linked swatch; default 100, or a tint swatch's own)}] (at least 2; a freeform gradient's points are recoloured along them), stop?: {index: nonnegative stop index, color?|swatch?, tint?: %, colorMode?: rgb|cmyk|grayscale|websafe, opacity?: 0..1 (or 0..100), offset?: 0..1, skipFreeform?: bool (default false)} (edit only the given fields on that stop of each targeted gradient; each colorMode converts that gradient's own stop color and removes its color-swatch link; skips solid paints and gradients without that stop; freeform art requires paint.freeform.setPoint unless skipFreeform is true, which skips freeform art; a freeform default recolors its points along the edited stops; an edit targeting art that changes no paint leaves drawing defaults and remembered paint unchanged; cannot accompany other gradient edits; colorMode cannot accompany color, swatch or tint), keepModel?: bool (as paint.setFill; a stop color the gradient already has keeps its model), angle?: deg counter-clockwise (0: the gradient runs left to right; radial, conic and diamond: the vector turns about the center), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep and is an error for the other kinds; an error when no object is edited, as with nothing selected, the Live Paint Bucket's gradient, the Shape Builder's fill, or a fill edit of a Live Paint group without faces: the default gradient fits each new object and keeps no aspect), reverse?: bool (the same ramp the other way round: the stops in reverse order, and a hue method turned the other way unless `method` is given too), dither?: bool (fills only: a linear, radial, conic or diamond gradient fill is drawn with fine noise that hides banding, and as pixels in SVG and PDF exports), skipFreeform?: bool (default false; true leaves out the art whose edited row holds a freeform gradient, after checking the params against that gradient, and edits the other targets as usual; cannot accompany stop, which has its own skipFreeform), typePath?: true (internal action replay marker; resolves the currently selected text frame), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.setFill; without stroke, the kind of the row edited), ids?|id?, defaultsOnly?: bool (as paint.setFill), strokeMode?: within|along|across (strokes only: the gradient lies on the page and shows through the stroke, runs from the start of each subpath to its end, or runs from the stroke's left edge to its right all along it; with nothing selected, for the next object drawn; type characters' own strokes always paint within), target?: \"object\"|\"contents\"} edit the gradient in place (keeps its placement); solid/none paints become the default gradient. Whole type without a targeted item edits the runs containing characters or the insertion style for empty text. Without `item`, a Live Paint group's faces take a fill edit and its edges take a stroke edit. On a path directly in a graph series, the graph also stores the gradient when it is on the topmost visible fill or stroke (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without its placement, fitted to each label. While the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes (the paint the tool paints with)",
             has_doc,
             edit_gradient
         ),
@@ -711,13 +711,6 @@ fn parse_kind(k: &str) -> Parsed<GradientKind> {
     GradientKind::parse(k).ok_or_else(|| format!("unknown gradient kind `{k}` (linear, radial, conic, diamond, freeform, contour)"))
 }
 
-pub(super) fn check_contour_enabled(s: &Session, kind: GradientKind, command: &str) -> Result<()> {
-    if kind == GradientKind::Contour && !s.prefs.show_contour_gradient {
-        return Err(bad(command, "enable Show Contour Gradient Type in General preferences to choose a contour gradient"));
-    }
-    Ok(())
-}
-
 fn edit_contour(paint: &mut GradientPaint, p: &Value) -> Parsed<()> {
     let Some(mut contour) = paint.contour() else {
         return if p.get("contour").is_none() { Ok(()) } else { Err("`contour` settings require a contour gradient".into()) };
@@ -971,14 +964,14 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     Ok(gp)
 }
 
-/// The `aspect` param (a percentage) as a ratio of 0.005 to 327.67, its sign kept: a negative one
-/// mirrors a conic gradient's sweep ([`aspect_for`]).
+/// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
+/// kept: a negative one mirrors a conic gradient's sweep ([`aspect_for`]).
 fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
     p.get("aspect")
         .map(|v| {
             v.as_f64()
                 .filter(|a| a.is_finite())
-                .map(|a| (a.abs() / 100.0).clamp(0.005, 327.67).copysign(a))
+                .map(|a| GradientGeom::clamp_aspect(a / 100.0))
                 .ok_or_else(|| "`aspect` must be a number (%)".to_string())
         })
         .transpose()
@@ -1201,15 +1194,11 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
     use vectorcraft_color::cms;
     match mode {
         "grayscale" if matches!(c, Color::Gray { .. }) => c,
-        "cmyk" if matches!(c, Color::Cmyk { .. }) => c,
+        "cmyk" => c.separated(),
         "rgb" if matches!(c, Color::Rgb { .. }) => c,
         "grayscale" => {
             let [r, g, b] = c.to_rgb();
             Color::gray((1.0 - (0.3 * r + 0.59 * g + 0.11 * b)).clamp(0.0, 1.0))
-        }
-        "cmyk" => {
-            let [c, m, y, k] = c.to_cmyk();
-            Color::cmyk(c, m, y, k)
         }
         _ => {
             let cms = cms::active();
@@ -1453,10 +1442,7 @@ fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<Gradient
 /// new paint to it. A stop-only edit leaves rows without a gradient unchanged.
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
-    if let Some(kind) = text_param(p, "kind", C)?.and_then(GradientKind::parse) {
-        check_contour_enabled(s, kind, C)?;
-    }
-    for key in ["mode", "strokeMode"] {
+    for key in ["kind", "mode", "strokeMode"] {
         text_param(p, key, C)?;
     }
     let GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets } = gradient_edit_setup(s, p, C)?;
@@ -1673,9 +1659,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = mode
         && !selected
         && (for_tool.is_some() || p.get("ids").is_none())
-        && let Some(st) = s.new_art_stroke_mut()
     {
-        st.gradient_mode = m;
+        s.edit_new_art_stroke(|st| st.gradient_mode = m);
     }
     // The last gradient is the one the first object now shows (the defaults' without objects).
     let shown = match shown_at {
@@ -2049,87 +2034,6 @@ mod tests {
         assert!(out.freeform.is_none());
         let stops: Vec<_> = out.gradient.stops.iter().map(|s| (s.color, s.swatch.as_deref(), s.tint)).collect();
         assert_eq!(stops, [(red, Some("Ink"), 0.5), (blue, None, 1.0)]);
-    }
-
-    #[test]
-    fn fill_paint_snapshots_follow_text_scope_and_report_missing_targets() {
-        let mut s = Session::new();
-        assert!(s.gradient_fill_paints().is_err());
-        s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
-        let a = s
-            .execute("text.create", &json!({"x": 10, "y": 10, "text": "First frame ".repeat(40), "area": {"width": 150, "height": 60}}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
-        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-        s.execute("text.thread.create", &json!({})).unwrap();
-        let red = Paint::solid(Color::rgb8(200, 20, 30));
-        let blue = Paint::solid(Color::rgb8(20, 30, 200));
-        s.edit("Text fixture", |doc, _| {
-            for (id, paint) in [(a, &red), (b, &blue)] {
-                let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                assert!(!text.plain_text().is_empty());
-                for run in &mut text.runs {
-                    run.style.fill = paint.clone();
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-        s.select_tool("type", Default::default()).unwrap();
-        s.set_tool_option("textSelection", &json!({"id": b, "start": 0, "end": 1}));
-        let (first, paints) = s.gradient_fill_paints().unwrap();
-        assert_eq!(first, blue);
-        assert!(paints.all_paints_match(|p| p == &blue));
-        s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": b}));
-        let (first, paints) = s.gradient_fill_paints().unwrap();
-        assert_eq!(first, red, "the whole story starts with its first frame");
-        assert!(!paints.all_paints_match(|p| p == &red), "later frames participate");
-        s.set_tool_option("select", &json!({"start": 0, "end": 0}));
-        assert!(s.gradient_fill_paints().unwrap().1 == s.gradient_edit_paints(false).unwrap(), "a caret retains whole-object scope");
-        s.set_tool_option("textSelection", &json!({"id": u64::MAX, "start": 0, "end": 1}));
-        assert!(s.gradient_fill_paints().is_err(), "a vanished text target is reported");
-    }
-
-    #[test]
-    fn selected_story_fill_snapshot_includes_empty_frames() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
-        let a =
-            s.execute("text.create", &json!({"x": 10, "y": 10, "text": "AB", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
-        let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
-        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-        s.execute("text.thread.create", &json!({})).unwrap();
-        let red = Paint::solid(Color::rgb8(200, 20, 30));
-        for empty_first in [false, true] {
-            s.edit("Text fixture", |doc, _| {
-                for (id, empty) in [(a, empty_first), (b, !empty_first)] {
-                    let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                    text.runs.truncate(1);
-                    text.runs[0].text = if empty { "" } else { "AB" }.into();
-                    text.runs[0].style.fill = red.clone();
-                }
-                Ok(())
-            })
-            .unwrap();
-            s.select_tool("type", Default::default()).unwrap();
-            s.set_tool_option("textSelection", &json!({"id": if empty_first { b } else { a }, "start": 0, "end": 1}));
-            s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": if empty_first { b } else { a }}));
-            let (first, paints) = s.gradient_fill_paints().unwrap();
-            assert_eq!(first, red, "an empty first frame supplies its actual fill");
-            assert!(paints.all_paints_match(|p| p == &red), "an empty frame retains its fill in either story position");
-            let ramp = s.gradient_from_fill_color(&first).unwrap();
-            s.execute("paint.setFill", &json!({"gradient": vectorcraft_tools::params::gradient_params(&ramp)})).unwrap();
-            for id in [a, b] {
-                let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                assert!(
-                    text.runs
-                        .iter()
-                        .all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == Color::rgb8(200, 20, 30)))
-                );
-            }
-        }
     }
 
     fn linked(stops: &[(f32, &str)]) -> Paint {

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
+use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPin, SymbolBoxes, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, runs_round, smooth_closed_start, stroke_owner,
-    warp_from_rest, warp_node_with,
+    PinSet, arap, bounds_in_perspective, closed_stroke, collect_points_with, has_closed_subpath, mesh_for, project_node_with, runs_round,
+    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
@@ -823,14 +823,15 @@ fn samples_of(p: &Value, key: &str) -> Option<Vec<Sample>> {
 
 /// What a liquify stroke may reach: the paths it can edit, each with the box no dab outside
 /// changes it ([`reach_bounds`]), and the objects it leaves as they are (type, symbols, images,
-/// graphs, meshes, and envelopes, repeats and blends with their contents), each with its bounds
-/// and what it is. Hidden and locked objects, the art on a locked artboard, and guides are
-/// neither.
+/// graphs, meshes, and envelopes, repeats and blends with their contents), each with the box of
+/// its art ([`EmptyInstances::drawn_box`]) and what it is. Hidden and locked objects, the art on a
+/// locked artboard, guides, and instances of a symbol that is missing or draws nothing are neither.
 #[derive(Default)]
 struct Targets {
     paths: Vec<(NodeId, Rect)>,
     blocked: Vec<(NodeId, Rect, &'static str)>,
-    /// Every object listed (selected roots may hold each other).
+    /// Every object measured (selected roots may hold each other, or be parts of one object that
+    /// is left alone).
     seen: std::collections::HashSet<NodeId>,
 }
 
@@ -855,8 +856,9 @@ impl Targets {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
         let mut t = Self::default();
         let locks = d.locked_artboards();
+        let mut symbols = EmptyInstances::new(d, &[]);
         if roots.is_empty() {
-            d.layers.iter().for_each(|l| t.visit(l, &locks));
+            d.layers.iter().for_each(|l| t.visit(l, &locks, &mut symbols));
             return t;
         }
         let editable = |id| d.is_editable_with(&locks, id);
@@ -867,27 +869,27 @@ impl Targets {
             }
             // Inside a graph, an envelope, a repeat or a blend: that object is what is left alone.
             match chain.iter().filter_map(|a| d.node(*a)).find_map(|a| Some((a, not_liquified(a)?))) {
-                Some((a, what)) => t.block(a, what),
-                None => t.visit(n, &locks),
+                Some((a, what)) => t.block(a, what, &mut symbols),
+                None => t.visit(n, &locks, &mut symbols),
             }
         }
         t
     }
 
-    fn block(&mut self, n: &Node, what: &'static str) {
-        if let Some(b) = n.geometric_bounds()
-            && self.seen.insert(n.id)
+    fn block(&mut self, n: &Node, what: &'static str, symbols: &mut EmptyInstances) {
+        if self.seen.insert(n.id)
+            && let Some(b) = symbols.drawn_box(n)
         {
             self.blocked.push((n.id, b, what));
         }
     }
 
-    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards) {
+    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards, symbols: &mut EmptyInstances) {
         if !n.visible || n.locked {
             return;
         }
         if let Some(what) = not_liquified(n) {
-            return self.block(n, what);
+            return self.block(n, what, symbols);
         }
         match &n.kind {
             NodeKind::Path { guide: false, path, .. } => {
@@ -898,7 +900,7 @@ impl Targets {
                 }
             }
             // The objects of a layer on a locked artboard, members and all, are left out.
-            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks)),
+            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks, symbols)),
         }
     }
 }

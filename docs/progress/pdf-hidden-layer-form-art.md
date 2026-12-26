@@ -1,0 +1,1 @@
+PDF import keeps art on no layer visible when a form or clip that covers the page also holds the art of a hidden layer. That art opened on the hidden layer. The same goes for a clip that ends inside a hidden layer's content. When the layer is on, the art still opens on it, which keeps the painting order. Headline numbers unchanged.

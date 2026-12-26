@@ -20,8 +20,9 @@
 //! - The `matrix` of a color read from text places the pattern on the page too, whatever moved or
 //!   turned the text.
 //! - The `pattern` of a `PatternColor` read from an object or from the default colors is null when the
-//!   document does not have the pattern. Assigning a `PatternColor` whose `pattern` is null or was
-//!   never given throws.
+//!   document does not have the pattern; one read from a character or paragraph style always has a
+//!   null `pattern` and no `matrix`. Assigning a `PatternColor` whose `pattern` is null or was never
+//!   given throws.
 //! - A swatch holds its pattern without a placement, so `Swatch.color` keeps the `pattern` of the
 //!   color and not its `matrix`.
 

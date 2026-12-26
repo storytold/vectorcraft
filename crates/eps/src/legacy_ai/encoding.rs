@@ -1,9 +1,10 @@
 use super::writer::Writer;
 use super::{
-    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, JAPANESE,
-    LeadingModel, Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps,
-    with_selectors,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
+    JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
+    latin, ps, stroke, with_selectors,
 };
+use vectorcraft_doc::{Burasagari, LineCap, StrokeAlign};
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
 /// (`colorSpec colorStyle midPoint rampPoint %_Bs`, each with its midpoint to the next stop), `BD`,
@@ -35,11 +36,15 @@ pub(super) fn gradient_def(s: &mut String, w: &Writer, name: &str, g: &Gradient)
                 ps::push_nums(s, &rgb.map(f64::from));
                 s.push_str("2 ");
             }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
+            Ink::Spot { full, name, tint } => {
+                ps::push_nums(s, &full.cmyk.map(f64::from));
+                if let Some(rgb) = full.rgb {
+                    ps::push_nums(s, &rgb.map(f64::from));
+                }
                 let _ = write!(s, "{} ", latin_string(w.spot_name(&name)));
                 ps::push_num(s, f64::from(1.0 - tint));
-                s.push_str(" 3 ");
+                // An RGB custom color (style 4) has its type, 1, after the tint (§3.5.2, Table 8).
+                s.push_str(if full.rgb.is_some() { " 1 4 " } else { " 3 " });
             }
         }
         // The ramp point to five decimals of its percent: a gradient's stops repeated many times
@@ -60,12 +65,21 @@ pub(super) enum Ink {
     Cmyk([f32; 4]),
     /// RGB, with its CMYK equivalent.
     Rgb([f32; 4], [f32; 3]),
-    /// A spot colour's full CMYK equivalent, name and tint (1: full).
+    /// A spot colour's full color, name and tint (1: full).
     Spot {
-        cmyk: [f32; 4],
+        full: SpotColor,
         name: String,
         tint: f32,
     },
+}
+
+/// The full color of a spot color, as the format writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpotColor {
+    /// Its CMYK equivalent.
+    pub cmyk: [f32; 4],
+    /// Its RGB values when it is written as an RGB custom color, else `None` (a CMYK one).
+    pub rgb: Option<[f32; 3]>,
 }
 
 pub(super) use crate::ai_ops::{average, unit};
@@ -192,17 +206,38 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
 }
 
 /// Has type `t` settings that change only Japanese type and that the file is written without:
-/// Proportional Metrics, and a paragraph's mojikumi, kinsoku, burasagari and repeated-character
-/// processing?
+/// Proportional Metrics, a paragraph's mojikumi, kinsoku and Regular burasagari, which
+/// [`bind_repeat`] has no value for, and a repeated character of the frame before
+/// ([`repeats_frame_before`])?
 fn lost_japanese_attributes(t: &TextObject) -> bool {
     let default = ParaStyle::default();
     let settings = |p: &ParaStyle| {
         (
-            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari),
-            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi, p.kurikaeshi_moji_shori),
+            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari == Burasagari::Standard),
+            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi),
         )
     };
-    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+    t.runs.iter().any(|r| r.style.proportional_metrics)
+        || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+        || repeats_frame_before(t)
+}
+
+/// Does threaded type `t` start with a repeat mark that Kurikaeshi Moji Shori may draw as a
+/// character of the frame before ([`TextObject::first_para_lead`])? Each frame is written as a text
+/// object of its own, where no character comes before that mark.
+fn repeats_frame_before(t: &TextObject) -> bool {
+    t.first_para_continues
+        && t.first_para_lead.is_some()
+        && t.para_at(0).kurikaeshi_moji_shori
+        && t.runs.iter().find_map(|r| r.text.chars().next()).is_some_and(|c| matches!(c, '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'))
+}
+
+/// The operand of paragraph `p`'s `Tg` (§15.3.4), the inverse of the reader's mapping: 1 for binding
+/// punctuation (Force burasagari), plus 2 for the repeat character (Kurikaeshi Moji Shori). Regular
+/// burasagari has no value and is written without binding punctuation
+/// ([`lost_japanese_attributes`] reports it).
+pub(super) fn bind_repeat(p: &ParaStyle) -> u8 {
+    u8::from(p.burasagari == Burasagari::Forced) + 2 * u8::from(p.kurikaeshi_moji_shori)
 }
 
 /// Does type on a path `t` end before its path does (an open path's end, or once around a
@@ -270,6 +305,16 @@ pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
     }
 }
 
+/// The `Tf` operator of style `st`, for a graph's customizations: its font ([`font_of`]) at its size, with
+/// the font's ascent and descent there.
+pub(crate) fn font_line(st: &CharStyle) -> String {
+    let (name, _, ascent, descent) = font_of(st);
+    let mut line = format!("/_{name} ");
+    ps::push_nums(&mut line, &[st.size, ascent * st.size, descent * st.size]);
+    line.push_str("Tf\n");
+    line
+}
+
 /// `v`, or `default` when it isn't finite.
 pub(super) fn finite(v: f64, default: f64) -> f64 {
     if v.is_finite() { v } else { default }
@@ -312,4 +357,43 @@ pub(super) fn direct_fill(p: &Paint) -> bool {
 /// Can stroke `s` be written as the stroke of a path object (a plain line of a colour)?
 pub(super) fn direct_stroke(s: &StrokeLayer) -> bool {
     matches!(s.paint, Paint::Solid { .. }) && crate::ai_ops::plain_stroke(s)
+}
+
+/// The color a paint that isn't solid is written as where only a color can be: a gradient with
+/// stops as their average color, any other paint as a middle gray.
+pub(super) fn near_color(p: &Paint) -> Color {
+    match p {
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
+        _ => Color::gray(0.5),
+    }
+}
+
+/// Character stroke `s` as a plain line ([`direct_stroke`]): centered on the path, in a solid
+/// color, with its dashes as they are measured along the path. A dash pattern the format can't
+/// hold is left out, and the dots of a cap that paints them are dashes as long as the outline
+/// tolerance.
+pub(super) fn plain_line(s: &StrokeLayer) -> StrokeLayer {
+    let mut s = s.clone();
+    s.align = StrokeAlign::Center;
+    if !matches!(s.paint, Paint::Solid { .. }) {
+        s.paint = Paint::solid(near_color(&s.paint));
+    }
+    if let Some(d) = s.dash.as_mut().filter(|d| d.is_dashed()) {
+        d.align_corners = false;
+        if s.cap != LineCap::Butt {
+            d.pattern.iter_mut().filter(|v| **v == 0.0).for_each(|v| *v = stroke::OUTLINE_TOL);
+        }
+    }
+    if !crate::ai_ops::dash_fits(&s) {
+        s.dash = None;
+    }
+    s
+}
+
+/// Do the dashes of stroke `s` all miss `path`, so that it draws nothing there? A line too thin to
+/// keep an outline is drawn.
+pub(super) fn draws_nothing(path: &PathData, s: &StrokeLayer) -> bool {
+    let line = path.to_bezpath();
+    let width = stroke::aligned_width(s, stroke::is_closed(&line));
+    stroke::line_outline(&line, s, width, stroke::OUTLINE_TOL).elements().is_empty()
 }

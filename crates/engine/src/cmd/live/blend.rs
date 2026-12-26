@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use craft_geom::SubPath;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+use vectorcraft_render::effects::{settle_object_pieces, take_group_effects};
 
+use super::super::flatten::in_clipping_path;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -114,13 +116,14 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ease = ease_param(p, C, ease0)?;
     let color_shift = percent_param(p, C, "colorShift", color0, -100.0)?;
-    let rings0 = match base.as_ref().map(|n| &n.kind) {
-        Some(NodeKind::Blend { spec, .. }) => spec.rings,
-        _ => defaults.rings,
+    let (rings0, edges0) = match base.as_ref().map(|n| &n.kind) {
+        Some(NodeKind::Blend { spec, .. }) => (spec.rings, spec.stroke_edges),
+        _ => (defaults.rings, defaults.stroke_edges),
     };
     let rings = switch_or(p, "rings", rings0, C)?;
+    let stroke_edges = switch_or(p, "strokeEdges", edges0, C)?;
     let id = s.edit("Make Blend", |d, sel| {
-        wrap(d, sel, &roots, |id, nodes| {
+        wrap(d, sel, &roots, C, |id, nodes| {
             let (children, starts, matches) = merge_keys(nodes, &starts);
             // A blend taking more keys keeps its name, transparency and spine; a new one is a
             // knockout group, so translucent steps don't show through each other.
@@ -130,7 +133,8 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
                 n
             });
             // Pairs of keys that were neighbors in a blend taken in keep their matches.
-            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, rings, matches, ..Default::default() };
+            let mut spec =
+                BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, rings, stroke_edges, matches, ..Default::default() };
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
@@ -160,17 +164,20 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
             keys.extend(children.iter().map(|c| c.id));
             nodes.extend(children.iter().map(|c| (**c).clone()));
-            // What the blend itself carries stays on a group around what it gave back.
+            // What the blend itself carries stays on a group around what it gave back, but for the
+            // visible Pathfinder effects, which would combine the keys. They stay where a 3D effect
+            // builds faces from the keys (`take_group_effects`).
             if n.name.is_some()
                 || n.opacity < 1.0
                 || n.blend != vectorcraft_color::BlendMode::Normal
                 || n.isolate
                 || n.extras().mask.is_some()
                 || !n.appearance.items.is_empty()
-                || !n.appearance.effects.is_empty()
+                || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
+                take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
                 groups.push(g.id);
                 nodes = vec![g];
             }
@@ -572,7 +579,8 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         let spacing = spacing_param(p, C, d.spacing)?;
         let orientation = orientation_param(p, C, d.orientation)?;
         let rings = switch_or(p, "rings", d.rings, C)?;
-        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation, rings, ..d });
+        let stroke_edges = switch_or(p, "strokeEdges", d.stroke_edges, C)?;
+        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation, rings, stroke_edges, ..d });
         return Ok(json!({ "defaults": true }));
     };
     let no_spine = if id.is_some() { cur.no_spine } else { any_without_spine(s) };
@@ -590,8 +598,9 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
     let ease = ease_param(p, C, cur.ease)?;
     let color_shift = percent_param(p, C, "colorShift", cur.color_shift, -100.0)?;
     let rings = switch_or(p, "rings", cur.rings, C)?;
+    let stroke_edges = switch_or(p, "strokeEdges", cur.stroke_edges, C)?;
     let (has_orientation, has_kind, has_ramp, has_shift) = (given("orientation"), given("easingType"), given("ramp"), given("colorShift"));
-    let has_rings = given("rings");
+    let (has_rings, has_edges) = (given("rings"), given("strokeEdges"));
     let set = |spec: &mut BlendSpec| {
         // A spacing mode without a count keeps the count of a blend already in that mode.
         let same_mode = std::mem::discriminant(&spacing) == std::mem::discriminant(&spec.spacing);
@@ -612,6 +621,9 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if has_rings {
             spec.rings = rings;
+        }
+        if has_edges {
+            spec.stroke_edges = stroke_edges;
         }
         let picked: Vec<(usize, u32)> =
             starts.iter().enumerate().filter_map(|(i, a)| a.filter(|&a| spec.start(i) != Some(a as usize)).map(|a| (i, a))).collect();
@@ -750,6 +762,7 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
             v["keys"] = json!(keys.iter().map(|k| k.0).collect::<Vec<_>>());
             v["hasSpine"] = json!(!spec.no_spine);
             v["rings"] = json!(spec.rings);
+            v["strokeEdges"] = json!(spec.stroke_edges);
             if let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind)
                 && let Some((path, anchors)) = live::blend_spine(children, &spec)
                 && let Some(sp) = path.subpaths.first()
@@ -765,6 +778,7 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
             let mut v = blend_options_json(d.spacing, d.orientation);
             v["target"] = json!("defaults");
             v["rings"] = json!(d.rings);
+            v["strokeEdges"] = json!(d.stroke_edges);
             v
         }
     })
@@ -797,24 +811,35 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
 /// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
-/// opacity mask and appearance.
+/// opacity mask and appearance, without the visible Pathfinder effects, which would combine its
+/// steps, unless its 3D effect builds faces from them ([`settle_object_pieces`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
+    let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
     let mut g = blend_group(n);
     fix_ids(d, &mut g);
+    settle_object_pieces(d, &mut g, in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
-fn blend_group(mut n: Node) -> Node {
-    let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
-    n.kind = NodeKind::Group { children, clip: false };
-    n
+/// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
+/// ([`Node::take_effects_as_group`]).
+fn blend_group(n: &Node) -> Node {
+    let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
+    let mut g = n.clone();
+    g.kind = NodeKind::Group { children, clip: false };
+    g.take_effects_as_group(n);
+    g
 }
 
+/// Object › Expand's error when the art of the blends would be more than [`live::MAX_GENERATED`] objects.
+pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make too many objects";
+
 /// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
-/// All selected roots share the same generation budget.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
+/// Only the outer blends that `pick` holds for are expanded, and their ids, which their groups keep, are returned.
+/// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
+/// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
+pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize, pick: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
     fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
         if is_blend(n) {
             out.push(n.id);
@@ -829,26 +854,30 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         blend_roots(n, &mut blends);
     }
-    live::with_generation_budget(live::MAX_GENERATED, || {
-        for id in blends {
+    blends.retain(|id| d.node(*id).is_some_and(&pick));
+    live::with_generation_budget(*left, || {
+        for &id in &blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
-            expand_blend_tree(&mut n)?;
+            expand_blend_tree(&mut n, left)?;
             fix_ids(d, &mut n);
+            settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
         }
-        Ok(())
+        Ok(blends)
     })
 }
 
-fn expand_blend_tree(n: &mut Node) -> Result<()> {
+fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
     if is_blend(n) {
-        *n = blend_group(n.clone());
-        if !live::charge_generated(n.count_with_masks()) {
-            return Err(EngineError::Other("Expand: the blends would make too many objects".into()));
+        *n = blend_group(n);
+        let made = n.count_with_masks();
+        if !live::charge_generated(made) {
+            return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
         }
+        *left = left.saturating_sub(made);
     }
     for child in n.children_mut().into_iter().flatten() {
-        expand_blend_tree(Arc::make_mut(child))?;
+        expand_blend_tree(Arc::make_mut(child), left)?;
     }
     Ok(())
 }

@@ -1230,6 +1230,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
     let (mask_art, alpha_mask, alpha_stencil) = masked("Alpha", stencil);
     let (_, luminosity_mask, luminosity_stencil) = masked("Luminosity", stencil);
     let (_, _, alpha_path) = masked("Alpha", icc_fill);
+    let (_, _, alpha_shaded) = masked("Alpha", "/Pattern cs /P0 scn q 10 0 0 10 0 0 cm BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI Q");
     let (_, _, alpha_cell) = masked("Alpha", "/Pattern cs /P0 scn 0 0 10 10 re f");
     // Two groups, the second off, and a membership shown while any of them is off.
     let (on, any_off) = ("<< /Type /OCG /Name (On) >>".to_string(), format!("<< /Type /OCMD /OCGs [{} 0 R {} 0 R] /P /AnyOff >>", f + 1, f + 2));
@@ -1253,7 +1254,16 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ),
         ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), vec![group.clone()], "", true),
         ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), vec![group.clone()], "", true),
-        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading], "", true),
+        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading.clone()], "", true),
+        (
+            "stencil painted with a gradient",
+            "/Pattern cs /P0 scn q 10 0 0 10 0 0 cm BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI Q".into(),
+            format!("/Pattern << /P0 {} 0 R >>", f + 1),
+            vec![shading.clone()],
+            "",
+            true,
+        ),
+        ("stencil painted with a gradient in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_shaded, shading], "", true),
         ("pattern cell", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![icc_cell], "", true),
         (
             "layer that is off",

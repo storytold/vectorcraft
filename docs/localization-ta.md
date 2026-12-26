@@ -1,10 +1,11 @@
 # Tamil interface terminology and verification
 
-The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,075 rows:
-4,075 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-12). It has every row that the German,
+The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,106 rows:
+4,081 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-19). It has every row that the German,
 French, Spanish and Italian catalogs all have (2026-12-08), and the rows `main`'s translation
 tests ask for. The 167 rows the European catalogs gained were reviewed by a native speaker on
-2026-12-08, and so were the 13 rows `main`'s tests asked for.
+2026-12-08, and so were the 13 rows `main`'s tests asked for. The 31 Language Packs rows were
+reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
 
 ## Provenance
 

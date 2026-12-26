@@ -29,7 +29,8 @@
 //!   `rampPoint` and `opacity` are 0 to 100; another value throws a `RangeError`. A midpoint past
 //!   that range, which a file can hold, moves into it when the gradient's type or stops change.
 //! - The `gradient` of a `GradientColor` read from an object, a swatch or the default colors names
-//!   the gradient swatch it was painted with, and is null when the document does not have it.
+//!   the gradient swatch it was painted with, and is null when the document does not have it; one
+//!   read from a character or paragraph style always has a null `gradient`.
 //!   Assigning a `GradientColor` whose `gradient` is null throws; one that was never given a
 //!   `gradient` stands for the default gradient, from white to black. The angle, origin and other
 //!   placement members of a `GradientColor` are not read or written, and a path or text that draws

@@ -33,7 +33,7 @@ use super::{Link, current, num, patterns, text};
 
 /// The classes whose objects [`assigned`] refuses as not available yet. The colors of paths, text
 /// and swatches and the default colors of a document take them before [`assigned`] runs; a spot's
-/// `color` does not.
+/// `color` and the colors of character and paragraph styles do not.
 const LATER: &[&str] = &["GradientColor", "SpotColor", "PatternColor"];
 
 /// The components of each color class, with the value `new` gives them.

@@ -13,6 +13,7 @@
 //! permissions of a file, which an account that can open every file does not see.
 
 use super::flow::{Source, Span, callables, locals, source};
+use super::font_skip::asks_for_font;
 use super::{
     File, Hit, Rule, TestFn, bare_return_end, calls_at, contains, enclosing_open, mask_parts, matching, names_resource, nested, skip_guard,
     uncommented_skip, words,
@@ -44,7 +45,9 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let condition = m[from..block].iter().position(|&c| c == b'=').map_or(from, |p| from + p + 1);
             let reads = if m[from..block].trim_ascii_start().starts_with(b"let ") { condition } else { from };
             let searches = closure_blocks(m, (reads, block));
-            if !searches.is_empty() && names_resource(&code[reads..block]) {
+            let asks = |value: Span| asks(code, value) || asks_for_font(m, t.open, value);
+            let computes = |value: Span| !calls_at(m, value.0, value.1).is_empty() && !asks(value);
+            if !searches.is_empty() && (names_resource(&code[reads..block]) || asks_for_font(m, t.open, (reads, block))) {
                 continue;
             }
             let outside = |at: usize| !searches.iter().any(|&(open, close)| open < at && at < close);
@@ -55,7 +58,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             };
             let called: Vec<String> =
                 calls_at(m, reads, block).into_iter().filter(|(pos, _, method)| !method && outside(*pos)).map(|(_, name, _)| name).collect();
-            if !called.iter().all(|name| closure(name).is_some_and(|span| computes(m, code, span))) {
+            if !called.iter().all(|name| closure(name).is_some_and(computes)) {
                 continue;
             }
             // The value of each local of the test that the condition reads.
@@ -67,23 +70,17 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                     _ => None,
                 })
                 .collect();
-            let named =
-                values.iter().find(|(_, value)| computes(m, code, *value)).map(|(name, _)| name.clone()).or_else(|| called.into_iter().next());
+            let named = values.iter().find(|(_, value)| computes(*value)).map(|(name, _)| name.clone()).or_else(|| called.into_iter().next());
             let what = match named {
                 Some(name) => format!("`{name}`, which it computed, does not fit"),
                 // The search itself is the condition, and nothing it reads asks for a resource.
-                None if !searches.is_empty() && !values.iter().any(|&(_, value)| asks(code, value)) => "its search finds no value".to_owned(),
+                None if !searches.is_empty() && !values.iter().any(|&(_, value)| asks(value)) => "its search finds no value".to_owned(),
                 None => continue,
             };
             hits.push(file.hit(at, Rule::ValueSkip, &t.name, format!("returns without a message when {what}")));
         }
     }
     hits
-}
-
-/// Whether the value comes from a call that asks for no file, font, platform or child process.
-fn computes(m: &[u8], code: &[u8], value: Span) -> bool {
-    !calls_at(m, value.0, value.1).is_empty() && !asks(code, value)
 }
 
 /// Whether the value asks for a file, a font, the platform or a child process. `layout(FontDb::global(), …)`

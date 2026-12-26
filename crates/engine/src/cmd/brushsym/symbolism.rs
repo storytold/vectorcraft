@@ -97,7 +97,7 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
 
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
 /// longer symbol sets.
-pub(super) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
+pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),
         _ => serde_json::Map::new(),

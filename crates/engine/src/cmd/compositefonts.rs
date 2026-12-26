@@ -94,8 +94,8 @@ fn family_names(d: &Document) -> Result<BTreeSet<String>> {
         }
         Ok(())
     })?;
-    for style in view.char_styles.iter_mut().chain(view.para_styles.iter_mut()) {
-        if let Some(Value::String(family)) = style.attrs.get_mut("font_family") {
+    for attrs in view.char_styles.iter_mut().chain(view.para_styles.iter_mut()).flat_map(|style| [&mut style.attrs, &mut style.char_attrs]) {
+        if let Some(Value::String(family)) = attrs.get_mut("font_family") {
             note(family);
         }
     }
@@ -539,6 +539,15 @@ fn parse_set(v: &Value, font: &str, kanji: &CompositePart, c: &str) -> Result<Cu
     Ok(CustomCharSet { name, characters, part })
 }
 
+/// Error when an installed font has the name `name` (in any case), which a new composite font can't
+/// take.
+pub fn check_not_installed(name: &str, c: &str) -> Result<()> {
+    if FontDb::global().has_installed_family(name) {
+        return Err(bad(c, format!("`{name}` is the name of an installed font")));
+    }
+    Ok(())
+}
+
 /// Error unless `fonts` can stand together in a document that has the composite fonts `have`: names
 /// unique in any case, none naming an installed font unless a font of `have` has that name (in any
 /// case), no part set in a font of `fonts` or `have`, and at most [`COMPOSITE_FONTS_MAX`].
@@ -546,14 +555,13 @@ pub(crate) fn check_set(fonts: &[CompositeFont], have: &[CompositeFont], c: &str
     if fonts.len() > COMPOSITE_FONTS_MAX {
         return Err(bad(c, format!("a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts")));
     }
-    let db = FontDb::global();
     let mut names = std::collections::HashSet::new();
     for f in fonts {
         if !names.insert(f.name.to_lowercase()) {
             return Err(bad(c, format!("two composite fonts are named `{}`", f.name)));
         }
-        if CompositeFont::named(have, &f.name).is_none() && db.has_installed_family(&f.name) {
-            return Err(bad(c, format!("`{}` is the name of an installed font", f.name)));
+        if CompositeFont::named(have, &f.name).is_none() {
+            check_not_installed(&f.name, c)?;
         }
     }
     for f in fonts {
