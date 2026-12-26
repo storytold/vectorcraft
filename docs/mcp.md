@@ -27058,7 +27058,9 @@ Perspective grid view options (View → Perspective Grid; view state saved with 
 `{on?: bool}`, no param toggles, → `{on}`): `perspective.grid.lock` (Lock Grid: the grid's widgets can't be dragged),
 `perspective.grid.lockStation` (Lock Station Point: dragging one vanishing point turns the view around the station
 point, so the other one moves), `perspective.grid.snap` (Snap to Grid, on by default: `perspective.draw` lands the
-drawn corners, and `perspective.move` the nearer edge, on gridlines within a quarter cell; both take `snap: false`)
+drawn corners, and `perspective.move` the nearer edge, on gridlines within a quarter cell; both take `snap: false`.
+Small shapes, lines and arcs have rules of their own, given with the drawing tools below. With `at`, snapping can move
+the shape, but does not always put that point on a gridline)
 and `perspective.grid.rulers` (Show Rulers: a ruler up the line where the planes meet, in the grid's units at its
 scale). Gridlines draw in the Define Grid colours at its opacity.
 
@@ -27374,7 +27376,12 @@ through, so they are really foreshortened and still editable. `perspective.editT
 Text, or double-clicking the type with the Perspective Selection tool) shows the type flat where it is drawn, in
 isolation mode, for the Type tool and `text.*` commands; `object.exitIsolation` projects it again. Release with
 Perspective keeps their look. Shape, spiral, polar grid and flare drags draw on the active plane while the grid
-shows, and so do the click-to-size dialogs (`perspective.draw` with `at`: the click; sizes are plane units).
+shows, and so do the click-to-size dialogs (`perspective.draw` with `at`: the click; sizes are plane units). Without
+`at`, a `shape.line` or `shape.arc` runs from its first end to its second in every direction. A line that is level or
+upright on the page lies along the plane's own axis from its first end, unless that would shrink it to a point or put it
+beyond the horizon. Snap to Grid moves the two ends as it moves the corners of other shapes. Corners that would land on
+the same gridline keep their distance instead, and so do the ends of a line on its longer axis. An arc with a `rotation`
+that snapping would flatten moves onto the gridlines whole.
 
 ```json
 {"name":"run_command","arguments":{"command":"perspective.editText","params":{}}}
