@@ -476,12 +476,16 @@ mod tests {
     /// The outline of a brushed line is that of the brush's art, the strokes in that art included.
     #[test]
     fn a_brushed_line_is_outlined_by_the_brush_art() {
-        let art = |path: &PathData, _: &StrokeLayer, _: &mut usize| {
+        // The stroke in the art has no brush, so it draws as a plain one.
+        let art = |path: &PathData, s: &StrokeLayer, _: &mut usize| {
+            s.brush.as_ref()?;
             let b = path.bounds()?;
             let square = self::path(0, shapes::rectangle(Rect::new(b.x0, b.y0 - 30.0, b.x0 + 20.0, b.y0)), vec![fill()]);
             Some(vec![square, line(0, b.y0 + 30.0, vec![stroke(10.0)])])
         };
-        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![stroke(2.0)])], &art).unwrap();
+        let mut brushed = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        brushed.brush = Some("Marks".into());
+        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![AppearanceItem::Stroke(brushed)])], &art).unwrap();
         assert!(holds(&o, 10.0, 30.0) && holds(&o, 60.0, 83.0), "{:?}", o.0);
         assert!(!holds(&o, 60.0, 50.0), "the stroke itself is not drawn: {:?}", o.0);
     }

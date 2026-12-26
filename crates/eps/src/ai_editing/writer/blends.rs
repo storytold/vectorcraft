@@ -30,10 +30,12 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_steps_settled, pin_spine};
+use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
 
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
+use crate::ai_ops;
 use crate::import::{
     BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
 };
@@ -119,10 +121,10 @@ impl Writer<'_> {
         if !keys.iter().all(|k| self.type_reads_back(k)) {
             return None;
         }
-        // The key objects with their type as the reader makes it, which is what it lays the steps
-        // out from.
+        // The key objects with their type as the reader makes it and their colors as written, which
+        // is what it lays the steps out from.
         let given = keys;
-        let keys: Vec<Arc<Node>> = given.iter().map(type_as_read).collect();
+        let keys: Vec<Arc<Node>> = given.iter().map(|k| self.colors_as_written(type_as_read(k))).collect();
         let keys = &keys;
         // A fill or stroke the editing copy leaves out is read back as none at all, and the steps
         // blend from it to another key's otherwise.
@@ -195,7 +197,7 @@ impl Writer<'_> {
         if paint > 0 && !(self.has_room(paint) && painted()) {
             return None;
         }
-        let drawn: Vec<Node> = steps.iter().map(|s| (**s).clone()).collect();
+        let drawn: Vec<Node> = steps.iter().map(|s| Arc::unwrap_or_clone(self.colors_as_written(s.clone()))).collect();
         // The spine part as written: the first subpath of the spine laid out.
         let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
         let mut budget = self.blend_budget;
@@ -216,6 +218,16 @@ impl Writer<'_> {
         }
         self.blend_budget = budget;
         Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies })
+    }
+
+    /// `n` with its colors in the document's color model, as the reader reads them back
+    /// ([`ai_ops::linked_in_mode`]).
+    fn colors_as_written(&self, mut n: Arc<Node>) -> Arc<Node> {
+        let doc = self.doc;
+        if doc.color_mode == ColorMode::Cmyk {
+            map_node_colors(Arc::make_mut(&mut n), &mut |c, link| ai_ops::linked_in_mode(doc, *c, link));
+        }
+        n
     }
 
     /// Has an object of the document text wrap options?

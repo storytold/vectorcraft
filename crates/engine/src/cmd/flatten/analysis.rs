@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
+use super::super::textwrap_results::carry_wrap;
 use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
@@ -1068,6 +1069,15 @@ impl Scratch {
         Some(art)
     }
 
+    /// `art`, which object `n` is drawn as, with the text wrap options of `n` ([`carry_wrap`]). Art
+    /// prepared as editable objects keeps those it was made with.
+    fn with_wrap_of(&self, n: &Node, mut art: Node) -> Node {
+        if !self.preparing {
+            carry_wrap(n, &mut art);
+        }
+        art
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -1141,6 +1151,7 @@ impl Scratch {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
+                            let art = self.with_wrap_of(n, art);
                             let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
                             return self.plain_in(&Node { knockout, ..art }, output);
                         }
@@ -1154,6 +1165,7 @@ impl Scratch {
             }
             _ => None,
         };
+        let made = made.map(|m| self.with_wrap_of(n, m));
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
             // The pieces of any object but a blend never knock each other out. Coverage retains a
@@ -2384,10 +2396,11 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
 }
 
 /// The art of `nodes`, objects of `d` drawn on their own, that shows ([`drop_hidden_art`]). In a page
-/// knockout group, art at 0% opacity still removes the art below it, so it stays. The commands draw an
-/// object of `nodes` that is hidden too, so it counts as visible.
+/// knockout group, art at 0% opacity still removes the art below it, so it stays unless its knockout
+/// shape follows its opacity. The commands draw an object of `nodes` that is hidden too, so it counts as
+/// visible.
 pub(crate) fn shown_art(d: &Document, nodes: &[Node]) -> Vec<Node> {
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || d.page_knockout).cloned().collect();
+    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || (d.page_knockout && !n.knockout_shape)).cloned().collect();
     for n in &mut shown {
         n.visible = true;
         drop_hidden_art(n, ClearShape::on_page(d));
