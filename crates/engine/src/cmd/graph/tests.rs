@@ -10197,6 +10197,46 @@ fn a_gradient_given_to_a_whole_label_again_is_kept_for_its_kind() {
     }
 }
 
+/// A gradient stroke given to a whole label keeps the weight the label shows when its kind keeps none, and leaves the
+/// weight the kind keeps alone.
+#[test]
+fn a_gradient_stroke_of_a_whole_label_is_kept_with_a_weight() {
+    // The label's scale, the weight its kind keeps before the edit, and the one after it.
+    every_case([(1.0, None, 2.0), (2.0, None, 2.0), (1.0, Some(5.0), 5.0)], |(scale, kind, kept)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        if let Some(weight) = kind {
+            s.execute("paint.setStroke", &json!({"ids": [q2.0], "color": "#ff0000"})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [q2.0], "weight": weight})).unwrap();
+        }
+        if *scale != 1.0 {
+            s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": scale * 100.0, "sy": scale * 100.0})).unwrap();
+        }
+        // The label shows a 2 pt stroke weight, whatever its scale.
+        s.edit("Weight", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(q2).unwrap().kind else { panic!("Q2 is not type") };
+            for run in &mut t.runs {
+                run.style.stroke_width = 2.0 / scale;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.select_tool("type", crate::ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": q2.0, "start": 0, "end": 2}));
+        s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": true})).unwrap();
+        s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+        label_looks(&mut s, id);
+        for label in ["Q1", "Q2"] {
+            let style = label_run_style(&s, id, "Axes", label);
+            assert!(matches!(style.stroke, Paint::Gradient(_)), "{label}: {:?}", style.stroke);
+            assert!((style.stroke_width - kept).abs() < 1e-9, "{label}: {}", style.stroke_width);
+        }
+    });
+}
+
 /// `stroke.set`, `stroke.weightUp` and `stroke.weightDown` given the whole graph are kept for every kind of label.
 #[test]
 fn stroke_weights_set_on_the_whole_graph_are_kept_for_its_labels() {

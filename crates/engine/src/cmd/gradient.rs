@@ -1384,22 +1384,23 @@ pub(super) fn wholly_selected(doc: &Document, ranges: &[(NodeId, usize, usize)])
 }
 
 /// Keep the gradient that all characters of graph label `id` have on their fill (or stroke) for its
-/// kind of label, also when the label already had it. A kept stroke has a weight when the label's
-/// has one. Returns whether what the graph keeps changed.
+/// kind of label, also when the label already had it. A kind that keeps no stroke weight takes the
+/// one of the label's first character, as the label shows it: the graph draws its labels again
+/// without the label's own scale. Returns whether what the graph keeps changed.
 fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
     let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return false };
     let paint = |st: &vectorcraft_doc::CharStyle| if stroke { st.stroke.clone() } else { st.fill.clone() };
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let Some(first) = styles.next() else { return false };
-    let (kept, weighed) = (paint(first), first.stroke_width > 0.0);
+    let (kept, weight) = (paint(first), first.stroke_width * crate::inspect::char_stroke_scale(t));
     if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
         return false;
     }
     let kept = unplaced(&kept);
     super::graph::capture_label_styles(d, &[id], &|st| {
         if stroke {
-            if weighed {
-                run_stroke_weight(st);
+            if st.stroke_width == 0.0 {
+                st.stroke_width = weight;
             }
             st.stroke = kept.clone();
         } else {

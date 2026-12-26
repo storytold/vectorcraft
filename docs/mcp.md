@@ -3925,7 +3925,10 @@ text, those of every frame), on the `stroke` param's kind or else the active pro
 art as it is. In `paint.setGradientGeom`, `index` is an alias of `item`, so a call that gives it edits that appearance
 item instead of the characters. With `defaultsOnly: true`, `paint.editGradient` and `gradient.presets.apply` change
 only the default for new art and leave the characters as they are. A graph keeps such an edit for the other labels of
-the same kind only when the whole text of the label is selected. When a
+the same kind only when the whole text of the label is selected. A gradient stroke kept that way takes the weight the
+label shows when the graph keeps none for that kind. When the selected characters have different gradients, an edit
+of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
+that stop stay as they are. Characters without that point make the point edit an error, and nothing changes. When a
 whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along

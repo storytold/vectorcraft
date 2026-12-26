@@ -34,7 +34,7 @@ use craft::ui::runtime::requests::ColorRequest;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
-use vectorcraft_color::{Color, GradientStop, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
@@ -114,8 +114,8 @@ impl Target {
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
     /// range supplies a solid color or None while the object and row stay the same, or for one opened on
-    /// selected characters when others are selected. An artboard's picker has nothing to color once its
-    /// artboard is gone.
+    /// selected characters when others are selected, or when their gradient became freeform or lost the stop.
+    /// An artboard's picker has nothing to color once its artboard is gone.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, characters, defaults_only) = match self {
             Self::Artboard { artboard, .. } => return artboard_index(app, *artboard).is_none().then(|| tl!("This artboard was removed.")),
@@ -126,7 +126,12 @@ impl Target {
         let selected = app.session.proxy_text_selection();
         let character_color = selected.is_some() && {
             let (fill, line) = crate::panels::current_paints(app);
-            !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
+            match (if stroke { line } else { fill }, self) {
+                (Paint::Gradient(g), Self::GradientStop { characters: Some(_), index, .. }) => {
+                    g.gradient.kind == GradientKind::Freeform || *index >= g.gradient.stops.len()
+                }
+                (paint, _) => !matches!(paint, Paint::Gradient(_)),
+            }
         };
         let moved = if characters.is_some() {
             selected != characters || app.session.tool_paints(stroke)
@@ -1542,6 +1547,11 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } | Target::Panel { .. } | Target::Script { .. } => {
             ("paint.setFill", json!({ "color": color_json(&c) }))
+        }
+        // The selected characters can have different gradients: each one keeps its other stops.
+        Target::GradientStop { stroke, characters: Some(_), index, .. } => {
+            let stop = json!({ "index": index, "color": color_json(&c), "skipFreeform": true });
+            ("paint.editGradient", json!({ "stroke": stroke, "stop": stop, "keepModel": true }))
         }
         Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
             let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();

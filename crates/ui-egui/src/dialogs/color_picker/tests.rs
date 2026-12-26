@@ -599,6 +599,59 @@ fn a_gradient_picker_opened_on_characters_recolors_only_them() {
 }
 
 #[test]
+fn a_gradient_picker_recolors_one_stop_of_characters_with_different_gradients() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABBCC"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 4, "end": 6, "fill": "#8030c0"})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.25, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": stops})).unwrap();
+    let fills = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        text.runs.iter().map(|run| run.style.fill.clone()).collect::<Vec<_>>()
+    };
+    let before = fills(&app);
+    assert_eq!(before.len(), 3, "two gradients and a solid color");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 6}));
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let after = fills(&app);
+    assert_eq!(after.len(), 3);
+    for (was, now) in before.iter().zip(&after).take(2) {
+        let (Paint::Gradient(was), Paint::Gradient(now)) = (was, now) else { panic!("the gradients stay") };
+        assert_eq!(now.gradient.stops[0].color.to_hex(), "#008000");
+        assert_eq!(now.gradient.stops[1..], was.gradient.stops[1..], "the other stops");
+    }
+    assert_eq!(after[2], before[2], "the solid color");
+}
+
+#[test]
+fn a_gradient_picker_on_characters_rejects_a_gradient_without_its_stop() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"kind": "linear", "stroke": false, "stops": stops})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { characters: Some(_), index: 2, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    app.run("paint.editGradient", json!({"stroke": false, "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ffff00"}]})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some(), "the stop is gone");
+    app.run("paint.editGradient", json!({"stroke": false, "stops": stops})).unwrap();
+    assert!(target.paint_row_problem(&app).is_none(), "the stop is back");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "freeform"})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some(), "a freeform gradient has points");
+}
+
+#[test]
 fn a_gradient_picker_opened_on_type_keeps_its_gradient_when_characters_are_selected() {
     let (mut app, _) = app();
     let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
