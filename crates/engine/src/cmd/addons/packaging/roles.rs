@@ -728,7 +728,7 @@ mod tests {
             let default = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().width;
             s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#123456"})).unwrap();
             let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-            let rows = &mut d.node_mut(graph).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.axis_rows;
+            let rows = &mut d.node_mut(graph).unwrap().extras_if_any().unwrap().graph.as_deref_mut().unwrap().label_styles.axis_rows;
             if stored_rows {
                 rows.as_mut().unwrap().paint.stroke_width = None;
             } else {
