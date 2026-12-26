@@ -1281,7 +1281,7 @@ impl Exporter<'_> {
         match p {
             Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
-                let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
+                let sweep_unwritable = || !self.sweeps || self.overfills_sweep(&g.gradient);
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
                     || (g.gradient.kind == GradientKind::Conic && sweep_unwritable())
                     || g.gradient.kind == GradientKind::Diamond

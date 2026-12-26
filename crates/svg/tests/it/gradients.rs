@@ -158,8 +158,28 @@ fn smooth_midpoints_come_back() {
     assert_eq!((plain[0].midpoints, plain[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, written));
     let (shown, own) = (plain[0].sample(0.5).0.to_rgb()[0], want.sample(0.5).0.to_rgb()[0]);
     assert!((shown - own).abs() < 0.01 && (own - 0.1161).abs() < 0.002, "{shown} is not {own}");
+    // One stop with such a mark leaves the others without a whole curve: they stay ordinary too.
+    let one = imported_gradients(&svg.replacen("0.8 smooth", "0.8 later", 1));
+    assert_eq!((one[0].midpoints, one[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, written));
+    let (shown, own) = (one[0].sample(0.9).0.to_rgb()[0], want.sample(0.9).0.to_rgb()[0]);
+    assert!((shown - own).abs() < 0.01 && (own - 0.72).abs() < 0.01, "{shown} is not {own}");
 }
 
+/// Beside a Smooth midpoint, the stop of a Straight one an edited file has stays a stop: folded, it
+/// would take the gradient's Smooth curve.
+#[test]
+fn a_straight_midpoint_beside_a_smooth_one_keeps_its_look() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs><linearGradient id="g"><stop stop-color="#000"/><stop offset="0.4" stop-color="#808080" data-vc-midpoint="0.8"/>
+    <stop offset="0.5" stop-color="#fff"/><stop offset="0.9" stop-color="#808080" data-vc-midpoint="0.8 smooth"/>
+    <stop offset="1" stop-color="#000"/></linearGradient></defs>
+  <rect width="100" height="100" fill="url(#g)"/></svg>"##;
+    let read = imported_gradients(svg);
+    assert_eq!(read.len(), 1);
+    let stops: Vec<(f32, f32)> = read[0].stops.iter().map(|s| (s.offset, s.midpoint)).collect();
+    assert_eq!(stops, [(0.0, 0.5), (0.4, 0.5), (0.5, 0.8), (1.0, 0.5)]);
+    assert_eq!(read[0].midpoints, vectorcraft_color::MidpointCurve::Smooth);
+}
 /// The gradient fills of every path `svg` imports to, in order.
 fn imported_gradients(svg: &str) -> Vec<Gradient> {
     fn walk(n: &Node, out: &mut Vec<Gradient>) {
@@ -198,6 +218,26 @@ fn linear_rgb_gradients_mix_in_linear_light() {
     let srgb = imported_gradients(&svg("sRGB"));
     assert_eq!(srgb[0].stops.len(), 2);
     assert!((mid(&srgb[0]) - 127.5).abs() < 1.0, "{}", mid(&srgb[0]));
+}
+
+/// A stop marked as a midpoint is one of the stops a linearRGB gradient mixes between: black to
+/// #808080 in linear light shows about 92/255 halfway.
+#[test]
+fn linear_rgb_gradients_mix_between_their_midpoint_stops() {
+    for mark in ["0.502", "0.502 smooth"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <defs><linearGradient id="g" color-interpolation="linearRGB"><stop stop-color="black"/>
+    <stop offset="0.502" stop-color="#808080" data-vc-midpoint="{mark}"/><stop offset="1" stop-color="white"/></linearGradient></defs>
+  <rect width="200" height="200" fill="url(#g)"/></svg>"##
+        );
+        let read = imported_gradients(&svg);
+        assert_eq!(read.len(), 1, "{mark}");
+        let shown = read[0].sample(0.251).0.to_rgb()[0];
+        assert!((shown - 0.362).abs() < 0.005, "{mark}: {shown}");
+        assert!(read[0].stops.iter().all(|s| s.midpoint == 0.5), "{mark}: every midpoint is a stop: {:?}", read[0].stops);
+        assert!(read[0].stops.len() > 3, "{mark}: {} stops", read[0].stops.len());
+    }
 }
 
 /// The property inherits and cascades; a gradient several objects share (which usvg copies) is

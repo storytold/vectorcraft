@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
-use super::{Gradient, GradientKind, GradientStop, MidpointCurve, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
+use super::{Gradient, GradientKind, GradientStop, MidpointCurve, PERCEPTUAL_DEPTH, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
 use crate::Color;
 
 /// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
 /// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops, or twice
-/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each.
+/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each. The
+/// curve of a Smooth midpoint is steep next to one of the stops when the midpoint is near it: it is
+/// halved up to [`PERCEPTUAL_DEPTH`] times there.
 const SPOT_MIX_DEPTH: u32 = 6;
 
 /// What two spot inks and their process plates overlap in ([`Gradient::with_spot_mixes`]).
@@ -107,7 +109,7 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
         let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
         [r, g, b, cyan, magenta, yellow, black, v]
     };
-    let mixes = curve_mixes(&at, SPOT_MIX_DEPTH);
+    let mixes = curve_mixes(&at, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH });
     if let [half] = mixes[..] {
         let (start, middle, end) = (at(0.0), at(half), at(1.0));
         if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
@@ -141,7 +143,8 @@ impl Gradient {
     ///
     /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
     /// between them within half a color level, with at most 63 between two stops (126 between
-    /// stops within a few thousand float steps of each other). With
+    /// stops within a few thousand float steps of each other) when the midpoint is centered or
+    /// Straight; the curve of a Smooth midpoint near one of the stops can need more. With
     /// [`SpotMix::Inks`], the result mixes as ink planes draw it ([`Self::in_inks`]). If the
     /// gradient has RGB or Lab stops, every stop in the result is CMYK and unlinked.
     ///

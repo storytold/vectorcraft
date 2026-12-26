@@ -72,8 +72,8 @@ fn signature(g: &usvg::BaseGradient, geom: &[f32]) -> Vec<u32> {
 }
 
 /// `stops`, mixed in linear light: between each two stops, stops where the display-RGB line
-/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint
-/// (only our own export writes those, never with linearRGB) keep their midpoint unbaked.
+/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint keep
+/// it unbaked; the import leaves the stops of such midpoints as they are in a linearRGB gradient.
 pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
     let mut out: Vec<GradientStop> = Vec::with_capacity(stops.len());
     let mut it = stops.into_iter().peekable();

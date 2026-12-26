@@ -52,18 +52,47 @@ fn midpoint_mark(v: &str) -> Option<MidpointMark> {
 }
 
 /// The stops our export added for midpoints (`data-vc-midpoint`), by gradient id: for each stop,
-/// the mark of the midpoint it stands for ([`midpoint_mark`]). A stop without one is an ordinary
+/// the mark of the midpoint it stands for ([`whole_marks`]). A stop without one is an ordinary
 /// stop.
 pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<MidpointMark>>> {
     xml.descendants()
         .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
         .filter_map(|g| {
             let id = g.attribute("id")?;
-            let marks: Vec<Option<MidpointMark>> =
-                g.children().filter(|c| c.tag_name().name() == "stop").map(|c| c.attribute("data-vc-midpoint").and_then(midpoint_mark)).collect();
+            let written: Vec<Option<&str>> =
+                g.children().filter(|c| c.tag_name().name() == "stop").map(|c| c.attribute("data-vc-midpoint")).collect();
+            let marks = whole_marks(&written);
             marks.iter().any(Option::is_some).then(|| (id.to_string(), marks))
         })
         .collect()
+}
+
+/// The marks `written` on a gradient's stops, those that still stand for a midpoint as our export
+/// writes one: the stops between two stops without a mark all have the same mark, one that
+/// [`midpoint_mark`] reads, and a Straight midpoint has one stop. In an edited file the others are
+/// ordinary stops, which keep their colors. A gradient draws its midpoints on one curve, so beside
+/// a Smooth one the stops of the Straight ones stay ordinary too.
+fn whole_marks(written: &[Option<&str>]) -> Vec<Option<MidpointMark>> {
+    let mut marks = vec![None; written.len()];
+    let mut start = 0;
+    for run in written.chunk_by(|a, b| a.is_some() == b.is_some()) {
+        let (from, end) = (start, start + run.len());
+        start = end;
+        let Some(mark) = run.first().copied().flatten().and_then(midpoint_mark) else { continue };
+        let whole = from > 0
+            && end < written.len()
+            && (run.len() == 1 || !mark.1.is_straight())
+            && run.iter().all(|w| w.and_then(midpoint_mark) == Some(mark));
+        if whole {
+            marks[from..end].fill(Some(mark));
+        }
+    }
+    if marks.iter().flatten().any(|m: &MidpointMark| !m.1.is_straight()) {
+        for m in &mut marks {
+            *m = m.filter(|m| !m.1.is_straight());
+        }
+    }
+    marks
 }
 
 /// A gradient's stops, with the midpoint stops `marks` names folded back into the midpoints of

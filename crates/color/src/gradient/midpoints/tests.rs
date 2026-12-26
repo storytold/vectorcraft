@@ -199,4 +199,44 @@ fn inks_follow_the_curve() {
     let (got, want) = (mixed(&g).sample(0.5).0.to_rgb(), mixed(&even).sample(0.1161).0.to_rgb());
     assert_eq!((got.len(), want.len()), (3, 3), "red, green and blue");
     assert!(got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) < 0.006, "{got:?} is not {want:?}");
+
+    // A midpoint next to the second ink: its curve is steep there, and the added stops follow it.
+    g.stops[0].midpoint = 0.99;
+    let (near, even) = (mixed(&g), mixed(&even));
+    for i in 0..=400u16 {
+        let t = 0.9 + 0.1 * f32::from(i) / 400.0;
+        let v = MidpointCurve::Smooth.mix_at(&g.stops[0], &g.stops[1], t);
+        let (got, want) = (near.sample(t).0.to_rgb(), even.sample(v).0.to_rgb());
+        let off = (0..3).map(|k| (got[k] - want[k]).abs()).fold(0.0, f32::max);
+        assert!(off < 0.008, "at {t}: {got:?} is not {want:?}");
+    }
+}
+
+/// The stops written on the curves of a gradient that repeats too often to keep its midpoints show
+/// the colors the gradient shows, or keep its inks for those that write inks.
+#[test]
+fn repeated_runs_show_the_colors_between_two_inks() {
+    let inks = [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)];
+    let stops = (0..=129u8).map(|i| GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, inks[usize::from(i % 2)]) });
+    let g = Gradient {
+        spread: GradientSpread::Reflect,
+        repeats: 2,
+        midpoints: MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let one = Gradient { spread: GradientSpread::Pad, ..g.clone() };
+    let (cycle, runs) = g.cycle().unwrap();
+    assert_eq!(runs, 2);
+    for (name, written) in [("cycle", &cycle), ("unrolled", &*g.unrolled())] {
+        assert_eq!(written.painted_midpoints(), MidpointCurve::Straight, "{name}: the runs have stops of their own");
+        for at in [0.4, 0.8, 0.9] {
+            let t = (64.0 + at) / 129.0;
+            let (got, want) = (written.sample(t / 2.0).0.to_rgb(), one.sample(t).0.to_rgb());
+            let off = (0..3).map(|k| (got[k] - want[k]).abs()).fold(0.0, f32::max);
+            assert!(off < 0.01, "{name}, {at} of the way between two inks: {got:?} is not {want:?}");
+        }
+    }
+    let kept = g.unrolled_within(crate::gradient::MAX_SPREAD_STOPS);
+    assert!(kept.stops.len() > 2 * 130, "{} stops", kept.stops.len());
+    assert!(kept.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })), "a stop lost its inks");
 }

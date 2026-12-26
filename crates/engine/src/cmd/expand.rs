@@ -1965,8 +1965,8 @@ type Runs = Option<(f64, usize)>;
 
 /// `g` placed on box `bounds` as a gradient that pads past its ends: a linear, radial or diamond
 /// gradient that repeats or reflects with its stops repeated as many times as the box needs
-/// ([`vectorcraft_color::Gradient::padded_over`]), a conic one with its stops repeated around the
-/// turn ([`vectorcraft_color::Gradient::unrolled`]); others as they are. With it, for the repeated
+/// ([`vectorcraft_color::Gradient::padded_within`]), a conic one with its stops repeated around the
+/// turn ([`vectorcraft_color::Gradient::unrolled_within`]); others as they are. With it, for the repeated
 /// stops, where along the vector (0 to 1) their first run starts and how many runs lie evenly from
 /// there to 1. `None` when the box needs more runs than are written
 /// ([`vectorcraft_color::Padded::capped`]): the gradient stays.
@@ -1980,7 +1980,9 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
     // the runs keep the curve of Smooth midpoints between two swatches.
     let stops = g.gradient.stops.iter().map(|s| GradientStop { swatch: None, ..s.clone() }).collect();
     let colors = Gradient { stops, ..g.gradient.clone() };
-    match colors.padded_over(&geom, bounds) {
+    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too.
+    let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
+    match colors.padded_within(&geom, bounds, most) {
         Some(p) if p.capped => None,
         Some(p) => {
             let runs = Some((p.first, p.runs));
@@ -1988,7 +1990,7 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         }
         None => {
             let runs = Some((0.0, g.gradient.repeat_count() as usize));
-            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled().into_owned(), geom: Some(geom), ..g.clone() }), runs))
+            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_within(most).into_owned(), geom: Some(geom), ..g.clone() }), runs))
         }
     }
 }

@@ -239,11 +239,13 @@ impl Importer {
         }
     }
 
-    /// A gradient of `kind` with the stops of `g`, midpoints restored, and mixed in linear light
-    /// when it asks for that.
+    /// A gradient of `kind` with the stops of `g`, midpoints restored. One that asks to be mixed in
+    /// linear light is mixed between all the stops it has, so its midpoints stay stops.
     fn gradient(&self, kind: GradientKind, g: &usvg::BaseGradient) -> Gradient {
-        let (stops, midpoints) = gradient_stops(g, self.midpoints.get(g.id()).map(Vec::as_slice));
-        let stops = if self.linear_rgb.contains(g.id()) { super::linear_rgb::bake(stops) } else { stops };
+        let linear = self.linear_rgb.contains(g.id());
+        let marks = self.midpoints.get(g.id()).filter(|_| !linear);
+        let (stops, midpoints) = gradient_stops(g, marks.map(Vec::as_slice));
+        let stops = if linear { super::linear_rgb::bake(stops) } else { stops };
         Gradient { midpoints, ..Gradient::new(kind, stops) }
     }
 

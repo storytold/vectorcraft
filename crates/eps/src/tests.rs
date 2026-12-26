@@ -1288,6 +1288,26 @@ fn spot_inks_follow_a_smooth_midpoint() {
     assert!(two == 2 && many > 6, "{two} and {many} parts");
 }
 
+/// The curve of a Smooth midpoint between two stops close together has stops closer than the seven
+/// decimals of a shading's bounds: the bounds still rise from one to the next, as a stitching
+/// function needs.
+#[test]
+fn a_smooth_midpoint_between_close_stops_keeps_the_bounds_rising() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop { midpoint: 0.8, ..GradientStop::new(0.25, Color::BLACK) },
+        GradientStop::new(0.250_001_5, Color::WHITE),
+        GradientStop::new(1.0, Color::BLACK),
+    ];
+    let d = spot_gradient_doc_of(Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops) });
+    let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+    let bounds: Vec<f64> =
+        page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(bounds.len() > 4, "stops along the curve: {bounds:?}");
+    assert_eq!((bounds.first(), bounds.last()), (Some(&0.25), Some(&0.250_001_5)));
+    assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+}
+
 /// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
 /// are drawn Smooth is written with them Straight, and says so.
 #[test]

@@ -542,7 +542,7 @@ impl Exporter<'_> {
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
                 if matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && g.gradient.is_spread() {
-                    let paint = match g.gradient.padded_over(&geom, bounds) {
+                    let paint = match self.repeated(&g.gradient, &geom, bounds) {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
                             self.warn_straightened(padded.gradient.straightens(&g.gradient));
@@ -552,7 +552,12 @@ impl Exporter<'_> {
                         // stops repeated along the vector, padding past it.
                         None => {
                             self.warn_capped(true);
-                            let gradient = g.gradient.unrolled().into_owned();
+                            let gradient = if self.repeats_in_inks(&g.gradient) {
+                                g.gradient.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS)
+                            } else {
+                                g.gradient.unrolled()
+                            };
+                            let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
                             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
                         }
@@ -866,6 +871,39 @@ impl Exporter<'_> {
         g.stops.iter().zip(g.drawn_stops()).any(|(s, d)| self.printed_spot(s, d).is_some())
     }
 
+    /// Is `g` written with more than [`MAX_SWEEP_STOPS`] stops? One written in spot inks has the
+    /// stops its tints take between two stops of one color too.
+    pub(super) fn overfills_sweep(&self, g: &vectorcraft_color::Gradient) -> bool {
+        if g.expanded().nth(MAX_SWEEP_STOPS).is_some() {
+            return true;
+        }
+        if !g.method.is_classic() || !(self.one_spot_ink(g).is_some() || self.device_n_inks_only(g)) {
+            return false;
+        }
+        let curve = g.painted_midpoints();
+        g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
+    }
+
+    /// Do the stops written on the curves of repeating gradient `g`'s midpoints keep its amounts of
+    /// ink: does it have CMYK or gray stops? Not in mask art, which has the colors on screen.
+    fn repeats_in_inks(&self, g: &vectorcraft_color::Gradient) -> bool {
+        self.image_left_out.is_none() && g.has_ink_colors()
+    }
+
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
+    /// ([`vectorcraft_color::Gradient::padded_over`]), in its inks where [`Self::repeats_in_inks`].
+    fn repeated(
+        &self,
+        g: &vectorcraft_color::Gradient,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+    ) -> Option<vectorcraft_color::gradient::Padded> {
+        if self.repeats_in_inks(g) {
+            return g.padded_within(geom, area, vectorcraft_color::gradient::MAX_SPREAD_STOPS);
+        }
+        g.padded_over(geom, area)
+    }
+
     /// Draw diamond gradient `g`, placed on `bounds`, over `area` (inside the current clip) as four
     /// linear gradients, one for each quadrant of its frame, each equal to the diamond there (PDF
     /// has no diamond shading; [`vectorcraft_color::GradientGeom::diamond_quadrants`]). The
@@ -880,7 +918,7 @@ impl Exporter<'_> {
         }
         // A diamond that repeats or reflects: its stops repeated over the levels the area reaches
         // from the center, then split into quadrants, each of which runs those levels.
-        let (diamond, geom, capped) = match g.gradient.padded_over(&g.resolve(bounds), area.abs()) {
+        let (diamond, geom, capped) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
             Some(padded) => (padded.gradient, padded.geom, padded.capped),
             None => (g.gradient.clone(), g.resolve(bounds), false),
         };
@@ -927,7 +965,7 @@ impl Exporter<'_> {
         if !matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) {
             return false;
         }
-        let Some(padded) = g.gradient.padded_over(&g.resolve(bounds), area.abs()) else { return false };
+        let Some(padded) = self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) else { return false };
         // A Perceptual gradient of spot inks whose ink curve no longer fits once its stops are
         // repeated is an image, as one with too many stops is.
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {

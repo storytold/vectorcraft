@@ -547,14 +547,17 @@ impl Renderer {
         // frame and swatch kinds can change the colors of the slices.
         let mixed = f.spot_mixes(g);
         let in_inks = mixed.is_some() && f.ink.is_plane();
-        let mixes = mixed.as_ref().map_or(0, |g| stops_key(g, in_inks));
+        // Runs written along the curves of Smooth midpoints keep the amounts of ink on a plane.
+        let keeps_inks = f.ink.is_plane() && g.is_spread() && !g.painted_midpoints().is_straight() && g.has_ink_colors();
+        let mixes = mixed.as_ref().map_or(u64::from(keeps_inks), |g| stops_key(g, in_inks));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
             let tol = 2f64.powi(level);
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
-            let unrolled = mixed.as_ref().unwrap_or(g).unrolled();
+            let run = mixed.as_ref().unwrap_or(g);
+            let unrolled = if in_inks || keeps_inks { run.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS) } else { run.unrolled() };
             Arc::new(
                 slices
                     .into_iter()

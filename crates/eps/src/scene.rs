@@ -1752,7 +1752,8 @@ impl<'a> Scene<'a> {
     // ---------- gradients ----------
 
     /// The colour space a gradient's stops are written in, and its stops in it from offset 0 to 1
-    /// (midpoints as stops of their own).
+    /// (midpoints as stops of their own). Offsets are rounded to the seven decimals a shading's
+    /// bounds are written with, so two stops written at one offset leave no part between them.
     fn gradient_stops(&mut self, g: &vectorcraft_color::Gradient) -> (GradientSpace, Stops) {
         if g.stops.iter().any(|s| s.opacity < 1.0) {
             self.warn(TRANSPARENCY);
@@ -1767,7 +1768,7 @@ impl<'a> Scene<'a> {
         let mut out: Stops = vec![];
         let mut last = 0.0f64;
         for (o, c) in raw {
-            let o = if o.is_finite() { f64::from(o).clamp(last, 1.0) } else { last };
+            let o = if o.is_finite() { ((f64::from(o) * 1e7).round() / 1e7).clamp(last, 1.0) } else { last };
             last = o;
             out.push((o, c));
         }
@@ -2044,18 +2045,21 @@ impl<'a> Scene<'a> {
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.
-        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect {
-            let doc = self.doc;
-            let spot = |s: &vectorcraft_color::GradientStop| {
-                (s.tint > 0.0 || s.plates.is_some()) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
-            };
-            if g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot(s)) {
-                self.warn(SPOT_GRADIENTS_HUE);
-            }
+        let doc = self.doc;
+        let spot = |s: &vectorcraft_color::GradientStop| {
+            (s.tint > 0.0 || s.plates.is_some()) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
+        };
+        let prints_spot = || g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot(s));
+        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect && prints_spot() {
+            self.warn(SPOT_GRADIENTS_HUE);
         }
         // A linear, radial or diamond gradient that repeats or reflects: PostScript's shadings
-        // pad past their ends, so its stops are repeated as many times as the area needs.
-        if let Some(padded) = g.gradient.padded_over(&geom, area) {
+        // pad past their ends, so its stops are repeated as many times as the area needs. The
+        // stops on the curves of its midpoints keep the amounts of ink of its CMYK and gray stops.
+        let in_inks = g.gradient.has_ink_colors();
+        let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
+        let padded = if in_inks { g.gradient.padded_within(&geom, area, most) } else { g.gradient.padded_over(&geom, area) };
+        if let Some(padded) = padded {
             if padded.capped {
                 self.warn(SPREAD_CAPPED);
             }
@@ -2070,7 +2074,8 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let paint = GradientPaint { gradient: g.gradient.unrolled().into_owned(), ..g.clone() };
+            let unrolled = if in_inks { g.gradient.unrolled_within(most) } else { g.gradient.unrolled() };
+            let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
             if paint.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
             }
