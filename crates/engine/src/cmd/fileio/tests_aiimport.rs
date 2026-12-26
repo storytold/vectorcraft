@@ -4116,6 +4116,24 @@ fn resizing_a_later_frame_keeps_the_lines_before_it_in_the_carried_font() {
     assert_in_carried_font(&s, [a, b], &parts);
 }
 
+/// Resizing the middle frame redistributes the tail of the story and keeps the first node shared.
+#[test]
+fn resizing_the_middle_frame_keeps_an_unchanged_first_frame_shared() {
+    let (mut s, [a, b], _) = session_with_carried_thread();
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let before = s.doc().unwrap().doc.as_ref();
+    let mut doc = before.clone();
+    halve_frame(&mut doc, b);
+    let edited = doc.clone();
+
+    crate::cmd::fileio::reflow_edited_threads(before, &mut doc);
+
+    assert!(imported_frame(&doc, b).plain_text().len() < imported_frame(&edited, b).plain_text().len());
+    assert!(imported_frame(&doc, c).plain_text().len() > imported_frame(&edited, c).plain_text().len());
+    assert_eq!(imported_frame(&doc, a), imported_frame(&edited, a));
+    assert!(std::ptr::eq(doc.node(a).unwrap(), edited.node(a).unwrap()), "the first frame was rebuilt");
+}
+
 /// An edit of other art leaves the thread's frames as they are.
 #[test]
 fn an_edit_of_other_art_leaves_a_thread_in_its_carried_font() {

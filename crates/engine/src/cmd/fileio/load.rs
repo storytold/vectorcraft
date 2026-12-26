@@ -584,23 +584,43 @@ pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Doc
 /// or cleared, the thread flows as type in the font it names or its substitute, and each frame whose
 /// text changes draws in that; a frame that comes out with the text it had keeps its fonts. A story
 /// restyled in characters its fonts lack flows in the substitute too ([`settle_measuring_fonts`]).
-/// Frames that all come out as they were stay the same nodes. A document whose changed threads hold
-/// no such fonts takes [`crate::cmd::threads::reflow`] alone.
+/// Each frame whose text object is unchanged by reflow keeps its shared node. A document whose
+/// changed threads hold no such fonts takes [`crate::cmd::threads::reflow`] alone.
 pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
     if !changed_threads_name_file_fonts(before, doc) {
         crate::cmd::threads::reflow(before, doc);
         return;
     }
-    let edited = doc.clone();
+    let mut edited = doc.clone();
     reflow_in_file_fonts(before, doc, ThreadSource::Edit, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
-    let mut frames = doc.text_threads.iter().flatten();
-    if doc.text_threads == edited.text_threads
-        && frames.all(|id| match (crate::cmd::threads::text_of(doc, *id), crate::cmd::threads::text_of(&edited, *id)) {
-            (Some(current), Some(original)) => std::ptr::eq(current, original) || current == original,
-            (None, None) => true,
-            _ => false,
-        })
-    {
+
+    // A frame can acquire text even when it is the only survivor and leaves its thread.
+    let threads = std::mem::take(&mut edited.text_threads);
+    let threads_changed = threads != doc.text_threads;
+    let mut changed = threads_changed;
+    let mut seen = HashSet::new();
+    for &id in threads.iter().flatten() {
+        if threads_changed && !seen.insert(id) {
+            continue;
+        }
+        let (Some(NodeKind::Text(current)), Some(NodeKind::Text(original))) =
+            (doc.node(id).map(|n| &n.kind), edited.node(id).map(|n| &n.kind))
+        else {
+            continue;
+        };
+        if std::ptr::eq(current.as_ref(), original.as_ref()) || current == original {
+            continue;
+        }
+        if let Some(node) = edited.node_mut(id) {
+            node.kind = NodeKind::Text(current.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        // Reflow changes text in place, so the node lookup paths still address the same IDs.
+        doc.layers = edited.layers;
+    } else {
+        edited.text_threads = threads;
         *doc = edited;
     }
 }
