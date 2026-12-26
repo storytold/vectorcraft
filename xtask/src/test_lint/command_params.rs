@@ -352,7 +352,7 @@ fn parameter(m: &[u8], all: &[Callable], arg: Span) -> Option<(usize, usize)> {
 }
 
 /// The keys written in the object of a `json!`, with where each is. `None` for another expression.
-fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
+pub(super) fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
     let m = &file.m;
     let (from, to) = unborrowed(m, arg);
     let from = if m[from..to].starts_with(b"serde_json::") { from + "serde_json::".len() } else { from };

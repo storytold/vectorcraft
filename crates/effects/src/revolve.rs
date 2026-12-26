@@ -961,11 +961,12 @@ fn surface_meshes(
     let (paint, opacity, blend) = paint_of(item);
     let meshes = surface_meshes_of(path, shape.rule, b, fx, options, (&paint, opacity, member), art)?;
     let shown = surface.is_none() && !bare;
+    let traced = if shown { crate::MeshPaint::outline_art(item, shape) } else { None };
     Ok(meshes
         .into_iter()
         .map(|m| {
             let art = || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options);
-            let paint = if shown { crate::MeshPaint::of(item, path.bounds(), shape.in_one_color(), opacity * member, art) } else { None };
+            let paint = if shown { crate::MeshPaint::of(item, shape, traced.as_ref(), opacity * member, art) } else { None };
             let averaged = shown && paint.is_none() && crate::solids::is_picture(item.paint());
             crate::SolidMesh { paint, averaged, material, surface: surface.clone(), projection, blend, ..m }
         })
@@ -1397,10 +1398,11 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
                 }
                 None => lighting,
             };
-            if matches!(to.build, Build::Draw | Build::Draft) {
-                return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
+            match to.build {
+                Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
-            image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
         })
     } else {
         Err("Revolve requires a shape with at least two anchors".into())
@@ -1463,8 +1465,8 @@ fn members_image(
     crate::solids::rendered::reported(result, warning)
 }
 
-/// The rendered image of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its rectangle
-/// without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
+/// The rendered art of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its images as
+/// rectangles without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
 /// to choose whether an item effect's shadow plane is separate.
 fn image_for(
     to: ImageFor,
@@ -1473,7 +1475,7 @@ fn image_for(
     settings: crate::solids::wireframe::RenderSettings,
 ) -> Result<Option<Arc<Node>>, String> {
     if to.build == Build::Bounds {
-        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart)
+        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart).map(Some)
     } else {
         crate::solids::rendered::art(to.doc, to.id, lighting, meshes, settings, to.apart, to.build == Build::Check)
     }
