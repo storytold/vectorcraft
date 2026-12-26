@@ -224,7 +224,7 @@ type Outline = (BezPath, FillRule);
 /// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
 /// one. The images and the paths of several fills and strokes are taken together
 /// ([`images_together`]).
-fn one_image(group: &Node) -> Option<&Arc<Node>> {
+pub(super) fn one_image(group: &Node) -> Option<&Arc<Node>> {
     match &group.children()?[..] {
         [image] => Some(image),
         _ => None,
@@ -1410,9 +1410,7 @@ pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, gri
     }
     if let Some(group) = effects::placed_image_group(n) {
         let image = one_image(&group)?;
-        if !clip
-            && let Some(outline) = white_image_box(symbols, &group)
-        {
+        if !clip && let Some(outline) = white_image_box(symbols, &group) {
             return Some(outline);
         }
         return placed_type_outline_on_pixels(symbols, image, grid, clip);

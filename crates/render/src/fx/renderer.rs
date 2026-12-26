@@ -8,7 +8,7 @@ use crate::view_items::ViewItems;
 
 use super::bounds::{
     brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
-    group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
+    group_outline, holds_view_items, node_bezpath, one_image, places, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow,
@@ -840,14 +840,10 @@ impl Renderer {
             _ => (maps.len() > 1 || outer_places.is_some()).then(|| std::rc::Rc::new(StagePlaces::of(stage.clone(), kept))),
         };
         for (k, map) in maps.iter().enumerate() {
-            let det = map.determinant();
-            if !(det.is_finite() && det.abs() > 1e-12) {
+            if !places(*map) {
                 continue;
             }
-            // A pixel's size in document units through the view and the map, measured as a frame
-            // measures it from its view.
-            let px = f.px / det.abs().sqrt();
-            let fr = Frame { view: f.view * *map, visible: map.inverse().transform_rect_bbox(f.visible), px, output: f.output * *map, ..*f };
+            let fr = f.placed_by(*map);
             let outer = if kept { self.fx_owner.replace(stage.clone()) } else { self.fx_owner.take() };
             // A placement inside another one ([`Self::draw_placed_group`]) counts on from it.
             self.fx_place = place.wrapping_mul(maps.len()).wrapping_add(k);
@@ -1809,6 +1805,35 @@ impl Renderer {
         let ppi = doc_raster_ppi(f.doc);
         let (r, rect) = first_image(a, self.image_bounds(f, a, true)?, ppi)?;
         Some(self.letters_grid(f, (&RasterFx::Rasterize(r), &r), rect, 72.0 / ppi))
+    }
+
+    /// The type that the Rasterize image of type `a` is made of, and the places that the Transform effects
+    /// after it put the image in, those of the images around it included. `a` is held across frames.
+    /// `None` when no Transform effect places an image of `a`.
+    pub(crate) fn placed_type(&mut self, f: &Frame, a: &Arc<Node>) -> Option<(Arc<Node>, Arc<[Affine]>)> {
+        if let Some((group, _)) = self.placed_group_of(a, Some(a.clone())) {
+            return self.placed_type(f, one_image(&group)?);
+        }
+        let (stage, maps, _) = self.rasterize_stage_of(f, a, Some(a.clone()))?;
+        Some(match self.placed_type(f, &stage) {
+            Some((inner, within)) => (inner, effects::nested_places(&maps, &within).into()),
+            None => (stage, maps),
+        })
+    }
+
+    /// [`Self::type_image_grid`] of `stage` drawn in each of the places `maps` ([`Self::placed_type`]).
+    /// `None` when effects draw its letters as outlines, and when the places have different grids, as
+    /// they can where the image is too large to be made.
+    pub(crate) fn placed_type_grid(&mut self, f: &Frame, stage: &Arc<Node>, maps: &[Affine]) -> Option<LettersGrid> {
+        if effects::outlines_type(stage) {
+            return None;
+        }
+        let ppi = doc_raster_ppi(f.doc);
+        let (r, rect) = first_image(stage, self.image_bounds(f, stage, true)?, ppi)?;
+        let fx = RasterFx::Rasterize(r);
+        let mut grids = maps.iter().filter(|map| places(**map)).map(|map| self.letters_grid(&f.placed_by(*map), (&fx, &r), rect, 72.0 / ppi));
+        let grid = grids.next()?;
+        grids.all(|other| other == grid).then_some(grid)
     }
 
     /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the

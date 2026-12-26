@@ -524,6 +524,14 @@ impl Frame<'_> {
         self.px * self.coarser
     }
 
+    /// This frame for art that is drawn through `map`, which does not flatten it.
+    pub(crate) fn placed_by(&self, map: Affine) -> Self {
+        // A pixel's size in document units through the view and the map, measured as a frame
+        // measures it from its view.
+        let px = self.px / map.determinant().abs().sqrt();
+        Self { view: self.view * map, visible: map.inverse().transform_rect_bbox(self.visible), px, output: self.output * map, ..*self }
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]

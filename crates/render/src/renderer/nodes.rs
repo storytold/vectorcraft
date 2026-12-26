@@ -697,6 +697,9 @@ impl Renderer {
     fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         let frame = (f.view, f.opts.anti_alias);
         if matches!(a.kind, NodeKind::Text(_)) && !a.appearance.effects.is_empty() && !effects::draws_type_live(a) {
+            if let Some(region) = self.placed_clip_of(f, a) {
+                return Some(region);
+            }
             let image = self.clip_image_grid(f, a);
             self.keep_letters_grid(a, frame, image);
             return self.clip_on_grid(f.doc, a, image);
@@ -706,10 +709,45 @@ impl Renderer {
         self.clip_on_grid(f.doc, a, snaps.then_some(frame))
     }
 
+    /// The region that type `a`, a clipping path, clips to in frame `f` where Transform effects place
+    /// the image of its Rasterize effect: the letters on the whole pixels of the image of its fills, or
+    /// of its strokes when it has no fill, in each of those places. `None` when no Transform effect
+    /// places an image of `a`, and when the image does not put its letters on whole pixels.
+    fn placed_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+        if f.opts.outline || !effects::outlines_type(a) {
+            return None;
+        }
+        let paint = self.clip_letters_paint(a)?;
+        let (stage, maps) = self.placed_type(f, &paint)?;
+        let grid = self.placed_type_grid(f, &stage, &maps).filter(|grid| grid.1 == AntiAlias::Type)?;
+        let grids = MemberGrids::from([(art_in_type_grid(&stage, grid.0), grid)]);
+        let key = art_in_view(a, f.view);
+        if let Some((node, region, fallback, inlines, _, drawn)) = self.snapped_clips.get(&key, self.stamp)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
+            && inlines.hold_in(f.doc)
+            && *drawn == grids
+        {
+            if *fallback {
+                effects::stroke::note_lobe_fallback();
+            }
+            return region.clone();
+        }
+        let inlines = InlineSizes::of(f.doc, a);
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
+            let letters = self.clip_on_grid(f.doc, &stage, Some(grid))?;
+            Some(Arc::new(effects::placed_outline(&letters, &maps)))
+        });
+        let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
+        let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
+        let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
+        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, grid.1, grids), bytes, self.stamp);
+        region
+    }
+
     /// The view and edge smoothing that the image of a Rasterize effect of `a`, type that is a clipping
     /// path, draws its letters with in frame `f`: the image of its fills, or of its strokes when it has no
-    /// fill ([`Self::clip_paint_of`]). `None` when no image draws them, or when effects draw them as
-    /// outlines.
+    /// fill ([`Self::clip_paint_of`]). `None` when no image draws them, when effects draw them as
+    /// outlines, and when Transform effects place the image ([`Self::placed_clip_of`]).
     fn clip_image_grid(&mut self, f: &Frame, a: &Arc<Node>) -> Option<(Affine, AntiAlias)> {
         if f.opts.outline || effects::outlines_type(a) {
             return None;
@@ -836,7 +874,7 @@ impl Renderer {
     fn snapped_part(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias), clip: bool) -> Option<Node> {
         let live = effects::draws_type_live(art);
         let paint;
-        let image = if snap.grids.is_none() && clip && !live && matches!(art.kind, NodeKind::Text(_)) && !effects::outlines_type(art) {
+        let image = if snap.grids.is_none() && clip && !live && matches!(art.kind, NodeKind::Text(_)) {
             paint = self.clip_letters_paint(source);
             paint.as_deref()
         } else {
