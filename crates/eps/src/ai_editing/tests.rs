@@ -22836,6 +22836,16 @@ fn type_objects(doc: &Document) -> Vec<(NodeId, String)> {
     out
 }
 
+/// The number of objects of `doc` that hold no others: those in the one object bound to the visibility
+/// variable `show`, itself included, and those outside it.
+fn leaves_shown(doc: &Document) -> (usize, usize) {
+    let [shown] = doc.variables.objects_of("show")[..] else { panic!("one object is bound to the visibility variable") };
+    let (mut all, mut held) = (0, 0);
+    doc.walk(|n| all += usize::from(n.children().is_none()));
+    doc.node(shown).unwrap().walk(&mut |n| held += usize::from(n.children().is_none()));
+    (held, all - held)
+}
+
 /// Type written in a group because an effect moves or copies it, its painted frame has an effect or it
 /// has Crop Marks too: the type in the group, each copy of it, keeps the text variable, and one object
 /// the visibility variable.
@@ -22885,8 +22895,12 @@ fn type_that_effects_put_in_a_group_keeps_its_text_variable() {
         let back = read_back(&doc);
         let typed = type_objects(&back);
         assert_eq!(typed.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), vec!["Ann"; copies], "{what}");
-        assert_eq!(back.variables.objects_of("name"), typed.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{what}");
-        assert_eq!(back.variables.objects_of("show").len(), 1, "{what}");
+        let typed: Vec<NodeId> = typed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(back.variables.objects_of("name"), typed, "{what}");
+        assert_eq!(leaves_shown(&back).1, leaves_shown(&doc).1, "{what}: all the art of the type is shown together");
+        // A Transform alone at normal size stays live on the type, which has both variables.
+        let shown_type = typed.iter().any(|id| back.variables.objects_of("show").contains(id));
+        assert_eq!(shown_type, what == "a Transform", "{what}: the group is shown, not the type in it");
         assert_eq!(back.variables.datasets, doc.variables.datasets, "{what}");
         assert_eq!(library_notes(&doc), Vec::<String>::new(), "{what}");
     }
@@ -22926,7 +22940,9 @@ fn copies_of_type_partly_written_as_outlines_have_no_text_variable() {
     let back = read_back(&doc);
     assert_eq!(type_objects(&back).len(), fit, "one copy is type");
     assert_eq!(back.variables.objects_of("name"), []);
-    assert_eq!(back.variables.objects_of("show").len(), 1);
+    let (held, outside) = leaves_shown(&back);
+    assert!(held > 1, "the group is shown, not the copy that is type");
+    assert_eq!(outside, leaves_shown(&doc).1, "the copies are shown together");
 }
 
 /// Copies of type whose name is so long that the numbers added to their XML ids take some of them past
@@ -22969,7 +22985,9 @@ fn a_threaded_frame_with_crop_marks_has_no_text_variable() {
     assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(back.variables.objects_of("name"), []);
-    assert_eq!(back.variables.objects_of("show").len(), 1);
+    let (held, outside) = leaves_shown(&back);
+    assert!(held > 1, "the group is shown, not the frame in it");
+    assert_eq!(outside, leaves_shown(&doc).1, "the frame and its marks are shown together");
 }
 
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
