@@ -18,7 +18,7 @@ use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke}
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
 use super::{psdread, tgaread};
 use crate::Result;
-use crate::cmd::links::{kept_unread, readable_and_kept};
+use crate::cmd::links::{dropped_path_key, kept_unread, readable_and_kept};
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
 /// many highly compressed images.
@@ -213,14 +213,15 @@ impl Builder {
             }
         };
         // Keep only local paths that can name a file on a current system. Classic Mac OS paths fall back to the file name.
-        let path = file
-            .path
-            .as_deref()
-            .filter(|path| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'])
-            .unwrap_or(&file.name);
-        // Use the stored path so links to different files stay apart. A kept path gives the same key as `links::unread_preview_key`.
-        let stored_path = file.path.as_deref().unwrap_or(&file.name);
-        let key = format!("{hash}-{}", hash_bytes(stored_path.as_bytes()));
+        let kept = |path: &str| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'];
+        let (path, key) = match file.path.as_deref() {
+            Some(path) if !kept(path) => (file.name.as_str(), dropped_path_key(&hash, path)),
+            // The same key as `links::unread_preview_key`.
+            path => {
+                let path = path.unwrap_or(&file.name);
+                (path, format!("{hash}-{}", hash_bytes(path.as_bytes())))
+            }
+        };
         if !self.doc.images.contains_key(&key) {
             let blob = ImageBlob { mime: PROXY_MIME.into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
             self.doc.images.insert(key.clone(), blob);

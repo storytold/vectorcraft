@@ -1190,7 +1190,9 @@ fn read_freehand(bytes: &[u8]) -> Result<ArtRead> {
     // The clipboard has no folder to look for the files of linked images in.
     let mut linked = std::collections::BTreeSet::new();
     loaded.doc.visit_images(|_, image| linked.extend(image.link.as_ref().map(|link| link.name().to_string())));
-    loaded.warnings.extend(linked.iter().map(|name| format!("linked image '{name}' shows a placeholder until it is relinked in the Links panel")));
+    loaded
+        .warnings
+        .extend(linked.iter().map(|name| format!("linked image '{name}' shows a placeholder: relink it in the Links panel to show its file")));
     art_of(IMPORT_FREEHAND, loaded, fonts)
 }
 

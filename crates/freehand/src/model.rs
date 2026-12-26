@@ -267,6 +267,9 @@ struct Builder<'a> {
     /// The name and the stored path of linked image files by the id of their record, `None` for one
     /// without a file name.
     links: HashMap<u32, Option<(&'a str, Option<&'a str>)>>,
+    /// The file names of `links` by the id of their text, `None` for a text that is not one. Many
+    /// links can share a text.
+    link_names: HashMap<u32, Option<&'a str>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -313,6 +316,7 @@ impl<'a> Builder<'a> {
             images: HashMap::new(),
             files: HashMap::new(),
             links: HashMap::new(),
+            link_names: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -810,23 +814,38 @@ impl<'a> Builder<'a> {
     /// The file outside the drawing that record `id` names. Its name and path are spent from the text
     /// budget before they are copied, for each image that shows it.
     fn linked_file(&mut self, id: u32) -> Result<ImageFile, &'static str> {
-        let raw = self.raw;
-        let found = *self.links.entry(id).or_insert_with(|| {
-            let Some(Rec::LinkedFile { name, path }) = raw.get(id) else { return None };
-            let Some(Rec::Str(name)) = raw.get(*name) else { return None };
-            // Only the file name is taken, so that it cannot lead out of a folder it is looked for in.
-            let name = file_name(name);
-            if name.is_empty() || name == "." || name == ".." || name.chars().any(char::is_control) {
-                return None;
+        let found = match self.links.get(&id) {
+            Some(found) => *found,
+            None => {
+                let found = self.link_parts(id);
+                self.links.insert(id, found);
+                found
             }
-            let path = path.as_deref().filter(|path| file_name(path).eq_ignore_ascii_case(name));
-            Some((name, path))
-        });
+        };
         let (name, path) = found.ok_or("placed images that name no file were left out")?;
         if !self.spend_text(name.len().saturating_add(path.map_or(0, str::len))) {
             return Err("placed images past the safety limit were left out");
         }
         Ok(ImageFile::Linked(LinkedFile { name: name.to_string(), path: path.map(str::to_string) }))
+    }
+
+    /// The file name and the stored path in the linked file record `id`, or `None` without a name.
+    fn link_parts(&mut self, id: u32) -> Option<(&'a str, Option<&'a str>)> {
+        let Some(Rec::LinkedFile { name, path }) = self.raw.get(id) else { return None };
+        let name = self.link_name(*name)?;
+        Some((name, path.as_deref().filter(|path| file_name(path).eq_ignore_ascii_case(name))))
+    }
+
+    /// The file name in text record `id`, with no folder, so that it cannot lead out of a folder it
+    /// is looked for in. A text is looked through once, however many links name it.
+    fn link_name(&mut self, id: u32) -> Option<&'a str> {
+        let raw = self.raw;
+        *self.link_names.entry(id).or_insert_with(|| {
+            let Some(Rec::Str(text)) = raw.get(id) else { return None };
+            let name = file_name(text);
+            let usable = !name.is_empty() && name != "." && name != ".." && !name.chars().any(char::is_control);
+            usable.then_some(name)
+        })
     }
 
     /// The image file `list` holds, joined from its pieces once however often it is drawn.
@@ -2703,6 +2722,34 @@ mod tests {
         let drawn = [(); 3].map(|()| builder.image_item(image, IDENTITY).unwrap().is_some());
         assert_eq!(drawn, [true, true, false]);
         assert_eq!(builder.notes.keys().collect::<Vec<_>>(), ["placed images past the safety limit were left out"]);
+    }
+
+    #[test]
+    fn links_that_share_a_name_look_through_it_once_and_keep_their_own_paths() {
+        let mut file = image_pieces();
+        let link = |name, path: &str| Rec::LinkedFile { name, path: Some(path.into()) };
+        file.recs.extend([
+            Rec::Str("logo.tif".into()),
+            Rec::Str("a\nb.tif".into()),
+            link(7, "/one/logo.tif"),
+            link(7, "/two/logo.tif"),
+            link(7, "/two/other.tif"),
+            link(8, "/one/a"),
+            link(8, "/two/a"),
+        ]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        for (id, path) in [(9, Some("/one/logo.tif")), (10, Some("/two/logo.tif")), (11, None)] {
+            let expected = LinkedFile { name: "logo.tif".into(), path: path.map(str::to_string) };
+            assert_eq!(builder.linked_file(id), Ok(ImageFile::Linked(expected)), "record {id}");
+        }
+        for id in [12, 13] {
+            assert_eq!(builder.linked_file(id), Err("placed images that name no file were left out"), "record {id}");
+        }
+        assert_eq!(builder.link_names, HashMap::from([(7, Some("logo.tif")), (8, None)]), "a name that is refused is kept too");
+        // A kept answer is used in place of the text.
+        builder.link_names.insert(7, None);
+        builder.links.clear();
+        assert!(builder.linked_file(9).is_err());
     }
 
     #[test]
