@@ -544,7 +544,6 @@ pub(super) fn printed_art(
     d: &Document,
     layers: &[Arc<Node>],
     areas: &[Rect],
-    bitmap: bool,
     skip_overprints: Option<&dyn Fn(&Node) -> bool>,
     separations: bool,
 ) -> PrintedArt {
@@ -553,7 +552,6 @@ pub(super) fn printed_art(
     walk.images = Some(BTreeMap::new());
     walk.skip_overprints = skip_overprints;
     walk.separations = separations;
-    walk.force_pattern_roots = !bitmap;
     walk.children(layers, Some(&PrintAreas::Sheet(areas)));
     PrintedArt {
         fonts: walk.fonts,
@@ -736,9 +734,6 @@ struct Printed<'a> {
     in_effect: bool,
     /// [`PrintedArt::objects`], while the images are collected.
     objects: HashSet<NodeId>,
-    /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
-    /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
-    force_pattern_roots: bool,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -923,7 +918,6 @@ impl<'a> Printed<'a> {
             missing_image: false,
             in_effect: false,
             objects: HashSet::new(),
-            force_pattern_roots: false,
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1376,7 +1370,7 @@ impl<'a> Printed<'a> {
             {
                 let own = std::mem::replace(&mut self.own, false);
                 for art in &p.art {
-                    self.node_contents(art, None, self.force_pattern_roots && !self.in_effect);
+                    self.node_contents(art, None, false);
                 }
                 self.own = own;
             }
@@ -2254,9 +2248,21 @@ pub(crate) fn packs_generation() -> u64 {
 /// again, as after [`fonts_changed`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn packs_changed() {
+    let mut seen = generation();
+    while let Err(now) = count_packs_change(&GENERATION, &PACKS_GENERATION, seen) {
+        seen = now;
+    }
+}
+
+/// Move `count` on from `seen` for a change of the Language packs, with `packs` at its new value →
+/// the count now when another change moved it first: a document may have been measured at that count
+/// before `packs` was set, so the change needs a count of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn count_packs_change(count: &std::sync::atomic::AtomicU64, packs: &std::sync::atomic::AtomicU64, seen: u64) -> std::result::Result<u64, u64> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
     // Set first, so a document measured once the count moved was compared with it.
-    PACKS_GENERATION.fetch_max(generation() + 1, std::sync::atomic::Ordering::AcqRel);
-    fonts_changed();
+    packs.fetch_max(seen + 1, AcqRel);
+    count.compare_exchange(seen, seen + 1, AcqRel, Acquire)
 }
 
 /// Lay the type of every open document out again after [`fonts_changed`] or a change of the Language
@@ -2297,6 +2303,23 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of the fonts that is counted while a change of the Language packs is being counted
+    /// doesn't take its place: a document measured at the fonts' count is older than the packs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_font_change_does_not_hide_a_change_of_the_packs() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let (count, packs) = (AtomicU64::new(5), AtomicU64::new(0));
+        let seen = count.load(Relaxed);
+        // The fonts change, and a document is measured before the packs' count is set.
+        let measured = count.fetch_add(1, Relaxed) + 1;
+        assert_eq!(count_packs_change(&count, &packs, seen), Err(measured));
+        assert_eq!(count_packs_change(&count, &packs, measured), Ok(measured));
+        assert!(measured < packs.load(Relaxed), "its threads flow again");
+        assert_eq!(count.load(Relaxed), packs.load(Relaxed), "a document measured now has the packs");
+    }
 
     /// All the type of a clipping path shapes its region, but the type on a template layer in the
     /// opacity mask of an object in it is not drawn.
@@ -3316,7 +3339,7 @@ mod tests {
         s.execute("paint.setFill", &json!({"swatch": "Dots", "ids": [painted]})).unwrap();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], None, false)
                 .fonts
                 .into_iter()
                 .map(|(family, ..)| family)
@@ -3366,7 +3389,7 @@ mod tests {
             })
             .unwrap();
             let d = &s.doc().unwrap().doc;
-            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], false, None, false);
+            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], None, false);
             assert_eq!(report.fonts.iter().any(|(family, ..)| family == "Source Serif 4"), fill || stroke);
         }
     }
@@ -3486,7 +3509,7 @@ mod tests {
         let found = |s: &mut Session| s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"].as_u64();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], None, false)
                 .fonts
                 .into_iter()
                 .map(|(family, ..)| family)
@@ -3889,7 +3912,7 @@ mod dirty_tests {
             d.insert(Some(l), usize::MAX, n).unwrap();
         }
         let before = vectorcraft_doc::symbols_read();
-        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], false, None, false);
+        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], None, false);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
     }

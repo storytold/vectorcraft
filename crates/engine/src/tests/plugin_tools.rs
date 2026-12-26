@@ -329,6 +329,39 @@ fn a_tools_3d_graphics_name_symbols_of_the_document() {
     assert_eq!(n.appearance.effects[0].params["graphics"][0]["symbol"], "Mark");
 }
 
+/// A tool may give a new object the gradient of an object it was given and left out of its output,
+/// with a contour distance no command sets; a distance no object has refuses the output.
+#[test]
+fn a_tool_copies_the_gradient_of_an_object_it_leaves_as_it_is() {
+    use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+    let mut s = session();
+    let id = square(&mut s);
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.copies", &[("down", &drawn), ("up", &drawn)]);
+    let contour = |distance: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+        g.contour = Some(ContourGradient { distance, ..ContourGradient::default() });
+        Paint::Gradient(Box::new(g))
+    };
+    s.edit("Set up", |d, _| {
+        if let Some(n) = d.node_mut(id) {
+            n.appearance.set_fill(contour(0.0));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let with = |distance: f64| {
+        let mut o = triangle(200.0, 200.0);
+        o["fills"] = json!([contour(distance)]);
+        json!({"id": "engine.tool.copies", "objects": [o]})
+    };
+    let made = run(&mut s, "plugin.toolEdit", with(0.0));
+    let n = s.doc().unwrap().doc.node(NodeId(made["ids"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(n.appearance.fill_paint(), contour(0.0));
+    let e = s.execute("plugin.toolEdit", &with(-1.0)).unwrap_err().to_string();
+    assert!(e.contains("objects[0].fills[0].contour.distance"), "{e}");
+}
+
 /// An object locked or hidden through its layer, or one a command outside locked since the press,
 /// can't be changed by the command either.
 #[test]
