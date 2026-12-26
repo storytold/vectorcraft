@@ -445,7 +445,7 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
         g.pin(fit);
         // The corners of the 100 × 100 square at the top left of the box.
         let art = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| craft_geom::Point::new(x, y));
-        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), art: art.to_vec(), opacity: 1.0, object: 1.0 };
+        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art: art.to_vec(), opacity: 1.0, object: 1.0 };
         SolidMesh { paint: Some(paint), ..square(RED) }
     };
     let made = |parts: &[SolidMesh]| textures(&doc, parts, 100, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();
@@ -460,6 +460,222 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
     assert!(red(colors[0].0) && red(colors[1].0) && red(colors[2].0), "{colors:?}");
     assert!(!red(colors[0].1) && red(colors[1].1) && red(colors[2].1), "{colors:?}");
     assert!(!red(colors[0].2) && !red(colors[1].2) && red(colors[2].2), "{colors:?}");
+}
+
+/// A freeform gradient with a red point at `red` and a blue point at `blue`, each with its spread.
+fn red_and_blue(red: (Point, f32), blue: (Point, f32)) -> Paint {
+    use vectorcraft_doc::color::{Freeform, FreeformPoint, Gradient, GradientPaint};
+    let point = |(at, spread): (Point, f32), color: Color| FreeformPoint { spread, ..FreeformPoint::new(at, color) };
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let points = vec![point(red, Color::rgb(1.0, 0.0, 0.0)), point(blue, Color::rgb(0.0, 0.0, 1.0))];
+    g.set_freeform(Freeform { points, ..Freeform::default() });
+    Paint::Gradient(Box::new(g))
+}
+
+/// The meshes of `art` under Extrude & Bevel seen straight on.
+fn extruded(art: &Node) -> Vec<SolidMesh> {
+    let front = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let mut solid = art.clone();
+    solid.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.extrude", &front).unwrap());
+    vectorcraft_render::effects::three_d_meshes(&solid).unwrap()
+}
+
+/// The picture of 256 pixels that the one solid of `art` ([`extruded`]) is exported with, and `art`
+/// as the canvas draws it without the effect, pixel for pixel under the picture.
+fn exported_and_drawn(art: &Node) -> (image::RgbaImage, vectorcraft_render::Rendered) {
+    let doc = Document::new(612.0, 792.0);
+    let parts = extruded(art);
+    assert_eq!(parts.len(), 1);
+    let frame = parts[0].paint.as_ref().unwrap_or_else(|| panic!("one color")).art_bounds().unwrap();
+    let mut budget = TextureBudget::default();
+    let made = textures(&doc, &parts, 256, &mut budget, &mut TextureReads::default()).unwrap();
+    let picture = image::load_from_memory(&made[0].as_ref().unwrap().png).unwrap().to_rgba8();
+    let (w, h) = picture.dimensions();
+    // One picture, drawn once.
+    assert_eq!((budget.pixels, budget.averaged), (u64::from(w) * u64::from(h), false));
+    let view = Affine::scale(256.0 / frame.width().max(frame.height())) * Affine::translate((-frame.x0, -frame.y0));
+    let size = |v: u32| u16::try_from(v).unwrap();
+    let drawn = vectorcraft_render::Renderer::new().render_node(&doc, &Arc::new(art.clone()), size(w), size(h), view).unwrap();
+    (picture, drawn)
+}
+
+/// How far apart two colors are on the channel that differs most.
+fn apart(a: [u8; 4], b: [u8; 4]) -> u8 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap()
+}
+
+/// A freeform gradient on a square that a clipping path cuts is exported as the canvas draws the cut
+/// square: its points spread by the size of the whole square. A solid color takes no picture.
+#[test]
+fn a_freeform_gradient_on_clipped_art_is_exported_as_the_canvas_draws_it() {
+    let cut = |fill: Paint| {
+        let square = |id: u64, side: f64| {
+            let area = Rect::new(100.0, 100.0, 100.0 + side, 100.0 + side);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(area), Appearance::default())
+        };
+        let mut clip = square(2, 50.0);
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let mut art = square(3, 100.0);
+        art.appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+    };
+    // The red point's disc: 25 pt by the 100 pt square, and 12.5 pt by the 50 pt that the clip keeps.
+    let paint = red_and_blue((Point::new(115.0, 125.0), 0.5), (Point::new(145.0, 125.0), 0.04));
+    let (picture, drawn) = exported_and_drawn(&cut(paint));
+    assert_eq!(picture.dimensions(), (256, 256));
+    let at = |x: f64, y: f64| {
+        let (x, y) = (((x - 100.0) * 5.12) as u32, ((y - 100.0) * 5.12) as u32);
+        (picture.get_pixel(x, y).0, drawn.pixel(x, y))
+    };
+    for (what, x, y) in [("red point", 115.0, 125.0), ("in its disc", 134.0, 125.0), ("blue point", 145.0, 125.0), ("corner", 147.0, 147.0)] {
+        let (made, canvas) = at(x, y);
+        assert!(canvas[3] == 255 && apart(made, canvas) <= 8, "{what}: {made:?}, not {canvas:?}");
+    }
+    let [(red, _), (disc, _), (blue, _)] = [at(115.0, 125.0), at(134.0, 125.0), at(145.0, 125.0)];
+    assert!(red[0] > 200 && red[2] < 50 && disc[0] > 200 && disc[2] < 50 && blue[0] < 50 && blue[2] > 200, "{red:?} {disc:?} {blue:?}");
+    let mut budget = TextureBudget::default();
+    let solid = extruded(&cut(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let made = textures(&Document::new(612.0, 792.0), &solid, 256, &mut budget, &mut TextureReads::default()).unwrap();
+    assert_eq!((made.len(), made.iter().flatten().count(), budget.pixels), (1, 0, 0));
+}
+
+/// A freeform gradient on type is exported as the canvas draws the type: by its layout for the fill
+/// of the object, and by the layout before the type is turned for the fill of its characters.
+#[test]
+fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
+    let origin = Point::new(200.0, 200.0);
+    // On the crossbar of the first letter and the right stem of the second: 20 pt and 84 pt along the
+    // line, 25 pt above it.
+    let paint = |xf: Affine| red_and_blue((xf * Point::new(20.0, -25.0), 0.8), (xf * Point::new(84.0, -25.0), 0.0));
+    let place = Affine::translate(origin.to_vec2());
+    let word = |fill: Paint| {
+        let style = vectorcraft_doc::CharStyle { size: 72.0, fill, ..Default::default() };
+        vectorcraft_doc::TextObject::point(origin, "HHH", style)
+    };
+    let mut object = Node::new(NodeId(1), NodeKind::Text(Box::new(word(Paint::None))));
+    object.appearance = Appearance::basic(paint(place), Paint::None, 0.0).into();
+    let mut turned = word(paint(Affine::IDENTITY));
+    turned.xf = place * Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let characters = Node::new(NodeId(1), NodeKind::Text(Box::new(turned)));
+    for (what, art) in [("object", object), ("turned characters", characters)] {
+        let (picture, drawn) = exported_and_drawn(&art);
+        // The pixels that the type covers wholly.
+        let covered: Vec<([u8; 4], [u8; 4])> =
+            picture.enumerate_pixels().map(|(x, y, p)| (p.0, drawn.pixel(x, y))).filter(|(_, canvas)| canvas[3] == 255).collect();
+        assert!(covered.len() > 1000, "{what}: {}", covered.len());
+        let most = covered.iter().map(|(made, canvas)| apart(*made, *canvas)).max();
+        assert!(most.is_some_and(|most| most <= 16), "{what}: {most:?}");
+        let shows = |channel: usize| covered.iter().filter(|(made, _)| made[channel] > 200).count();
+        assert!(shows(0) > 100 && shows(2) > 0, "{what}: {} red, {} blue", shows(0), shows(2));
+    }
+}
+
+/// The square from (100, 100) to (200, 200) with a gradient from red to blue: along or across its
+/// stroke of 20 pt, or without a mode a contour gradient over 40 pt inward from its outline.
+fn ramped_square(mode: Option<vectorcraft_doc::StrokeGradientMode>) -> Node {
+    use vectorcraft_doc::color::{ContourGradient, Gradient, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let kind = if mode.is_some() { GradientKind::Linear } else { GradientKind::Contour };
+    let mut g = GradientPaint::new(Gradient::new(kind, stops));
+    g.contour = mode.is_none().then(|| ContourGradient { distance: 40.0, ..Default::default() });
+    let paint = Paint::Gradient(Box::new(g));
+    let (fill, stroke) = if mode.is_some() { (Paint::None, paint) } else { (paint, Paint::None) };
+    let mut look = Appearance::basic(fill, stroke, 20.0);
+    for item in &mut look.items {
+        if let (AppearanceItem::Stroke(s), Some(mode)) = (item, mode) {
+            s.gradient_mode = mode;
+        }
+    }
+    Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), look)
+}
+
+/// A contour gradient and gradients along and across a stroke are exported as the canvas draws them,
+/// on whole art and on art that a clipping path cuts, where they follow the outline of the whole art.
+#[test]
+fn a_gradient_that_follows_an_outline_is_exported_as_the_canvas_draws_it() {
+    use vectorcraft_doc::StrokeGradientMode;
+    let cut = |art: Node| {
+        let mut clip = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(80.0, 80.0, 150.0, 150.0)), Appearance::default());
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+    };
+    for mode in [None, Some(StrokeGradientMode::Along), Some(StrokeGradientMode::Across)] {
+        for (what, art) in [("whole", ramped_square(mode)), ("cut", cut(ramped_square(mode)))] {
+            let (picture, drawn) = exported_and_drawn(&art);
+            assert_eq!(picture.dimensions(), (256, 256), "{mode:?} {what}");
+            assert_eq!(picture.pixels().filter(|p| p.0[3] != 255).count(), 0, "{mode:?} {what}: pixels that are not opaque");
+            // The pixels that the art covers wholly.
+            let covered: Vec<([u8; 4], [u8; 4])> =
+                picture.enumerate_pixels().map(|(x, y, p)| (p.0, drawn.pixel(x, y))).filter(|(_, canvas)| canvas[3] == 255).collect();
+            assert!(covered.len() > 10_000, "{mode:?} {what}: {}", covered.len());
+            let most = covered.iter().map(|(made, canvas)| apart(*made, *canvas)).max();
+            assert!(most.is_some_and(|most| most <= 8), "{mode:?} {what}: {most:?}");
+            let shows = |channel: usize| covered.iter().filter(|(made, _)| made[channel] > 200).count();
+            assert!(shows(0) > 100 && shows(2) > 100, "{mode:?} {what}: {} red, {} blue", shows(0), shows(2));
+        }
+    }
+}
+
+/// The outlines that gradients follow count toward a limit before anything is drawn. Past it the
+/// solid is written in its one color, and the budget tells that a picture was left out.
+#[test]
+fn an_outline_past_the_line_limit_takes_no_picture() {
+    let doc = Document::new(612.0, 792.0);
+    let parts = extruded(&ramped_square(Some(vectorcraft_doc::StrokeGradientMode::Along)));
+    let made = |lines: usize| {
+        let mut budget = TextureBudget { lines, ..Default::default() };
+        let made = textures(&doc, &parts, 256, &mut budget, &mut TextureReads::default()).unwrap();
+        (made.iter().flatten().count(), budget)
+    };
+    let (pictures, budget) = made(0);
+    assert_eq!((pictures, budget.plain, budget.pixels), (1, false, 256 * 256));
+    // The four sides, and what each outline counts beside them.
+    assert!((4..=4 + 2 * TRACED_LINES).contains(&budget.lines), "{}", budget.lines);
+    let (pictures, budget) = made(MAX_TRACED_LINES);
+    assert_eq!((pictures, budget.plain, budget.averaged), (0, true, false));
+    assert_eq!((budget.pixels, budget.lines), (0, MAX_TRACED_LINES));
+}
+
+/// A clear or faint pixel takes the nearest pixel that is covered more. A thin part of the art keeps
+/// its own pixels beside a thick one, and an image that is faint all over keeps its strongest pixels.
+#[test]
+fn a_pixel_beside_the_art_takes_the_nearest_covered_one() {
+    let thin_and_thick = [0, 60, 0, 0, 10, 0, 0, 0, 255];
+    assert_eq!(nearest_covered(&thin_and_thick, 3), Some(vec![1, 1, 1, 1, 1, 8, 8, 8, 8]));
+    assert_eq!(nearest_covered(&[0, 9, 0, 0], 2), Some(vec![1; 4]));
+    assert_eq!(nearest_covered(&[0; 4], 2), None);
+}
+
+/// The nearest covered pixel is the one at the shortest straight line, also where another one is
+/// fewer steps along the rows and columns away.
+#[test]
+fn the_nearest_covered_pixel_is_measured_in_a_straight_line() {
+    let covered = |width: usize, height: usize, at: &[(usize, usize)]| {
+        let mut coverage = vec![0; width * height];
+        for (x, y) in at {
+            coverage[y * width + x] = 255;
+        }
+        coverage
+    };
+    // From the corner, (2, 2) is 2.8 pixels away in 4 steps, and (0, 3) is 3 pixels away in 3 steps.
+    let source = nearest_covered(&covered(5, 5, &[(2, 2), (0, 3)]), 5).unwrap();
+    assert_eq!((source[0], source[5], source[10]), (12, 15, 15));
+
+    let (width, height) = (23, 17);
+    let scattered = [(3, 2), (4, 9), (9, 5), (10, 16), (15, 0), (16, 11), (21, 7), (21, 8)];
+    for at in [&scattered[..], &scattered[..1], &scattered[7..]] {
+        let source = nearest_covered(&covered(width, height, at), width).unwrap();
+        for (k, from) in source.iter().enumerate() {
+            let far = |(x, y): (usize, usize)| (k % width).abs_diff(x).pow(2) + (k / width).abs_diff(y).pow(2);
+            let from = (*from as usize % width, *from as usize / width);
+            assert!(at.contains(&from), "pixel {k} takes {from:?}, which is not covered");
+            assert_eq!(Some(far(from)), at.iter().map(|p| far(*p)).min(), "pixel {k} takes {from:?}");
+        }
+    }
 }
 
 /// An export keeps the symbol readers of the last effects only, however many lists of graphics

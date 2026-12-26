@@ -973,7 +973,7 @@ fn parameters(m: &[u8], f: usize, open: usize) -> Vec<String> {
     let Some(list) = (f..open).find(|&p| m[p] == b'(') else { return vec![] };
     let Some(close) = matching(m, list) else { return vec![] };
     let name = |(a, b): Span| norm(&m[a..b]).split(':').next().unwrap_or_default().trim_start_matches(['&', '*']).to_owned();
-    split_args(m, list + 1, close).into_iter().map(name).collect()
+    super::reach::param_spans(m, (list + 1, close)).into_iter().map(name).collect()
 }
 
 /// The type whose `impl` block holds the function at `f`.

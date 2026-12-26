@@ -1364,6 +1364,33 @@ fn a_palette_pattern_swatch_takes_its_patterns_shown_name() {
     assert!(matches!(&doc.swatch("Dots").unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Dots"));
 }
 
+/// In data VectorCraft wrote, a pattern swatch's matrix places its pattern by the tile the file
+/// defines (8 high): twice as large from the tile's upper left corner. That goes for a palette read
+/// for a document that has another pattern of that name, with a higher tile, too. In other data the
+/// swatch is unplaced, as it is when the matrix flattens the pattern.
+#[test]
+fn a_pattern_swatchs_matrix_places_it_in_vectorcrafts_data() {
+    let body = |matrix: &str| {
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 {matrix} p\n(Big)\nPc\nPB\n%AI5_EndPalette\n");
+        format!("{DOTS}{palette}{}", layer(""))
+    };
+    let own = |data: String| data.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let placement = |swatch: Option<&vectorcraft_color::swatch::Swatch>| match swatch.map(|s| &s.paint) {
+        Some(Paint::Pattern { pattern, xf }) => (pattern.clone(), *xf),
+        other => panic!("{other:?}"),
+    };
+    let big = "[2 0 0 2 0 -8]";
+    let read_as = |data: &str| placement(read(data.as_bytes()).unwrap().doc.swatch("Big"));
+    assert_eq!(read_as(&own(stream(&body(big)))), ("Dots".to_string(), Affine::scale(2.0)));
+    assert_eq!(read_as(&stream(&body(big))), ("Dots".to_string(), Affine::IDENTITY));
+    assert_eq!(read_as(&own(stream(&body("[1 0 0 0 0 0]")))), ("Dots".to_string(), Affine::IDENTITY));
+
+    let taller = PatternDef { tile: Rect::new(0.0, 0.0, 8.0, 20.0), ..PatternDef::new("Dots", vec![]) };
+    let data = own(stream(&body(big)));
+    let palette = super::palette(data.as_bytes(), &[taller], ColorMode::Cmyk, &mut Names::default()).unwrap();
+    assert_eq!(placement(palette.swatches.iter().find(|s| s.name == "Big")), ("Dots 2".to_string(), Affine::scale(2.0)));
+}
+
 /// Where a definition draws its tile doesn't move the fill: the tile's lower left is the pattern's
 /// origin, so the same dots drawn at 30..38 × 40..48 tile as they do at 0..8 × 0..8.
 #[test]
@@ -8450,6 +8477,22 @@ fn an_overflow_break_keeps_the_paragraph_attributes_it_was_read_with() {
     }
 }
 
+/// The empty paragraph after a story's last paragraph break takes the attributes in force where the
+/// text object ends, or at an overflow break that ends the story there; without a paragraph break
+/// at its end, the story has no such paragraph.
+#[test]
+fn an_empty_last_paragraph_takes_the_attributes_it_ends_with() {
+    use vectorcraft_doc::Justify::{Center, Right};
+    let justified = |text: &str, end: &str| -> (String, Vec<vectorcraft_doc::Justify>) {
+        let t = &legacy_texts(&point_type("1 Ta", text).replace("TO\n", &format!("{end}\nTO\n")))[0];
+        (t.plain_text(), t.paragraph_styles().iter().map(|p| p.justify).collect())
+    };
+    assert_eq!(justified("a\\r", "2 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a\\r", ""), ("a\n".to_string(), vec![Center, Center]));
+    assert_eq!(justified("a\\r", "2 Ta\n(\\r) TX\n1 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a", "2 Ta"), ("a".to_string(), vec![Center]));
+}
+
 /// The glyph origins of a legacy-format text object.
 fn legacy_origins(t: &vectorcraft_doc::TextObject) -> Vec<(f64, f64)> {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (g.origin.x, g.origin.y)).collect()
@@ -8942,6 +8985,8 @@ fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
 }
 
 const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when grouped paths in a compound path with type lose the opacity mask of their group.
+const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
 
 /// Area type in linked areas set in rendering mode 7 is one mask (§5.7, §15.5.3): its frames, still threaded, are one
 /// clipping path, a group in the first place of what it clips, directly in the clipping group, in a group of its own
@@ -9126,8 +9171,8 @@ fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
 }
 
 /// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
-/// type in a compound path, and area type with linked areas some of which are past the reader's limits, or in an opacity
-/// mask's art, through whose frames the story isn't laid out.
+/// and area type with linked areas that are in a compound path, some of which are past the reader's limits, or in an
+/// opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9156,15 +9201,13 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let NodeKind::Group { children: wrap, clip: false } = &children[0].kind else { panic!("{:?}", children[0].kind) };
     assert!(matches!(wrap[0].kind, NodeKind::Text(_)) && wrap.len() == 2, "{wrap:?}");
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // A compound path: its type is no clipping subpath, and the compound path doesn't clip the group.
-    let r = legacy_read(&format!("q\n*u\n{}f\n{}*U\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0), point_type("7 Tr", "Hi")));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // The same with the type in a group inside the compound path or the wraparound text.
-    let grouped = format!("u\n{}U\n", point_type("7 Tr", "Hi"));
-    let r = legacy_read(&format!("q\n*u\n{}f\n{grouped}*U\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Linked areas in a compound path, or in a group in one: the compound path doesn't clip the group.
+    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
+        let r = legacy_read(&format!("q\n{open}\n{}f\n{linked}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+        assert_eq!(unclipped_texts(&art(&r.doc)), 2, "{open}");
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+    }
+    // The type in a group inside the wraparound text.
     let grouped = format!("u\n{area}U\n");
     let r = legacy_read(&format!("q\n*w\n{grouped}{square}*W\nQ\n"));
     assert_eq!(unclipped_texts(&art(&r.doc)), 1);
@@ -9181,6 +9224,616 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let Some(m) = wrap.iter().find_map(|n| n.extras().mask.clone()) else { panic!("{wrap:?}") };
     let NodeKind::Group { children: in_mask, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
     assert!(matches!(in_mask[0].kind, NodeKind::Text(_)) && in_mask.len() == 2, "{in_mask:?}");
+}
+
+/// The clipping path and the other children of the clipping group `n`.
+#[track_caller]
+fn clip_and_art(n: &Node) -> (&Arc<Node>, &[Arc<Node>]) {
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("a clipping group: {:?}", n.kind) };
+    let Some(split) = children.split_first() else { panic!("an empty group") };
+    split
+}
+
+/// The text objects in `n`.
+fn texts_in(n: &Node) -> Vec<&Node> {
+    let mut texts = vec![];
+    n.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            texts.push(n);
+        }
+    });
+    texts
+}
+
+/// Whether what `n` clips to covers `p`.
+fn covers(area: &Option<(kurbo::BezPath, craft_geom::FillRule)>, p: Point) -> bool {
+    area.as_ref().is_some_and(|(path, rule)| {
+        let winding = kurbo::Shape::winding(path, p);
+        if *rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    })
+}
+
+/// Check that `clip`, made of type, covers the points of a 70 by 70 point grid that `inside` says: it gets whether the
+/// letters of the type cover the point, and the point. Points within 0.1 points of a letter's edge are left out. Returns
+/// how many points are in the letters and in the clip, in one of the two alone (the letters first), and in neither.
+#[track_caller]
+fn check_clip_area(clip: &Node, inside: impl Fn(bool, Point) -> bool) -> [usize; 4] {
+    let letters: Vec<_> = texts_in(clip).into_iter().map(vectorcraft_effects::clip_outline).collect();
+    let area = vectorcraft_effects::clip_outline(clip);
+    let in_letters = |p: Point| letters.iter().any(|l| covers(l, p));
+    let mut counts = [0; 4];
+    for (x, y) in (0..70).flat_map(|x| (0..70).map(move |y| (x, y))) {
+        let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let lettered = in_letters(p);
+        if [(0.1, 0.0), (-0.1, 0.0), (0.0, 0.1), (0.0, -0.1)].iter().any(|d| in_letters(p + *d) != lettered) {
+            continue;
+        }
+        let clipped = covers(&area, p);
+        assert_eq!(clipped, inside(lettered, p), "{p:?}, in a letter: {lettered}");
+        counts[usize::from(!lettered) * 2 + usize::from(!clipped)] += 1;
+    }
+    counts
+}
+
+/// A rectangle (art space) as a clipping path, drawn clockwise on screen, against the letters of type, or, `with` them,
+/// counterclockwise.
+fn clip_rect([x0, y0, x1, y1]: [f64; 4], with: bool) -> String {
+    let path = if with { format!("{x0} {y0} m\n{x1} {y0} L\n{x1} {y1} L\n{x0} {y1} L\n{x0} {y0} L\n") } else { rect_path(x0, y0, x1, y1) };
+    format!("{path}h\nW\nn\n")
+}
+
+/// The sides of a rectangle, and whether it winds with the letters of type ([`clip_rect`]).
+type WoundRect = ([f64; 4], bool);
+
+/// Legacy type used as a mask in a compound path (§5.3.5, §5.6.2 and §5.7 of the version 7 specification) clips the
+/// clipping group with the compound path's paths, by its fill rule, and stays type. Under the nonzero winding number rule a
+/// path that winds against the letters cuts them.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_clips_with_its_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "HO");
+    // Over the lower part of the letters, over their left part, and beside them, the last with a hole.
+    let (low, left, beside, hole) = ([5.0, 45.0, 65.0, 60.0], [5.0, 40.0, 25.0, 90.0], [5.0, 32.0, 60.0, 44.0], [10.0, 35.0, 50.0, 41.0]);
+    let cases: [(&str, &[WoundRect]); 7] = [
+        ("one path that cuts", &[(low, false)]),
+        ("one path that adds", &[(low, true)]),
+        ("no path", &[]),
+        ("a ring beside the letters", &[(beside, true), (hole, false)]),
+        ("two paths that cut", &[(low, false), (beside, false)]),
+        ("paths that wind both ways", &[(low, false), (left, true)]),
+        ("two paths over each other that cut", &[(low, false), (left, false)]),
+    ];
+    for (name, rects) in cases {
+        for even_odd in [false, true] {
+            for type_first in [false, true] {
+                let paths: String = rects.iter().map(|(r, with)| clip_rect(*r, *with)).collect();
+                let parts = if type_first { format!("{text}{paths}") } else { format!("{paths}{text}") };
+                let r = legacy_read(&format!("{} XR\nq\n*u\n{parts}*U\n{square}Q\n", u8::from(even_odd)));
+                let label = format!("{name}, even-odd {even_odd}, type first {type_first}");
+                assert_eq!(r.warnings, Vec::<String>::new(), "{label}");
+                let a = art(&r.doc);
+                let (clip, rest) = clip_and_art(&a[0]);
+                assert!(matches!(rest, [n] if matches!(n.kind, NodeKind::Path { clipping: false, .. })), "{label}: {rest:?}");
+                assert_eq!(texts_in(clip).len(), 1, "{label}: {clip:?}");
+                let [both, letters, clipped, neither] = check_clip_area(clip, |lettered, p| {
+                    // The document has y down from the top of the artboard.
+                    let over = |[x0, y0, x1, y1]: [f64; 4]| (x0..x1).contains(&p.x) && (y0..y1).contains(&(100.0 - p.y));
+                    let windings = rects.iter().filter(|(r, _)| over(*r)).map(|(_, with)| if *with { 1 } else { -1 });
+                    let winding = i32::from(lettered) + windings.sum::<i32>();
+                    if even_odd { winding % 2 != 0 } else { winding != 0 }
+                });
+                assert!(both > 0 && neither > 0, "{label}: {both} {neither}");
+                assert_eq!(clipped > 0, !rects.is_empty(), "{label}");
+                let cuts = rects.iter().any(|(r, with)| (even_odd || !*with) && r[3] > 50.0);
+                assert_eq!(letters > 0, cuts, "{label}");
+            }
+        }
+    }
+}
+
+/// Type alone in a compound path is the clipping path itself, also in a group, a clipping group or a compound path in it,
+/// and so is a path alone in a clipping group there a part of the compound path. Several text objects clip together.
+#[test]
+fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr", "Hi");
+    let alone = [text.clone(), format!("u\n{text}U\n"), format!("q\n{text}Q\n"), format!("u\nq\n{text}Q\nU\n"), format!("*u\n{text}*U\n")];
+    for parts in alone {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clip.visible && rest.len() == 1, "{parts}: {:?}", a[0]);
+        assert_eq!(r.warnings, Vec::<String>::new(), "{parts}");
+    }
+    let path = clip_rect([5.0, 40.0, 30.0, 44.0], true);
+    let grouped = [
+        format!("u\n{path}{text}U\n"),
+        format!("q\n{path}Q\nq\n{text}Q\n"),
+        format!("*u\n{path}{text}*U\n"),
+        format!("*u\n{path}*U\n{text}"),
+        format!("{text}u\n*u\n{path}*U\nU\n"),
+        format!("q\n*u\n{path}*U\nQ\n{text}"),
+    ];
+    for parts in grouped {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (1, 1), "{parts}: {:?}", a[0]);
+        let [both, letters, clipped, neither] =
+            check_clip_area(clip, |lettered, p| lettered || ((5.0..30.0).contains(&p.x) && (56.0..60.0).contains(&p.y)));
+        assert!(both > 0 && letters == 0 && clipped > 0 && neither > 0, "{parts}: {both} {letters} {clipped} {neither}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{parts}");
+    }
+    let second = text.replace("1 0 0 1 10 50 0 Tp", "1 0 0 1 10 20 0 Tp");
+    let r = legacy_read(&format!("q\n*u\n{text}{second}*U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert_eq!(texts_in(clip).len(), 2, "{clip:?}");
+    assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0);
+    // Type of a space alone has no letters: the path that would cut them clips by its own area. A text object without
+    // characters is left out, and the compound path is one of paths.
+    let bar = clip_rect([5.0, 45.0, 60.0, 54.0], false);
+    let in_bar = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    for (empty, texts) in [(point_type("7 Tr", " "), 1), (text.replace("(Hi) Tx\n", ""), 0)] {
+        let r = legacy_read(&format!("q\n*u\n{empty}{bar}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (texts, 1), "{empty}: {:?}", a[0]);
+        let counts = check_clip_area(clip, |_, p| in_bar(p));
+        assert_eq!(counts.map(|n| n > 0), [false, false, true, true], "{empty}: {counts:?}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{empty}");
+    }
+    // A compound path that its layer ends in isn't read, as one of paths isn't.
+    let e = read(type_stream7(&format!("q\n*u\n{bar}{text}")).as_bytes()).unwrap_err();
+    assert!(e.contains("closes something it didn't open"), "{e}");
+    // Two over each other clip where either is, and a path that cuts them cuts both.
+    let over = text.replace("1 0 0 1 10 50 0 Tp", "1 0 0 1 12 50 0 Tp");
+    let r = legacy_read(&format!("q\n*u\n{text}{over}{}*U\n{square}Q\n", clip_rect([5.0, 45.0, 60.0, 54.0], false)));
+    let a = art(&r.doc);
+    let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered != ((5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y)));
+    assert_eq!(counts.map(|n| n > 0), [true; 4], "{counts:?}");
+    // The paths of a compound path in it that paint differently cut once each, and their fills stay under the art.
+    let filled = |ink: &str, [x0, y0, x1, y1]: [f64; 4]| format!("{ink} Xa\n{}h\nW\nf\n", rect_path(x0, y0, x1, y1));
+    let inner = format!("*u\n{}{}*U\n", filled("0 1 0", [5.0, 45.0, 13.0, 54.0]), filled("0 0 1", [15.0, 45.0, 60.0, 54.0]));
+    let r = legacy_read(&format!("q\n*u\n{inner}{text}*U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    let cut = |p: Point| ((5.0..13.0).contains(&p.x) || (15.0..60.0).contains(&p.x)) && (46.0..55.0).contains(&p.y);
+    let counts = check_clip_area(clip, |lettered, p| lettered != cut(p));
+    assert_eq!((counts.map(|n| n > 0), rest.len()), ([true; 4], 2), "{counts:?}");
+    // A clipping group in it that nests two paths has no place in it: the type doesn't clip.
+    let r = legacy_read(&format!("q\n*u\nq\n{path}{path}Q\n{text}*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor does it with a compound path under an opacity mask of its own.
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", on_hidden_lines(&square));
+    let r = legacy_read(&format!("q\n*u\n*u\n{path}*U\n{mask}{text}*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor with a group of painted paths under one. A mask of a group that paints nothing, or a disabled one, hides nothing.
+    let bars = [[5.0, 40.0, 30.0, 44.0], [35.0, 40.0, 60.0, 44.0]].map(|bar| clip_rect(bar, true).replace("W\nn\n", "f\n")).concat();
+    let unpainted = bars.replace("f\n", "n\n");
+    let disabled = mask.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Disabled) ,\n%_; (AI9_Mask) ,\n");
+    let masked = [
+        (format!("u\n{bars}U\n{mask}"), false),
+        (format!("u\n{unpainted}U\n{mask}"), true),
+        (format!("u\n{bars}U\n{disabled}"), true),
+        (format!("*u\n{path}*U\n{disabled}"), true),
+    ];
+    for (parts, clips) in masked {
+        let r = legacy_read(&format!("q\n*u\n{parts}{text}*U\n{square}Q\n"));
+        let warned = [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT].map(|warning| r.warnings.iter().any(|w| w == warning));
+        assert_eq!(warned, [!clips; 2], "{parts}: {:?}", r.warnings);
+    }
+    // Nor with a compound path of parts under one, nor beside art that a compound path doesn't draw: type to be shown.
+    let shown = second.replace("7 Tr", "0 Tr");
+    for parts in [format!("*u\n{path}{text}*U\n{mask}"), format!("{text}{shown}"), format!("u\n{text}{shown}U\n{path}")] {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+    }
+    // A clipping group in a compound path of a layer clips nothing around the compound path.
+    let doc = legacy_read(&format!("{square}*u\nq\n{path}Q\n{square}*U\n")).doc;
+    let NodeKind::Layer { clip: false, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    let doc = legacy_read(&format!("{square}*u\nq\n{text}Q\n{square}*U\n")).doc;
+    let NodeKind::Layer { clip: false, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    // Type with a path in a clipping group in another compound path isn't a part of either: it doesn't clip.
+    let r = legacy_read(&format!("q\n*u\nq\n*u\n{path}{text}*U\nQ\n*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Without a clipping group the compound path clips its layer, as a `W` path does.
+    let doc = legacy_read(&format!("{square}*u\n{path}{text}*U\n")).doc;
+    let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    assert_eq!((children.len(), texts_in(&children[0]).len()), (2, 1));
+}
+
+/// A path with as much area on one side of its crossing as on the other winds neither way as a whole. It adds what it
+/// encloses to a compound clipping path with type, also beside paths that wind both ways.
+#[test]
+fn a_figure_eight_in_a_compound_clipping_path_with_type_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let (against, with) = (clip_rect([5.0, 45.0, 60.0, 54.0], false), clip_rect([40.0, 30.0, 60.0, 40.0], true));
+    let in_against = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    let in_with = |p: Point| (40.0..60.0).contains(&p.x) && (60.0..70.0).contains(&p.y);
+    // Some of these areas are 0 but for rounding, on either side of it.
+    for (dx, dy) in [(0.0, 0.0), (0.1, 0.3), (0.2, 0.1), (0.3, 0.6), (0.7, 0.2)] {
+        let (x0, x1, y0, y1) = (5.0 + dx, 25.0 + dx, 35.0 + dy, 41.0 + dy);
+        let eight = format!("{x0} {y0} m\n{x1} {y1} L\n{x1} {y0} L\n{x0} {y1} L\nh\nW\nn\n");
+        let r = legacy_read(&format!("q\n*u\n{text}{against}{with}{eight}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{dx} {dy}");
+        let a = art(&r.doc);
+        let in_eight = |p: Point| (x0..x1).contains(&p.x) && (p.y - (62.0 - dy)).abs() < 0.3 * (p.x - (15.0 + dx)).abs();
+        let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered != in_against(p) || in_with(p) || in_eight(p));
+        assert_eq!(counts.map(|n| n > 0), [true; 4], "{dx} {dy}: {counts:?}");
+    }
+    // Paths over each of its loops, all winding with the letters, cancel neither.
+    let eight = "5 35 m\n25 41 L\n25 35 L\n5 41 L\nh\nW\nn\n";
+    let over = format!("{}{}", clip_rect([5.0, 36.0, 12.0, 40.0], true), clip_rect([18.0, 36.0, 25.0, 40.0], true));
+    let r = legacy_read(&format!("q\n*u\n{text}{eight}{over}*U\n{square}Q\n"));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let in_eight = |p: Point| (5.0..25.0).contains(&p.x) && (p.y - 62.0).abs() < 0.3 * (p.x - 15.0).abs();
+    let in_over = |p: Point| ((5.0..12.0).contains(&p.x) || (18.0..25.0).contains(&p.x)) && (60.0..64.0).contains(&p.y);
+    let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered || in_eight(p) || in_over(p));
+    assert_eq!(counts.map(|n| n > 0), [true, false, true, true], "{counts:?}");
+}
+
+/// The last path that paints says the fill rule of a compound clipping path with type, also where its fill is read apart
+/// from it, as that of a compound path in it is.
+#[test]
+fn the_painted_path_of_a_compound_clipping_path_with_type_sets_its_fill_rule() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let filled = format!("1 XR\n0 1 0 Xa\n{}h\nW\nf\n", rect_path(5.0, 30.0, 40.0, 44.0));
+    let paths = format!("{filled}0 XR\n{}", clip_rect([20.0, 34.0, 60.0, 60.0], false));
+    for paths in [paths.clone(), format!("*u\n{paths}*U\n")] {
+        let r = legacy_read(&format!("q\n*u\n{paths}{text}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{paths}");
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        let in_filled = |p: Point| (5.0..40.0).contains(&p.x) && (56.0..70.0).contains(&p.y);
+        let in_plain = |p: Point| (20.0..60.0).contains(&p.x) && (40.0..66.0).contains(&p.y);
+        let counts = check_clip_area(clip, |lettered, p| lettered ^ in_filled(p) ^ in_plain(p));
+        assert_eq!(counts.map(|n| n > 0), [true; 4], "{paths}: {counts:?}");
+    }
+}
+
+/// What the type and the paths of a compound clipping path paint stays: fills under the clipped art, inside the clipping
+/// group, and strokes over it, outside the group. The clipping path itself paints nothing.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
+    let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let (green, blue) = (Some(Color::rgb(0.0, 1.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0)));
+    let square = format!("1 1 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let rect = format!("0 1 0 Xa\n0 0 1 XA\n2 w\n{}h\nW\nB\n", rect_path(5.0, 45.0, 60.0, 55.0));
+    for (mode, fills, strokes) in [("4", black, None), ("5", None, red), ("6", black, red), ("7", None, None)] {
+        let text = point_type(&format!("{mode} Tr\n1 0 0 XA\n1 w"), "Hi");
+        let r = legacy_read(&format!("q\n*u\n{rect}{text}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{mode} Tr");
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{mode} Tr: {:?}", a[0].kind) };
+        let Some((group, over)) = children.split_first() else { panic!("{mode} Tr: an empty group") };
+        let (clip, under) = clip_and_art(group);
+        let [text] = texts_in(clip)[..] else { panic!("{mode} Tr: {clip:?}") };
+        assert_eq!(run_paint(text), (None, None), "{mode} Tr");
+        clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Compound { .. }) || n.appearance.items.is_empty(), "{mode} Tr: {n:?}"));
+        // The square is the art. Under it are the path's fill and then the type's.
+        let Some((art, under)) = under.split_last() else { panic!("{mode} Tr: no art") };
+        assert_eq!(fill(art).color(), Some(Color::rgb(1.0, 1.0, 0.0)), "{mode} Tr");
+        assert_eq!((fill(&under[0]).color(), under[0].appearance.stroke().is_none()), (green, true), "{mode} Tr");
+        assert_eq!(under[1..].iter().map(|n| run_paint(n)).collect::<Vec<_>>(), fills.map(|c| (Some(c), None)).into_iter().collect::<Vec<_>>());
+        assert_eq!((fill(&over[0]), over[0].appearance.stroke().map(|s| s.paint.color())), (Paint::None, Some(blue)), "{mode} Tr");
+        assert_eq!(over[1..].iter().map(|n| run_paint(n)).collect::<Vec<_>>(), strokes.map(|c| (None, Some(c))).into_iter().collect::<Vec<_>>());
+        let mut ids = std::collections::HashSet::new();
+        a[0].walk(&mut |n| assert!(ids.insert(n.id), "{mode} Tr: {:?} appears twice", n.id));
+    }
+    // A path between two text objects paints over the first one and under the second one.
+    let (first, second) = (point_type("4 Tr\n1 0 0 Xa", "Hi"), point_type("4 Tr\n0 0 1 Xa", "Hi"));
+    let doc = legacy_read(&format!("q\n*u\n{first}{rect}{second}*U\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (_, under) = clip_and_art(&children[0]);
+    let fills: Vec<_> = under.iter().map(|n| if matches!(n.kind, NodeKind::Text(_)) { run_paint(n).0 } else { fill(n).color() }).collect();
+    assert_eq!(fills, [red, green, blue, Some(Color::rgb(1.0, 1.0, 0.0))]);
+    // The transparency after the compound path is that of all it paints.
+    let text = point_type("6 Tr\n1 0 0 XA\n1 w", "Hi");
+    let doc = legacy_read(&format!("q\n*u\n{rect}{text}*U\n0 0.5 0 0 0 Xy\n6 () XW\n1 0 0 Xa\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (_, under) = clip_and_art(&children[0]);
+    let opacities = |nodes: &[Arc<Node>]| nodes.iter().map(|n| n.opacity).collect::<Vec<_>>();
+    assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]));
+    let doc = legacy_read(&format!("q\n*u\n{text}*U\n0 0.5 0 0 0 Xy\n6 () XW\n1 0 0 Xa\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{:?}", clip.kind);
+    assert_eq!((clip.opacity, opacities(rest)), (0.5, vec![1.0]));
+    // So is that after a compound path or a group in it, whose parts are its own.
+    for (open, close) in [("*u", "*U"), ("u", "U")] {
+        let inner = format!("{open}\n{rect}{text}{close}\n0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n");
+        let doc = legacy_read(&format!("q\n*u\n{inner}*U\n1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{open}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]), "{open}");
+    }
+    // And after a group of paths alone, in another group or not: the paths' fill has it.
+    let bar = rect.replace("W\nB\n", "f\n");
+    let state = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for inner in [format!("u\n{bar}U\n{state}"), format!("u\nu\n{bar}U\nU\n{state}")] {
+        let doc = legacy_read(&format!("q\n*u\n{inner}{}*U\n1 0 0 Xa\n{square}Q\n", point_type("7 Tr", "Hi"))).doc;
+        let a = art(&doc);
+        assert_eq!(opacities(clip_and_art(&a[0]).1), [0.5, 1.0], "{inner}");
+    }
+    // It is over that of the parts: a group's that is the current one, with no `Xy` after the group, and a compound path's
+    // around another one of type alone. Set twice for one group, the last one counts. Type alone in a clipping group takes
+    // that group's, also where it is the current one.
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = |state: &str| format!("u\n{text}{half}{rect}U\n{state}6 () XW\n0 1 0 0 0 Xy\n*U\n");
+    let alone = format!("*u\n{text}*U\n{half}6 () XW\n*U\n{half}6 () XW\n0 1 0 0 0 Xy\n");
+    let cases = [
+        (grouped("0 0 Xd\n"), vec![0.5, 0.25]),
+        (grouped(&format!("0 0 Xd\n{half}")), vec![0.5, 0.25]),
+        (grouped(&format!("0 0.25 0 0 0 Xy\n{half}")), vec![0.5, 0.25]),
+        (alone, vec![0.25]),
+        (format!("q\n{text}{half}Q\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{rect}*U\n"), vec![0.5, 1.0]),
+    ];
+    for (inner, parts) in cases {
+        let doc = legacy_read(&format!("q\n*u\n{inner}1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{inner}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        assert_eq!((opacities(under), opacities(&children[1..])), ([&parts[..], &[1.0]].concat(), parts), "{inner}");
+    }
+    // Where it clips its layer, the strokes over it leave the layer's ruler guide a guide.
+    let doc = legacy_read(&format!("*u\n{rect}{text}*U\n{square}{}", guide_line(0.0, 30.0, 200.0, 30.0, "N"))).doc;
+    assert_eq!(guide_lines(&doc), [Guide { artboard: Some(1), layer: Some(doc.layers[0].id), ..Guide::new(false, 70.0) }]);
+    // Hidden with the text of an older version whose art it is.
+    let object = never_updated(&format!("0 Xw\n*u\n{rect}{text}*U\n"));
+    let doc = legacy_read(&format!("q\n1 Xw\n{object}0 Xw\n{square}Q\n")).doc;
+    fn shown(n: &Node) -> usize {
+        match &n.kind {
+            _ if !n.visible => 0,
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().map(|c| shown(c)).sum(),
+            _ => 1,
+        }
+    }
+    assert_eq!(shown(&doc.layers[0]), 1, "the square alone: {:?}", doc.layers[0]);
+}
+
+/// The painted frame of area type in a compound clipping path shows whole: it is under the clipping group, also where the
+/// compound path is a multi-layer mask.
+#[test]
+fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
+    let green = Some(Color::rgb(0.0, 1.0, 0.0));
+    let frame = rect_path(0.0, 0.0, 50.0, 40.0);
+    let area = format!("1 To\n1 0 0 1 0 40 0 Tp\n0 1 0 Xa\n{frame}f\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+    let compound = format!("*u\n{}{area}*U\n", clip_rect([60.0, 5.0, 70.0, 15.0], true));
+    let doc = legacy_read(&format!("q\n{compound}1 0 0 Xa\n{}f\nQ\n", rect_path(0.0, 0.0, 100.0, 100.0))).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let masked_doc = read7(&format!("{}{}Mb\n{compound}Md\n{}MB\n{END7}", begin7("A", 1), masked(5.0), masked(15.0))).doc;
+    let layer = masked_doc.layers[0].children().unwrap();
+    assert_eq!(layer.len(), 3, "{layer:?}");
+    for nodes in [children.as_slice(), &layer[1..]] {
+        let [behind, group] = nodes else { panic!("{nodes:?}") };
+        let mut fills = vec![];
+        behind.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        assert_eq!(fills, Vec::from_iter(green));
+        let (clip, art) = clip_and_art(group);
+        assert_eq!((texts_in(clip).len(), art.len()), (1, 1));
+    }
+}
+
+/// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
+/// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
+#[test]
+fn a_multi_layer_mask_can_be_a_compound_path_with_type() {
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    let text = point_type("6 Tr\n1 0 0 XA\n1 w", "Hi");
+    let cut = format!("*u\n{}{text}*U\n", clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    for (mask, shape) in [(cut, true), (format!("*u\n{text}*U\n"), false), (text, false)] {
+        let body = format!("{}Mb\n{mask}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let doc = read7(&body).doc;
+        assert_eq!(doc.layers.len(), 2, "{mask}");
+        for (l, fills) in [(0, 1), (1, 0)] {
+            let [group, over] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}: {:?}", doc.layers[l]) };
+            let (clip, art) = clip_and_art(group);
+            let [letters] = texts_in(clip)[..] else { panic!("layer {l}: {clip:?}") };
+            assert_eq!((run_paint(letters), clip.is_compound_shape()), ((None, None), shape), "layer {l}: {mask}");
+            assert_eq!(art.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), fills, "layer {l}: {mask}");
+            assert_eq!(art.len(), fills + 1, "layer {l}: {mask}");
+            assert_eq!(run_paint(over), (None, red), "layer {l}: {mask}");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for l in &doc.layers {
+            l.walk(&mut |n| assert!(ids.insert(n.id), "{:?} appears twice: {mask}", n.id));
+        }
+    }
+}
+
+/// Type in a compound path that is past the limits doesn't clip, with a warning, and the file opens: letters that its paths
+/// cut with more characters than a live shape takes, and groups that leave no level for the clipping path's members.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let rect = |with| clip_rect([5.0, 45.0, 60.0, 55.0], with);
+    let long = point_type("7 Tr", &"a".repeat(20_000));
+    let r = legacy_read(&format!("q\n*u\n{long}{}*U\n{square}Q\n", rect(false)));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Compound { .. }), "the compound path's own path clips: {:?}", clip.kind);
+    assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
+    // The type stays beside the compound path with its paint, whether another path of that clips or not.
+    let painted = long.replace("7 Tr", "4 Tr");
+    let doc = legacy_read(&format!("q\n*u\n{painted}{}*U\n{square}Q\n", rect(false))).doc;
+    let a = art(&doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    let [text, _] = rest else { panic!("the type and the square: {} objects", rest.len()) };
+    assert_eq!((texts_in(clip).len(), run_paint(text).0.is_some()), (0, true));
+    // It paints in the file's order with the path's fill, and the transparency after the compound path is theirs too. In a
+    // group the compound path clips the clipping group around it.
+    let filled = rect(false).replace("W\nn\n", "W\nf\n");
+    let after = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for (open, state, close, opacity) in [("*u\n", "", "*U\n", 1.0), ("*u\n", after, "*U\n", 0.5), ("u\n*u\n", "", "*U\nU\n", 1.0)] {
+        // Whether each object that the compound path clips is type, with its opacity. The fill under all the type is the
+        // compound path's own.
+        let (text, path, square_of) = ((true, opacity), (false, opacity), (false, 1.0));
+        for (parts, clipped) in [(format!("{painted}{filled}"), vec![text, path, square_of]), (format!("{filled}{painted}"), vec![text, square_of])] {
+            let doc = legacy_read(&format!("q\n{open}{parts}{close}{state}{square}Q\n")).doc;
+            let a = art(&doc);
+            let (clip, rest) = clip_and_art(&a[0]);
+            assert!(matches!(clip.kind, NodeKind::Compound { .. }), "{open}{state}: {:?}", clip.kind);
+            let kinds: Vec<_> = rest.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+            assert_eq!((kinds, clip.appearance.fill().is_some()), (clipped.clone(), clipped.len() == 2), "{open}{state}");
+        }
+    }
+    let bar = rect(false).replace("W\nn\n", "f\n");
+    for (parts, at) in [(format!("{painted}{bar}"), 0), (format!("{bar}{painted}"), 1)] {
+        let doc = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let members = a[0].children().unwrap()[0].children().unwrap();
+        assert_eq!(members.len(), 2, "the type is number {at}");
+        assert!(run_paint(&members[at]).0.is_some() && matches!(members[1 - at].kind, NodeKind::Compound { .. }), "the type is number {at}");
+    }
+    // The strokes that the letters paint don't count toward the limits. Each of these letters is a run of its own, with a
+    // stroke over the letters beside it that is an area of its own where the type is placed unevenly.
+    let runs = "/_Helvetica 12 Tf\n(H) Tx\n/_Helvetica 13 Tf\n(H) Tx\n".repeat(1500);
+    let stroked = point_type("5 Tr\n1 0 0 XA\n40 w", "H").replace("1 0 0 1 10 50 0 Tp", "2 0 0 1 10 50 0 Tp").replace("(H) Tx\n", &runs);
+    let r = legacy_read(&format!("q\n*u\n{stroked}{}*U\n{square}Q\n", rect(false)));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (clip, _) = clip_and_art(&children[0]);
+    let [text] = texts_in(clip)[..] else { panic!("one text object") };
+    let NodeKind::Text(t) = &text.kind else { panic!("{:?}", text.kind) };
+    assert_eq!((clip.is_compound_shape(), t.runs.len(), children.len()), (true, 3000, 2));
+    // A path that cuts nothing takes any number of them.
+    let r = legacy_read(&format!("q\n*u\n{long}{}*U\n{square}Q\n", rect(true)));
+    let a = art(&r.doc);
+    assert_eq!(texts_in(clip_and_art(&a[0]).0).len(), 1);
+    assert_eq!(r.warnings, Vec::<String>::new());
+    // The layer, the groups, the clipping group, the group over it that strokes need, the clipping path, a compound path and
+    // a path.
+    let most = vectorcraft_doc::MAX_DEPTH - 6;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let parts = format!("{}{}", point_type("7 Tr", "Hi"), rect(false).replace("W\n", ""));
+        let r = legacy_read(&format!("{}q\n*u\n{parts}*U\n{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
+        let mut node = art(&r.doc)[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, 2), "{groups} groups");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+    }
+    // Clipping paths too many to nest are read as one, without the type among them, which stays with its paint.
+    let paths = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 80.0, 80.0)).repeat(vectorcraft_doc::MAX_DEPTH);
+    for text in [format!("*u\n{}{}*U\n", point_type("4 Tr", "Hi"), rect(false)), point_type("4 Tr", "Hi")] {
+        let r = legacy_read(&format!("q\n{paths}{text}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{text}: {:?}", clip.kind);
+        let painted = rest.iter().filter(|n| matches!(n.kind, NodeKind::Text(_)) && run_paint(n).0.is_some()).count();
+        assert_eq!(painted, 1, "{text}: {rest:?}");
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{text}: {:?}", r.warnings);
+    }
+}
+
+/// Type that doesn't clip with the paths of its compound path keeps the transparency of the group it is in, also where the
+/// paths have the same one of their own. The transparency after the compound path is over it, and replaces the paths'.
+#[test]
+fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths() {
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = format!("u\n{}U\n{half}", point_type("4 Tr", &"a".repeat(20_000)));
+    let rect = clip_rect([5.0, 45.0, 60.0, 55.0], false);
+    // The paths clip: the opacity of the type, the path's fill and the square.
+    let filled = rect.replace("W\nn\n", "W\nf\n");
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let doc = legacy_read(&format!("q\n*u\n{grouped}{filled}*U\n0 0.25 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let kinds: Vec<_> = clip_and_art(&a[0]).1.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+    assert_eq!(kinds, [(true, 0.125), (false, 0.25), (false, 1.0)]);
+    // One equal to the path's own is over the type's too, and one written for the layer is the layer's alone.
+    let cases = [
+        ("6 () XW\n".to_owned(), [0.5, 0.5], 1.0),
+        (format!("{half}6 () XW\n"), [0.25, 0.5], 1.0),
+        (format!("{half}7 () XW\n"), [0.5, 0.5], 0.5),
+        (format!("{half}6 () XW\n{half}7 () XW\n"), [0.25, 0.5], 0.5),
+    ];
+    for (state, [text, fill], layer_opacity) in cases {
+        let doc = legacy_read(&format!("{square}*u\n{grouped}{filled}*U\n{state}")).doc;
+        let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{state}: {:?}", doc.layers[0].kind) };
+        let kinds: Vec<_> = children[1..].iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+        assert_eq!((kinds, doc.layers[0].opacity), (vec![(true, text), (false, fill), (false, 1.0)], layer_opacity), "{state}");
+    }
+    // They don't, and the compound path is a group with the type: the opacity of that group, the type and the path. One
+    // written for the layer is the layer's, also after the compound path's own.
+    let bar = rect.replace("W\nn\n", "f\n");
+    let (quarter, plugin) = ("0 0.25 0 0 0 Xy\n0 0 Xd\n", "(Adobe Planar Group) 1 0 0 XP\n");
+    let cases = [
+        ("0 0 Xd\n6 () XW\n".to_owned(), [1.0, 0.5, 0.5], 1.0),
+        (format!("{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{half}0 0 Xd\n6 () XW\n{quarter}7 () XW\n"), [0.5, 0.5, 1.0], 0.25),
+        // It is the drawn art of a plug-in group, which takes the transparency after its end, or the current one.
+        (format!("{plugin}{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{plugin}{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{plugin}0 0 Xd\n6 () XW\n"), [0.5, 0.5, 1.0], 1.0),
+    ];
+    for (state, opacities, layer_opacity) in cases {
+        let doc = legacy_read(&format!("*u\n{grouped}{bar}*U\n{state}")).doc;
+        let group = &art(&doc)[0];
+        let [text, path] = group.children().unwrap().as_slice() else { panic!("{state}: {:?}", group.kind) };
+        assert!(matches!((&text.kind, &path.kind), (NodeKind::Text(_), NodeKind::Compound { .. })), "{state}: {:?}", group.kind);
+        assert_eq!(([group.opacity, text.opacity, path.opacity], doc.layers[0].opacity), (opacities, layer_opacity), "{state}");
+    }
+}
+
+/// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
+/// it doesn't clip and goes beside the paths. Type outside the group has none of them.
+#[test]
+fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
+    let bar = clip_rect([5.0, 45.0, 60.0, 55.0], false).replace("W\nn\n", "f\n");
+    let art_of_mask = on_hidden_lines(&format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let text = point_type("4 Tr", "Hi");
+    let masked = format!("u\n{text}{bar}U\n{mask}");
+    for (parts, masks) in [(masked.clone(), 1), (format!("u\n{masked}U\n{mask}"), 2)] {
+        let r = legacy_read(&format!("*u\n{text}{parts}*U\n"));
+        for warning in [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT] {
+            assert!(r.warnings.iter().any(|w| w == warning), "{masks}: {:?}", r.warnings);
+        }
+        let a = art(&r.doc);
+        let [outside, inside, _path] = a[0].children().unwrap().as_slice() else { panic!("{masks}: {:?}", a[0].kind) };
+        let found = [outside, inside].map(|n| {
+            let mut found = 0;
+            n.walk(&mut |n| found += usize::from(n.extras().mask.is_some()));
+            (texts_in(n).len(), found)
+        });
+        assert_eq!(found, [(1, 0), (1, masks)]);
+    }
+    // So does type to be shown that a compound path in the group clips.
+    let (shown, clipping) = (text.replace("4 Tr", "0 Tr"), clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    let doc = legacy_read(&format!("*u\nu\n*u\n{shown}{clipping}*U\n{text}U\n{mask}*U\n")).doc;
+    let texts: Vec<bool> = texts_in(&doc.layers[0]).iter().map(|n| n.extras().mask.is_some()).collect();
+    assert_eq!(texts, [true; 2]);
+}
+
+/// An opacity mask written again for a group of type alone in a compound path replaces the one before, and the type clips.
+#[test]
+fn the_last_opacity_mask_of_a_group_of_type_in_a_compound_path_counts() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let mask = |color: &str| {
+        let art_of_mask = on_hidden_lines(&format!("{color} Xa\n{square}f\n"));
+        format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    let (first, last, text) = (mask("0 0 0"), mask("1 1 1"), point_type("4 Tr", "Hi"));
+    let r = legacy_read(&format!("q\n*u\nu\n{text}U\n{first}{last}*U\n1 0 0 Xa\n{square}f\nQ\n"));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    let (_, clipped) = clip_and_art(&a[0]);
+    let [painted, _square] = clipped else { panic!("the type's fill and the square: {clipped:?}") };
+    let mask = painted.extras().mask.clone().expect("the group's mask");
+    assert_eq!((fill(&mask.art).color(), mask.art.extras().mask.is_some()), (Some(Color::rgb(1.0, 1.0, 1.0)), false));
 }
 
 /// The text objects in `nodes` and the groups and compound paths under them, checking that nothing among them clips.
@@ -19533,6 +20186,42 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         let look = &art(&r.doc)[0];
         assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
         assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
+    }
+}
+
+/// The look of a hidden group whose Transform makes copies can hold the group and each copy in a
+/// group written as shown. Where all the group's members are hidden, that look is compared with what
+/// its groups hold shown, and shows it when it stays. A member hidden in a shown group stays hidden.
+#[test]
+fn a_hidden_group_shows_what_its_copies_hold_in_shown_groups() {
+    // GUARDS: the groups made for the copies counted as shown members, so the look drew nothing.
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let filled = |x: f64| format!("{RED}{}f\n", copied_square(x));
+    let in_shown_group = |art: &str| format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n");
+    let copies = |xs: [f64; 2]| xs.map(|x| in_shown_group(&filled(x))).concat();
+    let (plain, nested) = (format!("u\n{}U\n", filled(0.0)), format!("u\n{}U\n", in_shown_group(&filled(0.0))));
+    let deeper = format!("u\n{nested}U\n");
+    let styles = distort_styles("Adobe Transform", &copied(1, 10.0), None);
+    for (what, look, own, style, live, expected) in [
+        ("copies as the effect makes them", copies([10.0, 0.0]), &plain, "Bent", true, vec![]),
+        ("an empty group beside them", copies([10.0, 0.0]) + "0 Xw\nu\nU\n1 Xw\n", &plain, "Bent", true, vec![]),
+        ("a copy on the other side", copies([-10.0, 0.0]), &plain, "Bent", false, vec![red, red]),
+        // Both draw nothing: the group's own shown group holds a member hidden for itself.
+        ("a member in a shown group", copies([10.0, 0.0]), &nested, "Bent", true, vec![]),
+        ("a member in a shown group in a hidden one", copies([10.0, 0.0]), &deeper, "Bent", true, vec![]),
+        // The look has states of its own, which all stay.
+        ("shown art beside a copy", format!("{}0 Xw\n{}1 Xw\n", in_shown_group(&filled(10.0)), filled(0.0)), &plain, "Bent", false, vec![red]),
+        ("a style that makes no copies", copies([10.0, 0.0]), &plain, "Unlisted", false, vec![]),
+    ] {
+        let object = bent_object(&look, own).replace("(Bent) XW", &format!("({style}) XW"));
+        let r = read_ok(&format!("{styles}{}", layer(&format!("1 Xw\n{object}0 Xw\n"))));
+        let a = art(&r.doc);
+        assert_eq!((a.len(), a[0].visible, a[0].appearance.effects.len()), (1, false, usize::from(live)), "{what}: {a:#?}");
+        if !live {
+            assert_eq!(fills_when_shown(&a[0]), expected, "{what}: {a:#?}");
+            // The groups written as shown are shown.
+            assert!(a[0].children().unwrap().iter().all(|c| c.visible), "{what}: {a:#?}");
+        }
     }
 }
 
