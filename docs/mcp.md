@@ -23013,7 +23013,10 @@ Halftone and Flatten Transparency, the options of a clipping path of several sha
 the shapes, on all of the shapes, or on one of them when it clips to where they overlap. The clipping path needs no
 options when all of the visible art that it clips has them. The limit of 20,000 above holds for these groups too. The
 groups also have no options when the area type below them is so much that wrapping it would be past the limit of an edit, 2,000,000 anchors, subpaths and
-members copied. A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
+members copied. The paths without paint are then left out too. When a mosaic, halftone or flattened group has no options
+because of one of these limits, the result has the `warning` "Text Wrap: wrapping text around the new art would take too
+much work, so text wrap options were removed from it", also listed in `warningDetails`.
+A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
 mosaic or flattened group of several pieces with more than 800 anchors and subpaths. All the groups that one type object
 wraps around share the work of joining their pieces, so next to others a smaller group can count by its bounding box, or
 by one of its pieces with Invert Wrap. These rules are VectorCraft's own.

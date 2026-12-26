@@ -18,7 +18,7 @@ use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
-use super::textwrap_results::{drop_costly_wraps, pieces_keep};
+use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
     has_selected_member, has_selection, number_or, switch_or,
@@ -138,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows}",
+            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
             has_image,
             object_mosaic
         ),
@@ -1379,7 +1379,7 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
             quads.push(quad);
         }
     }
-    let (gid, n) = s.edit("Create Object Mosaic", |d, sel| {
+    let (gid, n, wrap_dropped) = s.edit("Create Object Mosaic", |d, sel| {
         let mut tiles = vec![];
         for r in 0..rows {
             for c in 0..cols {
@@ -1409,12 +1409,16 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         // Tiles with spacing between them have no room for type inside, and a negative offset takes
         // from all sides of each.
         let spaced = gx > 0.0 || gy > 0.0;
+        let mut wrap_dropped = false;
         if let Some(source) = d.node(id)
             && let Some(wrap) = source.extras().wrap
             && !(spaced && (wrap.invert || wrap.offset < 0.0))
-            && pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(source))
         {
-            g.take_text_wrap(source);
+            if pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(source)) {
+                g.take_text_wrap(source);
+            } else {
+                wrap_dropped = true;
+            }
         }
         let before = g.extras().wrap.map(|_| d.clone());
         d.insert(par, idx + 1, g)?;
@@ -1422,12 +1426,17 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
             d.remove(id)?;
         }
         if let Some(before) = before {
-            drop_costly_wraps(&before, d, &[gid]);
+            wrap_dropped |= drop_costly_wraps(&before, d, &[gid], &HashSet::new());
         }
         sel.set([gid]);
-        Ok((gid, n))
+        Ok((gid, n, wrap_dropped))
     })?;
-    Ok(json!({ "id": gid.0, "tiles": n, "columns": cols, "rows": rows }))
+    let mut out = json!({ "id": gid.0, "tiles": n, "columns": cols, "rows": rows });
+    if wrap_dropped {
+        out["warning"] = json!(WRAPS_DROPPED);
+        out["warningDetails"] = json!([WRAPS_DROPPED]);
+    }
+    Ok(out)
 }
 
 /// The tile count along one side of an Object Mosaic whose tiles, as drawn, come closest to square

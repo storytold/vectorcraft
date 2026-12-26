@@ -364,7 +364,7 @@ mod tests {
     use vectorcraft_doc::{Appearance, Effect, Symbol};
 
     use super::super::FlattenOptions;
-    use super::super::apply::{apply, plan};
+    use super::super::apply::{Applied, apply, plan};
     use super::*;
     use crate::tests_links::{Folder, session, write};
 
@@ -470,10 +470,10 @@ mod tests {
         let plan = plan(&d, &[id], &o, true, None).unwrap();
         assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
         d.images.clear();
-        let mut unread = 0;
-        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut unread).unwrap();
+        let mut applied = Applied::default();
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut applied).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-        assert_eq!(unread, 1);
+        assert_eq!(applied.unread, 1);
     }
 
     /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the
