@@ -12444,7 +12444,9 @@ panel's + menu runs it, and so does dropping one type object on the panel's item
 the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
 first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
 (opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, the paint of a type
-path) are not kept, and the reply's `warning` says when it had any: add it as a graphic to keep them.
+path), its perspective, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not
+kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
+add the object as a graphic, or add all frames of the text as a graphic if it spans several frames.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
@@ -12471,8 +12473,8 @@ its thumbnail is drawn again (→ `{library, kind: "text", item, name, warnings}
 writes nothing. The document has to hold one text: one type object, or the frames of one threaded text. Guides, empty type
 objects, groups and layers around it are left out; any other object, a second text, and a document in which no type has
 characters, is an error that leaves
-the item as it was. `warnings` says when effects, transparency, fills, strokes, perspective or attributes (a URL, note, image map
-or SVG events) of the object, its groups or its layers, or Page Isolated Blending, Page Knockout Group, changed Document
+the item as it was. `warnings` says when effects, transparency, fills, strokes, perspective, text wrap, slice options or attributes (a URL,
+note, image map, SVG events and the like) of the object, its groups or its layers, or Page Isolated Blending, Page Knockout Group, changed Document
 Raster Effects Settings, variables and data sets of the document, are not kept, and when hidden or non-printing text shows and prints as a text item. After a rename in the library, Save writes the item under its new name. When another
 program changed, renamed or deleted the item in the library's file, Save is an error: the library shows what the file has, and the
 document stays open with its changes as one that was never saved. As for a graphic, another program's change to only the item's

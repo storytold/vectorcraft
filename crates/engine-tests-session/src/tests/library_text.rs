@@ -442,6 +442,140 @@ fn a_text_item_warns_of_the_look_it_does_not_keep() {
     assert_eq!(s.doc().unwrap().doc.node(new).unwrap().opacity, 1.0);
 }
 
+/// Type `id` on the left perspective plane, drawn through a projection, as one undo step.
+fn put_on_plane(s: &mut Session, id: NodeId) {
+    let projection = Some([1.0, 0.0, 0.0, 0.2, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    s.edit("Attach", |d, _| {
+        let plane = vectorcraft_doc::PerspectiveAttachment { projection, ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0) };
+        d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(plane));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The reply to `library.add` names an object's look, perspective, text wrap, slice options and attributes, each
+/// alone and all of them together. A graphic keeps them all.
+#[test]
+fn a_text_item_names_the_perspective_and_attributes_it_does_not_keep() {
+    let (mut s, id) = sale();
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let add = |s: &mut Session| run(s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+    s.edit("Set empty attributes", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().attrs = Some(Box::default());
+        Ok(())
+    })
+    .unwrap();
+    assert!(add(&mut s).get("warning").is_none(), "empty attributes");
+    run(&mut s, "edit.undo", json!({}));
+
+    let warning = |lost: &str| json!(format!("The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings."));
+    let link = "attributes (such as a URL or note)";
+    let settings = [
+        ("effect.apply", json!({"ids": [id.0], "effect": "stylize.dropShadow"}), "effects"),
+        ("transparency.set", json!({"ids": [id.0], "opacity": 40}), "transparency"),
+        ("appearance.addFill", json!({"ids": [id.0]}), "fills"),
+        ("object.textWrap.make", json!({"ids": [id.0]}), "text wrap"),
+        ("object.slice.make", json!({"ids": [id.0]}), "slice options"),
+        ("attributes.set", json!({"ids": [id.0], "url": "https://example.com/"}), link),
+        ("attributes.set", json!({"ids": [id.0], "note": "Ask first"}), link),
+    ];
+    put_on_plane(&mut s, id);
+    assert_eq!(add(&mut s)["warning"], warning("perspective"));
+    run(&mut s, "edit.undo", json!({}));
+    for (command, p, lost) in &settings {
+        run(&mut s, command, p.clone());
+        assert_eq!(add(&mut s)["warning"], warning(lost), "{command} {p}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(add(&mut s).get("warning").is_none(), "{command} {p} undone");
+    }
+
+    put_on_plane(&mut s, id);
+    run(&mut s, "attributes.set", json!({"ids": [id.0], "url": "https://example.com/"}));
+    assert_eq!(add(&mut s)["warning"], warning("perspective and attributes (such as a URL or note)"));
+    run(&mut s, "object.textWrap.make", json!({"ids": [id.0]}));
+    run(&mut s, "object.slice.make", json!({"ids": [id.0]}));
+    run(&mut s, "transparency.set", json!({"ids": [id.0], "opacity": 40}));
+    let all = "transparency, perspective, text wrap, slice options and attributes (such as a URL or note)";
+    assert_eq!(add(&mut s)["warning"], warning(all));
+
+    let r = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id.0], "name": "Sign"}));
+    assert!(r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": r["id"], "center": [200, 200]}));
+    let node = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(node.projection().is_some(), "still drawn on its plane");
+    assert!(node.opacity < 1.0, "still transparent");
+    assert_eq!(node.url(), Some("https://example.com/"));
+    assert!(node.extras().wrap.is_some() && node.extras().slice.is_some(), "text wrap and slice options");
+}
+
+/// An effect on one of the object's added fills counts as an effect.
+#[test]
+fn a_text_item_names_the_effects_on_a_fill_it_does_not_keep() {
+    let (mut s, id) = sale();
+    run(&mut s, "appearance.addFill", json!({"ids": [id.0]}));
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "item": 0, "effect": "stylize.dropShadow"}));
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+    assert_eq!(r["warning"], json!("The text item does not keep its object's effects and fills. Add it as a graphic to keep its look and settings."));
+}
+
+/// The opacity and the blend mode of one of the object's added fills count as transparency.
+#[test]
+fn a_text_item_names_the_transparency_on_a_fill_it_does_not_keep() {
+    for (setting, value) in [("opacity", json!(40)), ("blend", json!("multiply"))] {
+        let (mut s, id) = sale();
+        run(&mut s, "appearance.addFill", json!({"ids": [id.0]}));
+        run(&mut s, "transparency.set", json!({"ids": [id.0], "item": 0, (setting): value}));
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+        assert_eq!(
+            r["warning"],
+            json!("The text item does not keep its object's transparency and fills. Add it as a graphic to keep its look and settings.")
+        );
+    }
+}
+
+/// An effect on the area frame itself counts as an effect.
+#[test]
+fn a_text_item_names_the_effects_on_an_area_frame_it_does_not_keep() {
+    let mut s = session();
+    let r = run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Sale", "size": 20, "area": {"width": 200, "height": 100}}));
+    let id = NodeId(r["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "stylize.dropShadow"}));
+    s.edit("Set frame effects", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+        t.type_path_paint.get_or_insert_default().effects = std::mem::take(&mut n.appearance.effects);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "library.create", json!({"name": "Copy"}));
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+    assert_eq!(r["warning"], json!("The text item does not keep its object's effects. Add it as a graphic to keep its look and settings."));
+}
+
+/// Two of the three frames of a threaded text add all of it, so the reply names the attributes of the third
+/// frame too. One frame alone adds its own text and gives no warning.
+#[test]
+fn a_text_item_of_threaded_text_names_what_every_frame_loses() {
+    let mut s = session();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(4);
+    let (a, b) = threaded(&mut s, &story);
+    let c = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 220, "width": 150, "height": 100}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [b.0, c]}));
+    run(&mut s, "text.thread.create", json!({}));
+    assert_eq!(s.doc().unwrap().doc.story_of(a), [a, b, NodeId(c.as_u64().unwrap())], "one text in three frames");
+    run(&mut s, "attributes.set", json!({"ids": [c], "url": "https://example.com/"}));
+    run(&mut s, "library.create", json!({"name": "Copy"}));
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0]}));
+    let warning = json!(
+        "The text item does not keep its object's attributes (such as a URL or note). \
+         Add all frames of the text as a graphic to keep its look and settings."
+    );
+    assert_eq!(r["warning"], warning);
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0, c]}));
+    assert_eq!(r["warning"], warning);
+    assert!(run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0]})).get("warning").is_none());
+}
+
 /// What has no text to add, and what can't be placed, is refused without an undo step or an item.
 #[test]
 fn text_items_that_cannot_be_added_or_placed_are_refused() {
@@ -637,7 +771,7 @@ fn an_edited_text_item_holds_one_text() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
 
     let notes = [
-        "the text item does not keep the effects, transparency, fills and strokes of its object, groups and layers",
+        "the text item does not keep the transparency of its object, groups and layers",
         "the text item does not keep the variables and data sets",
     ];
     run(&mut s, "select.set", json!({"ids": [id.0]}));
@@ -657,23 +791,24 @@ fn an_edited_text_item_holds_one_text() {
     assert_eq!((obj(&s, new).plain_text().as_str(), s.doc().unwrap().doc.node(new).unwrap().opacity), ("Deal today", 1.0));
 }
 
-/// Save says that the item does not keep a note, or the perspective plane of its object.
+/// Save names the note, the perspective plane, the text wrap and the slice options of the object, which the
+/// item does not keep.
 #[test]
 fn an_edited_text_item_names_the_perspective_and_attributes_it_does_not_keep() {
-    let warning = json!(["the text item does not keep the perspective and attributes, such as a URL or note, of its object, groups and layers"]);
+    let warning = |lost: &str| json!([format!("the text item does not keep the {lost} of its object, groups and layers")]);
     let (mut s, _) = sale();
     let id = opened(&mut s, "Sale now");
     run(&mut s, "attributes.set", json!({"ids": [id.0], "note": "Ask first"}));
-    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning, "a note");
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning("attributes (such as a URL or note)"));
 
     let (mut s, _) = sale();
     let id = opened(&mut s, "Sale now");
-    s.edit("Attach", |d, _| {
-        d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning, "a perspective plane");
+    put_on_plane(&mut s, id);
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning("perspective"));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.textWrap.make", json!({"ids": [id.0]}));
+    run(&mut s, "object.slice.make", json!({"ids": [id.0]}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning("perspective, text wrap and slice options"));
 }
 
 /// Save names the page transparency and the raster effects settings of the document, which the item
