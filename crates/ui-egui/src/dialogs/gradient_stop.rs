@@ -3006,7 +3006,8 @@ mod tests {
         assert_eq!(stops(&panel.app()), kept, "the previewed stops are kept");
     }
 
-    /// Opened while a drag on a midpoint diamond is held, the popover keeps the preview and ends the drag's changes.
+    /// Opened on a stop while a drag on a midpoint diamond is held, the popover keeps the preview and ends the drag's
+    /// changes. Pressing the diamond selected it in place of the stop, and the popover's stop is selected again.
     #[test]
     fn the_popover_keeps_the_midpoint_preview_when_a_held_diamond_drag_ends() {
         let mut panel = gradient_panel(app());
@@ -3015,18 +3016,23 @@ mod tests {
         let span = panel.rect("Color stop 2 of 3").center().x - panel.rect("Color stop 1 of 3").center().x;
         let before = stops(&panel.app());
         panel.drag_hold_between(from, from + vec2(span * 0.15, 0.0));
-        assert_eq!(panel.app().session.selected_stop(), Some(1), "the held diamond leaves the color stop selected");
+        assert_eq!(panel.app().session.selected_stop(), None, "pressing the diamond clears the selected stop");
+        assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0), "pressing the diamond selects it");
         assert!(panel.app().session.in_interaction(), "the midpoint preview is open");
         let kept = stops(&panel.app());
         assert_ne!(kept[0].midpoint, before[0].midpoint, "the drag moved the diamond");
 
-        panel.access_role("Edit the stop", craft::ui::contract::Role::COLOR_WELL, AccessActionKind::Click);
-        assert!(is_open(&panel.app()), "the chip opens the popover during the drag");
+        // The panel shows no Color chip while a diamond is selected, so the popover opens on the stop directly.
+        open_at(&mut panel.app(), 1, opener());
+        panel.frame();
+        assert!(is_open(&panel.app()), "the popover opens during the drag");
+        assert!(!panel.app().session.in_interaction(), "opening ends the midpoint preview");
         assert_eq!(stops(&panel.app()), kept, "opening keeps the midpoint preview");
         panel.frame_with(vec![egui::Event::PointerMoved(from + vec2(span * 0.3, 0.0))]);
         panel.release();
         assert!(is_open(&panel.app()), "the popover stays open");
-        assert_eq!(panel.app().session.selected_stop(), Some(1));
+        assert_eq!(panel.app().session.selected_stop(), Some(1), "the ended drag leaves the popover's stop selected");
+        assert_eq!(panel.app().session.selected_gradient_midpoint(), None, "the ended drag does not select its diamond again");
         assert_eq!(stops(&panel.app()), kept, "the ended drag leaves the stops and midpoints as shown at opening");
     }
 
