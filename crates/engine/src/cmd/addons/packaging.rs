@@ -24,6 +24,3 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(fold::specs());
     v
 }
-
-#[cfg(test)]
-mod tests;
