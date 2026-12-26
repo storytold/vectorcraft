@@ -738,6 +738,67 @@ fn an_added_patterns_area_type_wraps_around_its_redrawn_graph() {
     assert_eq!(text_of(&art[0]).wrap, text_of(&resolved[0]).wrap);
 }
 
+/// Area type in an added symbol wraps around the symbol's graph as it is drawn again: with a design
+/// that wraps differently in the fonts now, and with the document's own design of that name.
+#[test]
+fn an_added_symbols_area_type_wraps_around_its_redrawn_graph() {
+    for own_design in [false, true] {
+        let mut s = session();
+        let clip = graph_with_saved_wrap(&mut s);
+        let mut source = clip.document_in(doc(&s).color_mode);
+        let mut graph = source.layers[0].children().unwrap()[0].clone();
+        let saved = Arc::make_mut(&mut graph);
+        saved.extras_mut().wrap = Some(TextWrap::default());
+        // The saved graph has no columns, so its outline is not that of the graph drawn again.
+        saved.children_mut().unwrap().retain(|n| n.extras().series_index != Some(0));
+        let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+        source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+        let instance = Node::new(NodeId(9000), NodeKind::SymbolInstance { symbol: "Chart".into(), xf: Affine::IDENTITY });
+        source.insert(Some(source.layers[0].id), 0, instance).unwrap();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        if own_design {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.graph_designs.push(GraphDesign { name: "Bar".into(), art: node(8000, type_object("Own column")) });
+        }
+        s.clipboard = Clipboard::from_document(&source);
+        run(&mut s, "edit.pasteInPlace", json!({}));
+        let chart = doc(&s).symbols.iter().find(|s| s.name == "Chart").unwrap();
+        let art = chart.art.children().unwrap();
+        // The columns are drawn again.
+        first_column(&art[1]);
+        let mut expected = Document::new(200.0, 200.0);
+        expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+        vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+        assert!(!text_of(&art[0]).wrap.is_empty());
+        assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap, "own design: {own_design}");
+    }
+}
+
+/// Use Profile Defaults binds the fonts its file carries as it reads the file and as it adds the art,
+/// and reports a font it can't use once.
+#[test]
+fn profile_defaults_report_a_file_font_that_cannot_be_used_once() {
+    let dir = vectorcraft_testkit::TempDir::new("profile-default-fonts");
+    let bytes = file(|d| {
+        let mut t = type_object("sign");
+        t.runs[0].style.font_family = "No Such Family".into();
+        let font = vectorcraft_doc::FileFont { family: "No Such Family".into(), style: t.runs[0].style.font_style.clone(), key: "missing".into() };
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+        d.patterns.push(PatternDef::new("Signs", vec![node(2000, t)]));
+        let mut appearance = Appearance::default_art();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Signs"));
+        d.graphic_styles.retain(|g| g.name != "Default Graphic Style");
+        d.graphic_styles.insert(0, GraphicStyle::new("Default Graphic Style", appearance));
+    });
+    std::fs::write(dir.join("Print.vectorcraft"), bytes).unwrap();
+    let mut s = session();
+    s.attach_new_doc_profiles(dir.to_path_buf());
+    let reply = run(&mut s, "file.newProfiles.applyDefaults", json!({"name": "Print"}));
+    assert_eq!(doc(&s).patterns.len(), 1, "the pattern comes with the style: {reply}");
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("No Such Family"))).count(), 1, "{reply}");
+}
+
 #[test]
 fn library_text_put_into_a_frame_reports_read_wrap_warnings_once() {
     let mut s = session();
@@ -809,6 +870,32 @@ fn a_redrawn_added_tile_spends_wrap_work_once() {
     assert!(reply["warnings"].as_array().is_none_or(|warnings| warnings.is_empty()), "{reply}");
     assert!(!text_of(&doc(&s).patterns[0].art[0]).wrap.is_empty());
     assert_ne!(first_column(doc(&s).patterns[0].art.last().unwrap()).name.as_deref(), Some("Saved column"));
+}
+
+/// A symbol whose art fits one wrap refresh spends that work once, after its graph redraws.
+#[test]
+fn a_redrawn_added_symbol_spends_wrap_work_once() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let mut source = clip.document_in(doc(&s).color_mode);
+    let graph = source.layers[0].children().unwrap()[0].clone();
+    let mut art = art_past_the_wrap_limit();
+    art.drain(0..50);
+    art.push(graph);
+    source.symbols.push(Symbol { name: "Heavy".into(), art: Arc::new(Node::group(NodeId(1000), art)), dynamic: false });
+    let instance = Node::new(NodeId(9000), NodeKind::SymbolInstance { symbol: "Heavy".into(), xf: Affine::IDENTITY });
+    source.insert(Some(source.layers[0].id), 0, instance).unwrap();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    s.clipboard = Clipboard::from_document(&source);
+    let reply = run(&mut s, "edit.pasteInPlace", json!({}));
+    assert!(reply["warnings"].as_array().is_none_or(|warnings| warnings.is_empty()), "{reply}");
+    let heavy = doc(&s).symbols.iter().find(|s| s.name == "Heavy").unwrap().art.children().unwrap();
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), heavy.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    assert!(!text_of(&heavy[0]).wrap.is_empty());
+    assert_eq!(text_of(&heavy[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+    assert_ne!(first_column(heavy.last().unwrap()).name.as_deref(), Some("Saved column"));
 }
 
 /// Numbered candidates share the incoming graph redraw during a pattern reuse check.

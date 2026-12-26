@@ -2100,9 +2100,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     let (ids, imported, artboards, into) = s.edit(mode.label(), |d, sel| {
         // Converted colors are compared with the document's resources, as another document's are
         // (`Clipboard::import_into`); its images are still the document's own.
-        let mut imported = clip.try_import_into(d, choices, same_doc)?;
-        let mut wrap = super::textwrap::AddedWrap::new();
-        imported.lay_out_before_objects(d, &mut wrap);
+        let mut imported = clip.import_into(d, choices, same_doc)?;
         // Pasted type is measured in the document's composite fonts, those that came with it
         // included, which are registered once the paste is done.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
@@ -2228,10 +2226,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
-        // in the pasted objects and in the art of the symbols the paste added.
+        // as those in the art of the symbols the paste added do already. The pasted instances'
+        // changes to parts that were drawn again there are dropped.
         if !imported.kept_designs.is_empty() {
             super::graph::redraw_with_designs(d, &new_ids, &imported.kept_designs)?;
-            imported.redraw_added_symbols(d, &mut wrap);
+        }
+        for (name, old) in &imported.redrawn_symbols {
+            super::symboledit::follow_art_change(d, name, old);
         }
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
