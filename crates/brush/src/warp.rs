@@ -214,9 +214,9 @@ fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f6
     PathData::new(subs)
 }
 
-/// `sp` flattened with `flat_tol` and its chords subdivided so none is longer than `max_du` along
-/// x, in art space, with a point where a chord crosses each of `breaks` (art x, in order): the
-/// points the chord route maps. `None` below two points.
+/// `sp` flattened with `flat_tol`, then split at each crossed break (art x, in order). A finite
+/// `max_du` also subdivides chords by their x span in art space, up to [`MAX_SUB`] steps per chord.
+/// Returns `None` below two flattened points.
 fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option<Vec<Point>> {
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
@@ -512,19 +512,23 @@ pub(crate) struct AlongMap {
     /// Art-space breakpoints (x0 = 0, x1, x2, x3 = width) and their arc lengths.
     xs: [f64; 4],
     ss: [f64; 4],
-    /// The arc length per art unit before the art's left edge and past its right edge, where the
-    /// outline of a stroke can reach.
-    past: [f64; 2],
+    /// The arc length per art unit beyond each end of Art brush artwork, including stroke outlines
+    /// and linked opacity masks. Pattern brush tiles use the default from [`AlongMap::past_scale`].
+    past: Option<[f64; 2]>,
 }
 
 impl AlongMap {
     fn linear(width: f64, s0: f64, s1: f64) -> Self {
-        AlongMap { xs: [0.0, 0.0, width, width], ss: [s0, s0, s1, s1], past: [1.0, 1.0] }
+        AlongMap { xs: [0.0, 0.0, width, width], ss: [s0, s0, s1, s1], past: None }
+    }
+    /// The arc length per art unit past each end: [`AlongMap::past`], or 1.
+    fn past_scale(&self) -> [f64; 2] {
+        self.past.unwrap_or([1.0; 2])
     }
     pub fn at(&self, x: f64) -> f64 {
         let (xs, ss) = (&self.xs, &self.ss);
         if x <= xs[0] {
-            return ss[0] + (x - xs[0]) * self.past[0];
+            return ss[0] + (x - xs[0]) * self.past_scale()[0];
         }
         for i in 0..3 {
             if x <= xs[i + 1] {
@@ -532,7 +536,7 @@ impl AlongMap {
                 return if w <= 1e-12 { ss[i + 1] } else { ss[i] + (x - xs[i]) / w * (ss[i + 1] - ss[i]) };
             }
         }
-        ss[3] + (x - xs[3]) * self.past[1]
+        ss[3] + (x - xs[3]) * self.past_scale()[1]
     }
     fn slope(&self, i: usize) -> f64 {
         let w = self.xs[i + 1] - self.xs[i];
@@ -1412,36 +1416,125 @@ fn outlined_run<'a>(t: &Track, along: AlongMap, cross: f64, width: &WidthVariati
     Some(outlines)
 }
 
-/// `art` with bounds `b` with its strokes outlined, for one linear `along` to stretch: what the
-/// outlines draw past the art's ends is scaled there so that it is stretched by [`AlongMap::past`].
-fn placed_outlines(art: &Node, cache: &ProfileOutlines, b: Rect, along: AlongMap, steps: &Steps) -> Node {
-    fn reshape(n: &mut Node, b: Rect, ends: &dyn Fn(Point) -> Point, steps: &Steps, outer: MaskScope) {
+/// `art` with bounds `b` for one linear `along` to stretch, with its strokes outlined where there is a
+/// `cache`: what the outlines and linked opacity masks draw past the art's ends is scaled there so
+/// that it is stretched by [`AlongMap::past`]. `None` where the art is placed as it is.
+fn placed_art(art: &Node, cache: Option<&ProfileOutlines>, b: Rect, along: AlongMap, cross: f64) -> Option<Node> {
+    fn end_affine(center: Point, mapped: Point, scale: f64) -> Affine {
+        Affine::translate(mapped.to_vec2()) * Affine::scale_non_uniform(scale, 1.0) * Affine::translate(-center.to_vec2())
+    }
+
+    /// Does the row paint a gradient, or come from one that its plates were made of?
+    fn has_gradient(item: &AppearanceItem) -> bool {
+        use vectorcraft_color::Paint;
+
+        let source = match item {
+            AppearanceItem::Fill(fill) => fill.plate_source.as_deref(),
+            AppearanceItem::Stroke(stroke) => stroke.plate_source.as_deref(),
+        };
+        matches!(item.paint(), Paint::Gradient(_)) || matches!(source, Some(Paint::Gradient(_)))
+    }
+
+    fn reshape_path(path: &mut PathData, b: Rect, ends: &dyn Fn(Point) -> Point, flat_tol: f64) {
+        let mut subs = vec![];
+        for mut sp in std::mem::take(&mut path.subpaths) {
+            let Some(r) = sp.anchors.control_bounds() else { continue };
+            if r.x0 >= b.x0 - 1e-9 && r.x1 <= b.x1 + 1e-9 {
+                subs.push(sp);
+                continue;
+            }
+            if sp.anchors.len() > 1 && r.x1 > b.x0 && r.x0 < b.x1 {
+                let one = PathData::new(vec![sp.clone()]);
+                // The end map is affine between these breaks, so chords only need cuts at the ends.
+                let bent = warp_path(&one, ends, flat_tol, f64::INFINITY, fit_tol(flat_tol), &[b.x0, b.x1]);
+                if !bent.is_empty() {
+                    subs.extend(bent.subpaths);
+                    continue;
+                }
+            }
+            // Map points directly on either end, for single anchors, and when sampling collapses a contour.
+            for a in &mut sp.anchors {
+                (a.p, a.h_in, a.h_out) = (ends(a.p), ends(a.h_in), ends(a.h_out));
+            }
+            subs.push(sp);
+        }
+        *path = PathData::new(subs);
+    }
+
+    // `outlined` means an outline cache was applied to the art. `in_mask` means `n` is in linked mask art.
+    fn reshape(
+        n: &mut Node,
+        b: Rect,
+        ends: &dyn Fn(Point) -> Point,
+        past: [f64; 2],
+        flat_tol: f64,
+        outer: MaskScope,
+        (outlined, in_mask): (bool, bool),
+    ) {
+        let reaches_past = |r: &Rect| r.x0 < b.x0 - 1e-9 || r.x1 > b.x1 + 1e-9;
+        if keeps_kind(n) {
+            // As in [`warp_node`], an object that can't bend moves and scales as its center does.
+            if in_mask && let Some(r) = placed_box(n).filter(reaches_past) {
+                let c = r.center();
+                let d = Vec2::new((r.width() / 16.0).max(1e-6), 0.0);
+                let scale = (ends(c + d).x - ends(c - d).x) / (2.0 * d.x);
+                outer.transform(n, end_affine(c, ends(c), scale), false);
+            }
+            return;
+        }
         let scope = outer.at(n);
-        // Stretch outline geometry past the art's bounds while keeping retained strokes intact.
-        if n.appearance.painted_strokes().next().is_none()
-            && n.geometric_bounds().is_some_and(|r| r.x0 < b.x0 - 1e-9 || r.x1 > b.x1 + 1e-9)
-            && let NodeKind::Path { path, .. } = &mut n.kind
+        // Move the object's own gradients using its bounds before reshaping its children.
+        if in_mask
+            && n.appearance.items.iter().any(has_gradient)
+            && let Some(r) = n.geometric_bounds().filter(reaches_past)
         {
-            *path = warp_path(path, ends, steps.flat_tol, steps.max_du, fit_tol(steps.flat_tol), &steps.breaks);
+            let scale = if r.x1 <= b.x0 {
+                Some(past[0])
+            } else if r.x0 >= b.x1 {
+                Some(past[1])
+            } else {
+                None
+            };
+            if let Some(scale) = scale {
+                let c = r.center();
+                n.appearance.transform_gradients(end_affine(c, ends(c), scale));
+            }
+        }
+        // Stretch linked mask geometry and, after outlining, paths without painted strokes.
+        let moves = in_mask || (outlined && n.appearance.painted_strokes().next().is_none());
+        if moves && let NodeKind::Path { path, .. } = &mut n.kind {
+            reshape_path(path, b, ends, flat_tol);
         }
         for c in n.children_mut().into_iter().flatten() {
-            reshape(Arc::make_mut(c), b, ends, steps, scope);
+            reshape(Arc::make_mut(c), b, ends, past, flat_tol, scope, (outlined, in_mask));
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| scope.moves(m)) {
-            reshape(Arc::make_mut(&mut m.art), b, ends, steps, scope.mask_art());
+            reshape(Arc::make_mut(&mut m.art), b, ends, past, flat_tol, scope.mask_art(), (outlined, true));
         }
     }
-    let mut out = outline_profile_art(art, &|_| 1.0, cache, &mut MaskOwners::default(), MaskScope::default(), None);
     let stretch = (along.ss[3] - along.ss[0]) / (along.xs[3] - along.xs[0]);
-    let past = along.past.map(|scale| scale / stretch);
-    if stretch > 0.0 && past.iter().all(|k| k.is_finite()) {
+    let past = along.past.map(|past| past.map(|scale| scale / stretch));
+    let past = past.filter(|past| stretch > 0.0 && past.iter().all(|k| k.is_finite()) && past.iter().any(|k| (k - 1.0).abs() > 1e-9));
+    let mut out = match cache {
+        Some(cache) => outline_profile_art(art, &|_| 1.0, cache, &mut MaskOwners::default(), MaskScope::default(), None),
+        None => {
+            let mut masked = false;
+            art.walk(&mut |n| masked |= n.extras().mask.is_some());
+            if past.is_none() || !masked {
+                return None;
+            }
+            art.clone()
+        }
+    };
+    if let Some(past) = past {
         let ends = |p: Point| {
             let x = p.x + (p.x - b.x0).min(0.0) * (past[0] - 1.0) + (p.x - b.x1).max(0.0) * (past[1] - 1.0);
             Point::new(x, p.y)
         };
-        reshape(&mut out, b, &ends, steps, MaskScope::default());
+        let (_, flat_tol) = art_flattening(b, along, cross);
+        reshape(&mut out, b, &ends, past, flat_tol, MaskScope::default(), (cache.is_some(), false));
     }
-    out
+    Some(out)
 }
 
 /// Does the art use only solid or empty paints and have no opacity masks?
@@ -1488,9 +1581,8 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         && (if extends_at_ends { t.run_is_straight(span) } else { t.is_straight(span.0, span.1) })
         && let Some(transform) = affine_fit(&f, fit_bounds, 1e-6)
     {
-        let steps = || Steps::new((art, b), along, cross, width, true, t.closed);
-        let outlined = outlines.map(|cache| placed_outlines(art, cache, b, along, &steps()));
-        return affine_node(outlined.as_ref().unwrap_or(art), transform, cross.abs() * width.mean(span.0));
+        let placed = placed_art(art, outlines, b, along, cross);
+        return affine_node(placed.as_ref().unwrap_or(art), transform, cross.abs() * width.mean(span.0));
     }
     let factor = |r: Rect| width.mean(along.at(r.center().x - x0));
     let scope = MaskScope::default();
@@ -1530,7 +1622,13 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     )
 }
 
-/// How finely [`bend_widened`] cuts art into chords, as [`densified`] takes it.
+/// The art-to-document scale and the corresponding flattening tolerance in art space.
+fn art_flattening(b: Rect, along: AlongMap, cross: f64) -> (f64, f64) {
+    let scale = along.max_scale().max(cross.abs()).max(1e-6);
+    (scale, tolerance(b.height().max(b.width()) * scale) / scale)
+}
+
+/// Sampling settings for bending art and counting its samples in [`art_count`].
 struct Steps {
     scale: f64,
     flat_tol: f64,
@@ -1539,15 +1637,15 @@ struct Steps {
 }
 
 impl Steps {
-    /// `b`: the bounds of `art`. `outlined`: its strokes bend as outlines, which reach past its bounds.
+    /// `b` is the bounds of `art`. When `outlined` is true, sampling accounts for stroke outlines beyond `b`.
     fn new((art, b): (&Node, Rect), along: AlongMap, cross: f64, width: &WidthVariation<'_>, outlined: bool, closed: bool) -> Self {
         // How far the art lies from the path at a width factor of 1.
         let outset = if outlined { max_stroke_extent(art, StrokeLayer::reach) } else { 0.0 };
         let height = if outlined { b.height() + 2.0 * outset } else { profile_height(art, b, width.profile) };
         let reach = height / 2.0 * cross;
-        let along_scale = if outlined { along.max_scale().max(along.past[0]).max(along.past[1]) } else { along.max_scale() };
-        let scale = along.max_scale().max(cross.abs()).max(1e-6);
-        let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
+        let past = along.past_scale();
+        let along_scale = if outlined { along.max_scale().max(past[0]).max(past[1]) } else { along.max_scale() };
+        let (scale, flat_tol) = art_flattening(b, along, cross);
         let marks = if width.profile {
             width_marks_in_span(width.marks, along.span()).collect()
         } else {
@@ -1560,7 +1658,7 @@ impl Steps {
             breaks.extend([b.x0, b.x1]);
             if closed && width.extensions == [None; 2] {
                 // The outline follows width marks past the art's ends using the scale at each end.
-                for (x, s, scale, side) in [(b.x0, along.ss[0], along.past[0], -1.0), (b.x1, along.ss[3], along.past[1], 1.0)] {
+                for (x, s, scale, side) in [(b.x0, along.ss[0], past[0], -1.0), (b.x1, along.ss[3], past[1], 1.0)] {
                     if scale > 0.0 {
                         let end = s + side * outset * scale;
                         breaks.extend(width_marks_in_span(width.marks, (s.min(end), s.max(end))).map(|at| x + (at - s) / scale));
@@ -1680,11 +1778,11 @@ fn run_map(a: &ArtBrush, (s0, s1): (f64, f64), b: Rect, cross: f64, width: &Widt
             if fixed >= l || g1 - g0 < 1e-9 {
                 (AlongMap::linear(w, s0, s1), cross)
             } else {
-                (AlongMap { xs: [0.0, g0, g1, w], ss: [s0, s0 + g0 * c0, s1 - (w - g1) * c1, s1], past: [c0, c1] }, cross)
+                (AlongMap { xs: [0.0, g0, g1, w], ss: [s0, s0 + g0 * c0, s1 - (w - g1) * c1, s1], past: None }, cross)
             }
         }
     };
-    along.past = [cross * width.mean(s0), cross * width.mean(s1)];
+    along.past = Some([cross * width.mean(s0), cross * width.mean(s1)]);
     if let Some(outlines) = width.outlines.filter(|o| !o.own_size) {
         outlines.enlarged.set(outline_size(along, cross, b));
     }

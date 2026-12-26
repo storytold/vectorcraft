@@ -5453,6 +5453,171 @@ fn linked_mask_caps_stretch_by_the_same_amount_as_the_visible_caps() {
     assert!(near(masked.x0, visible.x0, 0.05) && near(masked.x1, visible.x1, 0.05), "{masked:?} {visible:?}");
 }
 
+/// A linked opacity mask wider than the art goes past the ends of a straight path in the proportions of
+/// the art's width there, with an even width profile as without one: a fill, a stroke that is outlined,
+/// strokes that aren't and an image, which moves and scales as its center does.
+#[test]
+fn a_linked_mask_past_the_ends_goes_as_far_at_an_even_width_profile() {
+    let wide = line(-5.0, 0.0, 15.0, 0.0);
+    let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let block = Node::path(NodeId(1), shapes::rectangle(Rect::new(-5.0, -2.0, 15.0, 2.0)), filled);
+    let shadowed = stroked_art(&wide, 2.0, |s| {
+        s.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    });
+    let dashed = stroked_art(&wide, 2.0, |s| {
+        s.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0005, 0.0005], offset: 0.0, align_corners: false });
+    });
+    assert!(!strokes_bend(&shadowed) && !strokes_bend(&dashed));
+    let image = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 4,
+        xf: Affine::translate((8.0, -2.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(NodeId(2), NodeKind::Image(Box::new(image)));
+    let beam = stroked_art(&line(0.0, 0.0, 10.0, 0.0), 2.0, |_| {});
+    let plain = rect_art(10.0, 4.0);
+    let beside = Node::group(NodeId(3), vec![Arc::new(plain.clone()), Arc::new(beam)]);
+    // The left and right edge of each mask, in art units before the start and past the end.
+    let cases = [
+        ("a fill", &plain, block, (-5.0, 5.0)),
+        ("a stroke with an effect", &plain, shadowed.clone(), (-5.0, 5.0)),
+        ("a stroke with an effect beside an outlined one", &beside, shadowed, (-5.0, 5.0)),
+        ("a stroke past the outline limit", &plain, dashed, (-5.0, 5.0)),
+        ("an outlined stroke", &plain, stroked_art(&wide, 2.0, |_| {}), (-5.0, 5.0)),
+    ];
+    let weight = stroke(2.0);
+    let mut even = weight.clone();
+    even.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }));
+    let doc = Document::new(200.0, 200.0);
+    let track = line(0.0, 0.0, 100.0, 0.0);
+    let mask_box = |art: &Node, mask: &Node, scale: ArtScale, st: &StrokeLayer| {
+        let art = art.clone().with_mask(Some(Box::new(OpacityMask::new(mask.clone(), true))));
+        let pieces = stroke_pieces(&doc, &art_brush(art, scale), &track, st);
+        let [piece] = pieces.as_slice() else { panic!("one piece of art") };
+        piece.extras().mask.as_deref().and_then(|m| m.art.geometric_bounds()).expect("a linked mask")
+    };
+    // An art unit past the ends is as long as one across: 2 pt, times the 10 of the length when proportional.
+    for (scale, unit) in [(ArtScale::Stretch, 2.0), (ArtScale::Proportional, 20.0)] {
+        for (how, st) in [("no profile", &weight), ("an even profile", &even)] {
+            for (name, art, mask, (before, after)) in &cases {
+                let got = mask_box(art, mask, scale, st);
+                assert!(near(got.x0, before * unit, 0.05) && near(got.x1, 100.0 + after * unit, 0.05), "{name}, {how}, {scale:?}: {got:?}");
+            }
+            // The image is 10 units long and centered 3 units past the end.
+            let got = mask_box(&plain, &image, scale, st);
+            assert!(near(got.x0, 100.0 - 2.0 * unit, 0.01) && near(got.x1, 100.0 + 8.0 * unit, 0.01), "an image, {how}, {scale:?}: {got:?}");
+        }
+    }
+}
+
+/// On a straight run with an even width profile, a round-cap dot in a linked mask stays beside a line
+/// that goes past the ends of the art, and a retained stroke of the art itself stays where the brush
+/// stretches it, with the mask and without.
+#[test]
+fn a_linked_mask_past_the_ends_keeps_its_dots_and_the_arts_strokes() {
+    let shadow = || vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+    let mut dotted = line(-5.0, 0.0, 15.0, 0.0);
+    dotted.move_to((13.0, 1.0));
+    dotted.close_path();
+    let mask = stroked_art(&dotted, 2.0, |s| {
+        s.cap = LineCap::Round;
+        s.effects.push(shadow());
+    });
+    let mut frame = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, -2.0, 10.0, 2.0)), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut frame.kind {
+        *clipping = true;
+    }
+    let beside = stroked_art(&line(11.0, -2.0, 11.0, 2.0), 1.0, |s| s.effects.push(shadow()));
+    let art = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(frame), Arc::new(beside)], clip: true });
+    let mut even = stroke(1.0);
+    even.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }));
+    let doc = Document::new(200.0, 200.0);
+    let track = line(0.0, 0.0, 100.0, 0.0);
+    let masked = art.clone().with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+    let [plain, masked] = [art, masked].map(|art| stroke_pieces(&doc, &art_brush(art, ArtScale::Stretch), &track, &even));
+    for pieces in [&plain, &masked] {
+        let kept = kept_strokes(pieces);
+        let [(path, _)] = kept.as_slice() else { panic!("one stroke in the art: {pieces:#?}") };
+        let at = kurbo::Shape::bounding_box(path);
+        assert!(near(at.x0, 110.0, 1e-6) && near(at.x1, 110.0, 1e-6), "{at:?}");
+    }
+    let [piece] = masked.as_slice() else { panic!("one piece of art") };
+    let mask = piece.extras().mask.as_deref().expect("a linked mask");
+    let kept = kept_strokes(std::slice::from_ref(mask.art.as_ref()));
+    let [(path, _)] = kept.as_slice() else { panic!("one stroke in the mask") };
+    let starts: Vec<Point> = craft_geom::PathData::from_bezpath(path).subpaths.iter().map(|sp| sp.anchors[0].p).collect();
+    let [start, dot] = starts.as_slice() else { panic!("a line and a dot: {starts:?}") };
+    assert!(start.distance(Point::new(-5.0, 0.0)) < 1e-6 && dot.distance(Point::new(103.0, 1.0)) < 1e-6, "{starts:?}");
+}
+
+/// A linked mask's path and compound path gradients move with objects wholly past the end of the art.
+/// Only contours whose anchors and handles straddle an end need sampling.
+#[test]
+fn a_linked_mask_maps_gradients_past_the_end_and_skips_sampling_inside_contours() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+
+    let outside = Rect::new(10.0, -2.0, 15.0, 2.0);
+    let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]));
+    gradient.pin(outside);
+    let appearance = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0);
+    let mut even = stroke(1.0);
+    even.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }));
+    let doc = Document::new(200.0, 200.0);
+    let track = line(0.0, 0.0, 100.0, 0.0);
+    let place = |mask| {
+        let art = rect_art(10.0, 4.0).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        warp::DENSE_POINTS.set(0);
+        let pieces = stroke_pieces(&doc, &art_brush(art, ArtScale::Stretch), &track, &even);
+        let [piece] = pieces.as_slice() else { panic!("one piece of art") };
+        (piece.extras().mask.as_deref().expect("a linked mask").art.clone(), warp::DENSE_POINTS.get())
+    };
+
+    let place_path = |path| place(Node::path(NodeId(1), path, appearance.clone()));
+    let path = shapes::rectangle(outside);
+    let child = Arc::new(Node::path(NodeId(2), path.clone(), Appearance::default()));
+    let mut compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![child], rule: Default::default() });
+    compound.appearance = appearance.clone().into();
+    let (placed_compound, compound_samples) = place(compound);
+    assert!(matches!(placed_compound.kind, NodeKind::Compound { .. }));
+    for (placed, sampled) in [place_path(path.clone()), (placed_compound, compound_samples)] {
+        assert_eq!(sampled, 0);
+        let bounds = placed.geometric_bounds().expect("mask bounds");
+        assert!(near(bounds.x0, 100.0, 1e-6) && near(bounds.x1, 105.0, 1e-6), "{bounds:?}");
+        let Paint::Gradient(g) = &placed.appearance.fill().expect("a fill").paint else { panic!("a gradient fill") };
+        let geom = g.geom.expect("a placed gradient");
+        assert!(near(geom.start.x, bounds.x0, 1e-6) && near(geom.end.x, bounds.x1, 1e-6), "{geom:?}");
+    }
+
+    let mut crossing = shapes::rectangle(Rect::new(8.0, -1.0, 12.0, 1.0));
+    let (_, sampled) = place_path(crossing.clone());
+    // Four corners and two cuts where the horizontal edges cross the art's right end.
+    assert_eq!(sampled, 6);
+    crossing.subpaths.extend(shapes::rectangle(Rect::new(1.0, -1.0, 9.0, 1.0)).subpaths);
+    crossing.subpaths.extend(path.subpaths);
+    let (placed, with_extra) = place_path(crossing);
+    assert_eq!(placed.path_data().expect("a mask path").subpaths.len(), 3);
+    assert_eq!(with_extra, sampled);
+
+    let mut handle_crosses = BezPath::new();
+    handle_crosses.move_to((12.0, 0.0));
+    handle_crosses.curve_to((9.0, 0.0), (15.0, 0.0), (15.0, 0.0));
+    let handle_crosses = craft_geom::PathData::from_bezpath(&handle_crosses);
+    assert!(handle_crosses.bounds().expect("curve bounds").x0 > outside.x0);
+    assert!(place_path(handle_crosses).1 > 0);
+
+    let points = [Point::new(13.0, 0.0); 3];
+    let coincident = craft_geom::SubPath::polyline(&points, true);
+    let (placed, sampled) = place_path(craft_geom::PathData::new(vec![coincident]));
+    assert_eq!(sampled, 0);
+    let [contour] = placed.path_data().expect("a mask path").subpaths.as_slice() else { panic!("one coincident contour") };
+    assert_eq!(contour.anchors.len(), points.len());
+    assert!(contour.anchors.iter().all(|a| near(a.p.x, 103.0, 1e-6)));
+}
+
 /// The stroke of a linked mask outlines and stretches with its fill-only owner.
 #[test]
 fn a_linked_mask_on_a_fill_only_path_outlines_its_stroke() {
