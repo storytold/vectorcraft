@@ -450,6 +450,111 @@ fn a_name_given_its_extension_writes_at_once_when_no_file_is_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another program creates the picked file while the options dialog after the save panel is open:
+/// its OK asks before replacing that file. Cancel leaves the file as it was, and OK replaces it.
+fn assert_asks_about_a_file_created_meanwhile(tag: &str, cmd: &str, typed: &str, streams: bool) {
+    let (mut app, picker, dir) = on_disk(tag);
+    if streams {
+        app.services.stream_shared = Some(Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+            std::fs::File::create(p).and_then(|mut f| fill(&mut f)).map_err(|e| e.to_string())
+        }));
+    }
+    app.run("select.all", json!({})).unwrap();
+    for proceed in [false, true] {
+        save_with(&mut app, &picker, cmd, json!({}), (&in_dir(&dir, typed), None));
+        let path = dialog_path(&app).expect("the options dialog is open");
+        std::fs::write(&path, b"another program's file").unwrap();
+        answer_top(&mut app, &[], true);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd} {typed}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd} {typed}: nothing is written while it asks");
+        answer_replace(&mut app, proceed);
+        let kept = std::fs::read(&path).unwrap() == b"another program's file";
+        assert_eq!(kept, !proceed, "{cmd} {typed}, OK: {proceed}");
+        if !proceed {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_export_asks_about_a_file_created_while_its_options_are_open() {
+    assert_asks_about_a_file_created_meanwhile("meanwhile-export", "document.exportSelection", "card.png", false);
+    assert_asks_about_a_file_created_meanwhile("meanwhile-export-bare", "document.exportSelection", "card", false);
+}
+
+#[test]
+fn save_as_asks_about_a_file_created_while_its_options_are_open() {
+    assert_asks_about_a_file_created_meanwhile("meanwhile-save", "file.saveAs", "card.vectorcraft", false);
+    assert_asks_about_a_file_created_meanwhile("meanwhile-stream", "file.saveAs", "card.vectorcraft", true);
+}
+
+/// View PDF after Saving opens nothing while the save asks about another program's file, and the PDF
+/// once OK has written it.
+#[test]
+fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
+    let (mut app, _, dir) = on_disk("meanwhile-view");
+    let path = in_dir(&dir, "card.pdf");
+    vectorcraft_engine::cmd::fileio::expect_new(&path);
+    std::fs::write(&path, b"another program's file").unwrap();
+    let params = json!({"path": path, "viewAfterSaving": true});
+    io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::SaveAs, params).unwrap();
+    crate::background::wait_all(&mut app);
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]));
+    assert_eq!(app.pending_url, None, "another program's file is not opened");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    assert!(app.pending_url.as_deref().is_some_and(|url| url.ends_with("/card.pdf")), "{:?}", app.pending_url);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name picked for an export that is canceled in its options is an ordinary name again: an export
+/// given that path replaces the file another program puts there later, without asking.
+#[test]
+fn a_canceled_export_leaves_no_name_to_ask_about() {
+    let (mut app, picker, dir) = on_disk("meanwhile-canceled");
+    app.run("select.all", json!({})).unwrap();
+    save_with(&mut app, &picker, "document.exportSelection", json!({}), (&in_dir(&dir, "card.png"), None));
+    let path = dialog_path(&app).expect("the options dialog is open");
+    let id = open_dialogs(&app).pop().unwrap().id;
+    cancel_dialog(&mut app, id);
+    std::fs::write(&path, b"another program's file").unwrap();
+    let r = app.run("file.exportAs", json!({"format": "png", "path": path})).unwrap();
+    assert!(r.get("pending").is_none(), "{r}");
+    assert_eq!(std::fs::read(&path).unwrap()[1..4], *b"PNG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export of several files asks about one that another program creates while the ones before it
+/// are written. OK replaces that one and leaves the finished files alone.
+#[test]
+fn an_export_asks_about_a_later_file_created_while_the_first_is_written() {
+    let (mut app, _, dir) = on_disk("meanwhile-later");
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let writes = Rc::new(RefCell::new(0));
+    let count = writes.clone();
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        *count.borrow_mut() += 1;
+        if p.ends_with("Art-Artboard-1.png") {
+            std::fs::write(p.replace("Art-Artboard-1.png", "Art-B.png"), b"another program's file").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let (first, second) = (in_dir(&dir, "Art-Artboard-1.png"), in_dir(&dir, "Art-B.png"));
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "path": in_dir(&dir, "Art.png")})).unwrap();
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![second.clone()]));
+    assert_eq!(std::fs::read(&second).unwrap(), b"another program's file");
+    let written = std::fs::read(&first).unwrap();
+    assert_eq!(written[1..4], *b"PNG");
+    answer_replace(&mut app, true);
+    assert_eq!(std::fs::read(&second).unwrap()[1..4], *b"PNG", "OK replaces it");
+    assert_eq!(std::fs::read(&first).unwrap(), written);
+    assert_eq!(*writes.borrow(), 2, "the finished file is not written again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Save a Copy, Export Selection, Export for Office and Export As's OK ask the same way before
 /// replacing a file that a name given its extension names, and the question's OK writes it.
 #[test]
