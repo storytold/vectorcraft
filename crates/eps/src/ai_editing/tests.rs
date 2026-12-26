@@ -19456,24 +19456,62 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
 }
 
 /// An image keeps its Transform where applying it would make room for the shadow of the image above it
-/// but leave a path above them out: the shadow is left out alone, with the warning.
+/// but leave a path above them out, or not make enough room for the shadow beside a path of two parts in
+/// that image's opacity mask: the shadow is left out alone, with the warning.
 #[test]
 fn a_transform_stays_live_where_a_shadow_would_cost_a_path() {
-    let mut doc = Document::new(200.0, 100.0);
-    for effects in [vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}))], vec![drop_shadow()]] {
-        let photo = warped_photo(&mut doc, effects);
-        put(&mut doc, photo);
+    for in_mask in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let below = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}))]);
+        put(&mut doc, below);
+        let above = warped_photo(&mut doc, vec![drop_shadow()]);
+        let mut path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        if in_mask {
+            path.subpaths.extend(shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)).subpaths);
+        }
+        let path = Node::path(doc.alloc_id(), path, Appearance::basic(solid(SKY), Paint::None, 0.0));
+        if in_mask {
+            put(&mut doc, with_mask(above, path));
+        } else {
+            put(&mut doc, above);
+            put(&mut doc, path);
+        }
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        // The shadow takes two objects, and the Transform with its copy one.
+        let out = export_within(&doc, &opts(), all - 2).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{in_mask}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{in_mask}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(kept[..2], [1, 0], "{in_mask}: {:#?}", lines(&back));
+        assert_eq!(kept.len(), if in_mask { 2 } else { 3 }, "{in_mask}: {:#?}", lines(&back));
     }
-    let path = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), SKY);
-    put(&mut doc, path);
-    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-    // The shadow takes two objects, and the Transform with its copy one.
-    let out = export_within(&doc, &opts(), all - 2).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
-    assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
-    let (back, _) = crate::ai_alone(&out.program).unwrap();
+}
+
+/// An image keeps its Transform beside a shadowed image without room for its shadow where an image in
+/// the opacity mask of a symbol no instance uses has a Transform after a blur, which would be lost.
+#[test]
+fn a_blur_in_an_unused_symbol_keeps_the_transforms_live() {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    let mut doc = photo_doc(|d| warped_photo(d, vec![moved()]));
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, above);
+    let mut inside = image_node(&mut doc, ImageBlob::png(seeded_png(3, (4, 4))), (4, 4), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None);
+    inside.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0})), moved()];
+    let art = masked_square(&mut doc, inside);
+    doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(2 * large + 2 * small - 1));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
     let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
-    assert_eq!(kept, [1, 0, 0], "{:#?}", lines(&back));
+    assert_eq!(kept, [1, 0], "{:#?}", lines(&back));
+    let symbol = back.symbols.iter().find(|s| s.name == "Unused").expect("the unused symbol");
+    let mask = mask_art_in(&symbol.art).expect("its opacity mask");
+    assert_eq!(images_under(&mask).iter().map(|n| n.appearance.effects.len()).collect::<Vec<_>>(), [2], "{mask:?}");
 }
 
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,

@@ -284,9 +284,11 @@ pub(super) enum ImageEffects {
     /// Those with shadows, glows, feathers, blurs and Transforms, and with a Warp beside the others.
     All,
     /// Those with shadows, glows, feathers and blurs alone, for one of them that the others left no
-    /// room for its effects ([`Writer::image_effects_short`]).
-    RasterTried,
-    /// The same as [`Self::All`], where [`Self::RasterTried`] left other art without room.
+    /// room for its effects ([`Writer::image_effects_short`]): how many objects lost their effects then
+    /// ([`Writer::effects_left_out`]).
+    RasterTried(usize),
+    /// The same as [`Self::All`], where [`Self::RasterTried`] left other art without room, or no fewer
+    /// objects without their effects.
     AllAgain,
     /// Those with shadows, glows, feathers and blurs alone.
     Raster,
@@ -1083,7 +1085,7 @@ impl<'a> Writer<'a> {
     /// and blurs of images without them. Where they were given up only for such an effect of another
     /// image, they are kept instead. `None` when no image was written with effects.
     fn fewer_image_effects(&self) -> Option<ImageEffects> {
-        if self.image_effects == ImageEffects::RasterTried {
+        if matches!(self.image_effects, ImageEffects::RasterTried(_)) {
             return Some(ImageEffects::AllAgain);
         }
         if self.image_shapes_written {
@@ -1102,16 +1104,24 @@ impl<'a> Writer<'a> {
     /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
     /// objects each, left art out for the object limit with nothing else written in its place
     /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
-    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count. So too where Transforms and
-    /// Warps left no room for the shadows, glows, feathers and blurs of another image
-    /// ([`Self::image_effects_short`]), unless an image with Transforms or a Warp has such effects too,
-    /// which it would lose.
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
-        if self.left_out.saturating_sub(self.replaced) > self.missing_anchors {
-            return self.fewer_image_effects();
-        }
+        let left_out = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
+        self.fewer_image_effects().filter(|_| left_out)
+    }
+
+    /// The images that may keep their effects when the data, whose layers and definitions are all
+    /// written, is written again for the shadows, glows, feathers and blurs of an image: without the
+    /// Transforms and Warps that left no room for them ([`Self::image_effects_short`]), unless an image
+    /// with Transforms or a Warp has such effects too, which it would lose; then with them again, where
+    /// no fewer objects are left without their effects.
+    pub(super) fn image_effects_tried(&self) -> Option<ImageEffects> {
         let short = self.image_shapes_written && self.image_effects_short > 0 && self.shaped_effects == 0;
-        (short && self.image_effects == ImageEffects::All).then_some(ImageEffects::RasterTried)
+        match self.image_effects {
+            ImageEffects::All => short.then_some(ImageEffects::RasterTried(self.effects_left_out)),
+            ImageEffects::RasterTried(before) => (self.effects_left_out >= before).then_some(ImageEffects::AllAgain),
+            _ => None,
+        }
     }
 
     /// Whether `more` would fit within the limits if the images with Transforms or a Warp written so far
