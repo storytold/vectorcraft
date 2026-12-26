@@ -42,7 +42,12 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
+    // The group carries the attributes. The object keeps tool data and slice options so the slice
+    // follows the object's bounds without the marks.
     crate::reshape::move_attributes(&mut object, &mut g);
+    if g.extras().slice.is_some() {
+        object.extras_mut().slice = g.extras_mut().slice.take();
+    }
     if let Some(ch) = g.children_mut() {
         *ch = vec![Arc::new(object), Arc::new(marks)];
     }
@@ -54,7 +59,7 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, shapes};
     use serde_json::json;
-    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    use vectorcraft_doc::{Appearance, Effect, NodeId, SliceOptions};
 
     #[test]
     fn the_marks_surround_the_object_and_follow_it() {
@@ -81,6 +86,24 @@ mod tests {
         let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
         assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
         assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
+    }
+
+    #[test]
+    fn crop_marks_group_carries_attributes_and_the_object_keeps_its_slice() {
+        let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
+        n.edit_attrs(|attrs| {
+            attrs.svg_id = Some("art".into());
+            attrs.url = "https://example.com/art".into();
+        });
+        n.extras_mut().slice = Some(Box::new(SliceOptions { name: "art-slice".into(), ..Default::default() }));
+        n.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+
+        let art = crop_marks_art(&n).unwrap();
+        let [object, _] = art.children().unwrap().as_slice() else { panic!() };
+        assert_eq!(art.extras().attrs, n.extras().attrs);
+        assert!(art.extras().slice.is_none());
+        assert_eq!(object.extras().slice, n.extras().slice);
+        assert!(object.extras().attrs.is_none());
     }
 
     /// A locked layer stays locked in the group with its marks.

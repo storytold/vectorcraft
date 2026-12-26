@@ -108,6 +108,51 @@ fn an_image_map_follows_the_outlines_of_expanded_pieces() {
     assert_eq!((map.matches("rect https://example.com/round ").count(), map.contains("poly ")), (1, false), "{map}");
 }
 
+/// A line whose stroke the image shows makes the area a rectangle. A line outside the artboard or
+/// without a stroke leaves the square's polygon.
+#[test]
+fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ImageMap, Node};
+
+    let areas = |line_y, appearance| {
+        let mut s = session();
+        s.edit("Insert", |d, _| {
+            let mut path = shapes::line(Point::new(5.0, line_y), Point::new(15.0, line_y));
+            path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
+            let mut node = Node::path(d.alloc_id(), path, appearance);
+            node.edit_attrs(|attrs| {
+                attrs.url = "https://example.com/path".into();
+                attrs.image_map = ImageMap::Polygon;
+            });
+            d.insert(Some(d.layers[0].id), 0, node).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        String::from_utf8(b64(&r["linked"][0])).unwrap()
+    };
+
+    let map = areas(5.0, Appearance::default_art());
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
+
+    let map = areas(100.0, Appearance::default_art());
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    // The path of the line is 2 pt below the artboard and its stroke reaches 4 pt.
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let map = areas(42.0, Appearance::basic(red.clone(), red.clone(), 8.0));
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
+
+    let map = areas(5.0, Appearance::basic(red, Paint::None, 0.0));
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+}
+
 /// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
 /// the same art outside a symbol does. So does the area of a group that holds the instance.
 #[test]

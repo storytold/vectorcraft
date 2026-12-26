@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use craft_geom::Rect;
 use kurbo::{PathEl, Shape};
 use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, SymbolBoxes};
+use vectorcraft_render::effects;
 
 /// Where the image map goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,7 +134,7 @@ fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut 
     {
         if may_link(href) {
             let mut outlines = vec![];
-            let outlined = shape == ImageMap::Polygon && polygons(n, region, 0.5 / scale, &mut outlines);
+            let outlined = shape == ImageMap::Polygon && polygons(n, region, 0.5 / scale, None, &mut outlines);
             // Where the image shows only strokes, no outline is in it.
             let shapes: Vec<Outline> = if outlined && !outlines.is_empty() {
                 outlines.into_iter().map(|pts| Outline::Poly(pts.into_iter().map(|p| px(p.x, p.y)).collect())).collect()
@@ -155,19 +156,31 @@ fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut 
 /// The most polygons one object makes; the area of an object with more is a rectangle.
 const MAX_POLYGONS: usize = 64;
 
-/// Adds the different outlines of `n` that `region` shows to `all`: those of a path ([`subpaths`]), of
-/// the paths in a compound path or group, such as the pieces an expanded object became, and of the
-/// clipping path of a clip group. `false` when the area of `n` is its bounds: for another kind of
-/// object, a path without an outline, a group that holds one of them, and past [`MAX_POLYGONS`].
-fn polygons(n: &Node, region: Rect, tolerance: f64, all: &mut Vec<Vec<kurbo::Point>>) -> bool {
+/// Adds the distinct polygon outlines in `region` from a path, the paths in a compound path or group,
+/// or the clipping path of a clip group. `stroke` is how far the strokes of an enclosing object reach
+/// from these paths, `None` when it has none. Subpaths that cannot form polygons are skipped unless
+/// stroked. Returns `false` for one of them whose stroke `region` shows, a path without a drawn
+/// subpath, an unsupported object, or more than [`MAX_POLYGONS`] outlines. The caller uses bounds on
+/// failure or when no outlines are added.
+fn polygons(n: &Node, region: Rect, tolerance: f64, stroke: Option<f64>, all: &mut Vec<Vec<kurbo::Point>>) -> bool {
+    let strokes = n.appearance.items.iter().any(|item| !item.is_fill() && effects::paints(item));
+    let stroke = if strokes { Some(stroke.unwrap_or(0.0).max(n.appearance.outset())) } else { stroke };
     match &n.kind {
         NodeKind::Path { path, .. } => {
             let outlines = subpaths(&path.to_bezpath(), tolerance);
             if outlines.is_empty() {
                 return false;
             }
-            for pts in outlines.into_iter().filter(|pts| bounds(pts).is_some_and(|b| b.overlaps(region))) {
-                if !all.contains(&pts) {
+            for pts in outlines {
+                let Some(b) = bounds(&pts) else { continue };
+                if !matches!(pts.as_slice(), [first, second, rest @ ..] if rest.iter().any(|p| p != first && p != second)) {
+                    // Overlap includes bounds with zero width or height.
+                    if stroke.is_some_and(|reach| b.inflate(reach, reach).overlaps(region)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if b.overlaps(region) && !all.contains(&pts) {
                     all.push(pts);
                 }
                 if all.len() > MAX_POLYGONS {
@@ -176,8 +189,8 @@ fn polygons(n: &Node, region: Rect, tolerance: f64, all: &mut Vec<Vec<kurbo::Poi
             }
             true
         }
-        NodeKind::Group { children, clip: true } => children.first().is_some_and(|clip| polygons(clip, region, tolerance, all)),
-        NodeKind::Group { .. } | NodeKind::Compound { .. } => n.drawn_children().all(|c| polygons(c, region, tolerance, all)),
+        NodeKind::Group { children, clip: true } => children.first().is_some_and(|clip| polygons(clip, region, tolerance, stroke, all)),
+        NodeKind::Group { .. } | NodeKind::Compound { .. } => n.drawn_children().all(|c| polygons(c, region, tolerance, stroke, all)),
         _ => false,
     }
 }
@@ -189,8 +202,8 @@ fn bounds(pts: &[kurbo::Point]) -> Option<Rect> {
     Some(pts.iter().fold(start, |b, p| Rect::new(b.x0.min(p.x), b.y0.min(p.y), b.x1.max(p.x), b.y1.max(p.y))))
 }
 
-/// Each subpath of `path` as straight segments within `tolerance`, without those of fewer than three
-/// points.
+/// Each drawn subpath of `path` as straight segments within `tolerance`. Skips lone moves and
+/// removes consecutive duplicate points and repeated closing points.
 fn subpaths(path: &kurbo::BezPath, tolerance: f64) -> Vec<Vec<kurbo::Point>> {
     let mut all: Vec<Vec<kurbo::Point>> = vec![];
     kurbo::flatten(path.path_elements(tolerance), tolerance, |el| match el {
@@ -202,13 +215,13 @@ fn subpaths(path: &kurbo::BezPath, tolerance: f64) -> Vec<Vec<kurbo::Point>> {
         }
         _ => {}
     });
+    all.retain(|pts| pts.len() > 1);
     for pts in &mut all {
         pts.dedup();
         if pts.len() > 1 && pts.first() == pts.last() {
             pts.pop();
         }
     }
-    all.retain(|pts| pts.len() >= 3);
     all
 }
 
