@@ -952,23 +952,26 @@ fn optical_center_counts_pattern_paint() {
     run(&mut s, "object.align", align.clone());
     assert!(em(&s, member).center().distance(target) < 1e-6, "a defined pattern with no artwork draws nothing");
 
-    for (fill, case) in [(vectorcraft_color::Paint::None, "unpainted"), (pattern_paint("Test tile"), "self-referencing")] {
-        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
-        let tile = Node::path(doc.alloc_id(), path, vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0));
-        doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
-        run(&mut s, "object.align", align.clone());
-        let center = em(&s, member).center();
-        assert!(close(center.x, 300.0) && close(center.y, 300.0), "{case} tile: {center:?}");
-    }
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let unpainted = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+    let tile = Node::path(doc.alloc_id(), path, unpainted);
+    doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
+    run(&mut s, "object.align", align.clone());
+    assert!(em(&s, member).center().distance(target) < 1e-6, "an unpainted tile draws nothing");
 
     let mut tile = node_mut(&mut s, member).clone();
     tile.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     tile.id = doc.alloc_id();
     doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
-    run(&mut s, "object.align", align);
+    run(&mut s, "object.align", align.clone());
     assert!(em(&s, member).center().distance(painted.center()) < 1e-6, "the tile has artwork");
+
+    let flat = vectorcraft_color::Paint::Pattern { pattern: "Test tile".into(), xf: craft_geom::Affine::scale(0.0) };
+    node_mut(&mut s, group).appearance.set_fill(flat);
+    run(&mut s, "object.align", align);
+    assert!(em(&s, member).center().distance(target) < 1e-6, "a pattern placed without an inverse draws nothing");
 }
 
 #[test]

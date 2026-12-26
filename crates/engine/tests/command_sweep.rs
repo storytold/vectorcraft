@@ -425,6 +425,7 @@ const DOCUMENT_PARTS: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
     ("svgInteractivity.info", "files"),
     ("addon.cleanup.rejoin", "paths"),

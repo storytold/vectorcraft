@@ -372,6 +372,8 @@ impl LibrarySurfaces {
         let mut pictures = pictures::Pictures::new(limit);
         let mut library = Library::new(limit);
         let mut source = |first: usize, warnings: &mut Vec<String>| -> Result<Source, String> {
+            // A canceled export prepares no more materials.
+            vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
             let part = &parts[first];
             match &part.surface {
                 Some(_) if texture(first).is_some() => Err("A 3D part has both a library material and mapped artwork".into()),

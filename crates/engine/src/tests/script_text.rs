@@ -410,6 +410,9 @@ fn hidden_or_locked_type_is_not_edited() {
             "r.size = 30;",
             "r.contents = 'xyz';",
             "r.characters.add('!');",
+            "r.changeCaseTo(CaseChangeType.UPPERCASE);",
+            "r.duplicate();",
+            "r.characters[0].move(t);",
             "r.justification = Justification.CENTER;",
             "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(r);",
             "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(t);",
@@ -660,9 +663,9 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textSelection;");
-    assert!(e.contains("TextFrame.textSelection is not available yet"), "{e}");
-    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textSelection;");
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
+    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
     assert!(e.contains("TextRange.kerning is not available yet"), "{e}");
@@ -671,6 +674,239 @@ fn members_not_built_yet_throw_after_the_stale_check() {
             format!("var r = app.activeDocument.textFrames[0].textRange; vc.run('text.setText', {{id: {}, text: 'other'}}); {member};", id.0);
         let e = failure(&mut s, &source);
         assert!(e.contains("Stale text range"), "{member}: {e}");
+    }
+}
+
+/// `changeCaseTo` changes the range's characters with Type › Change Case, reading the words and
+/// sentences around them, and the ranges made before keep their text.
+#[test]
+fn change_case_to_changes_the_case_of_the_ranges_characters() {
+    let (mut s, id) = doc_with("hello world. good DAY");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, w = r.words[1], k = r.words[2];\
+         vc.log(typeof r.words[0].changeCaseTo(CaseChangeType.UPPERCASE)); vc.log(r.contents);\
+         r.changeCaseTo(CaseChangeType.TITLECASE); vc.log(r.contents);\
+         r.changeCaseTo(CaseChangeType.LOWERCASE); vc.log(r.contents);\
+         w.changeCaseTo(CaseChangeType.SENTENCECASE); k.changeCaseTo(CaseChangeType.SENTENCECASE); vc.log(r.contents);\
+         vc.log([w.contents, k.contents, k.start]);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!("undefined"),
+            json!("HELLO world. good DAY"),
+            json!("Hello World. Good Day"),
+            json!("hello world. good day"),
+            json!("hello world. Good day"),
+            json!(["world.", "Good", 13]),
+        ]
+    );
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, id), "hello world. good DAY");
+}
+
+/// Upper case can be longer: `ß` becomes `SS`.
+#[test]
+fn ranges_follow_a_case_change_that_changes_the_texts_length() {
+    let (mut s, id) = doc_with("stra\u{DF}e ende");
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, a = r.words[0], b = r.words[1];\
+         a.changeCaseTo(CaseChangeType.UPPERCASE); vc.log([a.contents, a.length, b.contents, b.start]);",
+    );
+    assert_eq!(out, [json!(["STRASSE", 7, "ende", 8])]);
+    assert_eq!(plain(&s, id), "STRASSE ende");
+    // The ranges inside the changed one keep their own characters.
+    let (mut s, id) = doc_with("a stra\u{DF}e ende\u{DF} \u{1F600}b");
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, w = r.words, a = w[1], b = w[2], c = w[3];\
+         r.changeCaseTo(CaseChangeType.UPPERCASE); vc.log([a.contents, a.start, b.contents, b.start, c.contents, c.start, r.length]);",
+    );
+    assert_eq!(out, [json!(["STRASSE", 2, "ENDESS", 10, "\u{1F600}B", 17, 20])]);
+    assert_eq!(plain(&s, id), "A STRASSE ENDESS \u{1F600}B");
+}
+
+#[test]
+fn change_case_to_makes_no_undo_step_when_nothing_changes_and_refuses_other_types() {
+    let (mut s, id) = doc_with("abc");
+    let before = undo_steps(&s);
+    log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, none = r.characters[0]; none.length = 0;\
+         r.changeCaseTo(CaseChangeType.LOWERCASE); none.changeCaseTo(CaseChangeType.UPPERCASE);",
+    );
+    assert_eq!((plain(&s, id), undo_steps(&s)), ("abc".to_string(), before));
+    for bad in ["", "null", "'upper'", "'UPPERCASE'", "1", "Justification.LEFT"] {
+        let e = failure(&mut s, &format!("app.activeDocument.textFrames[0].textRange.changeCaseTo({bad});"));
+        assert!(e.contains("type must be a CaseChangeType value"), "{bad}: {e}");
+    }
+    assert_eq!((plain(&s, id), undo_steps(&s)), ("abc".to_string(), before));
+}
+
+/// The copy goes directly after the range, or before or after the relative object, and the range
+/// still holds its own text only.
+#[test]
+fn duplicate_puts_a_copy_after_the_range_or_at_the_relative_object() {
+    let (mut s, id) = doc_with("one two");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, o = r.words[0];\
+         var c = o.duplicate(); vc.log(t.contents); vc.log([c.typename, c.contents, c.start, o.contents, o.start]);\
+         o.duplicate(r.words[1], ElementPlacement.PLACEBEFORE); vc.log(t.contents);\
+         o.duplicate(t); vc.log(t.contents);\
+         var f = o.duplicate(t, ElementPlacement.PLACEATBEGINNING); vc.log(t.contents);\
+         vc.log([f.contents, f.start, o.contents, o.start, c.contents, c.start]);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!("oneone two"),
+            json!(["TextRange", "one", 3, "one", 0]),
+            json!("oneone onetwo"),
+            json!("oneone onetwoone"),
+            json!("oneoneone onetwoone"),
+            json!(["one", 0, "one", 3, "one", 6]),
+        ]
+    );
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, id), "one two");
+}
+
+#[test]
+fn duplicate_keeps_character_and_paragraph_attributes() {
+    let (mut s, id) = doc_with("a\u{1F600} cd");
+    log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.words[0].size = 30; r.words[0].duplicate(r);");
+    let runs = [("a\u{1F600}", 30.0), (" cd", 12.0), ("a\u{1F600}", 30.0)].map(|(t, size)| (t.to_string(), size));
+    assert_eq!(sizes(&s, id), runs);
+
+    let (mut s, id) = doc_with("a\nb");
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, p = r.paragraphs[0]; p.justification = Justification.RIGHT;\
+         p.duplicate(); var all = []; for (var i = 0; i < r.paragraphs.length; i++) all.push(r.paragraphs[i].justification); vc.log(all);",
+    );
+    assert_eq!(out, [json!(["Justification.RIGHT", "Justification.RIGHT", "Justification.LEFT"])]);
+    assert_eq!(plain(&s, id), "a\na\nb");
+}
+
+/// Moving a range takes its text away where it was and gives the range in its new place, as one
+/// step for `app.undo()`.
+#[test]
+fn move_puts_the_text_at_the_relative_object_in_one_step() {
+    let (mut s, id) = doc_with("one two three");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, w = r.words[0], k = r.words[2];\
+         var m = w.move(t, ElementPlacement.PLACEAFTER); vc.log(t.contents);\
+         vc.log([m.contents, m.start, w.contents, w.start, k.start]);\
+         m = m.move(t, ElementPlacement.PLACEATBEGINNING); vc.log([t.contents, m.contents, m.start]);\
+         m.move(t); app.undo(); vc.log(t.contents);",
+    );
+    assert_eq!(out, [json!(" two threeone"), json!(["one", 10, "", 0, 5]), json!(["one two three", "one", 0]), json!("one two three")]);
+    let before = undo_steps(&s);
+    // Moving a range to its own start or end changes nothing.
+    log(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; if (w.move(w).contents !== 'two') throw 'moved';");
+    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    let e = failure(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; w.move(w.characters[0]);");
+    assert!(e.contains("cannot move into its own text"), "{e}");
+    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    // A move that leaves the text reading the same is a step too.
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; t.contents = 'aa'; t.textRange.characters[0].move(t); vc.log(t.contents);\
+         app.undo(); vc.log(t.contents); app.undo(); vc.log(t.contents);",
+    );
+    assert_eq!(out, [json!("aa"), json!("aa"), json!("one two three")]);
+}
+
+/// Text put next to a range does not join it, so one relative object serves several moves.
+#[test]
+fn text_put_next_to_a_range_does_not_join_it() {
+    let (mut s, id) = doc_with("a\nb\nc\n");
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.textFrames[0].textRange.paragraphs, a = p[0], b = p[1], c = p[2];\
+         c.move(a, ElementPlacement.PLACEBEFORE); b.move(a, ElementPlacement.PLACEBEFORE); vc.log([a.contents, a.start]);\
+         a.duplicate(a, ElementPlacement.PLACEAFTER); vc.log([a.contents, a.start]);",
+    );
+    assert_eq!(out, [json!(["a\r", 4]), json!(["a\r", 4])]);
+    assert_eq!(plain(&s, id), "c\nb\na\na\n");
+}
+
+/// Text put inside a range joins it, also when it is a copy of the range itself, and the copy's
+/// range holds the copy only.
+#[test]
+fn a_range_duplicated_inside_itself_takes_the_copy_in() {
+    let (mut s, id) = doc_with("abc d");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], w = t.textRange.words[0], d = t.textRange.words[1];\
+         var c = w.duplicate(w.characters[0]); vc.log([c.contents, c.start, w.contents, w.start, d.contents, d.start]);",
+    );
+    assert_eq!(out, [json!(["abc", 1, "aabcbc", 0, "d", 7])]);
+    assert_eq!(plain(&s, id), "aabcbc d");
+}
+
+/// The paragraph after the one a move takes away keeps its own attributes.
+#[test]
+fn moving_a_paragraph_leaves_the_attributes_of_the_one_after_it() {
+    let (mut s, id) = doc_with("a\nb\nc");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], p = t.textRange.paragraphs; p[0].characters[0].justification = Justification.RIGHT;\
+         p[2].justification = Justification.CENTER; p[0].move(p[2], ElementPlacement.PLACEBEFORE);\
+         p = t.textRange.paragraphs; var all = []; for (var i = 0; i < p.length; i++) all.push(p[i].characters[0].justification); vc.log(all);",
+    );
+    assert_eq!(out, [json!(["Justification.LEFT", "Justification.RIGHT", "Justification.CENTER"])]);
+    assert_eq!(plain(&s, id), "b\na\nc");
+}
+
+#[test]
+fn move_takes_text_to_another_frame_and_leaves_both_when_the_first_is_locked() {
+    let (mut s, a) = doc_with("left right");
+    let b = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "x", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let b = NodeId(b);
+    let find = "var f = app.activeDocument.textFrames, a = f[0].contents === 'x' ? f[1] : f[0], b = f[0].contents === 'x' ? f[0] : f[1];";
+    let e = failure(&mut s, &format!("{find} a.locked = true; a.textRange.words[0].move(b);"));
+    assert!(e.contains("Cannot edit TextFrame"), "{e}");
+    assert_eq!((plain(&s, a), plain(&s, b)), ("left right".to_string(), "x".to_string()));
+    let out = log(
+        &mut s,
+        &format!("{find} var m = a.textRange.words[0].move(b, ElementPlacement.PLACEBEFORE); vc.log([m.contents, m.parent.contents, a.contents]);"),
+    );
+    assert_eq!(out, [json!(["left", "leftx", " right"])]);
+    assert_eq!(sizes(&s, b), [("left".to_string(), 12.0), ("x".to_string(), 24.0)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("left right".to_string(), "x".to_string()));
+}
+
+#[test]
+fn duplicate_and_move_refuse_bad_arguments_and_other_documents() {
+    let (mut s, id) = doc_with("one two");
+    let before = undo_steps(&s);
+    for (call, want) in [
+        ("w.move();", "move needs a relative object"),
+        ("w.duplicate(undefined, ElementPlacement.PLACEBEFORE);", "duplicate needs a relative object"),
+        ("w.duplicate(app.activeDocument);", "relativeObject must be a TextRange or a TextFrame"),
+        ("w.move('x', ElementPlacement.PLACEBEFORE);", "relativeObject must be a TextRange or a TextFrame"),
+        ("w.duplicate(t, 'before');", "insertionLocation must be"),
+        ("w.move(t, ElementPlacement.INSIDE);", "insertionLocation must be"),
+    ] {
+        let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0], w = t.textRange.words[0]; {call}"));
+        assert!(e.contains(want), "{call}: {e}");
+    }
+    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two".to_string(), before));
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("text.create", &json!({"x": 20, "y": 100, "text": "one two", "size": 12})).unwrap();
+    for call in ["duplicate", "move"] {
+        let e = failure(&mut s, &format!("var d = app.documents; d[0].textFrames[0].textRange.words[0].{call}(d[1].textFrames[0]);"));
+        assert!(e.contains("Cross-document"), "{call}: {e}");
     }
 }
 

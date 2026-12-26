@@ -938,6 +938,36 @@ fn nested_isolated_blending_groups_stay_within_the_offscreen_budget() {
     assert_eq!(r.stats.view_sized, 0, "a group within the budget");
 }
 
+/// Nested groups that fill a tile of a picture blend with the art below them as they do in the
+/// picture drawn whole.
+#[test]
+fn nested_groups_blend_alike_in_a_tile_and_in_the_whole_picture() {
+    let nested = |groups: usize| {
+        doc(|d| {
+            let art = multiply(d);
+            (0..groups).fold(art, |n, _| group(d, vec![n], 0.9, Blend::Normal, false))
+        })
+    };
+    let d = nested(3);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let whole = Renderer::new().render_region_with(&d, page, 1.0, &opts);
+    let tile = crate::renderer::PixelRect { x: 40, y: 40, width: 20, height: 20 };
+    let part = Renderer::new().render_region_part(&d, page, 1.0, &opts, tile, 20);
+    let (tiled, drawn) = (part.pixel(10, 10), whole.pixel(50, 50));
+    let furthest = tiled.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(furthest <= 1, "{tiled:?} in the tile, {drawn:?} in the whole picture");
+
+    // One group more than a tile keeps offscreen: a narrow tile at the picture's edge, which its
+    // groups cover with fewer pixels, draws the last one as the others do.
+    let deep = nested(17);
+    let narrow = crate::renderer::PixelRect { x: 60, y: 40, width: 4, height: 20 };
+    let mut r = Renderer::new();
+    let full = r.render_region_part(&deep, page, 1.0, &opts, tile, 20).pixel(10, 10);
+    let edge = r.render_region_part(&deep, page, 1.0, &opts, narrow, 20).pixel(2, 10);
+    assert_eq!(full, edge, "a full tile and a narrow one");
+}
+
 /// An isolated type frame composites its stroke blend within the text object before the backdrop.
 #[test]
 fn isolated_type_frame_strokes_keep_their_own_backdrop() {

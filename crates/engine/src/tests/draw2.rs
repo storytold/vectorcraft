@@ -1124,7 +1124,7 @@ fn blob_brush_size_follows_the_pen_pressure() {
     for (id, y) in [(fixed, 300.0), (mouse, 500.0)] {
         assert!(inside(&s, id, 110.0, y + 3.0) && !inside(&s, id, 290.0, y + 7.0), "10 pt at y {y}");
     }
-    let err = s.execute("path.blob", &json!({"points": [[0, 0], [10, 0]], "sizeMode": "random"})).unwrap_err();
+    let err = s.execute("path.blob", &json!({"points": [[0, 0], [10, 0]], "sizeMode": "wheel"})).unwrap_err();
     assert!(err.to_string().contains("sizeMode"), "{err}");
     // The tool records the pen while its Size varies with Pressure.
     let v = view();
@@ -1344,7 +1344,7 @@ fn blob_brush_size_follows_the_stylus_wheel() {
     // Refused, with the document and its undo steps as they were.
     let (before, undo) = (paths(&s).len(), s.doc().unwrap().history.undo.len());
     for (bad, key) in [
-        (json!({"points": wheeled(700.0, &|w| json!(w)), "sizeMode": "tilt", "sizeVariation": 8}), "sizeMode"),
+        (json!({"points": wheeled(700.0, &|w| json!(w)), "sizeMode": "wheel", "sizeVariation": 8}), "sizeMode"),
         (json!({"points": [[0, 700, null, null, null, null, 1.5], [10, 700]], "sizeMode": "stylusWheel", "sizeVariation": 8}), "wheel"),
     ] {
         let err = s.execute("path.blob", &bad).unwrap_err();
@@ -1368,6 +1368,216 @@ fn blob_brush_size_follows_the_stylus_wheel() {
     s.pointer(&ev(PointerKind::Up, 20), v).unwrap();
     let (drawn, _) = paths(&s).into_iter().find(|(_, p)| p.control_bounds().is_some_and(|b| b.y0 > 750.0)).unwrap();
     assert!(inside(&s, drawn, 290.0, 807.0) && !inside(&s, drawn, 110.0, 803.0), "the tool's stroke follows the wheel");
+}
+
+/// Blob Brush Tool Options' Angle, Roundness and Size variation menus: a value on Rotation, Stylus
+/// Wheel, Bearing, Tilt or Pressure takes what the pen read along the stroke, Random stays within its
+/// Variation and gives the same stroke the same shape, a stroke without the reading paints what
+/// Fixed paints, and an unknown mode or a variation out of its range is refused with nothing painted.
+#[test]
+fn the_blob_brush_tip_varies_with_its_modes() {
+    let mut s = session();
+    let none = json!(null);
+    // Level strokes from x 100 to x 300 at `y`, each of their points `[x, y]` followed by `pen(t)`
+    // ([pressure, tiltX, tiltY, rotation, wheel]) for t from 0 at the left end to 1 at the right.
+    let stroke = |y: f64, pen: &dyn Fn(f64) -> serde_json::Value| {
+        let points: Vec<_> = (0..=20)
+            .map(|i| {
+                let mut p = vec![json!(100.0 + f64::from(i) * 10.0), json!(y)];
+                p.extend(pen(f64::from(i) / 20.0).as_array().cloned().unwrap_or_default());
+                serde_json::Value::Array(p)
+            })
+            .collect();
+        json!({"points": points, "size": 20, "merge": false})
+    };
+    fn blob(s: &mut Session, p: &serde_json::Value) -> PathData {
+        let id = NodeId(s.execute("path.blob", p).unwrap()["id"].as_u64().unwrap());
+        path(s, id)
+    }
+    let inside = |pd: &PathData, x: f64, y: f64| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(x, y));
+    let painted = |s: &mut Session, tip: &serde_json::Value, pen: serde_json::Value, probes: [(f64, f64); 2]| -> [bool; 2] {
+        let pd = blob(s, &with(&stroke(100.0, &|_| pen.clone()), tip.clone()));
+        probes.map(|(x, y)| inside(&pd, x, y))
+    };
+    // A 20 by 2 pt tip lying level paints a band 2 pt tall; standing upright it paints one 20 pt tall.
+    let level = json!({"roundness": 10});
+    let probes = [(200.0, 100.5), (200.0, 108.0)];
+    assert_eq!(painted(&mut s, &level, json!([]), probes), [true, false], "Fixed");
+    // The barrel turned half way round reads the most, which turns the tip upright; so do the finger
+    // wheel at the far end of its travel, a pen that leans to the left (a bearing of 180°) and one that
+    // presses fully.
+    for (mode, reading) in [
+        ("rotation", json!([none, none, none, 180])),
+        ("stylusWheel", json!([none, none, none, none, 1.0])),
+        ("bearing", json!([none, -45, 0, none])),
+        ("pressure", json!([1.0])),
+    ] {
+        let tip = with(&level, json!({"angleMode": mode, "angleVariation": 90}));
+        assert_eq!(painted(&mut s, &tip, reading, probes), [true, true], "{mode}");
+        assert_eq!(painted(&mut s, &tip, json!([]), probes), [true, false], "{mode} without a reading");
+    }
+    // A round tip: upright the pen gives 28 pt, nearly flat about 12 pt.
+    let on_tilt = json!({"sizeMode": "tilt", "sizeVariation": 8});
+    let wide = [(200.0, 105.0), (200.0, 113.0)];
+    assert_eq!(painted(&mut s, &on_tilt, json!([none, 0, 0, none]), wide), [true, true], "Tilt upright");
+    assert_eq!(painted(&mut s, &on_tilt, json!([none, 89, 0, none]), wide), [true, false], "Tilt flat");
+    // Random: one size for the stroke, from 16 to 24 pt.
+    let random = json!({"sizeMode": "random", "sizeVariation": 4});
+    assert_eq!(painted(&mut s, &random, json!([]), [(200.0, 107.5), (200.0, 112.5)]), [true, false], "Random");
+    let on_random = with(&stroke(100.0, &|_| json!([])), json!({"roundness": 50, "angleMode": "random", "angleVariation": 90}));
+    let (first, again) = (blob(&mut s, &on_random), blob(&mut s, &on_random));
+    assert_eq!(first, again, "the same stroke paints the same shape");
+    assert_ne!(first, blob(&mut s, &with(&on_random, json!({"angleMode": "fixed"}))), "at another angle than the set one");
+
+    // The barrel turns half way round from the left end to the right: the tip lies level at the
+    // left and stands upright at the right, with every sample followed and with the stroke fitted.
+    let turning = stroke(200.0, &|t| json!([none, none, none, 180.0 * t]));
+    let on_rotation = with(&level, json!({"angleMode": "rotation", "angleVariation": 90}));
+    for fidelity in [none.clone(), json!(1.5)] {
+        let pd = blob(&mut s, &with(&with(&turning, on_rotation.clone()), json!({"fidelity": fidelity})));
+        assert!(inside(&pd, 299.0, 208.0) && inside(&pd, 299.0, 192.0), "upright at the right end, fidelity {fidelity}");
+        assert!(!inside(&pd, 110.0, 205.0) && !inside(&pd, 110.0, 195.0), "level at the left end, fidelity {fidelity}");
+        assert!(inside(&pd, 92.0, 200.0) && !inside(&pd, 303.0, 200.0), "as long as the tip at each end, fidelity {fidelity}");
+    }
+    // Roundness from 10 % less 90 (kept to 0 %) at the lightest pressure to 100 % at the heaviest.
+    let on_pressure = with(&level, json!({"roundnessMode": "pressure", "roundnessVariation": 90}));
+    let pd = blob(&mut s, &with(&stroke(300.0, &|t| json!([t])), on_pressure));
+    assert!(inside(&pd, 299.0, 308.0) && !inside(&pd, 110.0, 302.0), "round where pressed hard, flat where light");
+
+    // A stroke without a reading paints exactly what Fixed paints.
+    let mouse = with(&stroke(400.0, &|_| json!([])), json!({"roundness": 30, "angle": 20, "fidelity": 1.5}));
+    let every = json!({
+        "angleMode": "bearing", "angleVariation": 90, "roundnessMode": "tilt", "roundnessVariation": 60, "sizeMode": "pressure", "sizeVariation": 9
+    });
+    assert_eq!(blob(&mut s, &with(&mouse, every)), blob(&mut s, &mouse));
+
+    // So does a round tip that only turns.
+    let round = with(&stroke(400.0, &|t| json!([none, none, none, 180.0 * t])), json!({"fidelity": 1.5}));
+    assert_eq!(blob(&mut s, &with(&round, json!({"angleMode": "rotation", "angleVariation": 90}))), blob(&mut s, &round));
+
+    // A click, and a stroke whose samples all lie at one point, paint one dab with the first reading.
+    let dab = with(&on_rotation, json!({"size": 20, "merge": false}));
+    let turned = json!([400, 500, null, null, null, 180]);
+    for points in [json!([turned]), json!([turned, [400, 500, null, null, null, 0]])] {
+        let pd = blob(&mut s, &with(&dab, json!({"points": points})));
+        assert!(inside(&pd, 400.0, 508.0) && !inside(&pd, 405.0, 500.0), "an upright dab: {points}");
+    }
+
+    // The widest tip the pen gives reaches a blob of the same color, which the stroke merges with.
+    let mut s = session();
+    blob(&mut s, &stroke(123.0, &|_| json!([])));
+    let near = with(&stroke(100.0, &|_| json!([none, 0, 0, none])), with(&on_tilt, json!({"merge": true})));
+    blob(&mut s, &near);
+    assert_eq!(paths(&s).len(), 1, "a 28 pt tip touches the blob 13 pt away");
+
+    // Refused, with nothing changed.
+    let plain = json!({"points": [[10, 500], [90, 500]]});
+    let modes = "\"fixed\", \"random\", \"pressure\", \"tilt\", \"bearing\", \"rotation\" or \"stylusWheel\"";
+    for (extra, want) in [
+        (json!({"angleMode": "wheel"}), format!("angleMode is one of {modes}, not `wheel`")),
+        (json!({"roundnessMode": 3}), format!("roundnessMode is one of {modes}, not 3")),
+        (json!({"sizeMode": "Pressure"}), format!("sizeMode is one of {modes}, not `Pressure`")),
+        (json!({"angleVariation": 181}), "angleVariation must be at most 180".to_string()),
+        (json!({"roundnessVariation": 101}), "roundnessVariation must be at most 100".to_string()),
+        (json!({"roundnessVariation": -1}), "roundnessVariation must be 0 or more".to_string()),
+    ] {
+        refuses_with(&mut s, "path.blob", &with(&plain, extra), &want);
+    }
+    refuses_a_number_given_as_text(&mut s, "path.blob", &plain, "angleVariation");
+
+    // The tool records the pen and paints with it.
+    let v = view();
+    s.select_tool("blobBrush", v).unwrap();
+    for (key, value) in [("size", json!(20)), ("roundness", json!(10)), ("angleMode", json!("rotation")), ("angleVariation", json!(90))] {
+        s.set_tool_option(key, &value);
+    }
+    let pen = Some(PenPose { rotation: Some(180.0), ..PenPose::default() });
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 200.0), (PointerKind::Drag, 300.0), (PointerKind::Up, 300.0)] {
+        s.pointer(&PointerEvent { pen, ..PointerEvent::new(kind, x, 400.0) }, v).unwrap();
+    }
+    let (_, drawn) = paths(&s).into_iter().find(|(_, p)| p.control_bounds().is_some_and(|b| b.y0 > 350.0)).unwrap();
+    assert!(inside(&drawn, 200.0, 408.0) && !inside(&drawn, 303.0, 400.0), "the tool's stroke stands upright");
+}
+
+/// The outline a Blob Brush drag shows reaches as far in each of eight directions as the stroke its
+/// release paints: where the barrel or the bearing turns half way round, or comes to 180°, and where
+/// the pen never leans under a tip on Bearing.
+#[test]
+fn the_blob_brush_drag_shows_the_area_its_release_paints() {
+    let barrel = |degrees: f32| PenPose { rotation: Some(degrees), ..PenPose::default() };
+    let leaning = |x: f32| PenPose { tilt: Some([x, 0.0]), ..PenPose::default() };
+    let v = view();
+    for (what, size, roundness, mode_key, variation_key, mode, [from, to], near) in [
+        ("a barrel turned half way round", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(359.98), barrel(179.98)], 0.2),
+        ("a barrel turned half way round, back", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(179.98), barrel(359.98)], 0.2),
+        ("a barrel turned to 180°", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(90.01), barrel(180.0)], 0.2),
+        ("a pen leaned from right to left", 20, 10, "angleMode", "angleVariation", "bearing", [leaning(30.0), leaning(-30.0)], 0.2),
+        ("a pen held upright, Angle", 1, 0, "angleMode", "angleVariation", "bearing", [leaning(0.0); 2], 0.002),
+        ("a pen held upright, Size", 1, 0, "sizeMode", "sizeVariation", "bearing", [leaning(0.0); 2], 0.002),
+    ] {
+        let mut s = session();
+        s.select_tool("blobBrush", v).unwrap();
+        for (key, value) in [("size", json!(size)), ("roundness", json!(roundness)), (mode_key, json!(mode)), (variation_key, json!(45))] {
+            s.set_tool_option(key, &value);
+        }
+        let event = |kind, x, pen| PointerEvent { pen: Some(pen), ..PointerEvent::new(kind, x, 300.0) };
+        s.pointer(&event(PointerKind::Down, 100.0, from), v).unwrap();
+        s.pointer(&event(PointerKind::Drag, 300.0, to), v).unwrap();
+        let shown: Vec<craft_geom::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                vectorcraft_tools::Overlay::Path { path, .. } => Some(path),
+                vectorcraft_tools::Overlay::SharedPath { path, .. } => Some((*path).clone()),
+                _ => None,
+            })
+            .collect();
+        s.pointer(&event(PointerKind::Up, 300.0, to), v).unwrap();
+        let [(_, painted)] = &paths(&s)[..] else { panic!("{what}: {:?}", paths(&s)) };
+        // How far `paths` reach left, up, right and down, and between those.
+        let reach = |paths: &[craft_geom::BezPath]| -> Vec<f64> {
+            [0.0, 45.0f64]
+                .into_iter()
+                .flat_map(|turned| {
+                    let level = craft_geom::Affine::rotate(-turned.to_radians());
+                    let all = paths.iter().map(|p| craft_geom::Shape::bounding_box(&(level * p.clone())));
+                    let all = all.reduce(|a, b| a.union(b)).unwrap();
+                    [all.x0, all.y0, all.x1, all.y1]
+                })
+                .collect()
+        };
+        let (shown, painted) = (reach(&shown), reach(&[painted.to_bezpath()]));
+        let apart = shown.iter().zip(&painted).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(apart < near, "{what}: the drag shows {shown:?} and the release paints {painted:?}");
+    }
+}
+
+/// A Blob Brush stroke along the long axis of the flattest tip is painted from one end to the other,
+/// whichever of the tip's values varies and whatever its mode.
+#[test]
+fn a_flat_blob_brush_tip_paints_the_whole_stroke_in_every_mode() {
+    for mode in ["fixed", "random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"] {
+        for (mode_key, variation_key, variation) in
+            [("angleMode", "angleVariation", 0.01), ("roundnessMode", "roundnessVariation", 0.5), ("sizeMode", "sizeVariation", 0.5)]
+        {
+            let what = format!("{mode_key} {mode}");
+            let tip = |size: f64| json!({"size": size, mode_key: mode, variation_key: variation});
+            for (size, length) in [(1.0, 200.0), (10.0, 200.0), (1.0, 0.5), (1.0, 5000.0)] {
+                let mut s = session();
+                // Pressed half way, leaning 45° to the right, the barrel unturned and the wheel half
+                // way: every mode reads ½, which gives the value itself.
+                let at = |x: f64| json!([x, 300, 0.5, 45, 0, 0, 0.5]);
+                let stroke = json!({"points": [at(100.0), at(100.0 + length)], "roundness": 0});
+                s.execute("path.blob", &with(&stroke, tip(size))).unwrap();
+                let [(_, painted)] = &paths(&s)[..] else { panic!("{what}: {:?}", paths(&s)) };
+                let b = craft_geom::Shape::bounding_box(&painted.to_bezpath());
+                // Random takes a size within its variation, and an angle or roundness near the set one.
+                let half = [size / 2.0 - 0.26, size / 2.0 + 0.26];
+                let ends = [100.0 - b.x0, b.x1 - 100.0 - length];
+                assert!(ends.iter().all(|e| (half[0]..=half[1]).contains(e)), "{what}, {size} pt along {length}: {b:?}");
+            }
+        }
+    }
 }
 
 /// Eraser Tool Options' Size set to Pressure (#3961): the tip is Size − Variation across where the
@@ -1967,10 +2177,11 @@ fn scissors_with_alt_adds_an_anchor_point() {
     assert_eq!(p.anchor_count(), 7);
 }
 
+/// Shift+Alt with the Scissors tool cuts an open path and divides its width profile between the pieces in one undo
+/// step, whatever the stored `scissorsCutWidthProfile` holds.
 #[test]
-fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
+fn scissors_shift_alt_cuts_the_width_profile() {
     let mut s = session();
-    assert!(!s.prefs.scissors_cut_width_profile);
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
@@ -1979,16 +2190,8 @@ fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
     let v = view();
     s.select_tool("scissors", v).unwrap();
     let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
-    // Default off: Alt+Shift behaves like Alt (PenAdd cursor, inserts an anchor without splitting).
-    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::PenAdd);
-    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
-    assert_eq!(paths(&s).len(), 1);
-    assert_eq!(path(&s, id).anchor_count(), 3);
-    s.execute("edit.undo", &json!({})).unwrap();
-    // Enabled: Alt+Shift shows Scissors and splits the width profile.
-    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
-    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    assert_eq!(gesture(&mut s, &[(200.0, 100.0)], alt_shift), 1);
     let ps = paths(&s);
     assert_eq!(ps.len(), 2);
     let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
@@ -2005,12 +2208,17 @@ fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
     let ps = paths(&s);
     assert_eq!(ps.len(), 1);
     assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+    // A stored `false` no longer turns the cut off.
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": false})).unwrap();
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, left_prof.points);
 }
 
 #[test]
 fn scissors_alt_shift_rotates_closed_path_width_profile() {
     let mut s = session();
-    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
     let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2538,6 +2746,7 @@ fn an_eraser_drag_in_whole_pixels_leaves_a_smooth_cut() {
     // Steps of 1 to 5 pixels along a slightly bent line.
     let mut points: Vec<(f64, f64)> = vec![];
     let mut x = 0.0_f64;
+    #[allow(clippy::while_float, reason = "each step is 1 to 5 of the 360 pixels")]
     while x < 360.0 {
         let y = 90.0 * x / 360.0 + 7.0 * (x / 40.0).sin();
         points.push((415.0 + x.round() / ZOOM, 160.0 + y.round() / ZOOM));
@@ -5007,37 +5216,40 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
     };
     let before = s.doc().unwrap().doc.clone();
     let undo = s.doc().unwrap().history.undo.len();
-    refuses_with(&mut s, "path.blob", &with(&stroke, json!({"sizeMode": null})), "sizeMode is \"fixed\", \"pressure\" or \"stylusWheel\", not null");
+    let named = "\"fixed\", \"random\", \"pressure\", \"tilt\", \"bearing\", \"rotation\" or \"stylusWheel\"";
+    for cmd in ["path.blob", "path.eraseRegion"] {
+        for key in ["angleMode", "roundnessMode", "sizeMode"] {
+            refuses_with(&mut s, cmd, &with(&stroke, json!({key: null})), &format!("{key} is one of {named}, not null"));
+        }
+    }
     assert!(s.doc().unwrap().doc == before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
-    let blob_modes = [json!(null), json!("fixed"), json!("pressure")];
-    let eraser_modes = [json!(null), json!("fixed"), json!("random"), json!("pressure"), json!("tilt"), json!("bearing"), json!("rotation")];
-    // The Eraser keeps its own message for a negative Size Variation.
-    for (cmd, modes, negative) in
-        [("path.blob", &blob_modes[..], variation), ("path.eraseRegion", &eraser_modes[..], "sizeVariation must be 0 or more")]
-    {
+    // Null stands for a mode left out.
+    let modes = [None, Some("fixed"), Some("random"), Some("pressure"), Some("tilt"), Some("bearing"), Some("rotation"), Some("stylusWheel")]
+        .map(|mode| json!(mode));
+    for cmd in ["path.blob", "path.eraseRegion"] {
         for x in [json!(0.09), json!(0), json!(-1), json!(1000.5), json!(1e300)] {
             let sel = s.doc().unwrap().selection.clone();
             refuses_with(&mut s, cmd, &with(&stroke, json!({"size": x})), size);
             assert_eq!(s.doc().unwrap().selection, sel, "{cmd} size {x} changed the selection");
         }
-        for mode in modes {
-            for (x, want) in [(json!(-0.5), negative), (json!(1000.01), variation), (json!(1e300), variation)] {
+        for mode in &modes {
+            for x in [json!(-0.5), json!(1000.01), json!(1e300)] {
                 let sel = s.doc().unwrap().selection.clone();
-                refuses_with(&mut s, cmd, &with(&stroke, mode_params(mode, json!(x))), want);
+                refuses_with(&mut s, cmd, &with(&stroke, mode_params(mode, json!(x))), variation);
                 assert_eq!(s.doc().unwrap().selection, sel, "{cmd} {mode} sizeVariation {x} changed the selection");
             }
             let text = mode_params(mode, json!("8"));
             refuses_with(&mut s, cmd, &with(&stroke, text), "`sizeVariation` must be a number, not \"8\"");
         }
     }
-    for (row, (cmd, modes)) in [("path.blob", &blob_modes[..]), ("path.eraseRegion", &eraser_modes[..])].into_iter().enumerate() {
+    for (row, cmd) in ["path.blob", "path.eraseRegion"].into_iter().enumerate() {
         let y = 300.0 + 100.0 * row as f64;
         let at = |p: serde_json::Value| with(&json!({"points": [[100, y, 0.2, 30, 0, 0], [200, y, 0.6, 0, 30, 90], [300, y, 1, -30, 0, 360]]}), p);
         for extra in [json!({"size": 0.1}), json!({"size": 1000}), json!({})] {
             s.execute(cmd, &at(extra.clone())).unwrap_or_else(|e| panic!("{cmd} {extra}: {e}"));
         }
-        for mode in modes {
+        for mode in &modes {
             for x in [0, 1000] {
                 let extra = mode_params(mode, json!(x));
                 s.execute(cmd, &at(extra.clone())).unwrap_or_else(|e| panic!("{cmd} {extra}: {e}"));

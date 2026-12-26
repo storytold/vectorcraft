@@ -30,6 +30,27 @@ fn blob_tip_options_report_and_persist() {
     assert_eq!((next.tool_options()["angle"].as_f64(), next.tool_options()["roundness"].as_f64()), (Some(45.0), Some(0.0)));
 }
 
+/// The Blob Brush's Angle, Roundness and Size modes and Variations are saved with the preferences, and
+/// the Eraser keeps its own.
+#[test]
+fn blob_tip_variations_persist() {
+    let mut s = session();
+    let values = json!({
+        "angleMode": "bearing", "angleVariation": 120.0,
+        "roundnessMode": "random", "roundnessVariation": 35.0,
+        "sizeMode": "tilt", "sizeVariation": 6.0
+    });
+    s.set_tool_option_cmd(&json!({"tool": "blobBrush", "values": values})).unwrap();
+    let saved = serde_json::to_string(&s.prefs).unwrap();
+    let mut next = session();
+    next.apply_prefs(serde_json::from_str(&saved).unwrap());
+    let (blob, eraser) = (next.tool_options_of("blobBrush"), next.tool_options_of("eraser"));
+    for (key, want) in values.as_object().unwrap() {
+        assert_eq!(&blob[key], want, "{key}");
+        assert_ne!(&eraser[key], want, "the Eraser's {key}");
+    }
+}
+
 /// The Circle tool's From Center survives a tool switch and is saved with the preferences.
 #[test]
 fn circle_from_center_persists() {
@@ -624,7 +645,11 @@ fn bad_option_values_are_errors_that_set_nothing() {
         (json!({"tool": "pencil", "key": "fill", "value": "yes"}), "tool `pencil`: `fill` must be true or false"),
         (
             json!({"tool": "blobBrush", "key": "sizeMode", "value": "huge"}),
-            "tool `blobBrush`: `sizeMode` must be one of `fixed`, `pressure`, `stylusWheel`",
+            "tool `blobBrush`: `sizeMode` must be one of `fixed`, `random`, `pressure`, `tilt`, `bearing`, `rotation`, `stylusWheel`",
+        ),
+        (
+            json!({"tool": "blobBrush", "values": {"angleMode": "random", "angleVariation": 181}}),
+            "tool `blobBrush`: `angleVariation` must be a number from 0 to 180",
         ),
         (json!({"tool": "eraser", "key": "fidelity", "value": 4}), "tool `eraser`: unknown option `fidelity`"),
         (json!({"tool": "polygon", "key": "sides", "value": 2}), "tool `polygon`: `sides` must be a whole number from 3 to 1000"),

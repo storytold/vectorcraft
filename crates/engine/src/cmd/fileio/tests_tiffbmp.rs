@@ -88,6 +88,30 @@ fn tiff_options_reach_the_file() {
     }
 }
 
+/// A grayscale TIFF can be wider than the renderer draws in one piece (#11078): art past that
+/// width is where the page has it. The other color models keep the limit, and say what it is.
+#[test]
+fn a_gray_tiff_can_be_wider_than_one_render() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 990, "y": 0, "width": 5, "height": 4})).unwrap();
+    // 40 pixels a point.
+    let options = |model: &str| json!({"format": "tiff", "ppi": 2880, "colorModel": model});
+    let file = export(&mut s, options("gray"));
+    let img = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, &file).unwrap();
+    assert_eq!((img.width(), img.height()), (40_000, 160));
+    let row = &img.data()[80 * 40_000..][..40_000];
+    assert_eq!(row.iter().position(|v| *v != 255), Some(39_600), "nothing is drawn before the rectangle");
+    assert_eq!(row.iter().rposition(|v| *v != 255), Some(39_799), "nothing is drawn after it");
+    assert_eq!(row.iter().filter(|v| **v < 80).count(), 200, "the rectangle is dark from edge to edge");
+    for model in ["rgb", "cmyk"] {
+        let e = s.execute("document.export", &options(model)).unwrap_err().to_string();
+        assert!(e.contains("32768 pixels per side"), "{model}: {e}");
+    }
+}
+
 #[test]
 fn bmp_options_reach_the_file() {
     let mut s = session();

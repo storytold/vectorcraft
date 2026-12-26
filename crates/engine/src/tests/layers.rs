@@ -1341,6 +1341,51 @@ fn collect_in_new_layer_inside_a_hidden_or_locked_layer_deselects_the_art_it_mov
     }
 }
 
+/// Collect in New Layer refuses the clipping path of a clipping layer or a clip group, alone or with
+/// the art it clips, and an opacity mask's art while the mask is edited. The document and its history
+/// stay as they are, and the Layers panel does not offer it. The clipped art is collected above the
+/// clipping path.
+#[test]
+fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
+    let refused = |s: &mut Session, rows: &[NodeId]| {
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(s));
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), rows));
+        let ids: Vec<u64> = rows.iter().map(|i| i.0).collect();
+        assert!(s.execute("layer.collectInNew", &json!({"ids": ids})).is_err());
+        assert_eq!((&s.doc().unwrap().doc, undos(s)), (&before, steps));
+    };
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let (a, b, clip) = (rect(&mut s, 0.0), rect(&mut s, 100.0), rect(&mut s, 200.0));
+    run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+    assert_eq!(children(&s, layer), vec![clip, a, b]);
+    refused(&mut s, &[clip]);
+    refused(&mut s, &[clip, a, b]);
+    for (picked, want) in [(vec![clip.0, a.0], false), (vec![a.0, b.0], true)] {
+        run(&mut s, "select.set", json!({"ids": picked}));
+        run(&mut s, "layer.highlight", json!({"ids": []}));
+        assert_eq!(crate::cmd::can_collect_selection(s.doc().unwrap()), want, "every selected object counts");
+    }
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[a, b]));
+    let col = id(&run(&mut s, "layer.collectInNew", json!({"ids": [a.0, b.0]})));
+    assert_eq!((children(&s, layer), children(&s, col)), (vec![clip, col], vec![a, b]));
+
+    let mut s = session();
+    let (a, clip) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, clip.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    refused(&mut s, &[clip]);
+
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "transparency.editOpacityMask", json!({}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    let row = children(&s, editing)[0];
+    refused(&mut s, &[row]);
+}
+
 /// Merge Selected into a hidden or locked layer deselects the selected art it moves there, the key
 /// object included, and undo selects it again.
 #[test]

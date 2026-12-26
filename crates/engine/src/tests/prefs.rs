@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_for_build, list_for_build, set_for_build, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, import_for_build, list_for_build, list_row, set_for_build, spec,
+    unread_warning, validate,
+};
 use crate::*;
 
 #[test]
@@ -308,6 +311,19 @@ fn set_normalizes_strings_labels_and_colours() {
     assert_eq!(s.prefs.grid_color, "#abcdef");
     assert_eq!(s.prefs.keyboard_increment, 2.5);
     assert!(!s.prefs.scale_strokes);
+}
+
+/// Contrast starts at Standard and takes High and System by id or label.
+#[test]
+fn contrast_takes_standard_high_and_system() {
+    let mut s = Session::new();
+    assert_eq!(s.prefs.ui_contrast, "standard");
+    for (value, saved) in [("System", "system"), ("high", "high"), ("system", "system"), ("Standard", "standard")] {
+        s.execute("prefs.set", &json!({"key": "uiContrast", "value": value})).unwrap();
+        assert_eq!(s.prefs.ui_contrast, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
+    assert_eq!(s.prefs.ui_contrast, "standard");
 }
 
 #[test]
@@ -676,6 +692,84 @@ fn list_describes_every_pref() {
     let a = l.as_array().unwrap();
     assert_eq!(a.len(), PREF_SPECS.len());
     assert!(a.iter().any(|e| e["key"] == "renderThreads" && e["kind"] == "integer" && e["min"] == -1));
+}
+
+/// `prefs.list` names the control or gesture that stands in for a preference's row in the Preferences window and keeps
+/// the rest of the row; a preference with a row has no `control`.
+#[test]
+fn list_names_the_control_of_a_preference_without_a_row() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(
+        list_row(at, &json!(true)),
+        json!({
+            "key": "showToolTips", "category": "General", "section": "Options", "label": "Show Tool Tips",
+            "kind": "bool", "value": true, "control": "Layers panel menu",
+        })
+    );
+    let row = list_row(always, &json!(12.0));
+    assert_eq!(row["control"], json!("Shift+Click with the Pen tool"));
+    assert_eq!((&row["kind"], &row["max"], &row["measure"]), (&json!("number"), &json!(1296.0), &json!("general")));
+
+    let list = Session::new().execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == "keyboardIncrement").expect("listed");
+    assert_eq!(row.get("control"), None);
+}
+
+/// Only a preference that nothing reads warns that it has no effect: one with a row or another control does not.
+#[test]
+fn only_a_preference_replaced_by_a_gesture_warns_that_it_has_no_effect() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(unread_warning(always).unwrap(), "cornerRadius is stored but has no effect: Shift+Click with the Pen tool always works.");
+    assert_eq!(unread_warning(at), None);
+    assert_eq!(unread_warning(spec("cornerRadius").expect("listed")), None);
+}
+
+/// Measure & Inspect shows a curve's normals while Shift is held with `measureCurveNormals` saved as off, and setting it
+/// says that it has no effect. `measureCurveNormalDivisions` sets how many there are.
+#[test]
+fn shift_shows_curve_normals_whatever_the_stored_setting_says() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 50, "y": 50, "width": 200, "height": 200})).unwrap();
+    s.apply_prefs(serde_json::from_value(json!({"measureCurveNormals": false})).unwrap());
+    let view = ViewInfo::default();
+    s.select_tool("measureInspect", view).unwrap();
+    // The middle of the ellipse's upper right quarter.
+    let d = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let normals = |s: &mut Session, shift: bool| {
+        let mods = vectorcraft_tools::Mods { shift, ..Default::default() };
+        s.pointer(&PointerEvent::new(PointerKind::Move, 150.0 + d, 150.0 - d).with_mods(mods), view).unwrap();
+        s.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Line { .. })).count()
+    };
+    assert_eq!((normals(&mut s, false), normals(&mut s, true)), (0, 21), "20 divisions to start with");
+    let set = s.execute("prefs.set", &json!({"key": "measureCurveNormalDivisions", "value": 4})).unwrap();
+    assert_eq!(set.get("warnings"), None, "the number has an effect");
+    assert_eq!(normals(&mut s, true), 5);
+    let set = s.execute("prefs.set", &json!({"key": "measureCurveNormals", "value": true})).unwrap();
+    let warning = "measureCurveNormals is stored but has no effect: holding Shift or Alt over a curve with the Measure & Inspect tool always works.";
+    assert_eq!(set["warnings"], json!([warning]));
+    assert_eq!(normals(&mut s, false), 0, "the keys still have to be held");
+}
+
+/// The Scissors tool's Shift+Alt cut replaced `scissorsCutWidthProfile`: `prefs.set` stores the value and warns,
+/// `prefs.import` stores it without a warning, and `prefs.list` names the gesture.
+#[test]
+fn the_replaced_scissors_preference_is_stored_and_warns_only_when_set() {
+    let mut s = Session::new();
+    let key = "scissorsCutWidthProfile";
+    let reply = set_for_build(&mut s, &json!({"values": {(key): true, "showToolTips": false}}), true, false).unwrap();
+    let warning = "scissorsCutWidthProfile is stored but has no effect: Shift+Alt+Click with the Scissors tool always works.";
+    assert_eq!(reply, json!({(key): true, "showToolTips": false, "warnings": [warning]}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {(key): false}});
+    let reply = import_for_build(&mut s, &json!({"data": file.to_string()}), true, false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+
+    let list = s.execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == key).expect("listed");
+    assert_eq!(row["control"], json!("Shift+Alt+Click with the Scissors tool"));
 }
 
 #[test]
@@ -1078,28 +1172,18 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
         ("join", Cursor::Join),
         ("eraser", Cursor::Eraser),
         ("knife", Cursor::Knife),
+        ("lineSegment", Cursor::LineSegment),
+        ("arc", Cursor::Arc),
+        ("threePointArc", Cursor::ThreePointArc),
+        ("spiral", Cursor::Spiral),
+        ("rectangularGrid", Cursor::RectangularGrid),
+        ("polarGrid", Cursor::PolarGrid),
     ];
     for (tool, c) in own {
         assert_eq!(cursor(&mut s, tool), c, "{tool} off");
     }
     // The tools that show a crosshair whatever the preference says.
-    let always = [
-        "lineSegment",
-        "arc",
-        "spiral",
-        "rectangularGrid",
-        "polarGrid",
-        "rectangle",
-        "roundedRectangle",
-        "ellipse",
-        "polygon",
-        "star",
-        "flare",
-        "mirrorCut",
-        "lineCut",
-        "rectCut",
-        "gradient",
-    ];
+    let always = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star", "flare", "mirrorCut", "lineCut", "rectCut", "gradient"];
     for tool in always {
         assert_eq!(cursor(&mut s, tool), Cursor::Crosshair, "{tool} off");
     }
@@ -1320,34 +1404,165 @@ fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     (b.x0, b.y0)
 }
 
-#[test]
-fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
+/// Selects `ids` in the current document.
+fn select(s: &mut Session, ids: &[NodeId]) {
+    s.execute("select.set", &json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() })).unwrap();
+}
+
+/// Adds a 60 by 50 pt rectangle, whose size the tests mark, and a 50 pt square at 300, 300, whose resizes snap to it.
+fn size_reference_art(s: &mut Session) -> [NodeId; 2] {
+    let made = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 50})).unwrap();
+    [NodeId(made["id"].as_u64().unwrap()), square(s, 300.0, 300.0)]
+}
+
+/// The width a drag of the right handle to 62 pt gives `target`, the square of [`size_reference_art`], with Smart
+/// Guides and Snap to Point off. The drag is undone.
+fn resized_to_62(s: &mut Session, target: NodeId) -> f64 {
     use vectorcraft_tools::PointerKind::{Down, Drag, Up};
 
-    let mut s = new_doc();
-    let reference = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap());
-    let target = square(&mut s, 300.0, 300.0);
-    let select = |s: &mut Session, id: NodeId| s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
-    select(&mut s, reference);
-    assert_eq!(s.execute("select.markSizeReference", &json!({})).unwrap(), json!({ "width": 60.0, "height": 50.0 }));
-    select(&mut s, target);
     let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    select(s, &[target]);
     s.select_tool("selection", v).unwrap();
-    let resize = |s: &mut Session| {
-        gesture(s, v, &[(Down, 350.0, 325.0), (Drag, 366.0, 325.0), (Drag, 362.0, 325.0), (Up, 362.0, 325.0)]);
-        let width = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().width();
-        s.execute("edit.undo", &json!({})).unwrap();
-        width
-    };
-    assert_eq!(resize(&mut s), 62.0);
-    set_pref(&mut s, "snapToSizeReference", json!(true));
+    gesture(s, v, &[(Down, 350.0, 325.0), (Drag, 366.0, 325.0), (Drag, 362.0, 325.0), (Up, 362.0, 325.0)]);
+    let width = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().width();
+    s.execute("edit.undo", &json!({})).unwrap();
+    width
+}
+
+/// Marking a size turns the snap to it on, and clearing it turns the snap off. In between, the preference turned off
+/// suspends the snap until a size is marked again, and Allow Snapping off suspends it too.
+#[test]
+fn a_marked_size_reference_snaps_a_resize_until_it_is_cleared() {
+    let mut s = new_doc();
+    let [reference, target] = size_reference_art(&mut s);
     set_pref(&mut s, "snappingTolerance", json!(4.0));
-    assert_eq!(resize(&mut s), 60.0);
+    let mark = |s: &mut Session| {
+        select(s, &[reference]);
+        assert_eq!(s.execute("select.markSizeReference", &json!({})).unwrap(), json!({ "width": 60.0, "height": 50.0 }));
+    };
+    assert_eq!(resized_to_62(&mut s, target), 62.0, "no size is marked");
+    mark(&mut s);
+    assert!(s.prefs.snap_to_size_reference);
+    assert_eq!(resized_to_62(&mut s, target), 60.0);
+
+    set_pref(&mut s, "snapToSizeReference", json!(false));
+    assert_eq!(resized_to_62(&mut s, target), 62.0, "the preference is off");
+    mark(&mut s);
+    assert_eq!(resized_to_62(&mut s, target), 60.0, "marking a size turns it on again");
+
     set_pref(&mut s, "allowSnapping", json!(false));
-    assert_eq!(resize(&mut s), 62.0);
+    assert_eq!(resized_to_62(&mut s, target), 62.0, "Allow Snapping is off");
     set_pref(&mut s, "allowSnapping", json!(true));
     s.execute("select.clearSizeReference", &json!({})).unwrap();
-    assert_eq!(resize(&mut s), 62.0);
+    assert!(!s.prefs.snap_to_size_reference);
+    assert_eq!(resized_to_62(&mut s, target), 62.0, "the mark is cleared");
+}
+
+/// Clearing the marked size of one document leaves the snap on for another that has one; clearing the last one turns
+/// it off.
+#[test]
+fn clearing_one_documents_size_keeps_the_snap_of_another() {
+    let mut s = new_doc();
+    let [first_reference, first] = size_reference_art(&mut s);
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    select(&mut s, &[first_reference]);
+    s.execute("select.markSizeReference", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let [second_reference, second] = size_reference_art(&mut s);
+    assert_eq!(resized_to_62(&mut s, second), 62.0, "the other document's mark does not count here");
+    select(&mut s, &[second_reference]);
+    s.execute("select.markSizeReference", &json!({})).unwrap();
+
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("select.clearSizeReference", &json!({})).unwrap();
+    assert_eq!(resized_to_62(&mut s, first), 62.0);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(resized_to_62(&mut s, second), 60.0, "this document still has its marked size");
+    s.execute("select.clearSizeReference", &json!({})).unwrap();
+    assert!(!s.prefs.snap_to_size_reference, "no document has a marked size left");
+}
+
+/// A size marked after the snap was turned off does not bring the snap back in another document that had a mark.
+#[test]
+fn marking_a_size_clears_the_marks_the_snap_was_turned_off_for() {
+    let mut s = new_doc();
+    let [first_reference, first] = size_reference_art(&mut s);
+    select(&mut s, &[first_reference]);
+    s.execute("select.markSizeReference", &json!({})).unwrap();
+    s.execute("prefs.reset", &json!({"category": "Smart Guides"})).unwrap();
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let [second_reference, second] = size_reference_art(&mut s);
+    select(&mut s, &[second_reference]);
+    s.execute("select.markSizeReference", &json!({})).unwrap();
+    assert_eq!(resized_to_62(&mut s, second), 60.0);
+
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert!(!s.doc().unwrap().has_size_reference());
+    assert_eq!(resized_to_62(&mut s, first), 62.0, "the snap stays off here");
+}
+
+/// Clear Size Reference without a marked size still turns off a preference that an earlier session left on.
+#[test]
+fn clearing_without_a_marked_size_turns_off_a_leftover_preference() {
+    let mut s = new_doc();
+    set_pref(&mut s, "snapToSizeReference", json!(true));
+    s.execute("select.clearSizeReference", &json!({})).unwrap();
+    assert!(!s.prefs.snap_to_size_reference);
+}
+
+/// A selection without a size cannot be marked: the preference and an earlier mark stay as they are.
+#[test]
+fn a_refused_size_reference_changes_nothing() {
+    let mut s = new_doc();
+    let [reference, target] = size_reference_art(&mut s);
+    let point = NodeId(s.execute("path.create", &json!({"d": "M200 200"})).unwrap()["id"].as_u64().unwrap());
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    select(&mut s, &[point]);
+    s.execute("select.markSizeReference", &json!({})).unwrap_err();
+    assert!(!s.prefs.snap_to_size_reference);
+    assert!(!s.doc().unwrap().has_size_reference());
+
+    select(&mut s, &[reference]);
+    s.execute("select.markSizeReference", &json!({})).unwrap();
+    select(&mut s, &[point]);
+    s.execute("select.markSizeReference", &json!({})).unwrap_err();
+    assert_eq!(resized_to_62(&mut s, target), 60.0, "the earlier mark still applies");
+}
+
+/// Marking a size while Allow Snapping is off stores it and warns that resizes do not snap to it yet.
+#[test]
+fn marking_a_size_warns_while_snapping_is_not_allowed() {
+    let mut s = new_doc();
+    let [reference, target] = size_reference_art(&mut s);
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    set_pref(&mut s, "allowSnapping", json!(false));
+    select(&mut s, &[reference]);
+    let marked = s.execute("select.markSizeReference", &json!({})).unwrap();
+    assert_eq!((&marked["width"], &marked["height"]), (&json!(60.0), &json!(50.0)));
+    assert!(marked["warning"].as_str().unwrap().contains("Allow Snapping is off"), "{marked}");
+    set_pref(&mut s, "allowSnapping", json!(true));
+    assert_eq!(resized_to_62(&mut s, target), 60.0, "the size marked then applies once snapping is allowed");
+}
+
+/// A batch that fails brings back the marked size it cleared together with the snap to it, and a size it marked
+/// leaves no preference behind. A batch with `discard: true` that fails does the same.
+#[test]
+fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for discard in [false, true] {
+        let mut s = new_doc();
+        let [reference, target] = size_reference_art(&mut s);
+        set_pref(&mut s, "snappingTolerance", json!(4.0));
+        select(&mut s, &[reference]);
+        let failing = |step: &str| json!({"discard": discard, "commands": [{"command": step}, fails]});
+
+        s.execute("command.batch", &failing("select.markSizeReference")).unwrap_err();
+        assert!(!s.prefs.snap_to_size_reference, "discard: {discard}");
+        s.execute("select.markSizeReference", &json!({})).unwrap();
+        s.execute("command.batch", &failing("select.clearSizeReference")).unwrap_err();
+        assert_eq!(resized_to_62(&mut s, target), 60.0, "discard: {discard}");
+    }
 }
 
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
@@ -3442,6 +3657,31 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     let mut s = deferred_bloat("Bloat", false, "selection");
     let r = s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(r, json!({"undone": "Bloat", "name": "Bloat"}));
+}
+
+/// Preparing a print job changes nothing in the document, so a drag whose preview Real-time Drawing
+/// off left unapplied goes on: the reply has no warning, and Undo then settles the drag and reports
+/// its preview's warning.
+#[test]
+fn preparing_a_print_job_leaves_a_deferred_preview_to_its_drag() {
+    use vectorcraft_tools::Action;
+    let mut s = deferred_bloat("Bloat", true, "selection");
+    let (command, params) = s.doc().unwrap().interaction.as_ref().unwrap().preview.clone().unwrap();
+    s.cancel_interaction().unwrap();
+    s.apply_actions(vec![Action::Begin("Bloat".into()), Action::Preview(command, params)]).unwrap();
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+
+    let (_, r) = s.prepare_print(&json!({}), None).unwrap();
+    assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");
+    let st = s.doc().unwrap();
+    assert!(st.interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the drag still has its preview");
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &doc), "the document is as it was");
+    assert_eq!(st.history.undo.len(), steps);
+
+    let r = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(r["undone"], "Bloat", "{r}");
+    assert!(r["previewWarning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
+    assert_eq!(r["previewWarning"], r["warning"], "{r}");
 }
 
 /// Typing kept as its own step when a tool's drag begins, or when a Cmd press lends the Selection

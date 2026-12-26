@@ -95,6 +95,63 @@ fn image_maps_list_the_objects_with_a_url() {
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
 
+/// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
+/// the same art outside a symbol does. So does the area of a group that holds the instance.
+#[test]
+fn an_image_map_area_covers_the_art_of_a_symbol_instance() {
+    let mut s = session();
+    // The box of 10 × 10 pt with a 4 pt stroke paints from 2 pt outside its path.
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 15, "width": 10, "height": 10})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    let area = |s: &mut Session, url: &str| {
+        s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        let map = String::from_utf8(b64(&r["linked"][0])).unwrap();
+        let start = format!("rect {url} ");
+        map.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("no area for {url}: {map}")).to_owned()
+    };
+    let plain = area(&mut s, "https://example.com/path");
+    assert_eq!(plain, "18,13 32,27");
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/instance"), plain, "the instance");
+    s.execute("object.group", &json!({})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/group"), plain, "a group of the instance");
+}
+
+/// An image map links to web, mail and relative URLs, and leaves out an object with a `javascript:`,
+/// `vbscript:`, `data:` or `file:` URL, with one warning. With no other link, no map is written.
+#[test]
+fn an_image_map_leaves_out_script_and_file_urls_with_a_warning() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let export = |s: &mut Session, kind: &str| {
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": kind})).unwrap();
+        let map = r["linked"].as_array().and_then(|l| l.first()).map(|m| String::from_utf8(b64(m)).unwrap());
+        let warned = r["warnings"].as_array().into_iter().flatten().filter(|w| *w == imagemap::LINKS_LEFT_OUT).count();
+        (map, warned)
+    };
+    for kind in ["client", "server"] {
+        for url in ["https://example.com/a", "mailto:a@example.com", "page.html", "#part", "a/b.html?t=1:2"] {
+            s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+            let (map, warned) = export(&mut s, kind);
+            assert!(map.is_some_and(|m| m.contains(url)) && warned == 0, "{kind} {url}");
+        }
+        for url in ["javascript:alert(1)", " JavaScript:alert(1)", "java\tscript:alert(1)", "VBScript:x", "data:text/html,x", "file:///etc/passwd"] {
+            s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+            assert_eq!(export(&mut s, kind), (None, 1), "{kind} {url:?}");
+        }
+    }
+    // Beside a left-out object, the other links are still written.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    s.execute("attributes.set", &json!({"url": "page.html", "imageMap": "rectangle"})).unwrap();
+    let (map, warned) = export(&mut s, "client");
+    let map = map.expect("the map of the other object");
+    assert!(map.contains("href=\"page.html\"") && !map.contains("file:"), "{map}");
+    assert_eq!(warned, 1);
+    // Without an image map there is nothing to warn about.
+    assert_eq!(export(&mut s, "none"), (None, 0));
+}
+
 /// JPEG files named `.jpe`, `.jfif`, `.jfi` or `.jif` open and place as JPEG, in any case; the
 /// dialogs and a drop on the window take them by their extension, the desktop packaging doesn't
 /// associate them, and an export picks JPEG by extension only for `.jpg` and `.jpeg` (an explicit

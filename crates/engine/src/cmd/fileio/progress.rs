@@ -10,7 +10,8 @@
 //! [`Progress::cancelled`] itself before writing, so a cancelled export never writes a file.
 //! Export for Screens ([`super::ScreenExport::write`]) reports one step per file instead, keeps
 //! its encoders' reports out, and stops before the next file, so the files it wrote before the
-//! cancel stay.
+//! cancel stay. The export of 3D assets ([`crate::cmd::MeshExport::write`]) reports one step per
+//! asset, and stops with none of its files made.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +30,8 @@ pub struct Progress {
     /// The last report came from a plug-in ([`vectorcraft_plugins::host::PROGRESS_STEP`]): its
     /// steps are its own, shown as a share of the work.
     share: AtomicBool,
+    /// The last report counted 3D assets ([`crate::cmd::ASSET_STEP`]).
+    assets: AtomicBool,
 }
 
 impl Progress {
@@ -49,6 +52,11 @@ impl Progress {
     /// Are the steps a plug-in's own, which only a share of the work done describes?
     pub fn counts_share(&self) -> bool {
         self.share.load(Ordering::Relaxed)
+    }
+
+    /// Are the steps the 3D assets an export makes, before it counts files or artboards?
+    pub fn counts_assets(&self) -> bool {
+        self.assets.load(Ordering::Relaxed)
     }
 
     /// `(steps done, steps in all)`; `total` is 0 while the export can't say (one file made in one go).
@@ -78,6 +86,7 @@ pub fn scope<R>(progress: &Arc<Progress>, f: impl FnOnce() -> R) -> R {
     let to = Arc::clone(progress);
     let sink: ProgressSink = Rc::new(move |done, total, what| {
         to.share.store(what == vectorcraft_plugins::host::PROGRESS_STEP, Ordering::Relaxed);
+        to.assets.store(what == crate::cmd::ASSET_STEP, Ordering::Relaxed);
         to.total.store(total, Ordering::Relaxed);
         to.done.store(done, Ordering::Relaxed);
     });
@@ -104,6 +113,23 @@ mod tests {
         assert!(!cancel::is_cancelled(), "the scope ended");
     }
 
+    /// Every artboard's size is checked before the first one is drawn.
+    #[test]
+    fn an_artboard_too_large_to_export_is_refused_before_any_is_drawn() {
+        let mut doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let mut wide = doc.artboards[0].clone();
+        wide.rect.x1 = wide.rect.x0 + 1000.0;
+        doc.artboards.push(wide);
+        let export =
+            |p: &Arc<Progress>, ppi: u32| scope(p, || super::super::encode_all(&doc, "png", &serde_json::json!({"useArtboards": true, "ppi": ppi})));
+        // 40,000 pixels wide.
+        let p = Progress::new();
+        assert!(export(&p, 2880).is_err());
+        assert_eq!(p.fraction(), None, "no artboard was started");
+        assert!(export(&p, 72).is_ok());
+        assert_eq!(p.counts(), (1, 2), "drawing reports the artboards");
+    }
+
     /// A plug-in's reports count as a share of the work, not as artboards or files.
     #[test]
     fn a_plugin_s_reports_count_as_a_share_of_the_work() {
@@ -112,5 +138,16 @@ mod tests {
         assert_eq!((p.counts(), p.counts_share()), ((1, 4), false));
         scope(&p, || cancel::progress(3, 8, vectorcraft_plugins::host::PROGRESS_STEP));
         assert_eq!((p.counts(), p.counts_share()), ((3, 8), true));
+    }
+
+    /// The steps count 3D assets while those are made, and files again once the files are encoded.
+    #[test]
+    fn a_report_of_3d_assets_counts_assets() {
+        let p = Progress::of_files();
+        assert!(!p.counts_assets());
+        scope(&p, || cancel::progress(1, 4, crate::cmd::ASSET_STEP));
+        assert_eq!((p.counts(), p.counts_assets()), ((1, 4), true));
+        scope(&p, || cancel::progress(0, 2, "Exporting file 1 of 2"));
+        assert_eq!((p.counts(), p.counts_assets(), p.counts_files()), ((0, 2), false, true));
     }
 }

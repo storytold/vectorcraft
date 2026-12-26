@@ -369,6 +369,47 @@ fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// The positions of the anchors of path `id`.
+fn anchor_places(s: &Session, id: NodeId) -> Vec<Point> {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// `object.setBounds` scales a straight line along the side it has, whole or by its two anchors, in either basis. The
+/// other side has nothing to scale: a size for it changes nothing and adds no undo step, also when rounding leaves the
+/// line a hair off level and the sides are linked.
+#[test]
+fn set_bounds_scales_a_straight_line_along_the_side_it_has() {
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.distance(*b) < 1e-9);
+    // Exactly straight, and off by what rounding can leave.
+    for off in [0.0, 1e-12] {
+        for (key, other, ends) in [
+            ("width", "height", [Point::new(50.0, 1.0), Point::new(150.0, 1.0 + off)]),
+            ("height", "width", [Point::new(1.0, 50.0), Point::new(1.0 + off, 150.0)]),
+        ] {
+            for (anchors, basis, proportional) in
+                [false, true].into_iter().flat_map(|a| ["box", "page"].into_iter().flat_map(move |b| [false, true].map(|l| (a, b, l))))
+            {
+                let case = format!("{key}, off by {off}, anchors {anchors}, {basis}, linked {proportional}");
+                let mut s = session();
+                let points = ends.map(|p| json!({"x": p.x, "y": p.y}));
+                let id = NodeId(s.execute("path.create", &json!({"anchors": points, "closed": false})).unwrap()["id"].as_u64().unwrap());
+                if anchors {
+                    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+                }
+                let depth = undo_len(&s);
+                s.execute("object.setBounds", &json!({other: 40, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                assert_eq!(anchor_places(&s, id), ends, "{case}: {other} has nothing to scale");
+                assert_eq!(undo_len(&s), depth, "{case}: no undo step");
+                s.execute("object.setBounds", &json!({key: 160, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                let long = [ends[0], ends[0] + (ends[1] - ends[0]) * 1.6];
+                let got = anchor_places(&s, id);
+                assert!(near(&got, &long), "{case}: {got:?}");
+                assert_eq!(undo_len(&s), depth + 1, "{case}: one undo step");
+            }
+        }
+    }
+}
+
 #[test]
 fn rotate_tool_drag_rotates_about_center_one_undo() {
     let mut s = session();
@@ -601,6 +642,109 @@ fn releasing_alt_during_a_drag_moves_the_objects_themselves() {
     drag_at(&mut s, PointerKind::Up, (200.0, 120.0), false);
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2, "no copies");
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Move"));
+}
+
+/// Sets Preferences › Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released
+/// First.
+fn keep_copy(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": on})).unwrap();
+}
+
+/// With `altDragKeepsCopy` on, a drag of whole objects that has shown a copy goes on copying once
+/// Alt is let go: the original stays, one copy is added at the end of the drag, and Undo takes it
+/// back in one step named Copy. That holds where Alt was down at the press and where it was down
+/// only partway through, for each selection tool. With the preference off (the default), Alt at
+/// the release decides, and the object itself moves.
+#[test]
+fn with_the_preference_on_an_alt_drag_stays_a_copy_once_alt_is_released() {
+    assert!(!session().prefs.alt_drag_keeps_copy, "off by default");
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (on, press_alt) in [(true, true), (true, false), (false, true)] {
+            let what = format!("{tool}, on: {on}, Alt at the press: {press_alt}");
+            let (mut s, [a, b, c]) = three_squares();
+            keep_copy(&mut s, on);
+            let (before, from, undo) = (s.doc().unwrap().doc.clone(), bounds(&s, b), undo_len(&s));
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            drag_at(&mut s, PointerKind::Down, (220.0, 120.0), press_alt);
+            for (y, alt) in [(140.0, press_alt), (170.0, true), (200.0, false)] {
+                drag_at(&mut s, PointerKind::Drag, (220.0, y), alt);
+            }
+            assert_eq!(previewed(&s).1["copy"], json!(on), "{what}");
+            drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+            let moved = s.doc().unwrap().selection.objects.clone();
+            assert_eq!(moved.len(), 1, "{what}");
+            assert!(close(bounds(&s, moved[0]), from + Vec2::new(0.0, 80.0)), "{what}: {:?}", bounds(&s, moved[0]));
+            if on {
+                assert_ne!(moved[0], b, "{what}: the copy is selected");
+                assert_eq!(layer_kids(&s, 0), vec![a, b, moved[0], c], "{what}: one copy");
+                assert!(close(bounds(&s, b), from), "{what}: the original stays");
+            } else {
+                assert_eq!(layer_kids(&s, 0), vec![a, b, c], "{what}: no copy");
+            }
+            assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if on { "Copy" } else { "Move" }), "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+        }
+    }
+}
+
+/// With `altDragKeepsCopy` on, Escape pressed after Alt is let go cancels the copy and leaves
+/// nothing behind, and the next drag, without Alt, moves the object itself.
+#[test]
+fn a_kept_copy_is_canceled_by_escape_and_does_not_reach_the_next_drag() {
+    let v = ViewInfo::default();
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        let (mut s, ids) = three_squares();
+        keep_copy(&mut s, true);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        s.select_tool(tool, v).unwrap();
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 150.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 180.0), false);
+        assert_eq!(layer_kids(&s, 0).len(), 4, "{tool}: the copy shows");
+        s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+        drag_at(&mut s, PointerKind::Up, (220.0, 180.0), false);
+        assert!(*s.doc().unwrap().doc == *before, "{tool}: Escape leaves nothing");
+        assert_eq!(undo_len(&s), undo, "{tool}: no undo step");
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), false);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 200.0), false);
+        drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+        assert_eq!(layer_kids(&s, 0), ids, "{tool}: a move without Alt copies nothing");
+        assert!(close(bounds(&s, ids[1]), Rect::new(200.0, 180.0, 240.0, 220.0)), "{tool}: {:?}", bounds(&s, ids[1]));
+    }
+}
+
+/// With `altDragKeepsCopy` on, turning the bounding box with the Selection tool keeps its copy
+/// whether Alt is let go during the drag or only as the mouse button comes up; the next turn
+/// without Alt turns the object itself.
+#[test]
+fn with_the_preference_on_a_turn_of_the_bounding_box_keeps_its_copy() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for release_during_drag in [false, true] {
+        let mut s = session();
+        keep_copy(&mut s, true);
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        let before = bounds(&s, a);
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 130.0, 70.0).with_mods(alt), v).unwrap();
+        if release_during_drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0), v).unwrap();
+        let what = format!("Alt let go during the drag: {release_during_drag}");
+        let copy = s.doc().unwrap().selection.objects[0];
+        assert_eq!(layer_kids(&s, 0), vec![a, copy], "{what}");
+        assert!(close(bounds(&s, a), before), "{what}: the original stays");
+        assert!(box_angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", box_angle(&s, copy));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        turn_box(&mut s, Mods::default(), Mods::default());
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: no copy without Alt");
+    }
 }
 
 /// A transform with `copy` of the objects selected when an Alt-drag started, run while the drag is
@@ -871,6 +1015,162 @@ fn an_alt_drag_in_perspective_copies_the_objects_once() {
         drag_at(&mut s, PointerKind::Up, moves[2], true);
         assert!(s.doc().unwrap().interaction.is_none());
         assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 4, "{tool}, {what}: the objects and their copies");
+    }
+}
+
+/// Alt pressed or let go partway through a move in perspective or of a ruler guide names the one undo
+/// step for what the drag did in the end, with `altDragKeepsCopy` on or off.
+#[test]
+fn a_move_in_perspective_or_of_a_guide_is_named_for_whether_it_copied() {
+    // The preference, Alt at each of the three moves (the last also at the release), and whether the drag copies.
+    for (keeps, alts, copied) in [(true, [false, true, false], true), (false, [false, true, true], true), (false, [true, true, false], false)] {
+        let what = format!("keeps: {keeps}, Alt: {alts:?}");
+        let label = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, keeps);
+        let [press, moves @ ..] = persp_drag(&s, square, false);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, press, false);
+        for (at, alt) in moves.into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, at, alt);
+        }
+        drag_at(&mut s, PointerKind::Up, moves[2], alts[2]);
+        assert_eq!(layer_kids(&s, 0).len(), if copied { 4 } else { 2 }, "{what}: the objects");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step in perspective");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+
+        let mut s = session();
+        keep_copy(&mut s, keeps);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, (100.0, 200.0), false);
+        for (x, alt) in [120.0, 140.0, 160.0].into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, (x, 200.0), alt);
+        }
+        drag_at(&mut s, PointerKind::Up, (160.0, 200.0), alts[2]);
+        assert_eq!(s.doc().unwrap().doc.ruler_guides().len(), if copied { 2 } else { 1 }, "{what}: the guides");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step for the guide");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy Guide" } else { "Move Guide" }), "{what}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a move in perspective whose first previews asked for a copy with the
+/// pointer past the plane's horizon, where none can be made, has shown no copy: with Alt let go, it
+/// moves the objects themselves. A copy shown later in the drag is kept, also when a preview past the
+/// horizon comes after it. The same holds with Real-time Drawing off, whether or not the canvas drew
+/// between the moves.
+#[test]
+fn a_copy_that_could_not_be_shown_is_not_kept_once_alt_is_released() {
+    for real_time in [true, false] {
+        for shown_later in [false, true] {
+            let what = format!("real-time drawing: {real_time}, a copy shown later: {shown_later}");
+            let (mut s, square) = square_and_group_in_perspective();
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            let [press, moves @ ..] = persp_drag(&s, square, false);
+            let past = (grid(&s).vp_right + 30.0, press.1);
+            s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+            let step = |s: &mut Session, at, alt| drag_at(s, PointerKind::Drag, at, alt);
+            drag_at(&mut s, PointerKind::Down, press, true);
+            step(&mut s, past, true);
+            if real_time {
+                assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none(), "{what}: no copy past the horizon");
+            }
+            step(&mut s, moves[0], false);
+            assert_eq!(previewed(&s).1["copy"], json!(false), "{what}: Alt let go before a copy showed");
+            if shown_later {
+                step(&mut s, moves[1], true);
+                step(&mut s, past, false);
+                step(&mut s, moves[2], false);
+                assert_eq!(previewed(&s).1["copy"], json!(true), "{what}: the copy shown is kept");
+            }
+            drag_at(&mut s, PointerKind::Up, if shown_later { moves[2] } else { moves[0] }, false);
+            assert_eq!(layer_kids(&s, 0).len(), if shown_later { 4 } else { 2 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_later { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+        }
+    }
+}
+
+/// With `altDragKeepsCopy` on, an Alt-drag of a plane widget keeps copying the objects on the plane
+/// once Alt is let go. A plane with no objects on it has shown no copy, so it goes on moving alone.
+#[test]
+fn a_plane_with_no_objects_shows_no_copy_to_keep() {
+    for (attached, want) in [(true, "copy"), (false, "none")] {
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, true);
+        if !attached {
+            s.execute("edit.clear", &json!({})).unwrap();
+        }
+        let [press, moves @ ..] = persp_drag(&s, square, true);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        drag_at(&mut s, PointerKind::Down, press, true);
+        drag_at(&mut s, PointerKind::Drag, moves[0], true);
+        assert_eq!(previewed(&s).1["objects"], json!("copy"), "objects on the plane: {attached}: Alt asks for copies");
+        drag_at(&mut s, PointerKind::Drag, moves[1], false);
+        assert_eq!(previewed(&s).1["objects"], json!(want), "objects on the plane: {attached}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a copy that Alt asked for and let go of within one batch of samples was
+/// never on show, so the drag moves the objects, however many such batches it has. That holds whether the
+/// tool's previews in the batch are held (one object selected) or applied one by one (two, except with
+/// the Selection tool), and with Real-time Drawing off. A copy on show since an earlier batch is kept.
+#[test]
+fn a_copy_asked_for_and_let_go_of_in_one_batch_of_samples_is_not_kept() {
+    let v = ViewInfo::default();
+    let at = |kind, y, alt| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt, ..Mods::default() });
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (selected, real_time, shown_before) in [(1, true, false), (2, true, false), (1, false, false), (2, true, true), (1, false, true)] {
+            let what = format!("{tool}, selected: {selected}, real-time drawing: {real_time}, a copy shown before: {shown_before}");
+            let (mut s, [_, b, c]) = three_squares();
+            if selected == 2 {
+                s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+            }
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            s.select_tool(tool, v).unwrap();
+            s.pointer(&at(PointerKind::Down, 120.0, false), v).unwrap();
+            for batch in [
+                vec![at(PointerKind::Drag, 140.0, shown_before)],
+                vec![at(PointerKind::Drag, 150.0, true), at(PointerKind::Drag, 160.0, false)],
+                vec![at(PointerKind::Drag, 170.0, true), at(PointerKind::Drag, 200.0, false)],
+                vec![at(PointerKind::Up, 200.0, false)],
+            ] {
+                let (fed, r) = s.pointer_samples(&batch, v);
+                r.unwrap();
+                assert_eq!(fed, batch.len(), "{what}: every sample fed");
+            }
+            assert_eq!(layer_kids(&s, 0).len(), if shown_before { 3 + selected } else { 3 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_before { "Copy" } else { "Move" }), "{what}");
+        }
+    }
+}
+
+/// With Real-time Drawing off, a batch of samples of an Alt-drag measures its queued copy once, and only
+/// with `altDragKeepsCopy` on, until a copy has shown.
+#[test]
+fn a_batch_of_samples_measures_its_queued_copy_once() {
+    let v = ViewInfo::default();
+    let at = |kind, y| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt: true, ..Mods::default() });
+    for (keeps, want) in [(true, [1, 0]), (false, [0, 0])] {
+        let (mut s, _) = three_squares();
+        keep_copy(&mut s, keeps);
+        s.prefs.real_time_drawing = false;
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&at(PointerKind::Down, 120.0), v).unwrap();
+        let measured = [140.0, 180.0].map(|y| {
+            let before = crate::session::previews_run();
+            let (fed, r) = s.pointer_samples(&[0.0, 5.0, 10.0, 15.0].map(|dy| at(PointerKind::Drag, y + dy)), v);
+            r.unwrap();
+            assert_eq!(fed, 4, "every sample fed");
+            crate::session::previews_run() - before
+        });
+        assert_eq!(measured, want, "keeps: {keeps}");
     }
 }
 

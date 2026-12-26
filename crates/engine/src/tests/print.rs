@@ -745,6 +745,12 @@ fn preview_lists_pages_tiles_inks_and_warnings() {
     );
     assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("RGB")), "{}", v["warnings"]);
     assert_eq!(v["settings"]["copies"], 2);
+    // In-RIP Separations: a page a sheet, with the plates the device makes in `inks`.
+    let v = s.execute("print.preview", &json!({"settings": {"output": {"mode": "inRipSeparations"}, "copies": 2}, "format": "postscript"})).unwrap();
+    assert_eq!((v["pages"].clone(), v["sheets"].as_array().unwrap().len(), v["sheets"][0]["ink"].clone()), (json!(2), 1, Value::Null));
+    let names = |list: &Value| list.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&v["inks"]), ["Cyan", "Magenta", "Yellow", "Black"]);
+    assert_eq!(names(&v["documentInks"]), names(&v["inks"]));
     let v = s.execute("print.preview", &json!({"settings": {"scaling": "tileFull", "scale": {"width": 400, "height": 400}}})).unwrap();
     let tiles = &v["tiles"][0];
     assert_eq!((tiles["columns"].clone(), tiles["rows"].clone()), (json!(2), json!(2)), "{v}");

@@ -11,6 +11,12 @@
 //! - The selection column selects a row's art (`layer.selectAll`, Shift adds or removes); a row
 //!   whose art is selected shows a square in its layer's colour, and dragging that square onto
 //!   another row moves the selected art there (Alt copies it).
+//! - A click that selects art (a selection square, a target circle, Alt on a layer's name) leaves the
+//!   arrow keys with the canvas, where they nudge the art. Any other click on a row gives them to the
+//!   rows, or leaves them with the canvas too while the preference `arrowKeysNudgeAfterLayersClick` is
+//!   on. After a click that left them with the canvas, one on the square or circle of a row with no art
+//!   to select leaves them there, unless Tab gave them to the rows in between. The last of the other
+//!   clicks decides whether Delete deletes the selected art or the highlighted rows (`hand_over`).
 //! - The eye and lock columns toggle a row (`layer.setProps`), a ruler guide's row included;
 //!   dragging down a column sets every row it passes to the same state, in one undo step.
 //!   Ctrl/Cmd-click a layer's eye switches it between Preview and Outline. Alt-click an eye hides
@@ -18,7 +24,9 @@
 //!   (`layer.showAll`); Alt-click a lock does the same with `layer.lockOthers` and
 //!   `layer.unlockAll`. Ctrl/Cmd+Alt-click an eye switches the other layers to Outline and the
 //!   row's layer to Preview (`layer.outlineOthers`), or switches every layer to Preview when the
-//!   others are in Outline (`layer.previewAll`).
+//!   others are in Outline (`layer.previewAll`). The eye cell of a hidden row is blank and still takes
+//!   clicks. While the rows have the keys, Ctrl/Cmd+Shift+2 (`LOCK_KEY`) locks or unlocks the
+//!   highlighted rows in one undo step.
 //! - A ruler guide's row selects the guide (`guide.select`) and leaves no row highlighted, so
 //!   Delete then deletes the guide; dragged onto another layer's row the guide goes there
 //!   (`guide.setLayer`), and onto the trash it is deleted (`guide.remove`).
@@ -53,6 +61,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft::keymap::{Chord, Key, Mods};
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
 use craft::layers::ui::options::LayersSettings;
 use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
@@ -60,7 +69,7 @@ use craft::layers::ui::thumbs::ThumbContents;
 use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Bind, PlainData, Tracked};
 use craft::ui::list::{ThumbPoints, ThumbSize};
-use egui::{Color32, Ui};
+use egui::{Color32, Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
@@ -70,6 +79,7 @@ use crate::VectorcraftApp;
 
 mod cells;
 mod controls;
+mod hand_over;
 mod model;
 mod rows;
 mod thumbs;
@@ -77,12 +87,24 @@ mod thumbs;
 pub use controls::{delete, expand, set_filter};
 // PLAN: the sheet's `pub use` of these cannot work: document-panels-w8 declares them `pub(crate)`, which `pub use` cannot re-export.
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
+use hand_over::Handed;
+pub(crate) use hand_over::{end_on_press, keys};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
 pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
 #[cfg(test)]
 pub(crate) use thumbs::layer_thumbnails;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
+
+/// The key that locks and unlocks rows while the rows have the keys, VectorCraft's own choice: every highlighted row the
+/// panel lists takes the new state of the row with the focus ring, and a row outside the highlighted ones changes alone.
+/// No default shortcut uses it, and a command the user gives it to has it instead ([`lock_key`]).
+pub(crate) const LOCK_KEY: Chord = Chord::new(Mods { cmd: true, ctrl: false, alt: false, shift: true }, Key::Num2);
+
+/// [`LOCK_KEY`], unless a command has it in the shortcut set in use: the rows would take the press from the command.
+fn lock_key(ctx: &Context) -> Option<Chord> {
+    (!crate::shortcuts::is_shortcut(ctx, LOCK_KEY)).then_some(LOCK_KEY)
+}
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -211,6 +233,8 @@ pub struct LayersUi {
     /// The selection square clicked last in each open document, by the document's `uid`: where a Shift-click on another
     /// square starts.
     pub art_anchors: HashMap<u64, NodeId>,
+    /// The last click in the rows that left the keys with the canvas, while the panel holds Delete, Enter and F2 for it.
+    handed: Option<Handed>,
     sweep: Option<rows::ToggleSweep>,
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
@@ -222,7 +246,15 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), sweep: None, rows: None }
+        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), handed: None, sweep: None, rows: None }
+    }
+}
+
+impl LayersUi {
+    /// Whether the last click in the rows left the keys with the canvas, and whether Delete then deletes the chosen
+    /// rows ([`hand_over`]).
+    pub(crate) fn handed(&self) -> Option<bool> {
+        self.handed.map(|handed| handed.deletes_rows)
     }
 }
 
@@ -258,6 +290,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_rows(app);
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
+    let names_too = app.session.prefs.arrow_keys_nudge_after_layers_click;
+    // The last click in the rows left the keys with the canvas.
+    let canvas_keys = app.ui.layers_ui.handed.is_some();
     let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
@@ -266,14 +301,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .filter_types([FilterBy::Objects])
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        .hidden_eye_box(false)
         // No row lists its object's effects: the Appearance panel lists and edits them.
         .effects_parts(false)
         .blend_rows(false)
         .deletable(true)
+        // An Alt-click on the name of the one highlighted layer selects its art, and any click on it is the last one.
+        .reselect_on_click(true)
+        .focus_rows_on_press(!names_too)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
         .trailing(
             |row, info| match row {
-                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info, canvas_keys)),
                 _ => None,
             },
             |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
@@ -282,6 +321,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
+    // The lock cells are no focus stops: this key locks and unlocks rows from the keyboard.
+    if let Some(key) = lock_key(ui.ctx()) {
+        panel = panel.lock_key(key);
+    }
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
@@ -289,12 +332,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         panel = panel.start_rename(LayerRowKey::Layer(row));
     }
     let output = panel.show(ui);
+    let ctx = ui.ctx();
+    // A control with key focus, such as Search All, keeps the keys unless the pointer acted.
+    let pointer = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let unfocused = !output.focused && (pointer || ctx.memory(|m| m.focused()).is_none());
     // A Shift-click starts at the last circle clicked in this document, else at the targeted row.
     let anchor = app.ui.layers_ui.target_anchor.filter(|(doc, _)| *doc == uid).map(|(_, id)| id);
-    let target = target_click.map(|(id, mods)| (id, rows::target_click(&tree, &filter, anchor, id, mods)));
+    let target = target_click.map(|(id, by)| (id, rows::target_click(&tree, &filter, anchor, id, by.mods)));
     // A Shift-click on a selection square starts at the last square clicked in this document.
     let art_anchor = app.ui.layers_ui.art_anchors.get(&uid).copied();
-    let art = art_click.map(|(id, mods)| (id, rows::art_click(&tree, &filter, art_anchor, id, mods)));
+    let art = art_click.map(|(id, by)| (id, rows::art_click(&tree, &filter, art_anchor, id, by.mods)));
+    // The rows the click takes: those of its range, else the row clicked.
+    let range = art.as_ref().or(target.as_ref()).and_then(|(_, ((_, params), _))| params.get("range")?.as_array());
+    let range: Option<Vec<NodeId>> = range.map(|ids| ids.iter().filter_map(Value::as_u64).map(NodeId).collect());
+    let cell = art_click.or(target_click).map(|(id, by)| (id, by, range.unwrap_or_else(|| vec![id])));
+    let click = hand_over::click(&tree, &output.events, cell, app.ui.layers_ui.handed.is_some(), names_too, unfocused);
     app.ui.layers_ui.filter = filter;
     if let Some((id, (_, true))) = &target {
         app.ui.layers_ui.target_anchor = Some((uid, *id));
@@ -307,6 +359,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
+    let rect = output.response.rect;
+    hand_over::shown(app, ctx, rect);
+    // A click on a circle or a square counts once its command has run: one refused (a locked row) selects nothing.
+    let (row_click, cell_click) = if target.is_some() || art.is_some() { (None, click) } else { (click, None) };
+    if let Some(click) = row_click {
+        hand_over::hand(app, ctx, ui.layer_id(), rect, click);
+    }
     let pending = request.filter(|_| !output.requests_taken);
     if !output.requests_taken {
         app.ui.layers_ui.rename = rename;
@@ -315,9 +374,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     rows::apply(app, output.events);
+    let cell_row = art_click.or(target_click).map(|(id, _)| id);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
-    for (c, p) in footer.into_iter().chain(picks).chain(clicks) {
+    for (c, p) in footer.into_iter().chain(picks) {
         app.run(&c, p).ok();
+    }
+    let mut selected = false;
+    for (c, p) in clicks {
+        selected |= app.run(&c, p).is_ok();
+    }
+    if let Some(click) = cell_click.filter(|_| selected) {
+        hand_over::hand(app, ctx, ui.layer_id(), rect, click);
+    } else if let (Some(id), Some(handed)) = (cell_row, &mut app.ui.layers_ui.handed) {
+        // The click found no art: Enter and F2 act on its row, and the other keys stay as they were.
+        handed.row = RowId::Node(id);
     }
     // The panel's own commands reveal nothing for the selection they made: Locate Selected Objects
     // follows selections made on the canvas or by a command.
@@ -406,7 +476,7 @@ pub fn rename(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         None => {
             let rows = st.highlighted_rows();
             let selected = &st.selection.objects;
-            let rows_first = app.ui.layers_ui.focused || selected.is_empty();
+            let rows_first = app.ui.layers_ui.focused || app.ui.layers_ui.handed.is_some() || selected.is_empty();
             if rows_first && !rows.is_empty() {
                 one(&rows)?
             } else if !selected.is_empty() {
@@ -477,6 +547,8 @@ fn listed_when_opened(tree: &DocLayers<'_>, filter: &LayerFilter, id: NodeId) ->
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_columns;
 #[cfg(test)]
 mod tests_drop;
 #[cfg(test)]

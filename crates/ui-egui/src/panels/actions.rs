@@ -25,6 +25,7 @@ pub(crate) mod menu;
 pub(crate) mod model;
 pub(crate) mod playback;
 pub(crate) use model::prefs;
+mod recorded;
 mod recording;
 mod step_dialogs;
 #[cfg(test)]
@@ -44,6 +45,8 @@ mod tests_limits;
 mod tests_menu;
 #[cfg(test)]
 mod tests_playback;
+#[cfg(test)]
+mod tests_recorded;
 #[cfg(test)]
 mod tests_recording;
 #[cfg(test)]
@@ -67,7 +70,7 @@ pub use playback::{
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
-    WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
+    WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
 };
 pub(crate) use step_dialogs::DialogStepsCache;
 use step_dialogs::{DialogSteps, dialog_steps};

@@ -761,10 +761,10 @@ fn illustrator_save_options_start_at_illustrator19_compatibility() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// `ILLUSTRATOR14` saves the version 14 form of a `.ai` file, and the default the newest one after
-/// it; an EPS has no such version.
+/// `ILLUSTRATOR14`, `ILLUSTRATOR15` and `ILLUSTRATOR16` save the form of that version of a `.ai`
+/// file, and the default the newest one after them; an EPS has no such version.
 #[test]
-fn illustrator14_compatibility_saves_version_14() {
+fn older_compatibility_saves_that_version() {
     let base = folder("aicompat14");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
@@ -776,12 +776,15 @@ fn illustrator14_compatibility_saves_version_14() {
         logged(&mut s, &base, &script);
         let data = vectorcraft_pdf::illustrator_data(&std::fs::read(&path).unwrap(), None).unwrap();
         let program = vectorcraft_eps::decode_ai_private(data.as_slice()).unwrap();
-        String::from_utf8_lossy(&program).contains("(CropAreaArray)")
+        let program = String::from_utf8_lossy(&program).into_owned();
+        program.lines().find_map(|l| l.strip_prefix("%%AI8_CreatorVersion: ")).unwrap().to_string()
     };
-    assert!(save("o.compatibility = Compatibility.ILLUSTRATOR14;"));
-    assert!(!save(""));
+    assert_eq!(save("o.compatibility = Compatibility.ILLUSTRATOR14;"), "14.0.0");
+    assert_eq!(save("o.compatibility = Compatibility.ILLUSTRATOR15;"), "15.0.0");
+    assert_eq!(save("o.compatibility = Compatibility.ILLUSTRATOR16;"), "16.0.0");
+    assert_eq!(save(""), vectorcraft_eps::CREATOR_VERSION);
     let eps = format!(
-        "Folder.userData; var o = new EPSSaveOptions(); o.compatibility = Compatibility.ILLUSTRATOR14; app.activeDocument.saveAs(new File({}), o);",
+        "Folder.userData; var o = new EPSSaveOptions(); o.compatibility = Compatibility.ILLUSTRATOR16; app.activeDocument.saveAs(new File({}), o);",
         quoted(&dir.join("a.eps"))
     );
     let e = failure(&mut s, &base, &eps);

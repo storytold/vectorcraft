@@ -7703,6 +7703,99 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// A path of a Live Paint group that `text.createInPath` turns into type in a layer leaves the group,
+/// which makes its faces again from the path left.
+#[test]
+fn type_made_in_a_layer_from_a_live_paint_path_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let n = node(&s, g);
+    let src: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    // The group that holds the paths is hidden, and a hidden path is refused.
+    s.execute("layer.setProps", &json!({"id": sources(&n).unwrap().id.0, "visible": true})).unwrap();
+    let params = json!({"path": src[0].0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = NodeId(s.execute("text.createInPath", &params).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(made), Some(layer));
+    let n = node(&s, g);
+    let left: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(left, src[1..]);
+    assert_eq!(faces(&n).len(), 1, "one rectangle left");
+}
+
+/// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let r = s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]).map(|p| json!(p.0)), Some(r["id"].clone()));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+}
+
+/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
+/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
+/// offer it there.
+#[test]
+fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
+    use craft_geom::{Anchor, SubPath};
+    use vectorcraft_tools::builder::sources;
+    let mut s = session();
+    let g = live(&mut s);
+    let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
+    let lone = [0.0, 10.0].map(|x| SubPath::new(vec![Anchor::corner(Point::new(x, 0.0))], false)).to_vec();
+    for left in [sizeless, lone] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *doc.node_mut(paths[0]).unwrap().path_data_mut().unwrap() = PathData::new(left);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+/// Collect in New Layer takes a Live Paint group's last shown path while a hidden one stays. The group
+/// keeps the hidden path and has no faces or edges, as after a row drag, and Undo brings them back.
+#[test]
+fn collecting_live_paints_last_shown_path_leaves_no_faces() {
+    use vectorcraft_tools::builder::{edges, faces, is_live_paint, sources};
+    for (command, params) in [("layer.collectInNew", json!({})), ("layer.move", json!({"place": "above"}))] {
+        let mut s = session();
+        let g = live(&mut s);
+        let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        s.execute("layer.setProps", &json!({"ids": [paths[0].0], "visible": false})).unwrap();
+        let before = faces(&node(&s, g)).len();
+        assert!(before > 0);
+        assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        let mut params = params;
+        params["ids"] = json!([paths[1].0]);
+        if command == "layer.move" {
+            params["target"] = json!(g.0);
+        }
+        s.execute(command, &params).unwrap();
+        let n = node(&s, g);
+        assert!(is_live_paint(&n), "{command}");
+        assert_eq!(sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [paths[0]], "{command}");
+        assert!(faces(&n).is_empty() && edges(&n).is_empty(), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(faces(&node(&s, g)).len(), before, "{command}");
+    }
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]
@@ -9464,6 +9557,44 @@ fn image_trace_ignore_background_keeps_the_color_inside_the_art() {
     assert!(find_command("imageTrace.make").unwrap().params.contains("ignoreBackground: false"));
 }
 
+#[test]
+fn image_trace_variable_width_gives_strokes_width_profiles() {
+    // A bar that tapers from 10 px wide to 2 along 160 px, with soft edges.
+    let art = vectorcraft_trace::Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = (5.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs()).min(x - 20.0).min(180.0 - x);
+        let v = (255.0 * (0.5 - inside).clamp(0.0, 1.0)).round() as u8;
+        [v, v, v, 255]
+    });
+    let stroke = |settings: serde_json::Value| {
+        let mut s = session();
+        // Two points for each pixel.
+        add_image(&mut s, &art, Affine::scale(2.0));
+        let r = s.execute("imageTrace.makeAndExpand", &json!({"params": settings})).unwrap();
+        let paths = traced_paths(&node(&s, NodeId(r["id"].as_u64().unwrap())));
+        let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke().cloned()).collect();
+        assert_eq!((paths.len(), strokes.len()), (1, 1), "{paths:?}");
+        strokes[0].clone()
+    };
+    let one = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12}));
+    assert!(one.profile.is_none() && (10.0..=14.0).contains(&one.width), "{one:?}");
+
+    let varies = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12, "variableWidth": true}));
+    assert!((17.6..=20.4).contains(&varies.width), "{varies:?}");
+    let profile = varies.profile.unwrap();
+    assert!(profile.points.len() <= 12, "few enough points to edit: {}", profile.points.len());
+    let ends = [profile.at(0.0), profile.at(1.0)].map(|(left, right)| {
+        assert_eq!(left, right, "the path runs along the middle");
+        varies.width * left
+    });
+    assert!(ends[0].max(ends[1]) > 17.6 && ends[0].min(ends[1]) < 5.6, "{ends:?}");
+
+    let mut s = session();
+    add_image(&mut s, &art, Affine::IDENTITY);
+    assert!(s.execute("imageTrace.make", &json!({"params": {"strokes": true, "variableWidth": "yes"}})).is_err());
+    assert!(find_command("imageTrace.make").unwrap().params.contains("variableWidth: false"));
+}
+
 /// A Document Library trace made away from its command no longer applies once the library's
 /// colours change: the settings' JSON leaves them out (#4605 review).
 #[test]
@@ -9775,6 +9906,79 @@ fn image_trace_release_and_expand() {
     assert!(n.name.is_none());
     assert!(n.children().unwrap().iter().all(|c| !matches!(c.kind, NodeKind::Image(_))));
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
+}
+
+/// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and
+/// Release moves it back. Expand leaves it on the group of paths.
+#[test]
+fn image_trace_keeps_the_text_wrap_of_the_image() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    s.execute("object.textWrap.make", &json!({"ids": [img.0], "offset": 9, "invert": true})).unwrap();
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let wraps = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|n| found.extend(n.extras().wrap.map(|w| (n.id, w))));
+        found
+    };
+    let trace = |s: &mut Session| NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+    let g = trace(&mut s);
+    assert_eq!(wraps(&s), [(g, wrap)]);
+    s.execute("imageTrace.release", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(img, wrap)]);
+    let g = trace(&mut s);
+    s.execute("imageTrace.expand", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(g, wrap)]);
+}
+
+/// A tracing too large for a text wrap leaves the options on its hidden image. Tracing it again takes
+/// them from there, with and without expanding.
+#[test]
+fn tracing_again_takes_the_text_wrap_left_on_the_hidden_image() {
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+        let mut s = session();
+        let img = image_doc(&mut s);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+        s.edit("t", |d, _| {
+            d.node_mut(img).unwrap().extras_mut().wrap = Some(wrap);
+            Ok(())
+        })
+        .unwrap();
+        let again = NodeId(s.execute(command, &json!({"id": g.0})).unwrap()["id"].as_u64().unwrap());
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|n| found.extend(n.extras().wrap.map(|w| (n.id, w))));
+        assert_eq!(found, [(again, wrap)], "{command}");
+    }
+}
+
+/// Make, Options and Release on a tracing take the options off its hidden image, so tracing again
+/// does not bring them back. So do Make and Options with the options that the tracing has already.
+/// Options without an offset or invert reads them and leaves those of the hidden image.
+#[test]
+fn text_wrap_commands_on_a_tracing_clear_its_hidden_image() {
+    let made = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
+    let cases = [("make", None, Some(made)), ("make", Some(made), Some(made)), ("options", None, Some(made)), ("options", Some(made), Some(made))];
+    for (command, before, expected) in cases.into_iter().chain([("release", None, None), ("release", Some(made), None)]) {
+        let mut s = session();
+        let img = image_doc(&mut s);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+        let left = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+        s.edit("t", |d, _| {
+            d.node_mut(img).unwrap().extras_mut().wrap = Some(left);
+            d.node_mut(g).unwrap().extras_mut().wrap = before;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.textWrap.options", &json!({"ids": [g.0]})).unwrap();
+        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (before, Some(left)), "{command}, {before:?} before: read");
+        // Release takes no options.
+        let p = if command == "release" { json!({"ids": [g.0]}) } else { json!({"ids": [g.0], "offset": 3}) };
+        s.execute(&format!("object.textWrap.{command}"), &p).unwrap();
+        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, {before:?} before");
+        let again = NodeId(s.execute("imageTrace.make", &json!({"id": g.0})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!((node(&s, again).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, traced again");
+    }
 }
 
 /// Abutting with Fills: the strokes along the edges the paths share sit in a "Seam Fills" group

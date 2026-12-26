@@ -970,6 +970,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        crate::cmd::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1254,8 +1255,9 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
     let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
     let paths = evaluated.children().into_iter().flatten();
-    // Does each copy of the shape's Transform effect carry the raster effects listed before it?
-    let carried = effects::outer_effects(n).len() < n.appearance.effects.len();
+    // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
+    // those of the shape's own fills and strokes?
+    let carried = effects::copies_carry_raster(n);
     // A brush that draws nothing on any of the paths is a silent one, as on a stroke without a paint.
     let nested_brush =
         paths.clone().filter(|path| path.opacity > 0.0).flat_map(|path| path.children().into_iter().flatten()).any(|c| brush_draws(d, c));

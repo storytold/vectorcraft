@@ -98,12 +98,13 @@ impl VectorcraftApp {
     /// The window's graphics device was lost (`why`, from [`GraphicsLoss::take`]): recovery copies
     /// of the modified documents are written now, since the window may never draw again (even
     /// with Data Recovery turned off: they go when the documents are saved or closed) → whether
-    /// every modified document has an up-to-date copy (none modified counts).
+    /// every modified document has an up-to-date copy (none modified counts, and neither does what
+    /// only an open dialog previews).
     pub fn graphics_lost(&mut self, why: &str) -> bool {
         if let Err(e) = self.session.execute("file.recovery.save", &serde_json::json!({})) {
             log::warn!("vectorcraft: no recovery copies after losing the graphics ({why}): {e}");
         }
-        self.session.documents().iter().filter(|st| st.is_dirty()).all(|st| st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)))
+        self.session.documents().iter().all(vectorcraft_engine::cmd::recovery::nothing_to_lose)
     }
 
     /// The window, whose graphics device is lost ([`Self::graphics_lost`]), was asked to close. It
@@ -328,6 +329,11 @@ mod tests {
         app.session.prefs.autosave_recovery = false;
         assert!(app.graphics_lost("test"), "copied even with Data Recovery off");
         assert_eq!(store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count(), 1);
+        // The copy holds all the confirmed work while a dialog previews its values.
+        app.session.begin_interaction("Move").unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+        assert!(app.graphics_lost("test"), "a preview is not work to lose");
         // Without a store the work isn't safe.
         assert!(!self::app().graphics_lost("test"));
     }

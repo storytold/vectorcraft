@@ -458,6 +458,96 @@ fn object_rasterize_refuses_clip_bounds_between_the_sources() {
     assert_eq!(images(&s).len(), 1);
 }
 
+/// The gap between the members of a plain group, also of one inside another, holds no art, with or
+/// without a guide in it. A group of guides alone makes a blank image over any part of its box, and
+/// a group with a shadow is measured by its whole box.
+#[test]
+fn object_rasterize_refuses_clip_bounds_in_the_gap_of_a_group() {
+    let group = |s: &mut Session, ids: &[NodeId]| {
+        let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+    };
+    let to_guides = |s: &mut Session, ids: &[NodeId]| {
+        s.edit("Fixture", |d, _| {
+            for id in ids {
+                let NodeKind::Path { guide, .. } = &mut d.node_mut(*id).unwrap().kind else { panic!("a path") };
+                *guide = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    // `a` ends at (40, 60) and `b` starts at (100, 100): the guide lies between them.
+    for nested in [false, true] {
+        let (mut s, a, b) = doc();
+        let between = rect(&mut s, 55.0, 70.0, 10.0, 10.0);
+        let mut outer = group(&mut s, &[a, between, b]);
+        if nested {
+            outer = group(&mut s, &[outer]);
+        }
+        to_guides(&mut s, &[between]);
+        let undo = undo_steps(&s);
+        for gap in [[50, 65, 70, 85], [70, 65, 90, 85]] {
+            let e = s.execute("object.rasterize", &json!({"ids": [outer.0], "clipBounds": gap})).unwrap_err().to_string();
+            assert!(e.contains("does not overlap the art"), "nested {nested}, {gap:?}: {e}");
+        }
+        assert_eq!(undo_steps(&s), undo, "nested {nested}: no edit");
+        assert_eq!(images(&s), Vec::<(u32, u32)>::new());
+        // A rectangle over the guide that also reaches `a` is accepted.
+        s.execute("object.rasterize", &json!({"ids": [outer.0], "clipBounds": [30, 30, 70, 85], "ppi": 72})).unwrap();
+        assert_eq!(images(&s), [(40, 55)], "nested {nested}");
+    }
+
+    // The first member of a Shaper group is its source art, which it does not draw, and a hidden member
+    // draws nothing. That is also so in a group with a shadow, here of `a` and that member alone.
+    for (hidden, shadowed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, a, b) = doc();
+        let between = rect(&mut s, 55.0, 70.0, 10.0, 10.0);
+        paint(&mut s, &[between], "#ff0000");
+        let inner = group(&mut s, &[between, a]);
+        if shadowed {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {"x": 1, "y": 1, "blur": 0}})).unwrap();
+        }
+        let outer = group(&mut s, &[inner, b]);
+        s.edit("Fixture", |d, _| {
+            if hidden {
+                d.node_mut(between).unwrap().visible = false;
+                return Ok(());
+            }
+            let n = d.node_mut(inner).unwrap();
+            n.children_mut().unwrap().sort_by_key(|c| c.id != between);
+            n.extras_mut().shaper = Some(Box::default());
+            Ok(())
+        })
+        .unwrap();
+        let e = s.execute("object.rasterize", &json!({"ids": [outer.0], "clipBounds": [50, 65, 70, 85]})).unwrap_err().to_string();
+        assert!(e.contains("does not overlap the art"), "hidden {hidden}, shadowed {shadowed}: {e}");
+    }
+
+    let (mut s, a, b) = doc();
+    let guides = group(&mut s, &[a, b]);
+    to_guides(&mut s, &[a, b]);
+    s.execute("object.rasterize", &json!({"ids": [guides.0], "clipBounds": [50, 65, 70, 85], "ppi": 72})).unwrap();
+    assert_eq!(images(&s), [(20, 20)], "guides alone");
+
+    let (mut s, a, b) = doc();
+    let shadowed = group(&mut s, &[a, b]);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {"x": 5, "y": 5, "blur": 0}})).unwrap();
+    s.execute("object.rasterize", &json!({"ids": [shadowed.0], "clipBounds": [50, 65, 70, 85], "ppi": 72})).unwrap();
+    assert_eq!(images(&s), [(20, 20)], "a shadow");
+
+    // The dots of a halftone of 7.2 pt cells without Clip to Art can reach 14.4 pt past `a`.
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 10, "clip": false}})).unwrap();
+    let dotted = group(&mut s, &[a, b]);
+    let e = s.execute("object.rasterize", &json!({"ids": [dotted.0], "clipBounds": [60, 65, 70, 85]})).unwrap_err().to_string();
+    assert!(e.contains("does not overlap the art"), "past the dots: {e}");
+    s.execute("object.rasterize", &json!({"ids": [dotted.0], "clipBounds": [42, 30, 50, 50], "ppi": 72})).unwrap();
+    assert_eq!(images(&s), [(8, 20)], "dots past the art");
+}
+
 #[test]
 fn script_rasterize_rejects_an_image_past_the_size_limit() {
     let (mut s, ..) = doc();

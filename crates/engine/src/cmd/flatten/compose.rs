@@ -4,7 +4,7 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
-use super::analysis::{draws_image, has_effects, has_outward_contour, masked, reach};
+use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
@@ -58,6 +58,17 @@ impl Fill {
             && source.iter().zip(px).all(|(a, b)| near(*a, *b))
             && k.is_none_or(|k| near(ramps[1].at(t)[0], k))
     }
+
+    /// Whether nothing under it affects the colors it composites.
+    fn covers(&self) -> bool {
+        self.opacity >= 1.0
+            && self.blend == BlendMode::Normal
+            && match &self.paint {
+                Paint::Solid { .. } => true,
+                Paint::Gradient(g) => !g.gradient.stops.is_empty() && g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+                _ => false,
+            }
+    }
 }
 
 /// What color `c` composites as ([`Fill::planes`]), in a CMYK document when `cmyk`.
@@ -77,8 +88,9 @@ fn smooth(b: BlendMode) -> bool {
 }
 
 /// Paths where gradient art contributes, retaining clips before growing each path by its
-/// enclosing effects. A distant solid sibling must not enlarge these warning extents.
-fn gradient_paths(n: &Node) -> Vec<PathData> {
+/// enclosing effects. `n` is drawn on `grid`. A distant solid sibling must not enlarge these
+/// warning extents.
+fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
     if !n.visible || n.opacity <= 0.0 || n.is_guide() {
         return vec![];
     }
@@ -108,7 +120,13 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
         return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
-    let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c)).collect();
+    let bounds = n.visual_bounds().filter(|_| has_effects(n));
+    // Symbol instances are placed as art already.
+    let whole = bounds.map(|bounds| effects_bounds(&super::Document::new(0.0, 0.0).symbol_boxes(), n, bounds));
+    let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
+    let own_carry = whole.map_or(0.0, |whole| effects_carry(&own, whole, grid).iter().sum::<f64>());
+    let grid = whole.map_or(grid, |whole| effects_grid(&own, whole, grid));
+    let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
     if n.clips() {
         let Some(first) = children.first() else { return vec![] };
         let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
@@ -116,22 +134,24 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
         // The clipping path's fill paints behind the children inside the clip. Its stroke
         // paints over them outside the clip too; an enclosing clip still constrains both.
         if let Some(fill) = paint.fill {
-            paths.extend(gradient_paths(&fill));
+            paths.extend(gradient_paths(&fill, grid));
         }
         let clip = PathData::from_bezpath(&clip);
         for path in &mut paths {
             *path = po::boolean(path, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect);
         }
         if let Some(stroke) = paint.stroke {
-            paths.extend(gradient_paths(&stroke));
+            paths.extend(gradient_paths(&stroke, grid));
         }
     }
-    if let Some(bounds) = n.visual_bounds() {
+    if let Some(bounds) = bounds {
         let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-        let carried = |fx: &[super::Effect]| effects::raster_effects_of(fx, n.id.0).iter().map(|fx| fx.carries(bounds)).fold(0.0, f64::max);
-        let far = rows.map(|i| carried(i.effects())).fold(carried(&n.appearance.effects), f64::max);
-        if far > 0.0 {
-            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(far, far)))).collect();
+        // Each effect runs on what the ones before it in its list paint. Those of a fill or stroke of
+        // `n` run on that paint alone, so they add nothing to how far the effects of `n` carry.
+        let carried = |fx: &[super::Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
+        let from = rows.map(|i| carried(i.effects())).fold(own_carry, f64::max);
+        if from > 0.0 {
+            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(from, from)))).collect();
         }
     }
     paths
@@ -233,6 +253,8 @@ pub(super) struct Builder<'a> {
     pub(super) clip: Option<usize>,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
+    /// The pixels the art's effects run on.
+    pub(super) grid: effects::PixelGrid,
 }
 
 impl Builder<'_> {
@@ -324,6 +346,20 @@ impl Builder<'_> {
             }
         }
         extents
+    }
+
+    /// Empties the outlines of the shapes of `elems` (what [`Self::elem`] made of the art) that lie
+    /// wholly under one opaque fill, so that they do not cut the art over them into regions. The
+    /// shapes keep their places, and the art composites as before. Stops looking when the operation
+    /// is canceled or [`HIDING_WORK`] runs out.
+    pub(super) fn leave_out_hidden(&mut self, elems: &[Elem]) {
+        let mut hiding = Hiding { shapes: &self.shapes, covers: vec![], hidden: vec![false; self.shapes.len()], work: HIDING_WORK };
+        hiding.visit(elems, false);
+        let hidden = hiding.hidden;
+        for i in (0..hidden.len()).filter(|&i| hidden[i]) {
+            self.shapes[i].path = PathData::default();
+            self.gradient_art[i] = false;
+        }
     }
 
     /// Per shape of `elems` (what [`Self::elem`] made of the art), whether it paints: clipping paths
@@ -445,7 +481,7 @@ impl Builder<'_> {
         // An outward contour contributes past the original path used by the vector arrangement.
         let body = if masked(n) || has_effects(n) || painted_clip || has_outward_contour(n) {
             let shape = self.bounds_shape(n, Kind::Other)?;
-            let paths = gradient_paths(n);
+            let paths = gradient_paths(n, self.grid);
             self.gradient_art[shape] = !paths.is_empty();
             self.gradient_paths[shape] = Some(paths);
             Body::Complex
@@ -490,6 +526,10 @@ impl Builder<'_> {
                                 let mut placed = (**g).clone();
                                 placed.pin(n.geometric_bounds().or_else(|| path.bounds()).unwrap_or_default());
                                 let cmyk = self.cmyk;
+                                // The canvas keeps a moved midpoint between two blacks in black ink.
+                                if let Some(black) = placed.gradient.with_black_midpoints().filter(|_| cmyk) {
+                                    placed.gradient = black;
+                                }
                                 let plane = |p: usize| Ramp::new(&placed.gradient, &|c| planes_of(c, cmyk)[p]);
                                 fills.push(fill([[0.0; 3]; 2], Some(Box::new([plane(0), plane(1)]))));
                                 ramp = Some(Arc::new(PlacedRamp::new(placed)));
@@ -548,6 +588,125 @@ impl Builder<'_> {
             body,
         })
     }
+}
+
+/// The most work [`Builder::leave_out_hidden`] does for one group, in comparisons of bounds. The
+/// shapes left when it runs out keep their outlines.
+const HIDING_WORK: usize = 1 << 27;
+
+/// The comparisons that count as much work as one anchor in the path operations.
+const ANCHOR_WORK: usize = 256;
+
+/// An opaque fill that hides what lies under it.
+struct Cover {
+    /// Its arrangement shape.
+    shape: usize,
+    /// The clipping paths around it that are not around the art being looked at.
+    clips: Vec<usize>,
+    /// Where it can hide something: its bounds inside those of the clipping paths.
+    bounds: Rect,
+}
+
+/// Finds the shapes that lie wholly under an opaque fill ([`Builder::leave_out_hidden`]).
+struct Hiding<'a> {
+    shapes: &'a [po::Shape],
+    /// The opaque fills over the art being looked at.
+    covers: Vec<Cover>,
+    /// Per shape, whether one of them hides it.
+    hidden: Vec<bool>,
+    work: usize,
+}
+
+impl Hiding<'_> {
+    /// Looks at `elems` (paint order) from the top down, and returns whether there are any and all of
+    /// them are hidden. The covers found in them stay in [`Self::covers`]. `enclosing` is whether the
+    /// group they are in knocks out.
+    fn visit(&mut self, elems: &[Elem], enclosing: bool) -> bool {
+        let mut all = !elems.is_empty();
+        for e in elems.iter().rev() {
+            if self.work == 0 || vectorcraft_doc::cancel::is_cancelled() {
+                return false;
+            }
+            all &= self.look_at(e, enclosing);
+        }
+        all
+    }
+
+    /// Whether `e` is hidden: marks its hidden shapes, and adds the opaque fills in it to
+    /// [`Self::covers`] if they hide what is under `e` too.
+    fn look_at(&mut self, e: &Elem, enclosing: bool) -> bool {
+        let shows_through = e.opacity < 1.0 || e.blend != BlendMode::Normal;
+        let Body::Group { clip, children } = &e.body else {
+            // The fills of an object that are shapes of their own have its outline as well.
+            let hidden = !e.shapes.is_empty() && e.shapes.clone().all(|i| self.is_hidden(i));
+            if hidden {
+                self.hidden[e.shapes.clone()].fill(true);
+            } else if let Body::Fills { shape, fills } = &e.body
+                && !shows_through
+                && fills.iter().any(|f| f.covers() && !f.overprint)
+                && let Some(bounds) = self.shapes[*shape].path.bounds()
+            {
+                self.covers.push(Cover { shape: *shape, clips: vec![], bounds });
+            }
+            return hidden;
+        };
+        // What a clipping path shows lies inside it.
+        if clip.is_some_and(|c| self.is_hidden(c)) {
+            self.hidden[e.shapes.clone()].fill(true);
+            return true;
+        }
+        let over = self.covers.len();
+        let knocks_out = e.knockout.resolve(enclosing);
+        let hidden = self.visit(children, knocks_out);
+        if let Some(c) = clip
+            && hidden
+        {
+            self.hidden[*c] = true;
+        }
+        // Art over a cover in a knockout group can erase it.
+        if shows_through || knocks_out {
+            self.covers.truncate(over);
+        } else if let Some(c) = clip {
+            let within = self.shapes[*c].path.bounds().unwrap_or_default();
+            for cover in &mut self.covers[over..] {
+                cover.clips.push(*c);
+                cover.bounds = cover.bounds.intersect(within);
+            }
+        }
+        hidden
+    }
+
+    /// Whether shape `shape` lies wholly under one of [`Self::covers`].
+    fn is_hidden(&mut self, shape: usize) -> bool {
+        let shapes = self.shapes;
+        let Some(bounds) = shapes[shape].path.bounds() else { return false };
+        let work = &mut self.work;
+        *work = work.saturating_sub(self.covers.len());
+        let around = |c: &&Cover| {
+            let within = c.bounds.inflate(THIN, THIN);
+            within.union(bounds) == within
+        };
+        self.covers.iter().filter(around).any(|c| std::iter::once(&c.shape).chain(&c.clips).all(|&over| lies_in(&shapes[shape], &shapes[over], work)))
+    }
+}
+
+/// Whether `shape`, whose bounds lie in those of `over`, lies in `over` itself. `false` when that
+/// can't be resolved, or when there is less than the needed `work` left, which is then used up.
+fn lies_in(shape: &po::Shape, over: &po::Shape, work: &mut usize) -> bool {
+    if is_box(&over.path) {
+        return true;
+    }
+    let needed = shape.path.anchor_count().saturating_add(over.path.anchor_count()).saturating_mul(ANCHOR_WORK);
+    let enough = *work >= needed;
+    *work = work.saturating_sub(needed);
+    enough && po::try_boolean_checked(&shape.path, shape.rule, &over.path, over.rule, po::BoolOp::Difference, THIN).is_ok_and(|rest| rest.is_empty())
+}
+
+/// Whether `path` is an upright rectangle: one contour of four anchors that fills its bounds.
+fn is_box(path: &PathData) -> bool {
+    let [sp] = path.subpaths.as_slice() else { return false };
+    let area = path.bounds().map_or(0.0, |b| b.area());
+    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area
 }
 
 /// The precision for resolving silhouette outlines and intersecting them with clipping paths.
@@ -788,13 +947,7 @@ pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
             let (safe, opaque) = match &e.body {
                 Body::Fills { shape, fills } if inside(*shape) => {
                     fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
-                        let covers = f.opacity >= 1.0
-                            && f.blend == BlendMode::Normal
-                            && match &f.paint {
-                                Paint::Solid { .. } => true,
-                                Paint::Gradient(g) => !g.gradient.stops.is_empty() && g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
-                                _ => false,
-                            };
+                        let covers = f.covers();
                         (smooth(f.blend) && (covers || safe), opaque || covers)
                     })
                 }
@@ -1010,7 +1163,7 @@ mod ramp_tests {
         let mut node = Node::path(super::super::NodeId(1), path, super::super::Appearance::basic(Paint::None, gradient, 10.0));
         let interior = shapes::rectangle(Rect::new(110.0, 110.0, 190.0, 190.0));
         let inside = |n: &Node| {
-            gradient_paths(n)
+            gradient_paths(n, Default::default())
                 .iter()
                 .any(|p| po::area(&po::boolean(p, FillRule::NonZero, &interior, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 0.0)
         };
@@ -1037,17 +1190,17 @@ mod ramp_tests {
                 st.width = 0.0;
             }
         }
-        assert!(gradient_paths(&node).is_empty(), "zero-width brush strokes do not paint");
+        assert!(gradient_paths(&node, Default::default()).is_empty(), "zero-width brush strokes do not paint");
         for item in &mut node.appearance.items {
             if let super::super::AppearanceItem::Stroke(st) = item {
                 st.width = 10.0;
             }
         }
         node.opacity = 0.0;
-        assert!(gradient_paths(&node).is_empty());
+        assert!(gradient_paths(&node, Default::default()).is_empty());
         node.opacity = 1.0;
         node.visible = false;
-        assert!(gradient_paths(&node).is_empty());
+        assert!(gradient_paths(&node, Default::default()).is_empty());
     }
 
     #[test]
@@ -1123,6 +1276,69 @@ mod tests {
         // around it, and once over nothing.
         let drawn = nested(12, multiply).1;
         assert!(drawn <= 12 * 12, "{drawn} groups composited");
+    }
+
+    /// Which shapes of art lose their outlines: the ones that lie wholly under one fill that hides
+    /// them, through the groups and clipping paths around it.
+    #[test]
+    fn art_wholly_under_an_opaque_fill_has_no_outline() {
+        let square = |x: f64, y: f64, size: f64| shapes::rectangle(Rect::new(x, y, x + size, y + size));
+        let node = |id: u64, path: PathData| Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clip_group = |id: u64, clip: PathData, art: Vec<Node>| {
+            let mut mask = node(id + 1, clip);
+            mask.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            let children = std::iter::once(mask).chain(art).map(Arc::new).collect();
+            Node::new(NodeId(id), NodeKind::Group { children, clip: true })
+        };
+        let under = || node(1, square(40.0, 40.0, 20.0));
+        let over = || node(2, square(0.0, 0.0, 100.0));
+        let with = |mut n: Node, change: fn(&mut Node)| {
+            change(&mut n);
+            n
+        };
+        let circle = || node(2, shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let grouped = |change: fn(&mut Node)| with(Node::group(NodeId(5), vec![Arc::new(over())]), change);
+        let cases: Vec<(&str, Vec<Node>, &[bool])> = vec![
+            ("under a square", vec![under(), over()], &[true, false]),
+            ("the same outline", vec![node(1, square(0.0, 0.0, 100.0)), over()], &[true, false]),
+            ("over the square", vec![over(), under()], &[false, false]),
+            ("sticking out", vec![node(1, square(90.0, 40.0, 20.0)), over()], &[false, false]),
+            ("under two halves", vec![under(), node(2, square(0.0, 0.0, 50.0)), node(3, square(50.0, 0.0, 100.0))], &[false; 3]),
+            ("inside a circle", vec![under(), circle()], &[true, false]),
+            ("in a corner of a circle", vec![node(1, square(2.0, 2.0, 5.0)), circle()], &[false, false]),
+            ("under a half-transparent square", vec![under(), with(over(), |n| n.opacity = 0.5)], &[false, false]),
+            ("under a multiplying square", vec![under(), with(over(), |n| n.blend = BlendMode::Multiply)], &[false, false]),
+            ("under a half-transparent fill", vec![under(), with(over(), |n| n.appearance.fill_mut().unwrap().opacity = 0.5)], &[false, false]),
+            ("under an overprinting fill", vec![under(), with(over(), |n| n.appearance.fill_mut().unwrap().overprint = true)], &[false, false]),
+            ("under a group", vec![under(), grouped(|_| {})], &[true, false]),
+            ("under a half-transparent group", vec![under(), grouped(|n| n.opacity = 0.5)], &[false, false]),
+            ("under a knockout group", vec![under(), grouped(|n| n.knockout = Knockout::On)], &[false, false]),
+            (
+                "under a neutral clip group in a knockout group",
+                vec![with(Node::group(NodeId(8), vec![Arc::new(under()), Arc::new(clip_group(5, square(0.0, 0.0, 100.0), vec![over()]))]), |n| {
+                    n.knockout = Knockout::On;
+                    Arc::make_mut(&mut n.children_mut().unwrap()[1]).knockout = Knockout::Neutral;
+                })],
+                &[false; 3],
+            ),
+            (
+                "inside a half-transparent group",
+                vec![with(Node::group(NodeId(5), vec![Arc::new(under()), Arc::new(over())]), |n| n.opacity = 0.5)],
+                &[true, false],
+            ),
+            ("under clipped art", vec![under(), clip_group(5, square(30.0, 30.0, 40.0), vec![over()])], &[true, false, false]),
+            ("beside clipped art", vec![under(), clip_group(5, square(50.0, 30.0, 40.0), vec![over()])], &[false; 3]),
+            ("a clip group", vec![clip_group(5, square(30.0, 30.0, 40.0), vec![node(1, square(40.0, 40.0, 200.0))]), over()], &[true, true, false]),
+            ("clipped art", vec![clip_group(5, square(50.0, 50.0, 90.0), vec![under()]), over()], &[true, true, false]),
+            ("a clipping path without art", vec![clip_group(5, square(50.0, 50.0, 90.0), vec![]), over()], &[false, false]),
+        ];
+        for (what, art, hidden) in cases {
+            let mut builder = Builder::default();
+            let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+            builder.leave_out_hidden(&elems);
+            let left_out: Vec<bool> = builder.shapes.iter().map(|s| s.path.is_empty()).collect();
+            assert_eq!(left_out, hidden, "{what}");
+        }
     }
 
     /// The silhouette covers where fills paint: overlapping outlines that wind opposite ways do not
@@ -1453,7 +1669,7 @@ mod tests {
         let mut builder = Builder::default();
         assert!(builder.elem(&n).is_none());
         assert!(builder.shapes.is_empty());
-        assert!(gradient_paths(&n).is_empty());
+        assert!(gradient_paths(&n, Default::default()).is_empty());
     }
 
     #[test]
@@ -1465,9 +1681,65 @@ mod tests {
         let plain = child.visual_bounds().unwrap();
         group.children_mut().unwrap().push(Arc::new(child));
         let extent = reach(&group).unwrap();
-        let warning = gradient_paths(&group)[0].bounds().unwrap();
+        let warning = gradient_paths(&group, Default::default())[0].bounds().unwrap();
         assert!(extent.x0 < plain.x0 - 15.0, "{extent:?}");
         assert_eq!(warning, extent);
+    }
+
+    #[test]
+    fn gradient_warning_footprints_add_up_effects_that_run_on_each_other() {
+        let effect = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let (far, near) = (serde_json::json!({"distortion": 20}), serde_json::json!({"distortion": 10}));
+        let edges = serde_json::json!({"edgeWidth": 1, "smoothness": 1});
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let child = Node::path(NodeId(1), square, Appearance::basic(gradient, Paint::None, 0.0));
+        let grown = |on_fill: Vec<vectorcraft_doc::Effect>, on_group: Vec<vectorcraft_doc::Effect>, grid: effects::PixelGrid| {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(child.clone())]);
+            if !on_fill.is_empty() {
+                group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                if let super::super::AppearanceItem::Fill(fill) = &mut group.appearance.items[0] {
+                    fill.effects = on_fill;
+                }
+            }
+            group.appearance.effects = on_group;
+            // In tenths of a point, coarser than the smallest pixels effects run on.
+            (-10.0 * gradient_paths(&group, grid)[0].bounds().unwrap().x0).round()
+        };
+        // Glass takes colors from up to 3 pt a step of Distortion away.
+        let fine = effects::PixelGrid { px: 0.0, line: 1.0 };
+        let glass = |p: &serde_json::Value| effect("distort.glass", p.clone());
+        assert_eq!(grown(vec![], vec![glass(&far), glass(&near)], fine), 900.0, "two effects of the group");
+        assert_eq!(grown(vec![glass(&near)], vec![glass(&far)], fine), 600.0, "an effect of its fill leaves the gradient alone");
+        // Half of the line and of the square, the pixel beside the line and the one the art's edge
+        // covers in part (7 pt), and the coverage up to 2.5 pixels each way from there (10.6 pt).
+        let edges = effect("stylize.glowingEdges", edges);
+        let coarse = effects::PixelGrid { px: 3.0, line: 1.0 };
+        assert_eq!(grown(vec![], vec![edges.clone()], coarse), 176.0);
+        // Before a Rasterize it runs on the image's pixels, which take in one more at their end.
+        let rasterize = effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 24}));
+        assert_eq!(grown(vec![], vec![edges.clone(), rasterize.clone()], fine), 206.0);
+        // After it, on those the art is drawn in: 1 pt around the 3 pt the image takes in.
+        assert_eq!(grown(vec![], vec![rasterize.clone(), edges.clone()], fine), 40.0);
+        // One inside the art that the Rasterize draws runs on the image's too.
+        let mut inner = Node::group(NodeId(2), vec![Arc::new(child.clone())]);
+        inner.appearance.effects = vec![edges];
+        let mut outer = Node::group(NodeId(3), vec![Arc::new(inner)]);
+        outer.appearance.effects = vec![rasterize];
+        let warned = gradient_paths(&outer, fine)[0].bounds().unwrap();
+        assert!((warned.x0 + 10.0 + 7.5 * std::f64::consts::SQRT_2).abs() < 1e-3, "{warned:?}");
+        // Glass without distortion takes no colors from elsewhere.
+        assert_eq!(grown(vec![], vec![effect("distort.glass", serde_json::json!({"distortion": 0}))], coarse), 0.0);
+    }
+
+    #[test]
+    fn the_effects_on_a_large_object_run_on_larger_pixels() {
+        let glass = vectorcraft_doc::Effect { id: "distort.glass".into(), params: serde_json::json!({}), visible: true };
+        let (glass, fine) = (effects::raster_effects(&[glass]), effects::PixelGrid { px: 0.25, line: 1.0 });
+        let px = |side: f64| effects_grid(&glass, Rect::new(0.0, 0.0, side, side), fine).px;
+        assert_eq!(px(100.0), 0.25);
+        assert!(px(8000.0) > 2.0, "{} pt", px(8000.0));
+        assert_eq!(effects_grid(&[], Rect::new(0.0, 0.0, 8000.0, 8000.0), fine), fine);
     }
 
     #[test]

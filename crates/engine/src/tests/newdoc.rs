@@ -706,13 +706,14 @@ fn rearrange_keeps_its_grid() {
     assert_eq!(boards(&s).iter().map(|r| (r.x0, r.y0)).collect::<Vec<_>>(), [(0.0, 0.0), (105.0, 0.0), (0.0, 55.0)]);
 }
 
-/// #681: every layout and order of Rearrange All Artboards, five 100 × 50 artboards 10 pt apart
-/// with Columns (the rows of a grid by column) 2: each artboard lands in its (row, column) cell, the
-/// art on it rides along, and it all undoes in one step.
+/// #681: the layouts and orders of Rearrange All Artboards (one column from bottom to top has its own
+/// tests), five 100 × 50 artboards 10 pt apart with Columns (the rows of a grid by column) 2: each
+/// artboard lands in its (row, column) cell, counted from the first artboard, which stays where it is;
+/// the art on each rides along, and it all undoes in one step.
 #[test]
 fn rearrange_lays_out_by_layout_and_order() {
     type Cells = [(u32, u32); 5];
-    let cells: [(&str, &str, Cells); 8] = [
+    let cells: [(&str, &str, Cells); 9] = [
         ("gridByRow", "leftToRight", [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)]),
         ("gridByRow", "rightToLeft", [(0, 1), (0, 0), (1, 1), (1, 0), (2, 1)]),
         ("gridByColumn", "leftToRight", [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2)]),
@@ -721,6 +722,7 @@ fn rearrange_lays_out_by_layout_and_order() {
         ("row", "rightToLeft", [(0, 4), (0, 3), (0, 2), (0, 1), (0, 0)]),
         ("column", "leftToRight", [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]),
         ("column", "rightToLeft", [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]),
+        ("column", "topToBottom", [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]),
     ];
     for (layout, order, want) in cells {
         // One row, 20 pt apart; a 10 pt square 10 pt into each artboard.
@@ -738,7 +740,8 @@ fn rearrange_lays_out_by_layout_and_order() {
         let (rows, cols) = want.iter().fold((0, 0), |(r, c), (wr, wc)| (r.max(wr + 1), c.max(wc + 1)));
         assert_eq!(r, json!({"artboards": 5, "rows": rows, "columns": cols}), "{layout} {order}");
         let got: Vec<(f64, f64)> = boards(&s).iter().map(|r| (r.x0, r.y0)).collect();
-        let cells: Vec<(f64, f64)> = want.iter().map(|&(r, c)| (f64::from(c) * 110.0, f64::from(r) * 60.0)).collect();
+        let first = f64::from(want[0].1);
+        let cells: Vec<(f64, f64)> = want.iter().map(|&(r, c)| ((f64::from(c) - first) * 110.0, f64::from(r) * 60.0)).collect();
         assert_eq!(got, cells, "{layout} {order}");
         assert!(boards(&s).iter().all(|r| r.width() == 100.0 && r.height() == 50.0));
         for (id, (x, y)) in art.iter().zip(&got) {
@@ -748,6 +751,136 @@ fn rearrange_lays_out_by_layout_and_order() {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(boards(&s), before);
+    }
+}
+
+/// #14244: one column from bottom to top stacks artboards of unequal heights with the spacing between
+/// each two, the last artboard at the column's top-left, in one undo step. A locked artboard stays
+/// where it is and keeps its place in the column, and running it again records no undo step.
+#[test]
+fn rearrange_stacks_a_column_from_bottom_to_top() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    s.execute("artboard.setProps", &json!({"index": 1, "height": 80})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 2, "width": 60, "height": 30})).unwrap();
+    let before = boards(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    let p = json!({"layout": "column", "order": "bottomToTop", "spacing": 10, "at": [500, 200]});
+    let r = s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(r, json!({"artboards": 3, "rows": 3, "columns": 1}));
+    let stacked = [Rect::new(500.0, 330.0, 600.0, 380.0), Rect::new(500.0, 240.0, 600.0, 320.0), Rect::new(500.0, 200.0, 560.0, 230.0)];
+    assert_eq!(boards(&s), stacked);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "nothing moved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(boards(&s), before);
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(boards(&s), [stacked[0], before[1], stacked[2]], "the locked artboard's place stays empty");
+}
+
+/// #14244: without `at`, one column from bottom to top goes up from the first artboard, which stays
+/// where it is with its art, so running it again moves nothing and a locked first artboard is not
+/// covered.
+#[test]
+fn rearrange_stacks_a_column_up_from_the_first_artboard() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    let before = boards(&s);
+    let r = before[2];
+    let art = s.execute("shape.rectangle", &json!({"x": r.x0 + 10.0, "y": r.y0 + 10.0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let p = json!({"layout": "column", "order": "bottomToTop", "spacing": 10});
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("artboard.rearrange", &p).unwrap();
+    let stacked = [Rect::new(0.0, 0.0, 100.0, 50.0), Rect::new(0.0, -60.0, 100.0, -10.0), Rect::new(0.0, -120.0, 100.0, -70.0)];
+    assert_eq!(boards(&s), stacked);
+    let b = s.doc().unwrap().doc.node(NodeId(art)).unwrap().geometric_bounds().unwrap();
+    assert_eq!((b.x0, b.y0), (10.0, -110.0), "the art moves with its artboard");
+    s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (stacked.to_vec(), undo + 1), "nothing moves again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(boards(&s), stacked);
+}
+
+/// Without `at`, right to left lays a grid or a row out to the left of the first artboard, which stays
+/// where it is, so running it again records no undo step and a locked first artboard is not covered.
+/// `at` is still the grid's top-left, with the first artboard's column at the right.
+#[test]
+fn rearrange_right_to_left_keeps_the_first_artboard_in_place() {
+    for layout in ["gridByRow", "gridByColumn", "row"] {
+        let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 4}));
+        s.execute("artboard.setProps", &json!({"index": 0, "x": 300, "y": 40})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 2, "width": 160})).unwrap();
+        let before = boards(&s);
+        let undo = s.doc().unwrap().history.undo.len();
+        let p = json!({"layout": layout, "order": "rightToLeft", "columns": 2, "spacing": 10});
+        s.execute("artboard.rearrange", &p).unwrap();
+        let placed = boards(&s);
+        assert_eq!(placed[0], before[0], "{layout}: the first artboard stays");
+        assert!(placed[1..].iter().all(|r| r.x0 <= before[0].x0), "{layout}: no other artboard is to its right: {placed:?}");
+        s.execute("artboard.rearrange", &p).unwrap();
+        assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (placed.clone(), undo + 1), "{layout}: nothing moves again");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+        s.execute("artboard.rearrange", &p).unwrap();
+        let locked = boards(&s);
+        assert_eq!(locked, placed, "{layout}: a locked first artboard changes nothing");
+        assert!(locked[1..].iter().all(|r| r.intersect(locked[0]).area() == 0.0), "{layout}: nothing covers it: {locked:?}");
+    }
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    s.execute("artboard.rearrange", &json!({"layout": "row", "order": "rightToLeft", "spacing": 10, "at": [500, 200]})).unwrap();
+    assert_eq!(boards(&s).iter().map(|r| (r.x0, r.y0)).collect::<Vec<_>>(), [(720.0, 200.0), (610.0, 200.0), (500.0, 200.0)]);
+}
+
+/// Rearranging only some artboards from right to left without `at` starts from the first of those.
+#[test]
+fn rearrange_selected_right_to_left_keeps_the_first_selected_artboard_in_place() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    // Out of the way of the selected ones.
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 1000})).unwrap();
+    let before = boards(&s);
+    let p = json!({"indices": [1, 2], "layout": "row", "order": "rightToLeft", "spacing": 10});
+    let r = s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(r["moved"], 1);
+    let placed = boards(&s);
+    assert_eq!(placed[..2], before[..2]);
+    assert_eq!((placed[2].x1, placed[2].y0), (before[1].x0 - 10.0, before[1].y0), "the other one is to its left");
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("artboard.rearrange", &p).unwrap()["moved"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nothing moves again");
+}
+
+/// #14244: a step along one column is the spacing plus the height of the artboard it leaves from top
+/// to bottom, and plus the height of the next one from bottom to top. A negative sum reverses it.
+#[test]
+fn rearrange_reverses_a_column_step_by_the_height_it_covers() {
+    for (order, tops) in [("topToBottom", [0.0, -100.0, 0.0]), ("bottomToTop", [0.0, -100.0, 50.0])] {
+        let mut s = new_doc(json!({"width": 100, "height": 100, "artboards": 3}));
+        s.execute("artboard.setProps", &json!({"index": 1, "height": 300})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 2, "height": 50})).unwrap();
+        s.execute("artboard.rearrange", &json!({"layout": "column", "order": order, "spacing": -200})).unwrap();
+        let placed: Vec<f64> = boards(&s).iter().map(|r| r.y0).collect();
+        assert_eq!(placed, tops, "{order}");
+    }
+}
+
+/// #14244: the orders along a column are refused with every other layout, the default one included,
+/// and nothing moves.
+#[test]
+fn rearrange_takes_a_vertical_order_only_for_one_column() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    let before = (boards(&s), s.doc().unwrap().history.undo.len());
+    for p in [
+        json!({"order": "bottomToTop"}),
+        json!({"layout": "row", "order": "topToBottom"}),
+        json!({"layout": "gridByRow", "order": "bottomToTop"}),
+        json!({"byColumn": true, "order": "bottomToTop"}),
+    ] {
+        let err = s.execute("artboard.rearrange", &p).unwrap_err().to_string();
+        assert!(err.contains("with layout column also topToBottom or bottomToTop"), "{p}: {err}");
+        assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), before, "{p}");
     }
 }
 
@@ -762,7 +895,7 @@ fn rearrange_moves_art_centered_on_an_artboard_edge() {
     };
     let (bottom, right, shared) = (line(10.0, 50.0, 40.0, 50.0), line(200.0, 10.0, 200.0, 40.0), line(100.0, 10.0, 100.0, 40.0));
     // Right to left, artboard 0 moves 100 pt right and artboard 1 moves 100 pt left.
-    s.execute("artboard.rearrange", &json!({"layout": "row", "order": "rightToLeft", "spacing": 0})).unwrap();
+    s.execute("artboard.rearrange", &json!({"layout": "row", "order": "rightToLeft", "spacing": 0, "at": [0, 0]})).unwrap();
     assert_eq!(boards(&s), [Rect::new(100.0, 0.0, 200.0, 50.0), Rect::new(0.0, 0.0, 100.0, 50.0)]);
     let x0 = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
     assert_eq!((x0(bottom), x0(right), x0(shared)), (110.0, 100.0, 0.0));

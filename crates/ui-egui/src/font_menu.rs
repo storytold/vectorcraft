@@ -6,6 +6,7 @@
 //! only where the picker changed them ([`store_picker_settings`]). The Document and Recently Added
 //! filters are the picker's family sets ([`family_sets`]); their families are found only while the
 //! filter is on and are cached on the canvas cache ([`document_family_set`], [`recently_added_set`]).
+//! The marks of the user's font library are family sets too ([`crate::font_library`]).
 //! [`font_fields`] applies a pick, an arrow step or a wheel run to the selected text (one live
 //! interaction while the row under the pointer previews, one undo step per pick); a host that only picks a font
 //! reads the pick from a [`family_picker`] over its [`PickerHold`]. [`paint_family_sample`] and [`menu_sample`] set a sample of text in a family's own
@@ -35,6 +36,7 @@ use vectorcraft_text::{FontDb, FontFace};
 use crate::VectorcraftApp;
 use crate::caches::FontsKey;
 use crate::edits::{self, EditPath};
+use crate::font_library::LibraryFonts;
 use crate::panels::Live;
 
 /// The label of the interaction a font preview or a wheel run over a font field runs in, and of its undo step.
@@ -123,15 +125,16 @@ pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPicke
     }
 }
 
-/// The Document and Recently Added filters of the picker. Document is unavailable (`None`) while no
-/// document is open.
-pub(crate) fn family_sets<'a>(document: Option<&'a [String]>, recently_added: &'a [String]) -> [FamilySet<'a>; 2] {
-    [
+/// The Document and Recently Added filters of the picker, then those of the font `library`. Document is
+/// unavailable (`None`) while no document is open.
+pub(crate) fn family_sets<'a>(document: Option<&'a [String]>, recently_added: &'a [String], library: &'a LibraryFonts) -> Vec<FamilySet<'a>> {
+    let own = [
         FamilySet::new(DOCUMENT_SET, tl!("Document"), document.unwrap_or_default())
             .hint(tl!("Fonts used in this document"))
             .enabled(document.is_some()),
         FamilySet::new(ADDED_SET, tl!("Recently Added"), recently_added).hint(tl!("Fonts added in the last 30 days")).ordered(),
-    ]
+    ];
+    own.into_iter().chain(library.family_sets()).collect()
 }
 
 /// Shared dropdown size for the text family fields, including the Character and Properties controls.
@@ -177,16 +180,21 @@ pub(crate) struct PickerHold {
     pub document: Option<Arc<[String]>>,
     /// The recently added families.
     pub recently_added: Arc<[String]>,
+    /// The user's font library as last read; empty without one.
+    pub library: Arc<LibraryFonts>,
 }
 
-/// The picker's inputs now. A set's families are found only while its filter is on; the other is empty.
+/// The picker's inputs now. The Document and Recently Added families are found only while their filter is on;
+/// otherwise their set is empty. A filter of the font library that the library no longer has is turned off.
 pub(crate) fn hold(app: &mut VectorcraftApp) -> PickerHold {
+    let library = crate::font_library::fonts(app);
+    library.keep_known_sets(&mut app.ui.font_filters.sets);
     let filters = app.ui.font_filters.clone();
     let on = |key: &str| filters.sets.iter().any(|k| k == key);
     let (document_on, added_on) = (on(DOCUMENT_SET), on(ADDED_SET));
     let document = app.session.active().is_some().then(|| if document_on { document_family_set(app) } else { Arc::from(Vec::new()) });
     let recently_added = if added_on { recently_added_set(app, added_clock()) } else { Arc::from(Vec::new()) };
-    PickerHold { settings: picker_settings(app), filters, document, recently_added }
+    PickerHold { settings: picker_settings(app), filters, document, recently_added, library }
 }
 
 impl PickerHold {
@@ -246,8 +254,8 @@ fn show_picker(
     let mut hold = hold(app);
     let before = hold.settings.clone();
     let out = {
-        let PickerHold { settings, filters, document, recently_added } = &mut hold;
-        let sets = family_sets(document.as_deref(), recently_added);
+        let PickerHold { settings, filters, document, recently_added, library } = &mut hold;
+        let sets = family_sets(document.as_deref(), recently_added, library);
         let samples = sample_texts(sample);
         family_picker(label, Bind::given(family.to_owned()), Bind::bound(settings), Bind::bound(filters), &sets)
             .filter_layout(FilterLayout::Chips)

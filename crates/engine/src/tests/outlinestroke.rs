@@ -256,6 +256,8 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
     let ctx = vectorcraft_render::effects::GeomContext::of(n);
     let g = vectorcraft_render::effects::apply_geometry_with(&n.appearance.effects, n.path_data().unwrap(), Rect::new(0.0, 50.0, 100.0, 50.0), &ctx);
     assert!(close(g.bounds().unwrap(), Rect::new(0.0, 49.0, 100.0, 51.0), 0.01), "{:?}", g.bounds());
+    let area = craft_pathops::area(&g, FillRule::NonZero).abs();
+    assert!(near(area, 200.0, 0.1), "the outline fills its box: {area}");
 }
 
 /// A 400 pt circle around (300, 300) with no fill and a black 20 pt stroke, selected, after five
@@ -732,11 +734,11 @@ fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
         let mut s = session();
         let id = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 72, "height": 72})).unwrap()["id"].as_u64().unwrap());
-        s.edit("Create four nested pattern tiles", |d, _| {
+        s.edit("Create five nested pattern tiles", |d, _| {
             let pattern = |depth| Paint::Pattern { pattern: format!("Tile {depth}"), xf: craft_geom::Affine::IDENTITY };
             let tile = Rect::new(0.0, 0.0, 12.0, 12.0);
-            for depth in (1..=4).rev() {
-                let paint = if depth == 4 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
+            for depth in (1..=5).rev() {
+                let paint = if depth == 5 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
                 let member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
                 d.patterns.push(PatternDef::new(&format!("Tile {depth}"), vec![Arc::new(member)]));
             }
@@ -1081,6 +1083,36 @@ fn flatten_transparency_checks_failed_strokes_inside_their_clip() {
     assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
 }
 
+/// The command leaves out a failed stroke that the clipping path around it hides, in a group it
+/// flattens and in an opaque one it keeps with its strokes outlined.
+#[test]
+fn flatten_transparency_ignores_an_outline_failure_that_a_clipping_path_hides() {
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        for hidden in [true, false] {
+            let (mut s, stroke) = filled_path_with_complex_stroke();
+            let rectangle = translucent_rectangle(&mut s);
+            s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+            let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            if !hidden {
+                s.execute("object.move", &json!({"ids": [clip], "dx": -110, "dy": -110})).unwrap();
+            }
+            s.execute("select.set", &json!({"ids": [stroke.0, rectangle, clip]})).unwrap();
+            let group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+            let apart = translucent_rectangle(&mut s);
+            s.execute("object.move", &json!({"ids": [apart], "dx": 100, "dy": 100})).unwrap();
+            let params = json!({"ids": [group, apart], "strokesToOutlines": strokes_to_outlines});
+
+            if hidden {
+                let out = s.execute("object.flattenTransparency", &params).unwrap();
+                assert!(out["vector"].as_u64().unwrap() > 0, "group opacity {opacity}");
+            } else {
+                assert_flatten_reports_outline_failure(&mut s, params);
+            }
+        }
+    }
+}
+
 #[test]
 fn eps_keeps_a_fully_clipped_failed_stroke_outside_the_layer_blur() {
     let (mut s, stroke) = filled_path_with_complex_stroke();
@@ -1240,6 +1272,41 @@ fn flatten_transparency_reports_an_outline_failure_when_converting_disjoint_opaq
     let rect = translucent_rectangle(&mut s);
 
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0, rect], "strokesToOutlines": true}));
+}
+
+/// The Flattener Preview gives the error of Flatten Transparency for opaque art it keeps, and only
+/// when the options outline that art where it shows.
+#[test]
+fn flattener_preview_reports_the_outline_failure_of_kept_art() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = translucent_rectangle(&mut s);
+    let ids = [id.0, rect];
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": ids, "strokesToOutlines": true}));
+    let before = s.doc().unwrap().doc.clone();
+
+    // Those objects, and the whole document.
+    for params in [json!({"ids": ids, "strokesToOutlines": true}), json!({"strokesToOutlines": true})] {
+        let error = s.execute("flattener.preview", &params).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // One object by `id` leaves the others out.
+    let one = s.execute("flattener.preview", &json!({"id": rect, "strokesToOutlines": true})).unwrap();
+    assert_eq!(one["counts"]["allAffected"], 1);
+
+    let kept = s.execute("flattener.preview", &json!({"ids": ids, "strokesToOutlines": false})).unwrap();
+    assert_eq!((&kept["counts"]["allAffected"], &kept["counts"]["outlinedStrokes"]), (&json!(1), &json!(0)));
+
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Hide the complex stroke", |d, _| {
+        d.node_mut(id).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let hidden = s.execute("flattener.preview", &json!({"ids": [group, rect], "strokesToOutlines": true})).unwrap();
+    assert_eq!(hidden["counts"]["outlinedStrokes"], 0);
 }
 
 #[test]

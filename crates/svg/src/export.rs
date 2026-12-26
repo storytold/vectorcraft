@@ -17,8 +17,8 @@ use vectorcraft_effects::stroke::{self, Written, WrittenShape};
 use vectorcraft_text::{FontDb, FontFace};
 
 use crate::{
-    EDITING_NS, Encoding, ExportOptions, ImageMode, LinkedImage, ObjectIds, Output, Profile, Styling, base64_encode, body_hash, fmt_num, fnv1a,
-    xml_escape,
+    EDITING_NS, Encoding, ExportOptions, FNV_SEED, ImageMode, LinkedImage, ObjectIds, Output, Profile, Styling, base64_encode, body_hash, fmt_num,
+    fnv1a, fnv1a_from, xml_escape,
 };
 
 use craft_svg::write::SvgWriter;
@@ -34,8 +34,8 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
-use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
+use nodes::{BlendsInside, MaskLog, SharedMasks, SymbolDef, SymbolKey};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::{FaceKey, FontUse};
@@ -68,6 +68,7 @@ pub fn source_path_data(path: &PathData) -> String {
 }
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
         stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
     if fallback {
@@ -97,27 +98,77 @@ fn export_scoped(
     // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
     let hidden = opts.hidden_layers;
     let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
-    if opts.object_ids != ObjectIds::Unique {
-        return write(doc, opts, native, "", observe);
-    }
+    let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
-    let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
-    out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
-    if opts.preserve_editing && native.is_some() {
+    let (mut out, ids) = write(doc, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    if unique {
+        let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
+        out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
+    }
+    let knockouts = knockouts_value(&out.svg).and_then(|_| knockout_hash(&parse(&out.svg)?));
+    if let Some((at, hash)) = &knockouts {
+        out.svg.replace_range(at.clone(), hash);
+    }
+    if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
     (out, ids)
 }
 
-/// After replacing the unique placeholder prefix, recompute the editing body hash so that
-/// `editing(&svg).unwrap().intact` remains valid when `preserve_editing` is enabled.
-fn update_editing_hash(svg: &mut String) {
+/// The XML of `svg`, an exported file. (However deep its elements nest: import may read them deeper
+/// on another platform.)
+fn parse(svg: &str) -> Option<usvg::roxmltree::Document<'_>> {
     let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let Some(xml) = usvg::roxmltree::Document::parse_with_options(svg, opts).ok() else { return };
+    usvg::roxmltree::Document::parse_with_options(svg, opts).ok()
+}
+
+/// Where the root element's [`KNOCKOUTS`] value is in `svg`. `None` without the attribute.
+fn knockouts_value(svg: &str) -> Option<std::ops::Range<usize>> {
+    let open = format!(" {KNOCKOUTS}=\"");
+    let root_start = svg.find("<svg")?;
+    let (root, _) = svg[root_start..].split_once('>')?;
+    let start = root_start + root.find(&open)? + open.len();
+    Some(start..start + svg[start..].find('"')?)
+}
+
+/// [`knockouts_value`] in the text of `xml`, and the hash of the text around that value and outside
+/// the `<metadata>` elements, with each CRLF and lone CR counted as a line feed.
+fn knockout_hash(xml: &usvg::roxmltree::Document) -> Option<(std::ops::Range<usize>, String)> {
+    let svg = xml.input_text();
+    let value = knockouts_value(svg)?;
+    let mut parts = vec![svg.get(..value.start)?];
+    let mut from = value.end;
+    for metadata in xml.descendants().filter(|n| n.has_tag_name((crate::import::SVG_NS, "metadata"))) {
+        let range = metadata.range();
+        // One inside another is left out with it, and one from an entity is in the DTD's text.
+        if range.start >= from {
+            parts.push(svg.get(from..range.start)?);
+            from = range.end;
+        }
+    }
+    parts.push(svg.get(from..)?);
+    let hash = parts
+        .iter()
+        .flat_map(|part| part.split("\r\n").flat_map(|s| s.split('\r')).enumerate().flat_map(|(i, s)| [if i > 0 { "\n" } else { "" }, s]))
+        .fold(FNV_SEED, |h, part| fnv1a_from(h, part.as_bytes()));
+    Some((value, format!("{hash:016x}")))
+}
+
+/// Is the text of `xml` as export wrote it, so that the groups marked with [`KNOCKOUT`] still hold
+/// the elements of a knockout group and the masks marked `knockout` ([`MASK_FLAGS`]) still hide what
+/// the elements above them knock out? (Line endings and the metadata aside.)
+pub(crate) fn knockouts_intact(xml: &usvg::roxmltree::Document) -> bool {
+    knockout_hash(xml).is_some_and(|(at, hash)| xml.input_text().get(at) == Some(&*hash))
+}
+
+/// After replacing the unique placeholder prefix or the value of [`KNOCKOUTS`], recompute the
+/// editing body hash so that `editing(&svg).unwrap().intact` remains valid when
+/// `preserve_editing` is enabled.
+fn update_editing_hash(svg: &mut String) {
+    let Some(xml) = parse(svg) else { return };
     let Some(el) = xml.descendants().find(|n| n.tag_name().namespace() == Some(EDITING_NS) && n.tag_name().name() == "document") else { return };
     let (Some(old_h), Some(meta)) = (el.attribute("hash"), el.parent_element()) else { return };
     let r = meta.range();
@@ -163,6 +214,7 @@ fn write(
         .artboard
         .and_then(|i| doc.artboards.get(i))
         .map(|a| a.rect)
+        .or(opts.art_bounds)
         .or_else(|| doc.art_bounds())
         .or_else(|| doc.artboards.first().map(|a| a.rect))
         .unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
@@ -185,10 +237,22 @@ fn write(
         patterns: HashMap::new(),
         gradients: HashMap::new(),
         pattern_nest: 0,
+        pattern_reach: 0,
         filter_context: FilterContext::default(),
-        brushes: None,
+        brushes: Default::default(),
         knockout: doc.page_knockout,
+        knockout_restores: true,
+        knockout_unrestored: false,
+        knockout_isolates: doc.page_isolate,
+        marked_knockouts: false,
         knockout_levels: 0,
+        knockout_through: false,
+        wrapped: false,
+        hidden: false,
+        lowest: false,
+        definition_blends: None,
+        shared_blends: HashMap::new(),
+        blends_inside: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -204,6 +268,8 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
+        stroke_first: false,
+        exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
@@ -282,6 +348,9 @@ fn write(
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     if let Some(prefix) = &class_prefix {
         root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
+    }
+    if w.marked_knockouts {
+        root = root.attr(KNOCKOUTS, "");
     }
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
@@ -375,6 +444,50 @@ fn write(
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
+/// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
+/// [`KnockoutMark`].
+pub(crate) const KNOCKOUT: &str = "data-vc-knockout";
+
+/// What a `<g>` marked with [`KNOCKOUT`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KnockoutMark {
+    /// The `<g>` around the elements of the group. `isolate` is the group's own setting (Isolate
+    /// Blending). Export also isolates a group without it when it can't write the elements to blend
+    /// with the art below.
+    Group { isolate: bool },
+    /// The `<g>` around the clipped elements and what the clipping path paints outside the clip, of
+    /// a clip group whose own setting isn't to isolate.
+    Clip,
+    /// The isolated `<g>` that export writes around one element.
+    Element,
+}
+
+impl KnockoutMark {
+    /// The value of [`KNOCKOUT`].
+    fn label(self) -> &'static str {
+        match self {
+            Self::Group { isolate: false } => "",
+            Self::Group { isolate: true } => "isolate",
+            Self::Clip => "clip",
+            Self::Element => "element",
+        }
+    }
+
+    /// The attribute, with a space before it.
+    fn attr(self) -> String {
+        format!(" {KNOCKOUT}=\"{}\"", self.label())
+    }
+
+    /// The mark on element `g`.
+    pub(crate) fn of(g: usvg::roxmltree::Node) -> Option<Self> {
+        let value = g.attribute(KNOCKOUT)?;
+        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element].into_iter().find(|m| m.label() == value)
+    }
+}
+
+/// Root attribute of a file with a group marked with [`KNOCKOUT`]: the hash of the file
+/// ([`knockout_hash`]), which tells import whether another app changed it.
+const KNOCKOUTS: &str = "data-vectorcraft-knockouts";
 const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
 #[derive(Clone, Copy, Default)]
@@ -394,6 +507,25 @@ impl FilterContext {
         if let Some(depends) = &mut self.symbol_depends_on_filter {
             *depends = true;
         }
+    }
+}
+
+/// How deep the patterns in a `<pattern>` or `<symbol>` definition nest.
+#[derive(Clone, Copy)]
+struct PatternNesting {
+    /// The pattern tiles the definition was written in.
+    at: u32,
+    /// How many more its content nests, with the definition's own tile.
+    levels: u32,
+}
+
+impl PatternNesting {
+    /// Does the definition show what the content written `at` pattern tiles deep would? One with
+    /// patterns written as one color at [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] does so only as
+    /// deep as it is, and another wherever all its patterns stay within that depth.
+    fn serves(self, at: u32) -> bool {
+        let fits = |at: u32| at + self.levels <= vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+        if fits(self.at) { fits(at) } else { at == self.at }
     }
 }
 
@@ -420,17 +552,55 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement.
-    patterns: HashMap<String, String>,
+    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests: one
+    /// whose patterns were cut at the depth limit serves only the depth it was written at.
+    patterns: HashMap<String, Vec<(String, PatternNesting)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
+    /// Pattern tiles being written inside one another.
     pattern_nest: u32,
+    /// How deep the patterns in the definition being written reach, counted as
+    /// [`Writer::pattern_nest`] is: one past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] where one
+    /// was cut there.
+    pattern_reach: u32,
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
+    /// Whether the elements of the knockout group being written, without their masks, are all
+    /// import needs to make it a knockout group that looks the same.
+    knockout_restores: bool,
+    /// Whether the group being written knocks out only because a group around it does that import
+    /// can't restore.
+    knockout_unrestored: bool,
+    /// Whether the group being written is itself set to isolate blending.
+    knockout_isolates: bool,
+    /// Whether a group marked with [`KNOCKOUT`] was written.
+    marked_knockouts: bool,
     /// The masks around the lower elements of knockout groups that hold what is being written.
     /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
     knockout_levels: usize,
+    /// Whether the elements of the knockout group being written blend with the art below it
+    /// ([`Writer::blending_children`]). In every other one they have nothing below them: SVG
+    /// isolates the group.
+    knockout_through: bool,
+    /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
+    /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
+    wrapped: bool,
+    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// definition starts as visible ([`Writer::shared_art`]).
+    hidden: bool,
+    /// While the art of a shared definition is written: whether the definition paints nothing below
+    /// the object being written, so that it blends only with what is below a use of the definition.
+    lowest: bool,
+    /// While the art of a shared definition is written: the warnings of [`Writer::warn_blends`]
+    /// about it, each with [`Writer::lowest`]. The visible uses of the definition give them, but
+    /// those of the lowest art only where something is below the use.
+    definition_blends: Option<Vec<(&'static str, bool)>>,
+    /// Those warnings by the id of the definition, for the ones that have any.
+    shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
+    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
+    /// kept with it, so no other one takes the address.
+    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
@@ -447,8 +617,8 @@ struct Writer<'a> {
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
     art_reach: HashMap<String, f64>,
-    /// The brush library, parsed when the first brushed stroke is written.
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// The brushes of the document and of its placed files, each looked up when a stroke names it.
+    brushes: vectorcraft_brush::BrushLookup,
     /// Features written approximately (once each).
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).
@@ -466,6 +636,10 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
+    /// Whether the characters being written have their stroke under their fill.
+    stroke_first: bool,
+    /// Whether the `<text>` being written has its transform at full precision.
+    exact_type: bool,
     /// What each symbol's instances can share, by name, appearance and applicable depth.
     symbols: HashMap<SymbolKey, SymbolDef>,
     /// Whether a modified definition can write another symbol and is therefore depth-sensitive.

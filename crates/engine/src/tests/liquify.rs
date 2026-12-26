@@ -1,8 +1,12 @@
 //! The Liquify tools: their options (Brush Affects, Simplify, Use Pressure Pen, Show Brush Size),
 //! Alt-drag brush sizing, holding still, what they leave alone and incremental strokes.
 
-use craft_geom::{PathData, Point};
+use std::sync::Arc;
+
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::live::EnvelopeOptions;
+use vectorcraft_doc::{Appearance, EnvelopeKind, Node, NodeKind, RepeatKind, RepeatSpec, Symbol};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -177,13 +181,13 @@ fn show_brush_size_hides_the_outline() {
     let v = ViewInfo::default();
     s.select_tool("twirl", v).unwrap();
     s.pointer(&ev(PointerKind::Move, 200.0, 200.0), v).unwrap();
-    assert_eq!(s.overlays(v).len(), 1);
+    assert!(s.tool_pointer_ring(v).is_some(), "the pointer shows the brush");
     s.set_tool_option("showBrush", &json!(false));
-    assert!(s.overlays(v).is_empty());
+    assert!(s.tool_pointer_ring(v).is_none() && s.overlays(v).is_empty());
     assert_eq!(s.tool_options()["showBrush"], json!(false));
-    // Sizing the brush shows it anyway.
+    // Sizing the brush shows it anyway, on the canvas about the press point.
     s.pointer(&ev(PointerKind::Down, 200.0, 200.0).with_mods(Mods { alt: true, ..Mods::default() }), v).unwrap();
-    assert_eq!(s.overlays(v).len(), 1);
+    assert!(!s.overlays(v).is_empty());
 }
 
 // ---------- holding still ----------
@@ -251,6 +255,26 @@ fn only_twirl_pucker_and_bloat_keep_going() {
     assert_eq!(warp(json!([[300, 200], [300, 200], [320, 200]])), warp(json!([[300, 200], [320, 200]])));
 }
 
+/// With Use Pressure Pen on, a pen held still works at the pressure it has now, not at the one it landed with.
+#[test]
+fn a_held_pen_works_at_its_pressure_now() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 200.0, 200.0);
+    let v = ViewInfo::default();
+    s.select_tool("bloat", v).unwrap();
+    s.set_tool_option("usePressure", &json!(true));
+    let mut pen = |kind, pressure| {
+        s.pointer(&PointerEvent { pressure, ..ev(kind, 300.0, 200.0) }, v).unwrap();
+        s.tool_tick(0.2, v).unwrap();
+    };
+    pen(PointerKind::Down, 0.25);
+    pen(PointerKind::Drag, 0.75);
+    pen(PointerKind::Up, 0.0);
+    let (_, p) = last_journal(&s);
+    let pressures: Vec<f64> = p["points"].as_array().unwrap().iter().map(|q| q[2].as_f64().unwrap()).collect();
+    assert_eq!(pressures, [0.25, 0.25, 0.25, 0.75, 0.75], "the press, then two repeats at each pressure");
+}
+
 // ---------- what Liquify leaves alone ----------
 
 fn node_json(s: &Session, id: u64) -> Value {
@@ -304,6 +328,194 @@ fn type_symbols_graphs_and_live_contents_are_left_alone_and_reported() {
     assert_eq!(node_json(&s, blend), before[3]);
     let inside = s.execute("object.liquify", &json!({"tool": "pucker", "ids": [a.0], "points": [[130, 330]]})).unwrap();
     assert_eq!((&inside["ids"], &inside["skipped"]), (&json!([]), &json!([blend])));
+}
+
+/// Adds a symbol whose art is a group of `members`.
+fn add_symbol(s: &mut Session, name: &str, members: Vec<Node>) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+    d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+}
+
+/// An object of `kind` that is not in the document yet.
+fn object(s: &mut Session, kind: NodeKind) -> Node {
+    Node::new(Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id(), kind)
+}
+
+/// An instance of the symbol named `symbol` with the symbol's origin at (200, 150) moved down by `dy`.
+fn instance(s: &mut Session, symbol: &str, dy: f64) -> Node {
+    object(s, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((200.0, 150.0 + dy)) })
+}
+
+/// An envelope around `inst`, an instance with its symbol's origin at (x, y). Its mesh lies on the
+/// 20 pt square the envelope maps an instance from, so it moves nothing.
+fn envelope(s: &mut Session, inst: Node, x: f64, y: f64) -> Node {
+    let points = [(-10.0, -10.0), (10.0, -10.0), (-10.0, 10.0), (10.0, 10.0)].map(|(dx, dy)| Point::new(x + dx, y + dy)).to_vec();
+    let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+    let (content, options, frame) = (vec![Arc::new(inst)], EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+    object(s, NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+}
+
+/// Puts `n` on the first layer.
+fn place(s: &mut Session, n: Node) -> u64 {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, n).unwrap().0
+}
+
+/// A session with the symbol "Away", a 40 pt square with its left edge 100 pt to the right of the
+/// symbol's origin: an instance at (200, 150) draws it at (300, 150)–(340, 190).
+fn session_with_away() -> Session {
+    let mut s = session();
+    let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+    let square = Node::path(id, shapes::rectangle(Rect::new(100.0, 0.0, 140.0, 40.0)), Appearance::default_art());
+    add_symbol(&mut s, "Away", vec![square]);
+    s
+}
+
+/// One dab of a 20 pt Bloat brush at (x, y).
+fn dab(s: &mut Session, x: f64, y: f64) -> Value {
+    s.execute("object.liquify", &json!({"tool": "bloat", "points": [[x, y]], "width": 20, "height": 20, "intensity": 1})).unwrap()
+}
+
+/// A symbol instance, and a repeat, blend or envelope of instances, is reported when the brush
+/// passes over the symbol's art, and not when it passes only over the symbol's origin.
+#[test]
+fn symbol_instances_left_alone_are_reported_where_their_art_is() {
+    for what in ["symbols", "repeats", "blends", "envelopes"] {
+        let mut s = session_with_away();
+        let inst = instance(&mut s, "Away", 0.0);
+        let n = match what {
+            "symbols" => inst,
+            "repeats" => object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(inst)], 10.0, 10.0))),
+            "blends" => {
+                let lower = instance(&mut s, "Away", 100.0);
+                object(&mut s, NodeKind::Blend { children: vec![Arc::new(inst), Arc::new(lower)], spec: Box::default() })
+            }
+            _ => envelope(&mut s, inst, 200.0, 150.0),
+        };
+        let id = place(&mut s, n);
+        let art = dab(&mut s, 320.0, 170.0);
+        assert_eq!(art["skipped"], json!([id]), "{what}: over the art");
+        assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
+        let origin = dab(&mut s, 200.0, 150.0);
+        assert_eq!((&origin["skipped"], origin.get("warning")), (&json!([]), None), "{what}: over the origin");
+    }
+}
+
+/// An envelope inside a symbol, repeat, blend or another envelope draws its instance's art past its
+/// own surface: the object is reported under the brush there, and not where only the surface is.
+#[test]
+fn envelopes_inside_objects_left_alone_are_measured_where_they_draw() {
+    let holders = [("symbol", "symbols"), ("turned symbol", "symbols"), ("repeat", "repeats"), ("blend", "blends"), ("envelope", "envelopes")];
+    for (holder, what) in holders {
+        let mut s = session_with_away();
+        let enveloped = |s: &mut Session, x: f64, y: f64| {
+            let inst = object(s, NodeKind::SymbolInstance { symbol: "Away".into(), xf: Affine::translate((x, y)) });
+            envelope(s, inst, x, y)
+        };
+        let inner = enveloped(&mut s, 0.0, 0.0);
+        add_symbol(&mut s, "Bent", vec![inner]);
+        let n = match holder {
+            "symbol" => instance(&mut s, "Bent", 0.0),
+            // Turned by a half turn, the art is at (60, 110)–(100, 150).
+            "turned symbol" => {
+                let xf = Affine::translate((200.0, 150.0)) * Affine::rotate(std::f64::consts::PI);
+                object(&mut s, NodeKind::SymbolInstance { symbol: "Bent".into(), xf })
+            }
+            "repeat" => {
+                let source = enveloped(&mut s, 200.0, 150.0);
+                object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0)))
+            }
+            "blend" => {
+                let (upper, lower) = (enveloped(&mut s, 200.0, 150.0), enveloped(&mut s, 200.0, 250.0));
+                object(&mut s, NodeKind::Blend { children: vec![Arc::new(upper), Arc::new(lower)], spec: Box::default() })
+            }
+            _ => {
+                let bent = instance(&mut s, "Bent", 0.0);
+                envelope(&mut s, bent, 200.0, 150.0)
+            }
+        };
+        let id = place(&mut s, n);
+        let (x, y) = if holder == "turned symbol" { (80.0, 130.0) } else { (320.0, 170.0) };
+        let art = dab(&mut s, x, y);
+        assert_eq!(art["skipped"], json!([id]), "{holder}: over the art");
+        assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
+        let surface = dab(&mut s, 200.0, 150.0);
+        assert_eq!((&surface["skipped"], surface.get("warning")), (&json!([]), None), "{holder}: over the surface");
+    }
+}
+
+/// A Mirror Repeat whose copy turns its source is reported where the turned copy draws. A Grid in the
+/// source lays its tiles out down or across again in the copy, and a line has the box of the turned
+/// line, not the box around its turned box.
+#[test]
+fn turned_copies_left_alone_are_reported_where_they_draw() {
+    // The mirror's axis goes through (200, 100). At 45° it swaps the offsets from there across and
+    // down: the tile at (300, 100)–(320, 120) goes to (200, 200)–(220, 220), and the copy draws the
+    // others below it or to its right. At 22.5° the line that falls to the right becomes level.
+    let cases = [("a column", 45.0, (210.0, 290.0), true), ("a row", 45.0, (210.0, 290.0), false)];
+    let lines = [("the level line", 22.5, (330.0, 100.0), true), ("past the level line", 22.5, (270.0, 60.0), false)];
+    for (case, angle, (x, y), drawn) in cases.into_iter().chain(lines) {
+        let mut s = session();
+        let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+        let source = if angle == 45.0 {
+            let tile = Node::path(id, shapes::rectangle(Rect::new(300.0, 100.0, 320.0, 120.0)), Appearance::default_art());
+            let mut grid = RepeatSpec::grid(vec![Arc::new(tile)], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a Grid") };
+            (*rows, *cols) = if case == "a column" { (5, 1) } else { (1, 5) };
+            object(&mut s, NodeKind::Repeat(grid))
+        } else {
+            Node::path(id, shapes::line(Point::new(200.0, 100.0), Point::new(300.0, 200.0)), Appearance::default_art())
+        };
+        let kind = RepeatKind::Mirror { angle, center: Point::new(200.0, 100.0) };
+        let mirror = object(&mut s, NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }));
+        let id = place(&mut s, mirror);
+        let skipped = if drawn { json!([id]) } else { json!([]) };
+        assert_eq!(dab(&mut s, x, y)["skipped"], skipped, "{case}");
+    }
+}
+
+/// A path under the same brush is still reshaped, and an instance of a symbol that holds an instance
+/// is reported by the inner symbol's art.
+#[test]
+fn a_path_under_the_brush_is_reshaped_next_to_a_reported_instance() {
+    let mut s = session_with_away();
+    let inner = object(&mut s, NodeKind::SymbolInstance { symbol: "Away".into(), xf: Affine::IDENTITY });
+    add_symbol(&mut s, "Outer", vec![inner]);
+    let outer = instance(&mut s, "Outer", 0.0);
+    let outer = place(&mut s, outer);
+    let plain = rect(&mut s, 320.0, 100.0, 100.0, 140.0);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let before = path(&s, plain);
+    let out = dab(&mut s, 315.0, 170.0);
+    assert_eq!((&out["ids"], &out["skipped"]), (&json!([plain.0]), &json!([outer])));
+    assert_ne!(path(&s, plain), before);
+}
+
+/// Instances of a missing symbol, of a symbol without art or with hidden art, and of a symbol that
+/// holds only such instances draw nothing, and neither does a repeat of one: none is reported.
+#[test]
+fn instances_that_draw_nothing_are_not_reported() {
+    for symbol in ["Missing", "Empty", "Hidden", "Holder"] {
+        for repeated in [false, true] {
+            let mut s = session();
+            add_symbol(&mut s, "Empty", vec![]);
+            let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+            let mut square = Node::path(id, shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
+            square.visible = false;
+            add_symbol(&mut s, "Hidden", vec![square]);
+            let inner = object(&mut s, NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+            add_symbol(&mut s, "Holder", vec![inner]);
+            let mut n = instance(&mut s, symbol, 0.0);
+            if repeated {
+                n = object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(n)], 10.0, 10.0)));
+            }
+            place(&mut s, n);
+            let out = dab(&mut s, 200.0, 150.0);
+            assert_eq!((&out["skipped"], out.get("warning")), (&json!([]), None), "{symbol}, repeated: {repeated}");
+        }
+    }
 }
 
 #[test]

@@ -4,20 +4,37 @@ use super::{
     holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length, rects_overlap,
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
+use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
+use crate::node_checks::{holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
-use crate::{AppearanceItem, FlatLayerBounds, WideLayerBoxes};
+use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
 
 // The shortcut pays for a second, contiguous copy of the boxes only in large layers, and
-// the one cached layer holds at most two MiB of boxes.
+// the one cached layer holds at most 2.5 MiB of boxes.
 const FLAT_LAYER_CHILDREN: std::ops::RangeInclusive<usize> = 2_048..=65_536;
 
 /// Cached frame background, character fills and character strokes of a clipping path.
 type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// The cull bounds of a wide layer's members, `None` for those not measured ([`WideLayerBoxes`]).
-type MemberBoxes = Vec<Option<Option<Rect>>>;
+type MemberBoxes = Vec<Option<MemberBox>>;
+
+/// How many zooms [`Renderer::reach_past`] keeps symbol art measured for: that of the frame, any
+/// zoom, and those of art drawn offscreen at its own scale.
+const REACHES_KEPT: usize = 4;
+
+/// Whether box `b` meets the view of frame `f` with `reach` output pixels around it, two at least
+/// for anti-aliased edges.
+fn near_view(f: &Frame, b: Rect, reach: f64) -> bool {
+    let pad = f.px * reach.max(2.0);
+    rects_overlap(b.inflate(pad, pad), f.visible)
+}
+
+/// How many output pixels past its bounds the widened strokes of an object smaller than a quarter
+/// pixel can paint while it still counts as invisible ([`Renderer::too_small`]): the most that a
+/// stroke reaches at the default miter limit of 10, with its width profile on one side of the path.
+const SMALL_REACH: f64 = 5.0;
 
 /// Runs of members that two versions of a layer share, as ranges of the members of each.
 type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
@@ -51,13 +68,13 @@ fn mode_bits() -> usize {
 }
 
 /// A layer with this many members keeps its members' cull bounds ([`WideLayerBoxes`]), up to
-/// 2.5 MiB of boxes for one layer.
+/// 3 MiB of boxes for one layer.
 const WIDE_LAYER_CHILDREN: std::ops::RangeInclusive<usize> = 1_024..=65_536;
 
 /// How many versions of one wide layer keep their member boxes ([`Renderer::keep_wide_layer_boxes`]).
 const WIDE_LAYER_VERSIONS: usize = 2;
 
-/// How many member boxes all wide layers keep together, about 5 MiB; those used longest ago are
+/// How many member boxes all wide layers keep together, about 6 MiB; those used longest ago are
 /// let go first ([`Renderer::keep_wide_layer_boxes`]).
 const WIDE_LAYER_BOXES: usize = 131_072;
 
@@ -243,7 +260,7 @@ impl Renderer {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let known = wide.as_ref().and_then(|(w, _)| w.get(i).copied().flatten());
                         let bounds = match known {
-                            Some(bounds) => bounds,
+                            Some(known) => known.bounds,
                             None => {
                                 let _mode = enter_layer(c);
                                 let bounds = self.bounds_with_patch(symbols, c, patch);
@@ -253,7 +270,7 @@ impl Renderer {
                                     && !c.hidden_by_view(true, true)
                                     && !patch.is_some_and(Frame::patch_rejected)
                                 {
-                                    *entry = Some(bounds);
+                                    *entry = Some(MemberBox { bounds, hairlines: self.hairlines_of(symbols, c) });
                                 }
                                 bounds
                             }
@@ -263,7 +280,8 @@ impl Renderer {
                             if let Some(b) = bounds.filter(kurbo::Rect::is_finite)
                                 && flat_layer_path(c)
                             {
-                                boxes_so_far.push(b);
+                                let hairlines = known.map_or_else(|| self.hairlines_of(symbols, c), |known| known.hairlines);
+                                boxes_so_far.push((b, hairlines));
                             } else {
                                 boxes = None;
                             }
@@ -331,18 +349,17 @@ impl Renderer {
             // an object whose 3D effect builds nothing (Revolve on a group, a solid too complex) is
             // drawn otherwise, measured as below.
             _ if measures_three_d(a)
-                && let Some(b) = {
+                && let Some((b, art)) = {
                     let art = self.measured_fx_art(symbols, a);
-                    self.three_d_art_bounds(symbols, &art)
+                    self.three_d_art_bounds(symbols, &art).map(|b| (b, art))
                 } =>
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
-                if self.brush_library.is_none() {
-                    self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
-                }
+                self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
-                b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
+                let around = self.effects_around(&art).unwrap_or_else(|| effects::outer_effects(a));
+                b.map(|b| fx::with_reach_around(symbols, around, a.id, b).inflate(pad, pad))
             }
             // The fallback measures the whole subtree without going through the cached
             // child traversal above. Reject cold measurement before entering it.
@@ -358,9 +375,9 @@ impl Renderer {
                 .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
-            self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+            self.note_brush_library(symbols);
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, widened: None, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
         b
     }
 
@@ -436,7 +453,8 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards.
+    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type are
+    /// dropped when the fonts have changed ([`crate::fx::rasterize_stage`]).
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         if reads != self.placed_reads {
@@ -456,16 +474,21 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
+            // The places of the Rasterize image of type follow the outlines of its glyphs.
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0));
         }
     }
 
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
-    /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// the instances by their symbol's art. The reach of the strokes in inline graphics follows the
+    /// symbols too, and both follow the symbols' 9-slice guides and natural sizes. Likewise drop
+    /// those of objects measured by a 3D effect's art, of brushed strokes, and of the objects that
+    /// hold them, when the brush library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
+        self.measure_reaches_in(&[doc]);
         if self
             .flat_layer_bounds
             .as_ref()
@@ -475,20 +498,43 @@ impl Renderer {
         }
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
-        if !same {
-            self.geom.retain(|_, e| !holds_instance(&e.node));
-            self.forget_wide_layers(holds_instance);
+        let scales = [vectorcraft_doc::SYMBOL_NINE_SLICE, vectorcraft_doc::SYMBOL_SIZES].map(|key| doc.unknown.get(key));
+        let same_scales = self.symbol_scales.iter().zip(scales).all(|(was, now)| was.as_ref() == now);
+        if !same_scales {
+            self.symbol_scales = scales.map(Option::<&_>::cloned);
+        }
+        if !same || !same_scales {
+            let shows_symbols = |n: &Node| holds_instance(n) || holds_inline_graphic(n);
+            self.geom.retain(|_, e| !shows_symbols(&e.node));
+            self.fx_stages.retain(|_, e| !shows_symbols(&e.0));
+            self.forget_wide_layers(shows_symbols);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
-        // That art is measured with the art its brushed strokes draw ([`Self::bounds_of`]). Without
+        // 3D art is measured with the art its brushed strokes draw ([`Self::bounds_of`]), and the
+        // reach of a brushed stroke with the strokes in its brush ([`Self::hairlines_of`]). Without
         // such bounds, nothing is checked.
         if let Some(was) = self.brush_library
             && self.brushes.library_key_now(doc, self.stamp) != was
         {
-            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_instance(&e.node));
-            self.forget_wide_layers(|n| holds_measured_three_d(n) || holds_type_path_three_d(n) || holds_instance(n));
+            let brushed = |n: &Node| {
+                holds_measured_three_d(n) || holds_type_path_three_d(n) || holds_instance(n) || holds_inline_graphic(n) || holds_brushed_stroke(n)
+            };
+            self.geom.retain(|_, e| !brushed(&e.node));
+            self.forget_wide_layers(brushed);
             self.brush_library = None;
         }
+    }
+
+    /// Keep the key of the brush library that something measured with `symbols` depends on, for
+    /// [`Self::check_symbols`] to compare. The library of a placed file drawn in a frame of another
+    /// document is left out: it does not change while the file's art stays the same, and it is not
+    /// the library that the next frame is checked with.
+    fn note_brush_library(&mut self, symbols: &SymbolBoxes) {
+        let doc = symbols.document();
+        if self.brush_library.is_some() || crate::placed_document::is_inside() && !self.measures_in(doc) {
+            return;
+        }
+        self.brush_library = Some(self.brushes.library_key_now(doc, self.stamp));
     }
 
     /// How frame `f` draws art ([`LayerMode`]).
@@ -526,6 +572,7 @@ impl Renderer {
         self.forget_wide_layers(|_| true);
         self.fx_geom.clear();
         self.fx_stages.clear();
+        self.fx_reach.clear();
         self.fx_arts.clear();
         self.clips.clear();
         self.clip_paints.clear();
@@ -533,6 +580,7 @@ impl Renderer {
         self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
+        self.shown_bounds.clear();
         self.let_go_of_measured();
     }
 
@@ -569,6 +617,9 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
+            self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
+            self.shown_bounds
+                .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
             self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             self.forget_wide_layers(|n| holds_plugin_effect(n) || holds_instance(n) || crate::holds_placed_document(n));
             // The art of a group holds what its members' plug-in effects draw.
@@ -629,7 +680,13 @@ impl Renderer {
         };
         let bounds = self.bounds_of(symbols, a);
         let (path, raster_ppi) = (Some(p.clone()), raster_ppi_bits(symbols));
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path, raster_ppi, widened: None, stamp: self.stamp });
+        // The reaches measured with the bounds stay with them.
+        let (hairlines, widened) = self
+            .geom
+            .get(&key)
+            .filter(|e| Arc::ptr_eq(&e.node, a) && e.raster_ppi == raster_ppi && e.bounds == bounds)
+            .map_or((None, None), |e| (e.hairlines, e.widened));
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path, raster_ppi, hairlines, widened, stamp: self.stamp });
         Some(p)
     }
 
@@ -663,10 +720,7 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                let pad = f.px * 2.0;
-                // Level of detail: leaves smaller than a quarter pixel are invisible.
-                let culled =
-                    !rects_overlap(b.inflate(pad, pad), f.visible) || (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25);
+                let culled = !self.in_view(f, a, b) || self.too_small(f, a, b);
                 self.stats.culled += culled as usize;
                 culled
             }
@@ -722,8 +776,21 @@ impl Renderer {
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
-        let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
-        self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+        let normal = vectorcraft_color::BlendMode::Normal;
+        let own = self.object_composite(f, a).1;
+        let inside = !a.isolate && self.blends_through(a);
+        // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
+        // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
+        // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
+        // visibility probe follows the marks the object holds through a group in Normal mode, so it
+        // copies the backdrop where it can.
+        let apart = self.nested > 0 || self.knockout_passes > 0 && !inside && f.editor_probe.is_none();
+        let blends = inside || own != normal && !apart;
+        let lifted = if !apart || self.outline_for(f, a) { normal } else { own };
+        let marks = lifted != normal && f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+        let frame = f.blended(lifted);
+        let blend = if marks { normal } else { lifted };
+        self.group(ctx, &frame, Composite { mask: Some(group::Mask::Scale(mask)), blend, blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
                 r.draw_node(c, fr, a, true);
             } else {
@@ -901,8 +968,7 @@ impl Renderer {
         if force {
             // Bounds were already checked by draw_arc (or the caller wants it drawn regardless).
         } else if let Some(b) = fx::cull_bounds(f.symbols, n) {
-            let pad = f.px * 2.0;
-            if !rects_overlap(b.inflate(pad, pad), f.visible) {
+            if !self.in_view(f, n, b) {
                 self.stats.culled += n.count();
                 return;
             }
@@ -1027,9 +1093,8 @@ impl Renderer {
             }
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
-                    let pad = f.px * 2.0;
-                    for (bounds, child) in boxes.iter().zip(children) {
-                        if rects_overlap(bounds.inflate(pad, pad), f.visible) {
+                    for (&(bounds, hairlines), child) in boxes.iter().zip(children) {
+                        if near_view(f, bounds, hairlines) {
                             self.draw_arc(ctx, f, child);
                         } else {
                             self.stats.culled += 1;
@@ -1038,10 +1103,9 @@ impl Renderer {
                 } else if !knockout && let Some(boxes) = self.wide_layer_drawn(f, n).or_else(|| self.wide_layer_remeasured(f, n)) {
                     // A member whose kept box is out of view is culled without being looked at;
                     // the others are drawn as any member is.
-                    let pad = f.px * 2.0;
-                    for (bounds, child) in boxes.iter().zip(children).take_while(|_| !f.patch_rejected()) {
-                        match bounds {
-                            Some(Some(b)) if !rects_overlap(b.inflate(pad, pad), f.visible) => self.stats.culled += 1,
+                    for (kept, child) in boxes.iter().zip(children).take_while(|_| !f.patch_rejected()) {
+                        match kept {
+                            Some(MemberBox { bounds: Some(b), hairlines }) if !near_view(f, *b, *hairlines) => self.stats.culled += 1,
                             _ => self.draw_arc(ctx, f, child),
                         }
                     }
@@ -1093,6 +1157,7 @@ impl Renderer {
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
+                    let outer_piece = std::mem::replace(&mut self.in_warp_piece, n.extras().warp_piece);
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
@@ -1104,6 +1169,7 @@ impl Renderer {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
                         self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                        self.in_warp_piece = outer_piece;
                         self.stats.drawn += 1;
                         return;
                     }
@@ -1116,6 +1182,7 @@ impl Renderer {
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
+                    self.in_warp_piece = outer_piece;
                     if let Some(stroke) = &stroke {
                         self.draw_clip_part(ctx, f, stroke, &mut shared);
                     }
@@ -1206,7 +1273,7 @@ impl Renderer {
         }
     }
 
-    fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[Rect]>> {
+    fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {
         let boxes = self.flat_layer_bounds.as_ref()?;
         // Both the layer and its children are immutable for this identity. Options that change
         // which children draw, or contexts that can reject a patch, use the ordinary traversal.
@@ -1350,7 +1417,7 @@ impl Renderer {
     /// The member boxes kept for layer `n` ([`Self::wide_layer_boxes`]) when frame `f` can cull
     /// its members by them ([`Self::culls_by_kept_boxes`]): they were measured for `n` in the
     /// current layer mode.
-    fn wide_layer_drawn(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<Option<Rect>>]>> {
+    fn wide_layer_drawn(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<MemberBox>]>> {
         if !matches!(&n.kind, NodeKind::Layer { children, clip: false, .. } if WIDE_LAYER_CHILDREN.contains(&children.len()))
             || !Self::culls_by_kept_boxes(f)
         {
@@ -1368,7 +1435,7 @@ impl Renderer {
     /// boxes used in this frame ([`Self::wide_layer_fits`]), and in a patch frame, where
     /// measuring a member the draw would skip could reject the patch: the members are then drawn as
     /// in any layer.
-    fn wide_layer_remeasured(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<Option<Rect>>]>> {
+    fn wide_layer_remeasured(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<MemberBox>]>> {
         if f.patch.is_some() || !Self::culls_by_kept_boxes(f) || !keeps_member_boxes(n) || !self.wide_layer_fits(n) {
             return None;
         }
@@ -1442,13 +1509,13 @@ impl Renderer {
             if w <= 0.0 || h <= 0.0 || at <= 0.0 || !det.is_finite() || det.abs() < 1e-12 {
                 return self.draw_children(ctx, f, shapes, knockout);
             }
-            // The result's side covers the image and the traced shapes' cached bounds, two screen
-            // pixels more so anti-aliased edges are not cut, in the image's pixels, less the
-            // source's side.
+            // The result's side covers the image and the traced shapes' cached bounds with their
+            // widened strokes, two screen pixels more so anti-aliased edges are not cut, in the
+            // image's pixels, less the source's side.
             let inverse = im.xf.inverse();
             let (mut x0, mut x1, mut y0, mut y1) = (0.0_f64, w, 0.0_f64, h);
             for c in shapes {
-                if let Some(b) = self.frame_bounds_of(f, c).map(|b| b.inflate(f.px * 2.0, f.px * 2.0)) {
+                if let Some(b) = self.offscreen_bounds_of(f, c).map(|b| b.inflate(f.px * 2.0, f.px * 2.0)) {
                     for q in [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)] {
                         let p = inverse * kurbo::Point::new(q.0, q.1);
                         if p.x.is_finite() && p.y.is_finite() {
@@ -1516,20 +1583,19 @@ impl Renderer {
             return self.draw_outline_member(ctx, f, &plain);
         }
         // A layer is measured in the mode its Layer Options draw it in, as in [`Self::skipped`].
-        let bounds = {
+        let in_view = {
             let _mode = self.layer_mode(f).inside(c).map(LayerMode::enter);
-            self.frame_bounds_of(f, c)
+            let bounds = self.frame_bounds_of(f, c);
+            if f.patch_rejected() {
+                return;
+            }
+            bounds.map(|b| self.in_view(f, c, b))
         };
-        if f.patch_rejected() {
-            return;
-        }
-        match bounds {
-            Some(b) => {
-                let pad = f.px * 2.0;
-                if !rects_overlap(b.inflate(pad, pad), f.visible) {
-                    self.stats.culled += c.count();
-                    return;
-                }
+        match in_view {
+            Some(true) => {}
+            Some(false) => {
+                self.stats.culled += c.count();
+                return;
             }
             None if !c.is_container() => return,
             None => {}
@@ -1581,36 +1647,149 @@ impl Renderer {
     /// The box `a` is drawn offscreen in: its cull bounds ([`Self::frame_bounds_of`]) grown as
     /// [`Self::with_widened_strokes`] grows them.
     pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        let bounds = self.frame_bounds_of(f, a);
-        self.with_widened_strokes(f, a, bounds)
+        let bounds = self.frame_bounds_of(f, a)?;
+        Some(self.with_widened_strokes(f.symbols, f.px, a, bounds))
     }
 
     /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
     fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
-        let bounds = self.node_bounds(f.symbols, n);
-        self.with_widened_strokes(f, n, bounds)
+        let bounds = self.node_bounds(f.symbols, n)?;
+        Some(self.with_widened_strokes(f.symbols, f.px, n, bounds))
     }
 
-    /// `bounds`, the cull bounds of `n`, grown by how far the strokes that frame `f` draws wider
-    /// than their weight can paint past them, less the two output pixels that an offscreen region
-    /// leaves around its box ([`group::area`]). The reach is kept with the cached bounds, unless it
-    /// depends on the document's brushes, inline graphics or 9-slice scaling of character strokes.
-    fn with_widened_strokes(&mut self, f: &Frame, n: &Node, bounds: Option<Rect>) -> Option<Rect> {
-        let b = bounds?;
-        let (key, px) = (geom_key(n), f.px.to_bits());
-        let entry = self.geom.get_mut(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n));
-        let reach = match entry.as_ref().and_then(|e| e.widened).filter(|(at, _)| *at == px) {
-            Some((_, reach)) => reach,
-            None => {
-                let (reach, outside) = crate::changed::widened_past_bounds(f.symbols, n, f.px);
-                if let Some(e) = entry.filter(|_| !outside) {
-                    e.widened = Some((px, reach));
+    /// `bounds`, the cull bounds of `n`, grown by how far the strokes that a frame of `px` points
+    /// per output pixel draws wider than their weight can paint past them, less the two output
+    /// pixels that an offscreen region leaves around its box ([`group::area`]). A long reach is cut
+    /// to what the strokes paint: a path's by its shape ([`grown_by_widened`]), and a group's or
+    /// layer's by its members. The box is kept with the cached bounds, unless it depends on the
+    /// document's brushes, inline graphics or 9-slice scaling of character strokes.
+    pub(crate) fn with_widened_strokes(&mut self, symbols: &SymbolBoxes, px: f64, n: &Node, bounds: Rect) -> Rect {
+        if self.hairlines_of(symbols, n) <= 2.0 {
+            return bounds;
+        }
+        let key = geom_key(n);
+        let entry = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n));
+        if let Some((at, grown)) = entry.and_then(|e| e.widened)
+            && at == px.to_bits()
+        {
+            return grown;
+        }
+        let (reach, outside) = self.reach_past(symbols, n, Some(px));
+        let past = (reach - px * 2.0).max(0.0);
+        let grown = match members(n) {
+            Some(children) if is_long_reach(past, px) => {
+                let mut all = bounds;
+                for c in children.iter().filter(|c| c.visible) {
+                    let _mode = enter_layer(c);
+                    if let Some(b) = self.bounds_of(symbols, c) {
+                        all = all.union(self.with_widened_strokes(symbols, px, c, b));
+                    }
                 }
-                reach
+                all
+            }
+            _ => grown_by_widened(n, bounds, past, px),
+        };
+        if !outside && let Some(e) = self.geom.get_mut(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n)) {
+            e.widened = Some((px.to_bits(), grown));
+        }
+        grown
+    }
+
+    /// The most that the strokes of `n` drawn wider than their weight can paint past its cull bounds
+    /// at any zoom, in output pixels, two of them included: 0 without strokes, and in Outline view,
+    /// which draws paths as thin lines. Kept with the cached bounds, so that culling measures an
+    /// object once whatever the view shows; the bounds are let go when the symbols or brushes it
+    /// depends on change ([`Self::check_symbols`]).
+    fn hairlines_of(&mut self, symbols: &SymbolBoxes, n: &Node) -> f64 {
+        let members = members(n);
+        if members.is_none() && LayerMode::now().is_some_and(|m| m.outline) {
+            return 0.0;
+        }
+        let key = geom_key(n);
+        let entry = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n));
+        if let Some(most) = entry.and_then(|e| e.hairlines) {
+            return most;
+        }
+        let most = match members {
+            Some(children) => {
+                let mut most: f64 = 0.0;
+                for c in children.iter().filter(|c| c.visible) {
+                    let _mode = enter_layer(c);
+                    most = most.max(self.hairlines_of(symbols, c));
+                }
+                most
+            }
+            None => {
+                let (most, outside) = self.reach_past(symbols, n, None);
+                if outside {
+                    self.note_brush_library(symbols);
+                }
+                most
             }
         };
-        let past = (reach - f.px * 2.0).max(0.0);
-        Some(b.inflate(past, past))
+        if let Some(e) = self.geom.get_mut(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n)) {
+            e.hairlines = Some(most);
+        }
+        most
+    }
+
+    /// How far the strokes of `n` drawn wider at `px` points per output pixel can paint past its cull
+    /// bounds, or at any zoom when `px` is None, in output pixels, and whether that depends on the
+    /// document outside `n` ([`SymbolReach::past_bounds`]). What symbol art adds is kept for the
+    /// other objects of the frame that show it.
+    fn reach_past(&mut self, symbols: &SymbolBoxes, n: &Node, px: Option<f64>) -> (f64, bool) {
+        #[cfg(test)]
+        {
+            self.reaches_measured += 1;
+        }
+        if !self.measures_in(symbols.document()) {
+            return SymbolReach::widened(px).past_bounds(symbols, n);
+        }
+        let at = self.reaches.iter().position(|r| r.is_at(px)).unwrap_or_else(|| {
+            if self.reaches.len() >= REACHES_KEPT {
+                self.reaches.remove(0);
+            }
+            self.reaches.push(SymbolReach::widened(px));
+            self.reaches.len() - 1
+        });
+        match self.reaches.get_mut(at) {
+            Some(known) => known.past_bounds(symbols, n),
+            None => SymbolReach::widened(px).past_bounds(symbols, n),
+        }
+    }
+
+    /// Start measuring widened strokes in `docs`, which have the same symbols and brushes
+    /// ([`Self::reach_past`]), and let go of what was measured before.
+    pub(crate) fn measure_reaches_in(&mut self, docs: &[&Document]) {
+        self.reaches.clear();
+        self.reaches_of = docs.iter().map(|doc| std::ptr::from_ref(*doc) as usize).collect();
+    }
+
+    /// Whether widened strokes are being measured in `doc` ([`Self::measure_reaches_in`]).
+    fn measures_in(&self, doc: &Document) -> bool {
+        self.reaches_of.contains(&(std::ptr::from_ref(doc) as usize))
+    }
+
+    /// Whether `n` with cull bounds `b` can paint in frame `f`: its bounds meet the view, or its
+    /// strokes drawn wider than their weight reach into it from outside.
+    fn in_view(&mut self, f: &Frame, n: &Node, b: Rect) -> bool {
+        near_view(f, b, 2.0)
+            || near_view(f, b, self.hairlines_of(f.symbols, n)) && near_view(f, self.with_widened_strokes(f.symbols, f.px, n, b), 2.0)
+    }
+
+    /// Level of detail: whether `n` with cull bounds `b` is a leaf smaller than a quarter pixel in
+    /// frame `f`, which is invisible, unless its strokes drawn wider than their weight reach more than
+    /// [`SMALL_REACH`] output pixels past its bounds. A path is measured by the miters it has. Any
+    /// other object is measured by its miter limits, and twice the reach is let by: type counts its
+    /// strokes at twice the width they are drawn at.
+    fn too_small(&mut self, f: &Frame, n: &Node, b: Rect) -> bool {
+        if n.is_container() || b.width() >= f.px * 0.25 || b.height() >= f.px * 0.25 {
+            return false;
+        }
+        // The kept reach includes two output pixels, and the box of the widened strokes one.
+        let reach = self.hairlines_of(f.symbols, n) - 2.0;
+        let near = b.inflate(f.px * (SMALL_REACH + 1.0), f.px * (SMALL_REACH + 1.0));
+        reach <= SMALL_REACH || widened_box(n, f.px).map_or(reach <= SMALL_REACH * 2.0, |drawn| near.contains_rect(drawn))
     }
 
     /// The children of a knockout group ([`Node::knockout_elements`]). Each element first erases
@@ -1656,10 +1835,7 @@ impl Renderer {
             }
             self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            match &backdrop {
-                Some(b) => self.knockout_over(ctx, f, c, b),
-                None => self.knockout_pass(ctx, f, c, Compose::Plus),
-            }
+            self.knockout_add(ctx, f, c, backdrop.as_ref());
             self.knockout_passes -= u32::from(nests);
         });
         self.backdrop = backdrop;

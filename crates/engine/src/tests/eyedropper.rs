@@ -1028,13 +1028,23 @@ fn picked_mesh_points_take_the_eyedropper_sample() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step for every picked point");
     assert_eq!(node(&s, m).appearance, appearance);
     assert_eq!(node(&s, red).appearance.fill_paint().color(), Some(r));
+    // A color from the screen is meant for the same points, while a tool that has them is active.
+    let target = s.tool_screen_sample(v).unwrap();
+    let params = Some(json!({"stroke": false, "ids": [m.0]}));
+    assert_eq!(s.screen_sample_params(&target), params);
     // Back in the Mesh tool the two points are still picked: a fill color recolors just them.
     s.select_tool("mesh", v).unwrap();
+    assert_eq!(s.screen_sample_params(&target), params);
+    pick(&mut s, "mesh", 3, false);
+    assert_eq!(s.screen_sample_params(&target), None, "one of the two points is no longer picked");
+    pick(&mut s, "mesh", 1, true);
+    assert_eq!(s.screen_sample_params(&target), params, "the same points in another order");
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     let b = Color::rgb8(0, 0, 255);
     assert_eq!(colors(&s), [teal, b, white, b], "the picks go back to the Mesh tool");
     // Without picked points a click on an image samples into the whole selected mesh as before.
     s.select_tool("selection", v).unwrap();
+    assert_eq!(s.screen_sample_params(&target), None, "the color would fill the whole mesh");
     s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
     click(&mut s, 450.0, 50.0, Mods::default());
     assert_eq!(colors(&s), [teal, b, white, b], "the points keep their colors");
@@ -1622,6 +1632,68 @@ fn eyedropper_shift_color_preserves_other_characters_and_clears_on_deselect() {
         t.runs.iter().all(|r| r.style.fill.color().unwrap().to_hex() == "#00ff00"),
         "after deselecting, ordinary object sampling styles the whole object"
     );
+}
+
+/// A screen color meant for highlighted characters goes to them or to nothing: once another tool drops the highlight,
+/// it would fill the whole type object.
+#[test]
+fn a_screen_color_for_highlighted_characters_does_not_fill_the_whole_type() {
+    let mut s = session();
+    s.prefs.placeholder_text = false;
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 20.0, 300.0), view).unwrap();
+    }
+    s.tool_text("MAMA NA KAZI", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    s.select_tool("eyedropper", view).unwrap();
+    let target = s.tool_screen_sample(view).unwrap();
+    assert_eq!(s.screen_sample_params(&target), Some(json!({"stroke": false})));
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(s.screen_sample_params(&target), None);
+}
+
+/// A screen color meant for picked mesh points is dropped when their mesh was deselected or locked before it arrived,
+/// though the Eyedropper keeps the picks.
+#[test]
+fn a_screen_color_for_picked_mesh_points_needs_their_mesh_selected() {
+    let mut s = session();
+    let m = rect(&mut s, 10.0);
+    s.execute("object.mesh.create", &json!({"ids": [m.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("eyedropper", view).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 1}]));
+    let target = s.tool_screen_sample(view).unwrap();
+    let params = Some(json!({"stroke": false, "ids": [m.0]}));
+    assert_eq!(s.screen_sample_params(&target), params);
+    s.active_mut().unwrap().selection.set([]);
+    assert_eq!(s.tool_options()["meshPoints"], json!([{"id": m.0, "index": 1}]), "the pick stays");
+    assert_eq!(s.screen_sample_params(&target), None, "deselected");
+    s.active_mut().unwrap().selection.set([m]);
+    assert_eq!(s.screen_sample_params(&target), params);
+    std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(m).unwrap().locked = true;
+    assert_eq!(s.screen_sample_params(&target), None, "locked");
+}
+
+/// A screen color goes to the selection even when a tool that paints with the chosen color is active when it arrives.
+#[test]
+fn a_screen_color_goes_to_the_selection_while_the_live_paint_bucket_is_active() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    let view = ViewInfo::default();
+    s.select_tool("eyedropper", view).unwrap();
+    let target = s.tool_screen_sample(view).unwrap();
+    s.select_tool("livePaintBucket", view).unwrap();
+    assert!(s.tool_paints(false));
+    let mut params = s.screen_sample_params(&target).unwrap();
+    params["color"] = json!("#123456");
+    s.execute("paint.sampleColor", &params).unwrap();
+    assert_eq!(node(&s, r).appearance.fill_paint().color(), Some(Color::rgb8(0x12, 0x34, 0x56)));
+    // With nothing selected it changes only the default.
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.screen_sample_params(&target), Some(json!({"stroke": false})));
 }
 
 /// A red-filled source rectangle, and selected type with a blue object fill above its black characters.

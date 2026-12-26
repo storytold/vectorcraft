@@ -19,7 +19,13 @@ pub(crate) struct WrapRefreshBudget(usize);
 
 impl WrapRefreshBudget {
     pub(crate) fn new() -> Self {
-        Self(2_000_000)
+        Self(MAX_WRAP_WORK)
+    }
+
+    /// A budget with nothing left.
+    #[cfg(test)]
+    pub(crate) fn spent() -> Self {
+        Self(0)
     }
 
     pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
@@ -48,7 +54,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, or an invert that is not true or false, is an error → {ids (the wrap objects), warning? (no area type lies below any of them)}",
+            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; \
+             a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; \
+             offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, \
+             or an invert that is not true or false, is an error → {ids (the wrap objects), \
+             warning? (no area type lies below any of them, or the objects have no area for text to wrap around)}",
             has_selection,
             make
         ),
@@ -67,6 +77,9 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The warning Make gives when no area type lies below any of its wrap objects in their layer.
 pub const NO_AREA_TYPE_BELOW: &str = "Text Wrap: no area type lies below these objects in their layer, so no text wraps around them. Move the objects above the area type with Object › Arrange › Bring to Front. Point type does not wrap.";
+
+/// The warning Make gives when area type lies below the wrap objects but their outlines are empty.
+pub const NO_WRAP_AREA: &str = "Text Wrap: these objects have no area for text to wrap around.";
 
 /// The Offset a wrap object takes, in points.
 pub const TEXT_WRAP_OFFSET_RANGE: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
@@ -115,6 +128,23 @@ fn type_to_wrap(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
     texts.into_iter().filter(|(_, layer, at)| top.get(layer).is_some_and(|t| t > at)).map(|(id, _, _)| id).collect()
 }
 
+/// Whether `n` is an Image Trace object whose hidden image holds text wrap options, which a tracing
+/// too large to take them leaves there.
+fn image_holds_wrap(n: &Node) -> bool {
+    super::is_trace_group(n) && n.children().and_then(|c| c.first()).is_some_and(|image| image.extras().wrap.is_some())
+}
+
+/// Set the text wrap options of `n`. The hidden image of an Image Trace object loses the ones it
+/// holds, so they do not come back after these.
+fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
+    if image_holds_wrap(n)
+        && let Some(image) = n.children_mut().and_then(|c| c.first_mut())
+    {
+        Arc::make_mut(image).extras_mut().wrap = None;
+    }
+    n.extras_mut().wrap = wrap;
+}
+
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.make")?;
     let w = wrap_param(p, TextWrap::default(), "object.textWrap.make")?;
@@ -127,14 +157,14 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::Other("layers can't be wrap objects".into()));
             }
         }
-        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w)))
+        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w) || image_holds_wrap(n)))
             || text.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()));
         (objects, text, changed)
     };
     if changed {
         s.edit("Make Text Wrap", |d, _| {
             for id in &objects {
-                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(w);
+                set_wrap(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, Some(w));
             }
             for id in &text {
                 d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = None;
@@ -144,9 +174,10 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
     let mut wraps = false;
-    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, &objects, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
     if !wraps {
-        out["warning"] = json!(NO_AREA_TYPE_BELOW);
+        let text_below = vectorcraft_doc::text::has_area_type_below(&s.doc()?.doc, &objects);
+        out["warning"] = json!(if text_below { NO_WRAP_AREA } else { NO_AREA_TYPE_BELOW });
     }
     Ok(out)
 }
@@ -156,7 +187,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &s.doc()?.doc;
         checked_ids_or_selection(s, p, "object.textWrap.release")?
             .into_iter()
-            .filter(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()))
+            .filter(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some() || image_holds_wrap(n)))
             .collect()
     };
     if ids.is_empty() {
@@ -165,7 +196,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Release Text Wrap", |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
-                n.extras_mut().wrap = None;
+                set_wrap(n, None);
             }
         }
         Ok(())
@@ -189,7 +220,8 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     let w = wrap_param(p, current, "object.textWrap.options")?;
     let changed = {
         let d = &s.doc()?.doc;
-        ids.iter().any(|i| d.node(*i).is_some_and(|n| !matches!(n.kind, NodeKind::Layer { .. }) && n.extras().wrap != Some(w)))
+        let differs = |n: &Node| !matches!(n.kind, NodeKind::Layer { .. }) && (n.extras().wrap != Some(w) || image_holds_wrap(n));
+        ids.iter().any(|i| d.node(*i).is_some_and(differs))
     };
     if !changed {
         return Ok(json!({ "offset": w.offset, "invert": w.invert }));
@@ -199,7 +231,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = d.node_mut(*id)
                 && !matches!(n.kind, NodeKind::Layer { .. })
             {
-                n.extras_mut().wrap = Some(w);
+                set_wrap(n, Some(w));
             }
         }
         Ok(())
@@ -207,8 +239,9 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "offset": w.offset, "invert": w.invert }))
 }
 
-/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects.
-pub(super) const MAX_WRAP_WORK: usize = 2_000_000;
+/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects, with the
+/// work of finding where the members of clipping paths overlap.
+pub(super) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// A wrap object can contain type. Its saved outline may have been measured in a different
 /// font. Resolve it after the text and its inline graphics have their bounds for the first
@@ -216,7 +249,18 @@ pub(super) const MAX_WRAP_WORK: usize = 2_000_000;
 pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static str> {
     let units = vectorcraft_doc::text::wrap_copy_units(doc);
     if units == 0 {
-        return None;
+        let has_saved_wrap = doc.layers.iter().any(|layer| {
+            let mut saved = false;
+            layer.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    saved |= matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) && !t.wrap.is_empty();
+                }
+            });
+            saved
+        });
+        if !has_saved_wrap {
+            return None;
+        }
     }
     if units > MAX_WRAP_WORK {
         return Some("Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.");
@@ -349,6 +393,104 @@ mod tests {
         s.execute("object.textWrap.make", &json!({})).unwrap();
         s.execute("object.arrange.sendToBack", &json!({})).unwrap();
         assert_eq!(lines(&s, t), plain);
+    }
+
+    /// Make Clipping Mask with a group on top clips to where the members overlap, and text wraps
+    /// around the clip group by that overlap: the lines beside it run on over the rest of each
+    /// member, and moving the clip group moves them.
+    #[test]
+    fn text_wraps_a_clip_group_by_where_its_clipping_members_overlap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        // The members cover the whole width of the frame and share x 200 to 250.
+        let (art, left, right) = (rectangle(0, 400), rectangle(0, 250), rectangle(200, 200));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        let clip = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("object.textWrap.make", &json!({})).unwrap();
+        // The lines that start at the left edge of the frame and end 6 pt before `x`.
+        let up_to = |s: &Session, x: f64| lines(s, t).iter().filter(|l| l.0 < 1.0 && (l.1 - (x - 6.0)).abs() < 0.01).count();
+        assert!(up_to(&s, 200.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("object.move", &json!({"dx": 100, "dy": 0})).unwrap();
+        assert_eq!(up_to(&s, 200.0), 0);
+        assert!(up_to(&s, 300.0) >= 2, "{:?}", lines(&s, t));
+    }
+
+    /// Text Wrap on the clipping path itself goes around where its members overlap for as long as it
+    /// is the clipping path. After Release Clipping Mask it goes around the members again.
+    #[test]
+    fn text_wraps_a_clipping_path_with_its_own_options_by_the_overlap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        // The members cover x 100 to 400 and share x 200 to 250.
+        let (art, left, right) = (rectangle(0, 400), rectangle(100, 150), rectangle(200, 200));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [mask]})).unwrap();
+        // The lines that start at the left edge of the frame and end 6 pt before `x`.
+        let up_to = |s: &Session, x: f64| lines(s, t).iter().filter(|l| l.0 < 1.0 && (l.1 - (x - 6.0)).abs() < 0.01).count();
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 100.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 200.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("object.clippingMask.release", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 200.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+    }
+
+    fn empty_clip_group(s: &mut Session) -> u64 {
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (art, left, right) = (rectangle(0, 400), rectangle(0, 100), rectangle(200, 100));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn make_warns_when_clipping_members_share_no_area() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        assert!(!plain.is_empty());
+        let clip = empty_clip_group(&mut s);
+        let out = s.execute("object.textWrap.make", &json!({"ids": [clip]})).unwrap();
+        assert_eq!(out["warning"], json!(super::NO_WRAP_AREA));
+        assert_eq!(lines(&s, t), plain);
+    }
+
+    #[test]
+    fn measurement_refresh_clears_saved_wrap_when_clipping_members_share_no_area() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = NodeId(area_type(&mut s));
+        let clip = empty_clip_group(&mut s);
+        s.execute("object.textWrap.make", &json!({"ids": [clip]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected area type") };
+        text.wrap.push(vectorcraft_doc::text::WrapShape {
+            path: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 50.0, 100.0, 150.0)),
+            member_ends: vec![],
+            wrap: vectorcraft_doc::TextWrap::default(),
+        });
+        assert_eq!(vectorcraft_doc::text::wrap_copy_units(doc), 0);
+        assert_eq!(super::refresh_after_measurement(doc), None);
+        let NodeKind::Text(text) = &doc.node(t).unwrap().kind else { panic!("expected area type") };
+        assert!(text.wrap.is_empty());
     }
 
     /// A negative offset from Text Wrap Options lets the lines beside a wrap object run that far
@@ -622,6 +764,290 @@ mod tests {
         assert_eq!(out["warning"], json!(super::NO_AREA_TYPE_BELOW), "{out}");
         assert!(wrap_of(&s, r).is_some());
         assert!(wrap_of(&s, p).is_none(), "the point type became a wrap object");
+    }
+
+    /// Adds an object above area type and gives its id.
+    type Add = fn(&mut Session) -> u64;
+
+    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    fn headline(s: &mut Session) -> u64 {
+        run(s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap()
+    }
+
+    /// The objects above the lowest one of the first layer, bottom to top, and the text wrap options
+    /// in them, each with its object's id.
+    fn above_type(s: &Session) -> (Vec<u64>, Vec<(u64, vectorcraft_doc::TextWrap)>) {
+        let (mut ids, mut wraps) = (vec![], vec![]);
+        for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
+            ids.push(n.id.0);
+            n.walk(&mut |c| wraps.extend(c.extras().wrap.map(|w| (c.id.0, w))));
+        }
+        (ids, wraps)
+    }
+
+    /// A command that makes other art of one object leaves its text wrap on that art, once, so the
+    /// area type below still wraps. One undo restores the object and the lines around it. Without a
+    /// text wrap, the art has none.
+    #[test]
+    fn art_made_from_a_wrap_object_keeps_its_text_wrap() {
+        let shadow = json!({"effect": "stylize.dropShadow", "params": {"x": 5, "y": 5, "blur": 0, "opacity": 100}});
+        let cases: [(&str, Add, Option<serde_json::Value>, &str, serde_json::Value); 10] = [
+            ("type", headline, None, "type.createOutlines", json!({})),
+            ("type", headline, None, "object.expand", json!({})),
+            ("reshaped type", headline, Some(json!({"effect": "path.offsetPath", "params": {"offset": 2}})), "effect.expandAppearance", json!({})),
+            ("type with a shadow", headline, Some(shadow.clone()), "effect.expandAppearance", json!({})),
+            ("a path with a shadow", ellipse, Some(shadow), "effect.expandAppearance", json!({})),
+            (
+                "a group with crop marks",
+                |s| {
+                    let id = ellipse(s);
+                    run(s, "select.set", json!({"ids": [id]}));
+                    run(s, "object.group", json!({}))["id"].as_u64().unwrap()
+                },
+                Some(json!({"effect": "cropMarks", "item": null})),
+                "effect.expandAppearance",
+                json!({}),
+            ),
+            ("a stroked path", ellipse, None, "object.path.outlineStroke", json!({})),
+            (
+                "a gradient fill",
+                |s| {
+                    let id = ellipse(s);
+                    let stops = json!([{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#004080"}]);
+                    run(s, "select.set", json!({"ids": [id]}));
+                    run(s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+                    id
+                },
+                None,
+                "object.expand",
+                json!({"object": false, "stroke": false, "steps": 8}),
+            ),
+            (
+                "an instance",
+                |s| {
+                    let id = ellipse(s);
+                    run(s, "symbol.new", json!({"ids": [id], "name": "Dot"}))["id"].as_u64().unwrap()
+                },
+                None,
+                "symbol.breakLink",
+                json!({}),
+            ),
+            ("an image of one object", ellipse, None, "object.rasterize", json!({"ppi": 72})),
+        ];
+        for (what, add, effect, command, p) in cases {
+            for wrap in [None, Some(vectorcraft_doc::TextWrap { offset: 9.0, invert: false })] {
+                let name = format!("{what}, {command}, {wrap:?}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let t = area_type(&mut s);
+                let plain = lines(&s, t);
+                let id = add(&mut s);
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                if let Some(effect) = effect.clone() {
+                    run(&mut s, "effect.apply", effect);
+                }
+                if let Some(w) = wrap {
+                    run(&mut s, "object.textWrap.make", json!({"offset": w.offset, "invert": w.invert}));
+                }
+                let (art, around) = (above_type(&s), lines(&s, t));
+                assert_eq!(art, (vec![id], wrap.map(|w| (id, w)).into_iter().collect()), "{name}");
+                assert_eq!(around != plain, wrap.is_some(), "{name}: before");
+
+                run(&mut s, command, p.clone());
+                let (ids, wraps) = above_type(&s);
+                let [made] = ids.as_slice() else { panic!("{name}: one object, got {ids:?}") };
+                assert_eq!(wraps, wrap.map(|w| (*made, w)).into_iter().collect::<Vec<_>>(), "{name}");
+                assert_eq!(lines(&s, t) != plain, wrap.is_some(), "{name}: after");
+
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!((above_type(&s), lines(&s, t)), (art, around), "{name}: undone");
+            }
+        }
+    }
+
+    /// A closed path of `anchors` corners.
+    fn zigzag(anchors: usize) -> craft_geom::PathData {
+        use craft_geom::{PathData, Point, SubPath};
+
+        let corners: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64 * 0.05, if i % 2 == 0 { 0.0 } else { 5.0 })).collect();
+        PathData::single(SubPath::polyline(&corners, true))
+    }
+
+    /// Break Link gives the instance's text wrap to the symbol's art. Art too large to take it keeps
+    /// the text wrap it has in the symbol. The group around the art of a see-through instance has the
+    /// text wrap, and the art in it has none.
+    #[test]
+    fn symbol_art_too_large_for_the_text_wrap_of_its_instance_keeps_its_own() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{Appearance, Node, Symbol, TextWrap, text::MAX_TAKEN_WRAP};
+
+        let (outer, own) = (TextWrap { offset: 9.0, invert: true }, TextWrap::default());
+        for (anchors, opacity, expected) in [(100, 1.0, outer), (100, 0.5, outer), (MAX_TAKEN_WRAP, 1.0, own), (MAX_TAKEN_WRAP, 0.5, own)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            s.edit("Add", |d, sel| {
+                let mut art = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                art.extras_mut().wrap = Some(own);
+                d.symbols.push(Symbol { name: "Big".into(), dynamic: false, art: std::sync::Arc::new(art) });
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Big".into(), xf: Affine::IDENTITY });
+                instance.extras_mut().wrap = Some(outer);
+                instance.opacity = opacity;
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, instance)?]);
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "symbol.breakLink", json!({}));
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            let name = format!("{anchors} anchors, opacity {opacity}");
+            assert_eq!(made.children().map(Vec::len), (opacity < 1.0).then_some(1), "{name}");
+            let mut wraps = vec![];
+            made.walk(&mut |n| wraps.extend(n.extras().wrap.map(|w| (n.id, w))));
+            assert_eq!(wraps, [(made.id, expected)], "{name}");
+        }
+    }
+
+    /// Expand Appearance of an instance of art with a text wrap of its own: art made of the instance
+    /// keeps the art's options and drops the instance's. An image that replaces the instance has the
+    /// instance's options, or none when the instance has none. An instance that stays, with the image
+    /// of its shadow below it, leaves its options on the group of the two.
+    #[test]
+    fn an_expanded_instance_has_the_text_wrap_of_its_art_or_of_the_instance_when_an_image_replaces_it() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Node, Symbol, TextWrap};
+
+        let (outer, own) = (TextWrap { offset: 9.0, invert: true }, TextWrap::default());
+        let cases = [
+            ("path.offsetPath", json!({"offset": 2}), false, vec![own]),
+            ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}), true, vec![own]),
+            ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}), false, vec![outer]),
+            ("blur.gaussian", json!({"radius": 3}), true, vec![outer]),
+            ("blur.gaussian", json!({"radius": 3}), false, vec![outer]),
+        ];
+        for (effect, params, on_fill, expected) in cases {
+            for wrap in [Some(outer), None] {
+                let name = format!("{effect}, on the fill: {on_fill}, instance {wrap:?}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let mut art = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(150.0, 100.0, 250.0, 200.0)), Appearance::default_art());
+                    art.extras_mut().wrap = Some(own);
+                    d.symbols.push(Symbol { name: "Dot".into(), dynamic: false, art: std::sync::Arc::new(art) });
+                    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+                    instance.extras_mut().wrap = wrap;
+                    let effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
+                    if on_fill {
+                        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+                        fill.effects = effects;
+                        instance.appearance.items.push(AppearanceItem::Fill(fill));
+                    } else {
+                        instance.appearance.effects = effects;
+                    }
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, instance)?]);
+                    Ok(())
+                })
+                .unwrap();
+                run(&mut s, "effect.expandAppearance", json!({}));
+                let mut wraps = vec![];
+                s.doc().unwrap().doc.layers[0].children().unwrap()[0].walk(&mut |n| wraps.extend(n.extras().wrap));
+                let expected: Vec<_> = expected.iter().copied().filter(|w| *w == own || wrap.is_some()).collect();
+                assert_eq!(wraps, expected, "{name}");
+            }
+        }
+    }
+
+    /// Expand Appearance makes one path of each of three fills and strokes. When their outlines
+    /// together are past the limit, neither the group of them nor a path in it has the text wrap.
+    #[test]
+    fn expanded_art_past_the_outline_limit_has_no_text_wrap() {
+        use vectorcraft_doc::{Appearance, Node, TextWrap, text::MAX_TAKEN_WRAP};
+
+        for (anchors, wrapped) in [(100, true), (MAX_TAKEN_WRAP / 2, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let mut look = Appearance::default_art();
+            look.items.push(look.items[0].clone());
+            s.edit("Add", |d, sel| {
+                let mut n = Node::path(d.alloc_id(), zigzag(anchors), look);
+                n.extras_mut().wrap = Some(TextWrap::default());
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, n)?]);
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            assert_eq!(made.children().map(Vec::len), Some(3), "{anchors} anchors");
+            let mut wraps = vec![];
+            made.walk(&mut |n| wraps.extend(n.extras().wrap.map(|_| n.id)));
+            assert_eq!(wraps, wrapped.then_some(made.id).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
+        }
+    }
+
+    /// Expand Appearance of a group whose Transform effect copies its shadow with it makes a group of
+    /// each copy. The group around the copies has the text wrap and the copies have none, so Release
+    /// on it gives the type its lines back. When the copies are past the limit together and each one is
+    /// under it, none of them has the text wrap either.
+    #[test]
+    fn expanded_copies_of_a_group_have_its_text_wrap_once() {
+        use vectorcraft_doc::{Appearance, Effect, Node, TextWrap, text::MAX_TAKEN_WRAP};
+
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let wrap = TextWrap::default();
+        for (anchors, wrapped) in [(100, true), (MAX_TAKEN_WRAP / 2, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let t = area_type(&mut s);
+            let plain = lines(&s, t);
+            s.edit("Add", |d, sel| {
+                let path = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(path)]);
+                group.extras_mut().wrap = Some(wrap);
+                group.appearance.effects = vec![
+                    effect("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})),
+                    effect("distort.transform", json!({"moveV": 100, "copies": 2})),
+                ];
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 1, group)?]);
+                Ok(())
+            })
+            .unwrap();
+            assert_ne!(lines(&s, t), plain, "{anchors} anchors: before");
+
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let (ids, wraps) = above_type(&s);
+            let [made] = ids.as_slice() else { panic!("{anchors} anchors: one object, got {ids:?}") };
+            assert_eq!(s.doc().unwrap().doc.node(NodeId(*made)).unwrap().children().map(Vec::len), Some(3), "{anchors} anchors");
+            assert_eq!(wraps, wrapped.then_some((*made, wrap)).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
+            assert_eq!(lines(&s, t) != plain, wrapped, "{anchors} anchors: after");
+            if wrapped {
+                run(&mut s, "object.textWrap.release", json!({"ids": [made]}));
+                assert_eq!(lines(&s, t), plain, "{anchors} anchors: released");
+            }
+        }
+    }
+
+    /// The image Rasterize makes of several objects has no text wrap: none of them is the one it
+    /// stands for.
+    #[test]
+    fn an_image_of_several_wrap_objects_has_no_text_wrap() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        let (a, b) = (ellipse(&mut s), headline(&mut s));
+        run(&mut s, "select.set", json!({"ids": [a, b]}));
+        run(&mut s, "object.textWrap.make", json!({}));
+        assert_ne!(lines(&s, t), plain);
+        run(&mut s, "object.rasterize", json!({"ppi": 72}));
+        let (ids, wraps) = above_type(&s);
+        assert_eq!((ids.len(), wraps), (1, vec![]));
+        assert_eq!(lines(&s, t), plain);
     }
 
     #[test]

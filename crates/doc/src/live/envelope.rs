@@ -1,7 +1,8 @@
-use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
+use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
+use crate::symbols::SymbolBoxes;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -372,11 +373,17 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 }
 
 /// Add to `typed` the address of `n` and of each group and layer in it that holds type, which
-/// [`content_box`] measures by its glyphs; is there type in `n`? One walk of the tree.
+/// [`content_box`] measures by its glyphs; is there type in `n`? A clip group with a live object in
+/// its clipping path that clips only in part ([`Node::clips_in_part`]) counts as type, since the
+/// shapes that object clips by are evaluated on the page, as an envelope bends them.
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().fold(false, |holds, c| find_type(c, typed) | holds),
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+            let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
+            children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
+        }
         _ => false,
     };
     if holds {
@@ -395,6 +402,84 @@ fn content_box(n: &Arc<Node>, stroked: bool, to: Affine, blank_type_box: bool) -
     let mut typed = Typed::default();
     find_type(n, &mut typed.holds);
     content_box_in(n, stroked, to, &typed, blank_type_box)
+}
+
+/// The geometric [`content_box`] of what `n` draws, with symbol instances measured by their art
+/// from `symbols` and without hidden objects. Clipped art keeps the box of its clipping path, to
+/// which instances add nothing.
+fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &SymbolBoxes) -> Option<Rect> {
+    if !n.visible {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Intertwine { .. } => {
+            n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to, blank_type_box, symbols)))
+        }
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Envelope { .. } => {
+            geometric_with_drawn_envelopes(&moved_into(n, to), symbols)
+        }
+        _ => content_box(n, false, to, blank_type_box),
+    }
+}
+
+/// [`Node::geometric_bounds_with`], with the envelopes in groups, blends and repeats measured where
+/// they draw the symbol art in them ([`envelope_drawn_bounds`]). Hidden objects count as they do
+/// there. The copies of a clipped Repeater have the box of its boundary.
+///
+/// Limitation: without exact geometry, a copy that turns or flips a Repeat in its source has the
+/// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
+/// that Repeat lays out again along the document's axes can lie outside it.
+pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    // These boxes measure every envelope so, and the copies of a Repeat as they are placed.
+    if symbols.measures_drawn_envelopes() {
+        return n.geometric(Some(symbols));
+    }
+    let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
+    let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
+    match &n.kind {
+        NodeKind::Envelope { content, kind, frame, options, .. } => envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+        NodeKind::Layer { clip: false, .. } => {
+            n.editing_children().iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+        }
+        NodeKind::Group { clip: false, .. } => union(n.editing_children()),
+        NodeKind::Intertwine { children } => union(children),
+        NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
+        NodeKind::Repeat(r) if !r.clips_copies() && r.repeated().iter().any(|c| holds_enveloped_instances(c)) => {
+            // As the copies are measured without envelopes: where each one is drawn for exact
+            // geometry and for a Template, and otherwise by the placed boxes of the sources.
+            let exact = symbols.measures_exact_geometry();
+            let placed = |c: &Arc<Node>, m: Affine| {
+                let work = crate::symbols::copy_measurement_cost(c, exact);
+                symbols.charge_repeat_measurement(work)?;
+                let mut copy = (**c).clone();
+                crate::pattern::place_art(&mut copy, m, false);
+                Some(geometric_with_drawn_envelopes(&copy, symbols))
+            };
+            let mut boxes = std::collections::HashMap::new();
+            let copies = r.unclipped_copy_reach(symbols, |sources, m| {
+                sources.iter().fold(None, |acc, c| {
+                    let drawn = if m != Affine::IDENTITY && (exact || r.template_layout()) { placed(c, m) } else { None };
+                    let drawn = drawn.unwrap_or_else(|| boxes.entry(Arc::as_ptr(c)).or_insert_with(|| measure(c)).map(|b| m.transform_rect_bbox(b)));
+                    craft_geom::union_opt(acc, drawn)
+                })
+            });
+            // Without work left, the estimate for the copies takes in how far their nested Grids reach.
+            if copies.is_none() || (exact && symbols.geometric_work_limit_hit()) {
+                craft_geom::union_opt(copies, n.geometric(Some(symbols)))
+            } else {
+                copies
+            }
+        }
+        _ => n.geometric(Some(symbols)),
+    }
+}
+
+/// Whether an envelope in `n`, or `n` itself, holds a symbol instance.
+fn holds_enveloped_instances(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Envelope { content, .. } => content.iter().any(|c| crate::inline::holds_instances(c)),
+        _ => n.children().into_iter().flatten().any(|c| holds_enveloped_instances(c)),
+    }
 }
 
 /// The objects in an envelope's contents that hold type ([`find_type`]), by address, and the
@@ -471,17 +556,19 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
             if stroked {
                 return measure(clip);
             }
-            if !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
+            if clip.clips_by_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
                 return moved_into(clip, to).clip_box(None);
             }
             // Type in the clipping path is measured by its glyphs. Only the objects that shape the
-            // region of a group count, as in `Node::clip_box`.
-            match clip.clip_sources() {
-                Some(sources) if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) => {
-                    sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)))
-                }
-                _ => measure(clip),
-            }
+            // region count, as in `Node::clip_box`, and a live one that clips only in part counts by
+            // the shapes it clips by, which `typed` does not know.
+            clip.clip_objects().into_iter().fold(None, |acc, n| {
+                let b = match n.evaluated_clip() {
+                    Some(shapes) => content_set_box(&shapes.sources, false, to, blank_type_box),
+                    None => measure(n),
+                };
+                craft_geom::union_opt(acc, b)
+            })
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -778,7 +865,7 @@ impl<'a> EnvelopeMap<'a> {
     /// content's bounds with type measured by its glyph outlines ([`envelope_content_bounds`]).
     /// `None` when the content has no bounds.
     pub fn new(content: &[Arc<Node>], kind: &'a EnvelopeKind, frame: Affine, options: EnvelopeOptions) -> Option<Self> {
-        Self::new_with(kind, frame, options, |to| content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true)))
+        Self::new_with(kind, frame, options, |to| content_geometry(content, to))
     }
 
     fn new_with(kind: &'a EnvelopeKind, frame: Affine, options: EnvelopeOptions, measure: impl FnOnce(Affine) -> Option<Rect>) -> Option<Self> {
@@ -831,16 +918,73 @@ impl<'a> EnvelopeMap<'a> {
     }
 
     fn bounds_in(&self, transform: Affine) -> Option<Rect> {
-        const N: usize = 16;
+        let places = steps(0.0, 1.0, SURFACE_STEPS);
+        self.sampled(&places, &places, transform)
+    }
+
+    /// The bounds of the surface points at each of `us` across and `vs` down, mapped by `transform`.
+    fn sampled(&self, us: &[f64], vs: &[f64], transform: Affine) -> Option<Rect> {
         let mut r: Option<Rect> = None;
-        for j in 0..=N {
-            for i in 0..=N {
-                let q = transform * self.at(i as f64 / N as f64, j as f64 / N as f64);
+        for v in vs {
+            for u in us {
+                let q = transform * self.at(*u, *v);
                 r = Some(r.map_or(Rect::from_points(q, q), |r| r.union_pt(q)));
             }
         }
         r
     }
+
+    /// Where the envelope, of `kind`, puts box `art` of its frame, which can reach past the box the
+    /// envelope maps from: a box that holds the surface there ([`super::mesh::surface_extent`]), or
+    /// for a warp that is not a Bézier patch the box its samples give ([`Self::peaks`]). `None` when
+    /// the bounds are not finite.
+    fn bounds_of(&self, art: Rect, kind: &EnvelopeKind) -> Option<Rect> {
+        let src = self.src;
+        let [across, down] = [(art.x0, art.x1, src.x0, src.width()), (art.y0, art.y1, src.y0, src.height())]
+            .map(|(a, b, at, side)| [a, b].map(|x| (x - at) / side.max(1e-9)));
+        super::mesh::surface_extent(kind, src, self.frame, across, down).or_else(|| self.peaks(across, down)).filter(|r| r.is_finite())
+    }
+
+    /// The bounds of the surface over `across` and `down`, sampled as finely as the surface itself is
+    /// (up to eight times its size), and then ever more finely round the outermost sample on each
+    /// side.
+    fn peaks(&self, across: [f64; 2], down: [f64; 2]) -> Option<Rect> {
+        /// How many times the samples round an outermost one are taken again, each time over a
+        /// quarter of the length.
+        const ROUNDS: usize = 8;
+        let even = |[from, to]: [f64; 2]| steps(from, to, ((to - from).clamp(1.0, 8.0) * SURFACE_STEPS as f64).ceil() as usize);
+        let (us, vs) = (even(across), even(down));
+        let step = |[from, to]: [f64; 2], places: &[f64]| (to - from) / (places.len() - 1) as f64;
+        let steps_apart = (step(across, &us), step(down, &vs));
+        // The samples as (u, v, point).
+        let samples = |us: &[f64], vs: &[f64]| -> Vec<(f64, f64, Point)> {
+            vs.iter().flat_map(|v| us.iter().map(|u| (*u, *v, self.at(*u, *v)))).filter(|(_, _, p)| p.is_finite()).collect()
+        };
+        let first = samples(&us, &vs);
+        let mut bounds = self.sampled(&us, &vs, Affine::IDENTITY)?;
+        for toward in [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+            let farthest = |samples: &[(f64, f64, Point)]| {
+                samples.iter().copied().max_by(|a, b| a.2.to_vec2().dot(toward).total_cmp(&b.2.to_vec2().dot(toward)))
+            };
+            let ((mut u, mut v, _), mut reach) = (farthest(&first)?, steps_apart);
+            for _ in 0..ROUNDS {
+                let round = |at: f64, reach: f64, [from, to]: [f64; 2]| steps((at - reach).max(from), (at + reach).min(to), 8);
+                let (near_u, near_v, p) = farthest(&samples(&round(u, reach.0, across), &round(v, reach.1, down)))?;
+                (u, v) = (near_u, near_v);
+                bounds = bounds.union_pt(p);
+                reach = (reach.0 / 4.0, reach.1 / 4.0);
+            }
+        }
+        Some(bounds)
+    }
+}
+
+/// How many steps a side of an envelope's surface is sampled in to measure it.
+const SURFACE_STEPS: usize = 16;
+
+/// The places from `from` to `to` in `n` even steps.
+fn steps(from: f64, to: f64, n: usize) -> Vec<f64> {
+    (0..=n).map(|i| from + (to - from) * (i as f64 / n as f64)).collect()
 }
 
 /// Evaluate an envelope of `kind` around `content` on the page axes with the options envelopes
@@ -862,7 +1006,7 @@ pub(super) fn expand_envelope(
     // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
     let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
-        if !reserve_placement_work(|| members.clone().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+        if !reserve_placement_work(|| members.clone().map(|n| placement_size(n)).fold(0, usize::saturating_add)) {
             return vec![];
         }
         return members
@@ -878,6 +1022,7 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
+        shown: None,
         hooks: hooks.child(),
         options,
         depth: 0,
@@ -896,9 +1041,48 @@ pub(crate) fn envelope_content_geometry(node: &Arc<Node>, to: Affine, blank: boo
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).
 pub fn envelope_bounds(content: &[Arc<Node>], kind: &EnvelopeKind, frame: Affine, options: EnvelopeOptions) -> Option<Rect> {
-    envelope_bounds_with(content, kind, frame, options, Affine::IDENTITY, |content, to| {
-        content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
-    })
+    envelope_bounds_with(content, kind, frame, options, Affine::IDENTITY, content_geometry)
+}
+
+/// The geometric box an envelope around `content` maps from, before its margins, in the axes `to`
+/// takes the page to ([`envelope_content_bounds`]).
+fn content_geometry(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
+    content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
+}
+
+/// The bounds an envelope draws in, without strokes, with the symbol instances in the content
+/// measured by their art from `symbols`. The envelope maps an instance from the square that stands
+/// for a symbol ([`Node::geometric_bounds`]), so art past the square is drawn past the surface
+/// ([`envelope_bounds`]): the bounds are then those of the content's own box as the envelope maps
+/// it, and of the surface when some of the content is on it. Content inside the box the envelope
+/// maps from has the surface's bounds. Hidden content is part of the box the envelope maps from, but
+/// is not drawn past the surface.
+pub(crate) fn envelope_drawn_bounds(
+    content: &[Arc<Node>],
+    kind: &EnvelopeKind,
+    frame: Affine,
+    options: EnvelopeOptions,
+    symbols: &SymbolBoxes,
+) -> Option<Rect> {
+    let surface = envelope_bounds(content, kind, frame, options);
+    let past_the_surface = || {
+        if !content.iter().any(|c| c.visible && crate::inline::holds_instances(c)) {
+            return None;
+        }
+        let to_frame = if usable_frame(frame) { frame.inverse() } else { Affine::IDENTITY };
+        let measure = |blank| content.iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to_frame, blank, symbols)));
+        let art = measure(false).or_else(|| measure(true)).filter(Rect::is_finite)?;
+        // The surface is only made for art that reaches past the box it maps from.
+        let src = options.source_box(content_geometry(content, to_frame)?);
+        let slack = 1e-6 * src.width().max(src.height()).max(1.0);
+        if src.inflate(slack, slack).contains_rect(art) {
+            return None;
+        }
+        let mapped = EnvelopeMap::new_with(kind, frame, options, |to| content_geometry(content, to))?.bounds_of(art, kind)?;
+        let on_the_surface = art.x0 < src.x1 && src.x0 < art.x1 && art.y0 < src.y1 && src.y0 < art.y1;
+        if on_the_surface { craft_geom::union_opt(surface, Some(mapped)) } else { Some(mapped) }
+    };
+    past_the_surface().or(surface)
 }
 
 /// Envelope geometry with the caller's content measurement context.
@@ -1097,6 +1281,191 @@ mod tests {
         let mut moved = (*nested).clone();
         moved.transform(to, true);
         assert_eq!(content_box(&nested, true, to, true), moved.visual_bounds());
+    }
+
+    /// A document with a symbol "Art" that is a rectangle at `art` without strokes.
+    fn doc_with_symbol(art: Rect) -> crate::Document {
+        let mut doc = crate::Document::new(100.0, 100.0);
+        let path = Node::path(NodeId(1), craft_geom::shapes::rectangle(art), crate::Appearance::default());
+        doc.symbols.push(crate::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(path) });
+        doc
+    }
+
+    /// A mesh envelope of one row of `cols` columns with `points` around `content`.
+    fn mesh_node(cols: u32, points: Vec<Point>, content: Vec<Arc<Node>>) -> Node {
+        let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols, points, handles: vec![] });
+        let (options, frame) = (EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+        Node::new(NodeId(3), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+    }
+
+    /// An instance of the symbol of [`doc_with_symbol`] where the symbol has its art.
+    fn art_instance() -> Node {
+        Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+    }
+
+    /// An envelope maps a symbol instance from the 20 pt square round the origin, here onto a mesh
+    /// twice as large at 0..40. Art past that square is measured where the mesh draws it, with the
+    /// mesh when part of it is in the square. Art in the square and hidden art leave the bounds to
+    /// the mesh. An envelope around that one, which bends nothing, measures the same. The geometric
+    /// bounds are the mesh, whatever the art.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_where_an_envelope_draws_it() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let surface = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let past = Rect::new(20.0, 25.0, 40.0, 45.0);
+        for (art, visible, want) in [
+            (past, true, Rect::new(60.0, 70.0, 100.0, 110.0)),
+            (past, false, surface),
+            (Rect::new(0.0, 0.0, 5.0, 5.0), true, surface),
+            (Rect::new(0.0, 0.0, 20.0, 5.0), true, Rect::new(0.0, 0.0, 60.0, 40.0)),
+        ] {
+            let doc = doc_with_symbol(art);
+            let mut instance = art_instance();
+            instance.visible = visible;
+            let mut members = vec![Arc::new(instance)];
+            if !visible {
+                // A path in the square is drawn without the instance.
+                let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+                members.push(Arc::new(Node::path(NodeId(5), path, crate::Appearance::default())));
+            }
+            let envelope = mesh_node(1, points.clone(), vec![Arc::new(Node::group(NodeId(4), members))]);
+            let nested = mesh_node(1, points.clone(), vec![Arc::new(envelope.clone())]);
+            for (what, n) in [("one envelope", envelope), ("nested envelopes", nested)] {
+                let got = n.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, art at {art:?}, visible {visible}: {got:?}, not {want:?}");
+                assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(surface), "{what}, art at {art:?}");
+            }
+        }
+    }
+
+    /// The bottom side of a top object has a tip 20 pt long and 2 pt wide. Art that reaches half its
+    /// height below the square follows the tip down.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_tips_of_a_top_object() {
+        let outline = [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (22.0, 40.0), (21.0, 60.0), (20.0, 40.0), (0.0, 40.0)];
+        let outline = outline.map(|(x, y)| Point::new(x, y));
+        let path = PathData { subpaths: vec![craft_geom::SubPath::polyline(&outline, true)] };
+        let mut envelope = mesh_node(1, vec![], vec![Arc::new(art_instance())]);
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        **kind = EnvelopeKind::TopObject { path, corners: Some([0, 1, 2, 6]) };
+        let doc = doc_with_symbol(Rect::new(-10.0, -10.0, 10.0, 20.0));
+        let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        assert!((got.y1 - 90.0).abs() < 1e-6, "{got:?}");
+    }
+
+    /// One line next to the middle of a mesh is pulled up 100 pt. Art below the square follows the
+    /// line up, however many lines the mesh has.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_lines_of_a_mesh() {
+        for cols in [40, 4000] {
+            let pulled = |c| if c == cols / 2 + 1 { 100.0 } else { 0.0 };
+            let points = (0..=1).flat_map(|r| (0..=cols).map(move |c| Point::new(f64::from(c), f64::from(r * 20) - pulled(c))));
+            let envelope = mesh_node(cols, points.collect(), vec![Arc::new(art_instance())]);
+            let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 10.0, 30.0));
+            let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+            assert!((got.y0 + 70.0).abs() < 1e-6, "{cols} columns: {got:?}");
+        }
+    }
+
+    /// The rows of a mesh rise to a peak a third of the way across. Art below the square is
+    /// measured up to that peak.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_peak_of_a_curved_mesh() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let third = 40.0 / 3.0;
+        let sides = [Vec2::new(third, -200.0), Vec2::new(-third, 0.0), Vec2::new(0.0, third), Vec2::new(0.0, -third)];
+        let mut envelope = mesh_node(1, points, vec![Arc::new(art_instance())]);
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        let EnvelopeKind::Mesh { handles, .. } = &mut **kind else { panic!("a mesh") };
+        *handles = vec![sides; 4];
+        let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 10.0, 30.0));
+        let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        // The mesh puts (u, v) of the square at y = 40 v - 600 u (1 - u)², and the art starts at v = 1.5.
+        let peak = 60.0 - 800.0 / 9.0;
+        assert!((peak - 0.01..=peak + 1e-9).contains(&got.y0), "{got:?}, not {peak}");
+    }
+
+    /// A warp that draws with the point map of files from before the Bézier nets is measured up to
+    /// its peak too.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_peak_of_an_old_warp() {
+        let mut envelope = mesh_node(1, vec![], vec![Arc::new(art_instance())]);
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        **kind = EnvelopeKind::Warp { style: "flag".into(), bend: 100.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 7.0, 30.0));
+        let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        // The flag moves the art down by half the square's half height at x = 5.
+        assert!((got.y1 - 35.0).abs() < 1e-6, "{got:?}");
+    }
+
+    /// An envelope of symbol art inside a blend, or a Repeat, that an outer envelope holds and bends
+    /// nothing of is measured where it draws the art, as it is without the outer envelope. A clipped
+    /// Repeater keeps the box of its boundary. The geometric bounds are those of the surfaces.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_in_blends_and_repeats() {
+        use crate::pattern::{RepeatKind, RepeatSpec};
+        let corners = |w: f64, h: f64| [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        // Its surface is 0..40 each way, and it draws the art at (60, 70) to (100, 110).
+        let inner = Arc::new(mesh_node(1, corners(40.0, 40.0), vec![Arc::new(art_instance())]));
+        let blend = |hidden: bool| {
+            let mut second = (*inner).clone();
+            second.transform(Affine::translate((10.0, 0.0)), true);
+            second.visible = !hidden;
+            NodeKind::Blend { children: vec![inner.clone(), Arc::new(second)], spec: Default::default() }
+        };
+        let grid = |flip: bool| {
+            let mut repeat = RepeatSpec::grid(vec![inner.clone()], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, 2, flip);
+            NodeKind::Repeat(repeat)
+        };
+        let clipped = || {
+            let boundary = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let boundary = Arc::new(Node::path(NodeId(7), boundary, crate::Appearance::default()));
+            let mut repeat = RepeatSpec::repeater(vec![inner.clone()], boundary);
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+            grid.clipped = true;
+            NodeKind::Repeat(repeat)
+        };
+        for (what, kind, surface, want) in [
+            ("a blend", blend(false), (50.0, 40.0), Rect::new(60.0, 70.0, 110.0, 110.0)),
+            // The steps next to a hidden key are drawn.
+            ("a blend with a hidden key", blend(true), (50.0, 40.0), Rect::new(60.0, 70.0, 110.0, 110.0)),
+            ("a grid", grid(false), (80.0, 40.0), Rect::new(60.0, 70.0, 140.0, 110.0)),
+            // The second copy is flipped about x = 20 and moved 40 pt.
+            ("a grid that flips columns", grid(true), (80.0, 40.0), Rect::new(-20.0, 70.0, 100.0, 110.0)),
+            ("a clipped Repeater", clipped(), (100.0, 100.0), Rect::new(0.0, 0.0, 100.0, 100.0)),
+        ] {
+            let live = Node::new(NodeId(8), kind);
+            let (w, h) = surface;
+            let outer = mesh_node(1, corners(w, h), vec![Arc::new(Node::group(NodeId(9), vec![Arc::new(live.clone())]))]);
+            for (place, n) in [("alone", live), ("in an envelope", outer)] {
+                let got = n.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what} {place}: {got:?}, not {want:?}");
+                assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(Rect::new(0.0, 0.0, w, h)), "{what} {place}");
+            }
+        }
+    }
+
+    /// Exact geometry measures the turned copies of a Repeat where they are drawn, also when one of
+    /// its sources is an envelope of symbol art: a diagonal line keeps its own extent at each angle.
+    #[test]
+    fn turned_copies_next_to_an_envelope_are_measured_exactly() {
+        let doc = doc_with_symbol(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        let line = PathData { subpaths: vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 100.0)], false)] };
+        let line = Arc::new(Node::path(NodeId(5), line, crate::Appearance::default()));
+        // The envelope lies round the middle of the line, inside the extent of every copy.
+        let points = [(45.0, 45.0), (55.0, 45.0), (45.0, 55.0), (55.0, 55.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let envelope = Arc::new(mesh_node(1, points, vec![Arc::new(art_instance())]));
+        let repeat = |source| Node::new(NodeId(8), NodeKind::Repeat(crate::pattern::RepeatSpec::radial(source, 3, Some(100.0))));
+        let symbols = doc.symbol_boxes().with_exact_geometry();
+        let want = repeat(vec![line.clone()]).geometric_bounds_with(&symbols).unwrap();
+        let got = geometric_with_drawn_envelopes(&repeat(vec![line, envelope]), &symbols).unwrap();
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, not {want:?}");
     }
 
     /// A warp envelope of `style` at `bend` with map `version` around a 200×100 rectangle at

@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
+use vectorcraft_doc::Node;
 
 use crate::cmd::color_value;
 use crate::*;
@@ -1425,9 +1426,16 @@ fn model_param_chooses_the_model_of_the_new_colour() {
     assert_eq!(fill(&s, art), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     assert!(r.get("note").is_none(), "no note when the model follows the new colour: {r}");
     run(&mut s, "edit.undo", json!({}));
-    // "document" converts a new RGB colour into the document's CMYK.
-    run(&mut s, "recolor.apply", json!({"map": {"#1a1a1a": "#ff0000"}, "model": "document"}));
-    assert_eq!(fill(&s, art).model(), vectorcraft_color::cms::Model::Cmyk);
+    // "document" converts a new RGB colour into the document's CMYK, through its color settings.
+    // Pure red has the same inks by the profile-free formula, so the new colour is a blue.
+    let blue = Color::rgb8(48, 96, 192);
+    assert_ne!(blue.separated(), blue.in_model(vectorcraft_color::cms::Model::Cmyk), "not by the profile-free formula");
+    run(&mut s, "recolor.apply", json!({"map": {"#1a1a1a": "#3060c0"}, "model": "document"}));
+    assert_eq!(fill(&s, art), blue.separated());
+    // So does "keep" where the art is CMYK.
+    run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "cmyk 10 20 30 40"}));
+    run(&mut s, "recolor.apply", json!({"map": {"cmyk 10 20 30 40": "#53aadf"}}));
+    assert_eq!(fill(&s, art), Color::rgb8(83, 170, 223).separated());
     assert!(s.execute("recolor.apply", &json!({"map": map, "model": "nope"})).is_err());
 }
 
@@ -1544,6 +1552,24 @@ fn keep_in_group_colors_leaves_that_swatch_as_it_is() {
     assert_eq!(g.len(), 2, "{g:?}");
     assert_eq!(g[0], "#2878f0", "the kept swatch takes no Global Adjust");
     assert_ne!(g[1], "#00ff00", "the other new color takes it");
+}
+
+/// "keep" leaves a tint swatch its color when the same rewrite gives its spot base another one,
+/// and leaves its link when the base keeps its color too.
+#[test]
+fn keep_in_group_colors_leaves_a_tint_swatch_its_color() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Ink 40%"]}));
+    let paint = |s: &Session, name: &str| s.doc().unwrap().doc.swatch(name).unwrap().paint.clone();
+    let tint = paint(&s, "Ink 40%");
+    assert!(matches!(&tint, vectorcraft_color::Paint::Solid { swatch: Some(base), .. } if base == "Ink"), "{tint:?}");
+    run(&mut s, "recolor.apply", json!({"map": [], "group": "Inks", "groupColors": ["keep", "keep", "#00ff00"]}));
+    assert_eq!(paint(&s, "Ink 40%"), tint, "the base keeps its color, so the tint keeps its link");
+    run(&mut s, "recolor.apply", json!({"map": [], "group": "Inks", "groupColors": ["#0000ff", "keep", "keep"]}));
+    assert_eq!(paint(&s, "Ink").color(), Color::from_hex("#0000ff"));
+    assert_eq!(paint(&s, "Ink 40%"), vectorcraft_color::Paint::solid(tint.color().unwrap()));
 }
 
 /// A gradient or pattern swatch of the group keeps its place and its paint when `recolor.apply`
@@ -2473,6 +2499,242 @@ fn theme_picker_reads_only_the_isolated_art() {
     assert_eq!(got, ["rgb 0 0 255", "rgb 255 0 0"], "a marquee leaves out the green square");
 }
 
+/// A square without a stroke at `[x, y]`, 20 points wide, in the color `[r, g, b]`.
+fn square_node(d: &mut Document, [x, y]: [f64; 2], [r, g, b]: [f32; 3]) -> std::sync::Arc<Node> {
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 20.0, y + 20.0));
+    let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(Color::rgb(r, g, b)), vectorcraft_color::Paint::None, 0.0);
+    std::sync::Arc::new(Node::path(d.alloc_id(), path, look))
+}
+
+/// A template layer that holds `art`.
+fn template_layer(d: &mut Document, art: Vec<std::sync::Arc<Node>>) -> Node {
+    let mut layer = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+        *template = true;
+        *children = art;
+    }
+    layer
+}
+
+/// The colors a marquee over the page takes with template layers shown and hidden, sorted.
+fn theme_shown_and_hidden(s: &mut Session) -> [Vec<String>; 2] {
+    [false, true].map(|hide| {
+        let mut got = pick_theme(s, json!({"picks": [{"rect": [-10, -10, 390, 190]}], "hideTemplates": hide}));
+        got.sort();
+        got
+    })
+}
+
+/// With `hideTemplates` a click takes the art under a template layer and a marquee leaves the
+/// template's art out; without it, or with false, the template's art is read. Art isolated inside
+/// a hidden template layer gives nothing.
+#[test]
+fn theme_picker_leaves_out_hidden_template_layers() {
+    let mut s = session();
+    let mut inside = NodeId(0);
+    s.edit("test", |d, _| {
+        let blue = square_node(d, [10.0, 10.0], [0.0, 0.0, 1.0]);
+        let first = d.layers[0].id;
+        d.insert(Some(first), usize::MAX, (*blue).clone()).unwrap();
+        let red = square_node(d, [10.0, 10.0], [1.0, 0.0, 0.0]);
+        let group = Node::group(d.alloc_id(), vec![red]);
+        inside = group.id;
+        let template = template_layer(d, vec![std::sync::Arc::new(group)]);
+        d.insert(None, usize::MAX, template).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let click = json!([{"at": [20, 20]}]);
+    assert_eq!(pick_theme(&mut s, json!({"picks": click})), [RED], "shown by default");
+    assert_eq!(pick_theme(&mut s, json!({"picks": click, "hideTemplates": false})), [RED]);
+    assert_eq!(pick_theme(&mut s, json!({"picks": click, "hideTemplates": true})), [BLUE], "the art under the template");
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a marquee");
+    s.doc_mut().unwrap().isolation = Some(inside);
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![RED], vec![]], "isolated in the template");
+}
+
+/// The template layers in a pattern's tile, a symbol's art and the art of an opacity mask are left
+/// out with `hideTemplates`.
+#[test]
+fn theme_picker_leaves_out_hidden_template_layers_inside_other_art() {
+    // A pattern tile and a symbol, each a blue square and a red one in a template layer.
+    let nested = |d: &mut Document| {
+        let blue = square_node(d, [0.0, 0.0], [0.0, 0.0, 1.0]);
+        let red = square_node(d, [20.0, 0.0], [1.0, 0.0, 0.0]);
+        vec![blue, std::sync::Arc::new(template_layer(d, vec![red]))]
+    };
+    let mut s = session();
+    s.edit("test", |d, _| {
+        let art = nested(d);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Tile", art);
+        pattern.tile = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(pattern);
+        let mut filled = (*square_node(d, [50.0, 50.0], [0.0, 0.0, 0.0])).clone();
+        filled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        let first = d.layers[0].id;
+        d.insert(Some(first), usize::MAX, filled).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a pattern tile");
+
+    let mut s = session();
+    let r = rect(&mut s, json!("#0000ff"));
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    run(&mut s, "symbol.new", json!({"name": "Dot"}));
+    s.edit("test", |d, _| {
+        let art = nested(d);
+        d.symbols[0].art = std::sync::Arc::new(Node::group(d.alloc_id(), art));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a symbol");
+
+    // White mask art over the blue square, and more in a template layer over the red one: a group,
+    // and the same group blended with another blue square.
+    for blended in [false, true] {
+        let mut s = session();
+        s.edit("test", |d, _| {
+            let blue = square_node(d, [10.0, 10.0], [0.0, 0.0, 1.0]);
+            let red = square_node(d, [50.0, 10.0], [1.0, 0.0, 0.0]);
+            let over_blue = square_node(d, [10.0, 10.0], [1.0, 1.0, 1.0]);
+            let over_red = square_node(d, [50.0, 10.0], [1.0, 1.0, 1.0]);
+            let template = std::sync::Arc::new(template_layer(d, vec![over_red]));
+            let mask = Node::group(d.alloc_id(), vec![over_blue, template]);
+            let mut art = Node::group(d.alloc_id(), vec![blue, red]);
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            if blended {
+                let children = vec![std::sync::Arc::new(art), square_node(d, [100.0, 10.0], [0.0, 0.0, 1.0])];
+                art = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+            }
+            let first = d.layers[0].id;
+            d.insert(Some(first), usize::MAX, art).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "an opacity mask, blended: {blended}");
+    }
+}
+
+/// The view draws a template layer that is the whole art of a symbol or of an opacity mask while it
+/// hides template layers, so `hideTemplates` leaves out only the template layers inside it.
+#[test]
+fn theme_picker_reads_a_template_layer_that_is_the_whole_art_of_a_symbol_or_mask() {
+    let click = json!({"picks": [{"at": [10, 10]}], "hideTemplates": true});
+    for guides in [false, true] {
+        let mut s = session();
+        s.edit("test", |d, _| {
+            let blue = square_node(d, [0.0, 0.0], [0.0, 0.0, 1.0]);
+            let red = square_node(d, [20.0, 0.0], [1.0, 0.0, 0.0]);
+            let inner = std::sync::Arc::new(template_layer(d, vec![red]));
+            let art = std::sync::Arc::new(template_layer(d, vec![blue, inner]));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Traced".into(), art, dynamic: false });
+            d.set_symbol_nine_slice("Traced", guides.then(Default::default));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Traced".into(), xf: craft_geom::Affine::IDENTITY });
+            let first = d.layers[0].id;
+            d.insert(Some(first), usize::MAX, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a symbol, guides: {guides}");
+        assert_eq!(pick_theme(&mut s, click.clone()), [BLUE], "a click on the instance, guides: {guides}");
+    }
+
+    // White mask art over the blue square, and more in an inner template layer over the red one.
+    let mut s = session();
+    s.edit("test", |d, _| {
+        let blue = square_node(d, [10.0, 10.0], [0.0, 0.0, 1.0]);
+        let red = square_node(d, [50.0, 10.0], [1.0, 0.0, 0.0]);
+        let over_blue = square_node(d, [10.0, 10.0], [1.0, 1.0, 1.0]);
+        let over_red = square_node(d, [50.0, 10.0], [1.0, 1.0, 1.0]);
+        let inner = std::sync::Arc::new(template_layer(d, vec![over_red]));
+        let mask = template_layer(d, vec![over_blue, inner]);
+        let mut art = Node::group(d.alloc_id(), vec![blue, red]);
+        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let first = d.layers[0].id;
+        d.insert(Some(first), usize::MAX, art).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "an opacity mask");
+}
+
+/// A blend that joins two groups at `at`, each a square of its color over a square of `below` in a
+/// template layer `down` points lower.
+fn blend_with_templates(d: &mut Document, at: [[f64; 2]; 2], colors: [[f32; 3]; 2], below: [f32; 3], down: f64) -> Node {
+    let children = [0, 1].map(|i| {
+        let [x, y] = at[i];
+        let top = square_node(d, [x, y], colors[i]);
+        let held = square_node(d, [x, y + down], below);
+        let template = std::sync::Arc::new(template_layer(d, vec![held]));
+        std::sync::Arc::new(Node::group(d.alloc_id(), vec![top, template]))
+    });
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    Node::new(d.alloc_id(), NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) })
+}
+
+/// The template layers that the objects of a blend hold are left out with `hideTemplates`: their
+/// colors, the area they cover, and what they let show in the art of an opacity mask.
+#[test]
+fn theme_picker_leaves_out_hidden_template_layers_in_blends() {
+    let purple = [128.0 / 255.0, 0.0, 204.0 / 255.0];
+    let mut s = session();
+    s.edit("test", |d, _| {
+        let blend = blend_with_templates(d, [[10.0, 10.0], [200.0, 10.0]], [[0.0, 0.0, 1.0], purple], [1.0, 0.0, 0.0], 110.0);
+        let first = d.layers[0].id;
+        d.insert(Some(first), usize::MAX, blend).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, PURPLE, RED], vec![BLUE, PURPLE]], "a blend");
+    let over_templates = json!([{"rect": [195, 125, 225, 135]}]);
+    assert_eq!(pick_theme(&mut s, json!({"picks": over_templates})).len(), 3, "a marquee over a template layer alone");
+    assert!(pick_theme(&mut s, json!({"picks": over_templates, "hideTemplates": true})).is_empty(), "nothing shows there");
+
+    // An instance of a symbol with such a blend as its art, without and with 9-slice guides.
+    for guides in [false, true] {
+        let mut s = session();
+        s.edit("test", |d, _| {
+            let blend = blend_with_templates(d, [[10.0, 10.0], [200.0, 10.0]], [[0.0, 0.0, 1.0], purple], [1.0, 0.0, 0.0], 110.0);
+            let art = std::sync::Arc::new(Node::group(d.alloc_id(), vec![std::sync::Arc::new(blend)]));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Blend".into(), art, dynamic: false });
+            d.set_symbol_nine_slice("Blend", guides.then(Default::default));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: craft_geom::Affine::IDENTITY });
+            let first = d.layers[0].id;
+            d.insert(Some(first), usize::MAX, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, PURPLE, RED], vec![BLUE, PURPLE]], "a symbol instance, guides: {guides}");
+        assert_eq!(pick_theme(&mut s, json!({"picks": over_templates})).len(), 3, "over the instance's template layer, guides: {guides}");
+        let hidden = pick_theme(&mut s, json!({"picks": over_templates, "hideTemplates": true}));
+        assert!(hidden.is_empty(), "nothing of the instance shows there, guides: {guides}: {hidden:?}");
+    }
+
+    // White mask art over the blue square, with template layers over the red one: the blend itself,
+    // and a group with a shadow that holds it.
+    for shadowed in [false, true] {
+        let mut s = session();
+        s.edit("test", |d, _| {
+            let blue = square_node(d, [10.0, 10.0], [0.0, 0.0, 1.0]);
+            let red = square_node(d, [10.0, 120.0], [1.0, 0.0, 0.0]);
+            let mut mask = blend_with_templates(d, [[10.0, 10.0], [14.0, 10.0]], [[1.0; 3]; 2], [1.0; 3], 110.0);
+            if shadowed {
+                mask = Node::group(d.alloc_id(), vec![std::sync::Arc::new(mask)]);
+                let params = json!({"x": 2, "y": 2, "blur": 0});
+                mask.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+            let mut masked = Node::group(d.alloc_id(), vec![blue, red]);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let first = d.layers[0].id;
+            d.insert(Some(first), usize::MAX, masked).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a blend in mask art, in a group with a shadow: {shadowed}");
+    }
+}
+
 /// Bad parameters are refused with an error naming them.
 #[test]
 fn theme_picker_refuses_bad_params() {
@@ -2492,6 +2754,7 @@ fn theme_picker_refuses_bad_params() {
         (json!({"picks": [{"at": [0, 0]}], "colors": 0}), "`colors` must be between 1 and 64 (got 0)"),
         (json!({"picks": [{"at": [0, 0]}], "colors": 65}), "`colors` must be between 1 and 64 (got 65)"),
         (json!({"picks": [{"at": [0, 0]}], "colors": 2.5}), "`colors` must be a whole number"),
+        (json!({"picks": [{"at": [0, 0]}], "hideTemplates": "yes"}), "`hideTemplates` must be true or false"),
     ] {
         let e = s.execute("recolor.pickTheme", &p).unwrap_err().to_string();
         assert!(e.contains(msg), "{p}: {e}");

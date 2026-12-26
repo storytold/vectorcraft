@@ -56,11 +56,12 @@ fn stroke_widths(n: &Node) -> Vec<f64> {
     out
 }
 
-/// The geometric boxes of the paths under `n`, in paint order.
+/// The geometric boxes of the paths under `n`, in paint order. Each of them has to draw.
 fn path_boxes(n: &Node) -> Vec<Rect> {
     let mut out = vec![];
     n.walk(&mut |c| {
         if let NodeKind::Path { path, .. } = &c.kind {
+            assert!(c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", path.bounds());
             out.extend(path.bounds());
         }
     });

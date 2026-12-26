@@ -234,6 +234,69 @@ fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
     }
 }
 
+/// A stroke's weight, miter limit and dashes paste within the ranges a document takes.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0 * max);
+    stroke.miter_limit = 9000.0;
+    stroke.dash = Some(Dash { pattern: vec![2.0 * max, 2.0], offset: 0.0, align_corners: false });
+    let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (back, _) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+    let st = back.nodes[0].appearance.stroke().expect("a stroke");
+    assert_eq!((st.width, st.miter_limit), (max, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![max, 2.0]));
+}
+
+/// A stroke's numbers are kept in range at the size the stroke pastes at, after the scale of its
+/// object's transform.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range_at_its_objects_scale() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (length, scale, want) in [(3.0, 2.0, [6.0, 4.0]), (0.5 * max, 4.0, [max, 8.0]), (2.0 * max, 0.25, [0.5 * max, 0.5])] {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), length);
+        stroke.dash = Some(Dash { pattern: vec![length, 2.0], offset: 0.0, align_corners: false });
+        let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+        let mut payload = to_objects(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+        payload.nodes[0].transform = Some(Affine::scale(scale));
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let st = back.nodes[0].appearance.stroke().expect("a stroke");
+        assert_eq!(st.width, want[0], "{length} at {scale}");
+        assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(want.to_vec()), "{length} at {scale}");
+    }
+}
+
+/// A character stroke's weight pastes within the range the style commands take.
+#[test]
+fn a_pasted_character_strokes_weight_is_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
+        let mut attrs = CharAttrs::new(FontId(0), 12.0);
+        attrs.stroke_width = weight;
+        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+        payload.stories =
+            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
+        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let mut styles = vec![];
+        for n in &clip.nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    styles.extend(t.runs.iter().map(|r| r.style.clone()));
+                }
+            });
+        }
+        let [style] = &styles[..] else { panic!("one run: {styles:?}") };
+        assert_eq!(style.stroke_width, want);
+        assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
+    }
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]
@@ -273,7 +336,7 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable, Feature::ParaStyle] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
@@ -329,12 +392,72 @@ fn the_sample_payload_pastes() {
     let b = table.geometric_bounds().unwrap();
     assert!((b.width() - 210.0).abs() < 1.5 && (b.height() - 56.0).abs() < 1.5, "{b:?}");
 
-    // The header cells keep the `Table Head` paragraph style's link and the look it gives.
-    assert!(clip.para_styles.iter().any(|s| s.name == "Table Head"), "{:?}", clip.para_styles);
+    // The header cells keep the `Table Head` paragraph style's link and the look it gives, and the
+    // style its character attributes.
+    assert!(!dropped.contains(&Feature::ParaStyle), "{dropped:?}");
+    let head = clip.para_styles.iter().find(|s| s.name == "Table Head").unwrap();
+    assert_eq!(head.char_attrs.get("size"), Some(&serde_json::json!(10.0)));
+    assert_eq!(head.char_attrs.get("fill"), Some(&serde_json::to_value(Paint::solid(Color::rgb(1.0, 1.0, 1.0))).unwrap()));
+    assert!(clip.para_styles.iter().any(|s| s.name == "Body" && s.char_attrs.is_empty()), "{:?}", clip.para_styles);
     let item = cells.iter().find(|t| t.plain_text() == "Item").unwrap();
     assert_eq!(item.para_at(0).style_name.as_deref(), Some("Table Head"));
     assert_eq!(item.para_at(0).justify, Justify::Center);
     assert_eq!((item.runs[0].style.size, item.runs[0].style.fill.clone()), (10.0, Paint::solid(Color::rgb(1.0, 1.0, 1.0))));
+}
+
+/// A copied style is written with what the document's Normal styles give type in it, also after the
+/// copy went through the private flavour, and the Normal styles themselves are not pasted. Without
+/// [`super::super::NormalType`] the tracking is 0.
+#[test]
+fn a_copied_paragraph_style_keeps_what_the_normal_styles_give_it() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+    run("paraStyle.apply", json!({"name": "Body", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+    assert_eq!(clip.para_styles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Body"]);
+    for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+        let payload = to_objects(&clip);
+        let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+        assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 40.0, 3.0));
+    }
+}
+
+/// A copied style keeps the spot ink that a Normal style gives it where no copied character shows
+/// that ink, and a paste does not bring the ink. Without the swatches of
+/// [`super::super::NormalType`] the style's fill names no ink.
+#[test]
+fn a_copied_style_keeps_the_spot_ink_of_the_normal_style() {
+    for (kind, normal, param) in [("charStyle", "[Normal Character Style]", "attrs"), ("paraStyle", "[Normal Paragraph Style]", "charAttrs")] {
+        let mut s = crate::Session::new();
+        let run = |s: &mut crate::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let id = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff8000", "spot": true}));
+        let Paint::Solid { color, .. } = s.doc().unwrap().doc.swatch("Ink").unwrap().paint else { panic!("not a color") };
+        let ink = Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 };
+        run(&mut s, &format!("{kind}.setAttrs"), json!({"name": normal, param: {"fill": ink}}));
+        run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+        run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": id}));
+        run(&mut s, "charStyle.new", json!({"name": "Red", "attrs": {"fill": Paint::solid(Color::rgb(1.0, 0.0, 0.0))}}));
+        run(&mut s, "charStyle.apply", json!({"name": "Red", "id": id}));
+        let doc = &s.doc().unwrap().doc;
+        let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+        assert!(clip.swatches.iter().all(|w| w.name != "Ink"), "{normal}: a paste does not bring the ink");
+        for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+            let payload = to_objects(&clip);
+            let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+            let CoPaint::Solid(fill) = &chars.fill else { panic!("{normal}: {:?}", chars.fill) };
+            assert_eq!(fill.colour.spot.as_deref(), Some("Ink"), "{normal}");
+            let swatch = fill.swatch.map(|id| &payload.swatches[id.0 as usize]).unwrap();
+            assert_eq!((swatch.name.as_str(), swatch.spot), ("Ink", true), "{normal}");
+        }
+    }
 }
 
 fn styled(size: f64, color: Color) -> CharStyle {
@@ -574,6 +697,93 @@ fn closed_path_type_past_the_paths_start_round_trips() {
         assert!((e - s - run).abs() < 1e-6, "{s} {e}");
         near(at(path, e), at(&square, start + run));
     }
+}
+
+/// The minimal payload with a fill of each of `fills`, front to back, and `swatches`, pasted.
+fn paste_fills(fills: Vec<CoPaint>, swatches: Vec<craft_objects::model::Swatch>) -> (Clipboard, Report) {
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    p.fills = fills;
+    payload.swatches = swatches;
+    from_objects(Decoded { payload, report: Report::default() })
+}
+
+/// The gray of ink `i` at half strength, with no swatch named for it.
+fn spot_fill(i: usize) -> CoPaint {
+    let colour = Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: Some(format!("Ink {i}")) };
+    CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: Some(0.5) })
+}
+
+/// Each spot ink is looked up once by its name to make its swatch.
+#[test]
+fn each_pasted_spot_ink_is_looked_up_once() {
+    const INKS: usize = 200;
+    let before = super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get);
+    let (clip, report) = paste_fills((0..INKS).map(spot_fill).collect(), vec![]);
+    assert_eq!(super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get) - before, INKS);
+    assert_eq!(clip.swatches.iter().filter(|s| s.spot).count(), INKS);
+    assert_eq!(report.dropped(), []);
+}
+
+/// Past the limit on linked swatches a paint keeps the color it shows, with no link or tint, and
+/// the paste reports it: a spot ink's as a spot color, and one linked to a swatch of the payload
+/// as a swatch.
+#[test]
+fn paints_past_the_swatch_limit_paste_without_their_links() {
+    use craft_objects::model::{Gradient as CoGradient, Stop, SwatchId};
+    let max = super::read::MAX_LINKED;
+    let grey = || Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: None };
+    let plain = |swatch| CoPaint::Solid(Solid { colour: grey(), opacity: 1.0, swatch, tint: None });
+    let swatches = |n: usize| {
+        let one = |i| craft_objects::model::Swatch { name: format!("Swatch {i}"), paint: plain(None), global: true, spot: false };
+        (0..n).map(one).collect::<Vec<_>>()
+    };
+    let linked = |i: usize| plain(Some(SwatchId(i as u32)));
+    let stop = |offset| Stop { offset, colour: grey(), opacity: 1.0, midpoint: 0.5 };
+    let gradient = |i: usize| {
+        CoPaint::Gradient(CoGradient {
+            shape: Default::default(),
+            stops: vec![stop(0.0), stop(1.0)],
+            start: Point::new(0.0, 0.0),
+            end: Point::new(80.0, 0.0),
+            focal: None,
+            swatch: Some(SwatchId(i as u32)),
+            transform: None,
+        })
+    };
+    let links = |clip: &Clipboard| -> Vec<Option<String>> {
+        let items = &clip.nodes[0].appearance.items;
+        items
+            .iter()
+            .map(|item| match item.paint() {
+                Paint::Solid { swatch, tint, color } => {
+                    assert_eq!(*color, Color::gray(0.5));
+                    assert_eq!(*tint, if swatch.as_deref().is_some_and(|n| n.starts_with("Ink")) { 0.5 } else { 1.0 });
+                    swatch.clone()
+                }
+                Paint::Gradient(g) => g.swatch.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect()
+    };
+
+    // Swatches that no paint links to take no room.
+    let (clip, report) = paste_fills(vec![linked(max), spot_fill(0)], swatches(max + 1));
+    assert_eq!(links(&clip), [Some(format!("Swatch {max}")), Some("Ink 0".to_string())]);
+    assert_eq!(report.dropped(), []);
+
+    // The first `max` swatches linked fill it; paints of theirs still link after that.
+    let past = |last: CoPaint| {
+        let fills = (0..max).map(linked).chain([last, linked(0)]).collect();
+        let (clip, report) = paste_fills(fills, swatches(max + 1));
+        let links = links(&clip);
+        assert_eq!(links[..max].iter().flatten().count(), max);
+        assert_eq!(links[max + 1].as_deref(), Some("Swatch 0"));
+        (links[max].clone(), report.dropped().to_vec())
+    };
+    assert_eq!(past(linked(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(gradient(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(spot_fill(0)), (None, vec![Feature::SpotColour]));
 }
 
 /// The format's gray is lightness (0 black, 1 white) and VectorCraft's is ink (0 white, 1 black):
@@ -1037,7 +1247,7 @@ fn type_in_perspective_that_clips_copies_flat() {
     assert!(text.projection().is_some());
     let mut flat = text.clone();
     flat.extras_mut().perspective = None;
-    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+    let flat_box = crate::cmd::flatten::outlined_text(doc, &flat, true).unwrap().geometric_bounds().unwrap();
 
     for grouped in [false, true] {
         let mask = if grouped {
@@ -1249,6 +1459,80 @@ fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
     let mut painted = 0;
     mask.children().unwrap()[1].walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
     assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
+}
+
+/// A document whose 3 pt. Round brush has a `size` pt nib for each point of stroke weight, and a
+/// black stroke `weight` pt wide drawn with it.
+fn nib(size: f64, weight: f64) -> (vectorcraft_doc::Document, AppearanceItem) {
+    let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+    let mut lib = vectorcraft_brush::library(&doc);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(&mut doc, &lib);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+    stroke.brush = Some("3 pt. Round".into());
+    (doc, AppearanceItem::Stroke(stroke))
+}
+
+/// `n` with an opacity mask that shows all of it. Neither the format nor Object › Expand carries
+/// opacity masks as objects, so the fallback of `n` is a picture.
+fn masked(mut n: Node) -> Node {
+    let white = path(90, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+    n
+}
+
+/// Masked art clipped by the square from (340, 340) to (360, 360), whose outline is painted with
+/// `stroke`.
+fn clipped_by_stroked_square(stroke: AppearanceItem) -> Node {
+    let mut square = path(1, shapes::rectangle(Rect::new(340.0, 340.0, 360.0, 360.0)), vec![stroke]);
+    square.set_clipping_path(true);
+    let art = path(2, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    clip_group(3, square, masked(art))
+}
+
+/// What `n` of `doc` pastes as in another app: the box of the picture, and of the pixels painted in it.
+fn pasted_picture(name: &str, doc: &vectorcraft_doc::Document, n: Node) -> (Rect, Rect) {
+    let (back, _) = round_trip(&Clipboard::gather(doc, vec![n]));
+    assert_eq!(back.nodes.len(), 1, "{name}");
+    let NodeKind::Image(img) = &back.nodes[0].kind else { panic!("{name}: {:?}", back.nodes[0].kind) };
+    let pixels = image::load_from_memory(&back.images[&img.key].bytes).unwrap().to_rgba8();
+    let painted = pixels
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p.0[3] > 0)
+        .map(|(x, y, _)| Rect::new(f64::from(x), f64::from(y), f64::from(x) + 1.0, f64::from(y) + 1.0))
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_else(|| panic!("{name}: an empty picture"));
+    (back.nodes[0].geometric_bounds().unwrap(), img.xf.transform_rect_bbox(painted))
+}
+
+/// The picture an object pastes as holds its brush art where a geometry effect moves the brushed
+/// path and where a clipping path is brushed, and shows it where it was.
+#[test]
+fn the_picture_an_object_pastes_as_holds_its_brush_art() {
+    // A 20 pt nib paints 10 pt past the path on each side.
+    let (doc, stroke) = nib(20.0, 1.0);
+    let mut moved = path(1, line((350.0, 340.0), (350.0, 360.0)), vec![stroke.clone()]);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({ "moveH": 100 }), visible: true });
+    for (name, n, want) in [
+        ("a path moved by an effect", masked(moved), Rect::new(440.0, 330.0, 460.0, 370.0)),
+        ("a clipping path", clipped_by_stroked_square(stroke), Rect::new(330.0, 330.0, 370.0, 370.0)),
+    ] {
+        let (_, painted) = pasted_picture(name, &doc, n);
+        let off = [painted.x0 - want.x0, painted.y0 - want.y0, painted.x1 - want.x1, painted.y1 - want.y1];
+        assert!(off.iter().fold(0.0, |a: f64, d| a.max(d.abs())) < 1.0, "{name}: {painted:?} painted, {want:?} expected");
+    }
+}
+
+/// Brush art too large for a picture of all of it leaves the picture the size of the strokes.
+#[test]
+fn an_object_with_brush_art_too_large_for_a_picture_pastes_at_the_size_of_its_strokes() {
+    // 1296 × 400 pt wide, which the smallest scale brings to more than 4096 pixels.
+    let (doc, stroke) = nib(1296.0, 400.0);
+    let (picture, _) = pasted_picture("a huge nib", &doc, clipped_by_stroked_square(stroke));
+    assert_bounds_near(picture, Rect::new(140.0, 140.0, 560.0, 560.0), 0.5);
 }
 
 /// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and

@@ -161,6 +161,73 @@ fn type_paths_end_when_the_selection_holds_anything_else() {
     assert!(!s.is_type_paths());
 }
 
+/// Adding type paths to selected type paths keeps the ruler guides, the key guide and the key
+/// object; toggling the key object away clears the key only.
+#[test]
+fn adding_and_toggling_type_paths_keep_the_key_and_the_guides() {
+    let ids = [1, 2, 3].map(NodeId);
+    let guide = NodeId(9);
+    let mut s = Selection::default();
+    s.set_type_paths([ids[0], ids[1]]);
+    s.guides = vec![guide];
+    s.key = Some(ids[0]);
+    s.slices = vec![NodeId(8)];
+    s.target = Some(ids[0]);
+    s.add_type_paths([ids[2], ids[0], ids[2]]);
+    assert_eq!(s.objects, ids);
+    assert_eq!(s.type_paths, BTreeSet::from(ids));
+    assert_eq!((s.key, s.guides.as_slice()), (Some(ids[0]), [guide].as_slice()));
+    assert_eq!((s.target, s.slices.len()), (None, 0), "as adding an object does");
+    let before = s.clone();
+    s.add_type_paths([]);
+    s.toggle_type_paths([]);
+    assert_eq!(s, before, "no ids");
+    s.toggle_type_paths([ids[1]]);
+    assert_eq!((s.objects.as_slice(), s.key), ([ids[0], ids[2]].as_slice(), Some(ids[0])));
+    s.toggle_type_paths([ids[0], ids[1]]);
+    assert_eq!(s.objects, [ids[2], ids[1]]);
+    assert_eq!(s.type_paths, BTreeSet::from([ids[1], ids[2]]));
+    assert_eq!((s.key, s.guides.as_slice()), (None, [guide].as_slice()));
+    s.key_guide = Some(guide);
+    s.toggle_type_paths([ids[2], ids[2]]);
+    assert_eq!(s.objects, [ids[1], ids[2]], "listed twice: away, then back at the end");
+    assert!(s.is_type_paths());
+    assert_eq!(s.key_guide, Some(guide));
+    s.toggle_type_paths([ids[1], ids[2]]);
+    assert!(s.is_empty() && s.type_paths.is_empty());
+    assert_eq!(s.guides, [guide]);
+}
+
+/// Type paths added to other selected objects take their place: picked anchors and the key anchor
+/// go with those objects, and the ruler guides stay.
+#[test]
+fn type_paths_take_the_place_of_other_selected_objects() {
+    let [path, text, guide] = [1, 2, 9].map(NodeId);
+    let start = || {
+        let mut s = Selection::default();
+        s.set([path, text]);
+        s.guides = vec![guide];
+        s
+    };
+    for toggle in [false, true] {
+        let apply = |s: &mut Selection| if toggle { s.toggle_type_paths([text]) } else { s.add_type_paths([text]) };
+        let mut s = start();
+        s.anchors.insert(path, BTreeSet::from([(0, 0), (0, 1)]));
+        s.segments.insert(path, BTreeSet::from([(0, 0)]));
+        s.key_anchor = Some((path, (0, 0)));
+        apply(&mut s);
+        assert_eq!(s.objects, [text], "toggle: {toggle}");
+        assert!(s.is_type_paths() && s.anchors.is_empty() && s.segments.is_empty());
+        assert_eq!((s.key_anchor, s.guides.as_slice()), (None, [guide].as_slice()));
+        for (key, kept) in [(path, None), (text, Some(text))] {
+            let mut s = start();
+            s.key = Some(key);
+            apply(&mut s);
+            assert_eq!(s.key, kept, "toggle: {toggle}");
+        }
+    }
+}
+
 /// Pruning keeps valid type paths, then ends the mode for the whole selection when one selected
 /// type object enters perspective, preserving the selected objects for ordinary paint commands.
 #[test]
