@@ -1519,12 +1519,15 @@ impl Session {
             inherited,
             patterns,
         } = now;
-        start.patterns.take(patterns, &was.patterns, *fill != was.fill, *stroke != was.stroke, *appearance != was.appearance);
-        start.places.take(places, &was.places, *fill != was.fill, *stroke != was.stroke);
-        if *fill != was.fill {
+        // The same paint chosen with another place is a choice of that paint too.
+        let filled = *fill != was.fill || places.fill != was.places.fill;
+        let stroked = *stroke != was.stroke || places.stroke != was.places.stroke;
+        start.patterns.take(patterns, &was.patterns, filled, stroked, *appearance != was.appearance);
+        start.places.take(places, &was.places, filled, stroked);
+        if filled {
             start.fill.clone_from(fill);
         }
-        if *stroke != was.stroke {
+        if stroked {
             start.stroke.clone_from(stroke);
         }
         if *stroke_width != was.stroke_width {
@@ -3039,12 +3042,15 @@ fn take_changed_paints(
 ) {
     let vectorcraft_tools::PaintDefaults { fill, stroke, places, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
         now;
-    target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
-    target.places.take(places, &left.places, left.fill != *fill, left.stroke != *stroke);
-    if left.fill != *fill {
+    // The same paint chosen with another place is a choice of that paint too.
+    let filled = left.fill != *fill || left.places.fill != places.fill;
+    let stroked = left.stroke != *stroke || left.places.stroke != places.stroke;
+    target.patterns.take(patterns, &left.patterns, filled, stroked, left.appearance != *appearance);
+    target.places.take(places, &left.places, filled, stroked);
+    if filled {
         target.fill.clone_from(fill);
     }
-    if left.stroke != *stroke {
+    if stroked {
         target.stroke.clone_from(stroke);
     }
     if left.stroke_width != *stroke_width {
@@ -3444,6 +3450,34 @@ mod tests {
     use serde_json::json;
 
     use super::Session;
+
+    /// A paint chosen again as a swatch, with only its place changed, is taken whole: its place does not go to
+    /// the other paint that the target has.
+    #[test]
+    fn a_paint_chosen_with_another_place_is_taken_with_the_place() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_tools::{PaintDefaults, SwatchPlace};
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: craft_geom::Affine::IDENTITY };
+        for what in ["an interaction's start", "changed paints"] {
+            for fill in [true, false] {
+                let mut start = PaintDefaults::for_mode(vectorcraft_doc::ColorMode::Rgb);
+                let mut was = start.clone();
+                start.choose_placed(fill, pattern("Bars"), None);
+                was.choose_placed(fill, pattern("Dots"), None);
+                let mut now = was.clone();
+                now.choose_placed(fill, pattern("Dots"), Some(SwatchPlace::Pattern));
+                let other = start.shown(!fill);
+                if what == "changed paints" {
+                    super::take_changed_paints(&mut start, &was, &now);
+                } else {
+                    Session::take_paint_changes(&mut start, &now, &was);
+                }
+                assert_eq!(start.shown(fill), pattern("Dots"), "{what}, fill {fill}");
+                assert_eq!(start.swatch_place(fill), Some(SwatchPlace::Pattern), "{what}, fill {fill}");
+                assert_eq!(start.shown(!fill), other, "{what}, fill {fill}: the other paint stays");
+            }
+        }
+    }
 
     /// The output batch joins the group that drew its art as soon as it is inserted, before the save is journaled.
     /// Cancel drops those entries, so replay leaves the drawing and the files already written by the live session.

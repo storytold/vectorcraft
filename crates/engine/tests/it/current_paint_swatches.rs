@@ -372,6 +372,28 @@ fn swapping_selected_gradient_swatches_keeps_both_shapes_for_new_art() {
     assert_glows(&paint_of(&s, id, false), Point::new(350.0, 150.0), 52.0, "the swapped stroke");
 }
 
+/// An object with the current fill swatch as its stroke and the current stroke swatch as its fill makes both the
+/// current paints when it is selected, and both stay swatches.
+#[test]
+fn selecting_an_object_with_the_two_swatches_swapped_keeps_both() {
+    let mut s = glow();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(&mut s, "swatch.new", json!({"name": "Ember", "gradient": {"kind": "radial", "aspect": 50, "stops": stops}}));
+    let choose = |s: &mut Session, fill: &str, stroke: &str| {
+        run(s, "paint.setFill", json!({"swatch": fill}));
+        run(s, "paint.setStroke", json!({"swatch": stroke}));
+    };
+    choose(&mut s, "Ember", "Glow");
+    run(&mut s, "stroke.set", json!({"weight": 4}));
+    let id = rect(&mut s, 100.0, 100.0, 100.0);
+    let (ember, glow) = (s.paint.shown(true), s.paint.shown(false));
+    run(&mut s, "select.none", json!({}));
+    choose(&mut s, "Glow", "Ember");
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    assert_eq!((s.paint.shown(true), s.paint.shown(false)), (ember, glow));
+    assert!(s.paint.swatch_place(true).is_some() && s.paint.swatch_place(false).is_some());
+}
+
 #[test]
 fn the_shape_builder_swaps_the_shown_stroke_swatch_into_the_current_fill() {
     let mut s = glow();

@@ -42,6 +42,14 @@ pub(crate) struct NewArtSource {
     style: Option<String>,
 }
 
+/// A paint of the selection as the fill or stroke for new art ([`Session::selected_choice`]).
+enum SelectedChoice {
+    /// A current swatch, which lies on the selected object as it lies on new art.
+    Swatch(Paint, SwatchPlace),
+    /// Any other paint, with the place of the current one when the active tool paints with it.
+    Shown(Paint, Option<SwatchPlace>),
+}
+
 use super::gradient::{item_paint_bounds, new_art_paint_on, unplaced};
 use super::paint::SelectionPaints;
 use super::{CommandSpec, Result, Session, always, bad, cmd, switch_or};
@@ -902,11 +910,13 @@ impl Session {
         let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(crate::DocState::proxy_weight_mixed), |p| p.weight_mixed());
         let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
         // A proxy that shows the color the active tool paints with (the Shape Builder's fill) keeps it.
-        if !fill_mixed && !self.tool_paints(false) {
-            self.choose_selected(true, &fill);
-        }
-        if !stroke_mixed && !self.tool_paints(true) {
-            self.choose_selected(false, &stroke);
+        // Both are matched with the current paints before either replaces one: the selection can have the two swapped.
+        let fill = (!fill_mixed && !self.tool_paints(false)).then(|| self.selected_choice(true, &fill));
+        let stroke = (!stroke_mixed && !self.tool_paints(true)).then(|| self.selected_choice(false, &stroke));
+        for (fill, choice) in [(true, fill), (false, stroke)] {
+            if let Some(choice) = choice {
+                self.choose_selected(fill, choice);
+            }
         }
         if let Some(width) = weight.filter(|_| !self.tool_paints(true)) {
             self.choose_new_art_weight(width);
@@ -914,21 +924,28 @@ impl Session {
         self.settle_new_art_patterns(false);
     }
 
-    /// Choose `paint`, which the selection shows, as the fill (`fill`) or stroke for new art. The
-    /// current one stays a swatch while the selected object has it as that swatch lies there, as an
-    /// object just drawn does.
-    fn choose_selected(&mut self, fill: bool, paint: &Paint) {
+    /// What `paint`, which the selection shows as its fill (`fill`) or stroke, is for new art. A
+    /// current paint stays a swatch while the selected object has it as that swatch lies there, as
+    /// an object just drawn does.
+    fn selected_choice(&self, fill: bool, paint: &Paint) -> SelectedChoice {
         let Some((n, item)) = self.proxy_source(!fill) else {
-            let place = self.paint.swatch_place(fill);
-            self.paint.choose_shown(fill, unplaced(paint));
-            *self.paint.places.slot_mut(fill) = place;
-            return;
+            return SelectedChoice::Shown(unplaced(paint), self.paint.swatch_place(fill));
         };
-        let swatch = self.swatch_shown_by(&n, item, fill).map(|(p, place)| (p.clone(), place));
-        match swatch {
-            Some((_, SwatchPlace::Pattern)) => self.paint.choose_placed(fill, paint.clone(), Some(SwatchPlace::Pattern)),
-            Some((current, place)) => self.paint.choose_placed(fill, current, Some(place)),
-            None => self.paint.choose_shown(fill, unplaced(paint)),
+        match self.swatch_shown_by(&n, item, fill) {
+            Some((_, SwatchPlace::Pattern)) => SelectedChoice::Swatch(paint.clone(), SwatchPlace::Pattern),
+            Some((current, place)) => SelectedChoice::Swatch(current.clone(), place),
+            None => SelectedChoice::Shown(unplaced(paint), None),
+        }
+    }
+
+    /// Choose `choice` ([`Session::selected_choice`]) as the fill (`fill`) or stroke for new art.
+    fn choose_selected(&mut self, fill: bool, choice: SelectedChoice) {
+        match choice {
+            SelectedChoice::Swatch(paint, place) => self.paint.choose_placed(fill, paint, Some(place)),
+            SelectedChoice::Shown(paint, place) => {
+                self.paint.choose_shown(fill, paint);
+                *self.paint.places.slot_mut(fill) = place;
+            }
         }
     }
 
