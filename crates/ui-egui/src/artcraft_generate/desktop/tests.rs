@@ -1213,6 +1213,7 @@ fn a_picture_without_an_answer_is_told_once_its_account_is_back() {
     rig.app.ui.status.clear();
     tell_untold(&mut rig.app, &ctx);
     assert!(!told(&rig) && rig.app.artcraft_generate.untold.is_some());
+    assert!(rig.app.artcraft_generate.next_look.is_some());
 
     // The look has started a refresh and that refresh fails.
     let runtime = &mut rig.app.artcraft_generate;
@@ -1225,6 +1226,7 @@ fn a_picture_without_an_answer_is_told_once_its_account_is_back() {
 
     rig.until("the question after the look", |rig| told(rig));
     assert_eq!(rig.app.artcraft_generate.untold, None);
+    rig.until("the rows", |rig| rig.app.artcraft_generate.open.as_ref().is_some_and(|open| open.list.unreadable == 0 && !open.list.jobs.is_empty()));
 
     // A look that tells of it leaves nothing to tell again.
     let runtime = &mut rig.app.artcraft_generate;
