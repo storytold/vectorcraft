@@ -59,7 +59,7 @@ impl Session {
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
-        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
         if let Some(new_type) = new_type
             && let Some(st) = self.active_mut()
             && st.undo_group.is_none()
@@ -105,7 +105,7 @@ impl Session {
                 let isolation = st.isolation;
                 let isolation_changes = st.isolation_changes;
                 let transform_again = RepeatBaseline::capture(st);
-                let new_type = NewTypeStart::of(st, self.held_interaction.as_ref());
+                let new_type = NewTypeStart::of(st, self.held_interaction.as_deref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
                     first: None,
@@ -203,7 +203,7 @@ impl Session {
     /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
     pub fn extend_newest_undo_step(&mut self) -> bool {
         let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
-        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
         let (Some(new_type), Some(st)) = (new_type, self.active_mut().filter(|st| st.undo_group.is_none())) else {
             return false;
         };
@@ -529,7 +529,7 @@ impl Session {
         let _ = self.finish_tool_edit_later();
         let journal = self.journal.len();
         let paint = self.paint.clone();
-        let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_ref());
+        let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_deref());
         let st = self.active_mut()?;
         let uid = st.uid;
         let color_mode_paints = st
