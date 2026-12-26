@@ -474,6 +474,96 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
 }
 
+/// Opening the file a document was converted from finds the document's restored copy too, and one
+/// copied after it was saved under a name stands for that file only.
+#[test]
+fn a_restored_copy_still_counts_as_the_file_it_was_converted_from() {
+    const FILE: &str = "/art/mark.fh9";
+    let is_file = |path: &str| path == FILE;
+    for saved in [false, true] {
+        let store = Arc::new(MemoryStore::default());
+        let mut s = relaunch(&store);
+        cmd::fileio::open_bytes(&mut s, FILE, &vectorcraft_freehand::synth::demo(), Some(FILE.into())).unwrap();
+        assert_eq!(s.index_of_file(is_file, true), Some(0));
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+        if saved {
+            s.doc_mut().unwrap().path = Some("/art/Named.vectorcraft".into());
+        }
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(s.index_of_file(is_file, true), (!saved).then_some(0), "saved: {saved}");
+        assert_eq!(s.index_of_file(is_file, false), None, "it is not the document's own file");
+    }
+}
+
+/// A file replaced between its read and its conversion has other contents than the document, so
+/// opening it again reads it.
+#[test]
+fn a_document_of_a_file_replaced_as_it_opened_does_not_stand_for_it() {
+    let path = std::env::temp_dir().join(format!("vc-replaced-while-opening-{}.fh9", std::process::id()));
+    let name = path.to_string_lossy().to_string();
+    let read = vectorcraft_freehand::synth::demo();
+    for (on_disk, found) in [(read.clone(), Some(0)), ([&read[..], &[0]].concat(), None)] {
+        std::fs::write(&path, on_disk).unwrap();
+        let mut s = Session::new();
+        cmd::fileio::open_bytes(&mut s, &name, &read, Some(name.clone())).unwrap();
+        assert_eq!(s.index_of_file(|file| file == name, true), found);
+    }
+    // Replaced by a file of the same size before the app's job decodes what it read.
+    std::fs::write(&path, &read).unwrap();
+    let stamp = SourceFile::stamp_of(&name);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    let file = cmd::fileio::read_for_open(&name, &read, Some(name.clone()), &json!(null), false, false).unwrap();
+    let mut s = Session::new();
+    cmd::fileio::open_read(&mut s, file.read_when(stamp)).unwrap();
+    assert_eq!(s.index_of_file(|file| file == name, true), None);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Files of one size are told apart by their modification times as the file system gives them: before
+/// the Unix epoch, and by less than a millisecond. A time that stays is the same file, also after
+/// Data Recovery restored the document.
+#[test]
+fn a_converted_file_is_told_from_one_of_its_size_by_its_exact_time() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let path = std::env::temp_dir().join(format!("vc-exact-file-time-{}.fh9", std::process::id()));
+    let name = path.to_string_lossy().to_string();
+    std::fs::write(&path, vectorcraft_freehand::synth::demo()).unwrap();
+    // The time the file system kept, which some round.
+    let dated = |time| {
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        std::fs::metadata(&path).unwrap().modified().unwrap()
+    };
+    let old = UNIX_EPOCH - Duration::from_secs(60);
+    let recent = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let [older, after] = [UNIX_EPOCH - Duration::from_secs(120), UNIX_EPOCH + Duration::from_secs(60)];
+    for (read, now) in [(old, older), (old, after), (recent, recent + Duration::from_micros(1))] {
+        let store = Arc::new(MemoryStore::default());
+        let mut s = relaunch(&store);
+        let kept = dated(read);
+        s.execute("document.open", &json!({"path": name})).unwrap();
+        let found = |s: &Session| s.index_of_file(|file| file == name, true);
+        assert_eq!(found(&s), Some(0), "{read:?}");
+        let same = (dated(now) == kept).then_some(0);
+        assert_eq!(found(&s), same, "{read:?}, now {now:?}");
+        dated(read);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(found(&s), Some(0), "restored, {read:?}");
+        dated(now);
+        assert_eq!(found(&s), same, "restored, {read:?}, now {now:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.
 #[test]
 fn a_restored_copy_keeps_the_text_choice_its_pdf_opened_with() {

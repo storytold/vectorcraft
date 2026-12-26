@@ -122,8 +122,8 @@ pub(crate) use load::wait_for_native_type_fonts;
 pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
-    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read,
-    open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
+    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, gives_import_options, load, load_with, open_bytes,
+    open_bytes_with, open_read, open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
@@ -211,7 +211,7 @@ pub(crate) use access::naming_refused;
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
     absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
-    shown_link, shown_path, write_file, write_new_file, write_placed_file,
+    shown_link, shown_path, source_stamp, write_file, write_new_file, write_placed_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};

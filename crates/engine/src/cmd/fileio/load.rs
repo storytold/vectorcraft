@@ -15,7 +15,7 @@ use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile};
 use super::pdfimport::LoadOptions;
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
@@ -70,6 +70,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Whether the file is a template (saved by Save as Template, or an .ait, .vctemplate, .cdt or
+    /// .dwt file), which opens as a new untitled document.
+    fn is_template(&self) -> bool {
+        self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
+    }
+
     /// The file with the grid of Preferences › Guides & Grid, unless it is a native document (also
     /// one that an SVG, PDF, `.ai` or EPS file carries, `restored`), which keeps the grid it was
     /// saved with.
@@ -1573,9 +1579,15 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
+    let file = read_with_prefs(s, name, bytes, path, p)?;
+    open_read(s, file)
+}
+
+/// The first half of [`open_bytes_with`]: [`read_for_open`] with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
+    read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -1588,6 +1600,9 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The file the document counts as open from when Save doesn't write back to it
+    /// ([`crate::DocState::source_file`]).
+    source_file: Option<crate::SourceFile>,
     /// What became of its linked files.
     links: Resolved,
     /// Whether the color management policies changed the document or its images
@@ -1921,6 +1936,17 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
+impl ReadFile {
+    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
+    /// a file replaced since then, also before it was decoded, counts as changed.
+    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
+        if let Some(source) = &mut self.source_file {
+            source.stamp = stamp;
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 impl ReadFile {
     /// The document as it was read, before it opens.
@@ -1977,6 +2003,39 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
     })
 }
 
+/// The params of `document.open` that choose which part of a file comes in, or how it is read.
+const IMPORT_OPTIONS: [&str; 19] = [
+    "pages",
+    "page",
+    "cropTo",
+    "crop",
+    "password",
+    "textAs",
+    "layers",
+    "hiddenLayers",
+    "layerComp",
+    "importSlices",
+    "editingData",
+    "legacyNameEncoding",
+    "linkPages",
+    "colorMode",
+    "profileChoice",
+    "dxf",
+    "text",
+    "importer",
+    "params",
+];
+
+/// Whether the `document.open` params `p` give import options: which pages, layout or layers of the
+/// file come in, how its text and colors are read, or what an importer plug-in is given. The same file opened
+/// with others can be another document, so such a document doesn't stand for its file
+/// ([`crate::DocState::source_file`]), nor does a request with them bring one to the front. The app
+/// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
+/// none.
+pub fn gives_import_options(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
+}
+
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
 /// question ([`ReadFile::question`]) Edit › Color Settings asks, and that `p` gives no
 /// `profileChoice` for, stops after it is decoded: the app asks, and [`ReadFile::answer`] (or
@@ -1992,6 +2051,11 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
+    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
+    // other contents by now, so the document doesn't stand for it.
+    let stamp = path.as_deref().and_then(source_stamp);
+    let replaced = stamp.is_some_and(|now| now.size != bytes.len() as u64);
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2020,12 +2084,18 @@ pub fn read_for_open_asking(
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
     let source = InkFile::of(name, bytes, &loaded, rest);
+    let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
+        path,
+        format: loaded.format.id.to_owned(),
+        stamp,
+    });
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        source_file,
         links: Resolved::default(),
         policy_changed: false,
         choice,
@@ -2096,6 +2166,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        source_file: None,
         links: Resolved::default(),
         policy_changed: false,
         choice: None,
@@ -2579,7 +2650,18 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
 pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
+    // Font choices that differ from Preferences give another document than File › Open does.
+    let as_file_open = !file.as_template
+        && !file.loaded.is_template()
+        && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
+        && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
+    let st = s.doc_mut()?;
+    // A document that Save writes back to its file has that file as its own.
+    if st.path.is_none() {
+        st.source_file = source_file;
+    }
     attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
@@ -2683,6 +2765,7 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
+    let template = as_template || loaded.is_template();
     let Loaded {
         mut doc,
         format,
@@ -2701,9 +2784,6 @@ fn open_loaded(
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
-    // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
-    // new untitled document.
-    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");
     if template {
         doc.template = false;
         doc.title = s.next_untitled();
@@ -2799,6 +2879,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 }
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    let stamp = str_param(p, "path").and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let src = match str_param(p, "path") {
         Some(path) => Source { name: path, bytes: super::importer::read_path(path, p)?, path: Some(path) },
@@ -2827,7 +2908,8 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
-    open_bytes_with(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)?;
+    open_read(s, file.read_when(stamp))
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {

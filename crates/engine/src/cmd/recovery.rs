@@ -1240,6 +1240,11 @@ struct Meta {
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The file it was converted from, for a copy without `path`
+    /// ([`crate::DocState::source_file`]): opening that file brings the restored document to the
+    /// front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_file: Option<crate::SourceFile>,
     /// The font names the copy has as the document's file gave them, still to be looked up
     /// ([`Document::unresolved_fonts`]): it was written before the installed fonts had been read.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1801,6 +1806,7 @@ fn jobs_skipping(
             imported_from: st.imported_from.clone(),
             import_losses: st.import_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            source_file: st.converted_from().cloned(),
             unresolved_fonts: save.doc().unresolved_fonts.clone(),
             before_installed_fonts,
             text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
@@ -2244,6 +2250,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     if copy_only {
         // Keep relative links, but never direct a regular Save back to an unverified original.
         meta.links_from = meta.path.take().or(meta.links_from);
+        // The original opens from its file, not as an unverified copy.
+        meta.source_file = None;
         // Unverified metadata must not choose arbitrary entry names in a different, owned area.
         let mut safe = BTreeMap::new();
         meta.images.retain(|_, r| {
@@ -2311,6 +2319,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let st = s.doc_mut()?;
     st.recovered = true;
     st.links_from = links_from;
+    st.source_file = meta.source_file.clone();
     st.document_fonts = fonts;
     st.looked_for_document_fonts = looked;
     st.imported_from = meta.imported_from.clone();

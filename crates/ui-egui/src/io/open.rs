@@ -213,7 +213,10 @@ pub(crate) fn open_document_then(
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    let mut file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    if let Some(stamp) = path.as_deref().and_then(|path| app.opening.read_stamps.get(path)) {
+        file = file.read_when(*stamp);
+    }
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
@@ -262,7 +265,7 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
 /// for its profile question or its import options, asked or queued, is being read too. One read as a
 /// template is not: it opens as another document.
-fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+pub(crate) fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
@@ -282,7 +285,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     // Checked again after the wait, as in [`open_file_with`].
     vectorcraft_engine::file_access::check_read(path)?;
     let canonical = std::fs::canonicalize(path).ok();
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), &Value::Null)? {
         return Ok(r);
     }
     // A second read would open a second copy.
@@ -295,6 +298,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
         return Err(NO_DOCUMENT.into());
     }
     check_import_size(path, false)?;
+    let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if opens_as_content(path, &bytes).is_some() {
         return Err(NO_DOCUMENT.into());
@@ -304,7 +308,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
-    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file.read_when(stamp)).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
     let notes = open_notes(app, &r);
@@ -960,9 +964,10 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
-fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
-    let Some(index) = document_index_for_path(app, path, canonical) else {
+/// `p` is `document.open`'s params the file is asked for with. → [`vectorcraft_engine::Session::activated_reply`],
+/// or None when no tab is open from the file.
+fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Result<Option<Value>, String> {
+    let Some(index) = document_index_for_path(app, path, canonical, p) else {
         return Ok(None);
     };
     let Some(r) = app.session.activated_reply(index) else {
@@ -977,9 +982,10 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 }
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
-/// by the caller); of several, the active one if it is among them.
-fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
-    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
+/// by the caller), or converted from it, when `p` gives no import options
+/// ([`fileio::gives_import_options`]); of several, the active one if it is among them.
+fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Option<usize> {
+    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical), !fileio::gives_import_options(p))
 }
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
@@ -1067,7 +1073,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let mut canonical = std::fs::canonicalize(path).ok();
     if !app.opening.replaying_activation
         && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
-        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+        && document_index_for_path(app, path, canonical.as_deref(), p).is_some()
     {
         app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
         if !crate::opening::drain_activations(app) {
@@ -1079,7 +1085,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         vectorcraft_engine::file_access::check_read(path)?;
         canonical = std::fs::canonicalize(path).ok();
     }
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
     if being_read(app, path, canonical.as_deref()) {
@@ -1115,6 +1121,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
+    crate::opening::note_read(app, path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.

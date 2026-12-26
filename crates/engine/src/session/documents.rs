@@ -331,24 +331,33 @@ impl Session {
         self.active
     }
 
-    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
-    /// active document when it is one of them, else the first.
-    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
-        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
-        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts. When
+    /// there is none and `converted` is set, a document without a file of its own that was
+    /// converted from such a file counts ([`DocState::converted_from`]), unless the file has
+    /// changed on disk since. Of several, the active document when it is one of them, else the
+    /// first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool, converted: bool) -> Option<usize> {
+        let find = |from_file: &dyn Fn(&DocState) -> bool| {
+            self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+        };
+        let own = find(&|st| st.path.as_deref().is_some_and(&is_file));
+        if own.is_some() || !converted {
+            return own;
+        }
+        find(&|st| st.converted_from().is_some_and(|source| is_file(&source.path) && !source.changed()))
     }
 
     /// What opening a file answers when it brings the open document `index` to the front instead
     /// of reading the file: `activated: true` with the keys of `document.open`'s result that
-    /// describe the document. `restored` and the link reports belong to a read, so they are left
-    /// out. `None`: no such document.
+    /// describe the document; `format` is the file's for a document converted from it. `restored`
+    /// and the link reports belong to a read, so they are left out. `None`: no such document.
     pub fn activated_reply(&self, index: usize) -> Option<Value> {
         let st = self.docs.get(index)?;
         Some(json!({
             "index": index,
             "title": st.title(),
             "fileInfoTitle": st.doc.info_title(),
-            "format": st.format,
+            "format": st.converted_from().map_or(st.format, |source| source.format.as_str()),
             "warnings": [],
             "activated": true,
         }))
@@ -1073,6 +1082,7 @@ impl Session {
         st.converted = old.converted;
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
+        st.source_file = old.source_file.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();

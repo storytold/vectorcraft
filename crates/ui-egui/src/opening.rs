@@ -13,6 +13,7 @@
 //! next page) and Continue in Background (`file.openInBackground`: it goes on, shown in the status
 //! bar). On wasm (no threads) and in unit tests it opens at once ([`available`]).
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
 use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
@@ -171,6 +173,20 @@ pub struct Opening {
     /// Files picked together, waiting to open one at a time ([`open_queued`]).
     pub queued: Vec<Queued>,
     pub(crate) queued_in_background: bool,
+    /// The stamps of the files being opened, by path, from just before their bytes were read
+    /// ([`note_read`]): a file may wait for its import options before it is decoded.
+    pub(crate) read_stamps: BTreeMap<String, Option<SourceStamp>>,
+}
+
+/// Notes the stamp of the file at `path`, whose bytes are read next to open it: a file replaced
+/// from here on counts as changed ([`ReadFile::read_when`]). A file already being opened, such as one
+/// that waits for its import options, keeps its first stamp, which is no later than any read of it.
+/// The stamps of files that no longer open are dropped.
+pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
+    let mut stamps = std::mem::take(&mut app.opening.read_stamps);
+    stamps.retain(|noted, _| crate::io::being_read(app, noted, None));
+    stamps.entry(path.to_string()).or_insert_with(|| SourceFile::stamp_of(path));
+    app.opening.read_stamps = stamps;
 }
 
 /// A file picked with others that waits for the one before it ([`open_queued`]).
@@ -286,9 +302,12 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let open_params = app.session.prefs.with_open_import_choices(&params);
     let scope = ScopeHandle::capture();
+    // Another program may replace the file from its read on, also before the job starts.
+    let stamp = app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path));
     let reading = read_on_job(app, scope.clone(), move || {
         // A profile question Edit › Color Settings asks waits for the UI thread.
         fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
+            .map(|file| file.read_when(stamp))
     });
     track(app, path, reading, scope, false, hidden, then)
 }

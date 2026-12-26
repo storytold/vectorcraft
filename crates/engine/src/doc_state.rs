@@ -32,6 +32,41 @@ pub struct LastSelectionCommand {
     pub appearance_item: Option<(usize, NodeId, Vec<vectorcraft_doc::AppearanceItem>)>,
 }
 
+/// A file that was converted into a document ([`DocState::source_file`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceFile {
+    /// Where the file was read from.
+    pub path: String,
+    /// The id of the format it was read in.
+    pub format: String,
+    /// Its stamp from just before it was read; `None` when it wasn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+}
+
+/// A file's size and modification time ([`SourceFile::stamp_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceStamp {
+    /// In bytes.
+    pub(crate) size: u64,
+    /// The modification time as the file system gives it: how far it is from the Unix epoch, and
+    /// whether it is before it. `None` when the file system keeps none.
+    pub(crate) modified: Option<(bool, std::time::Duration)>,
+}
+
+impl SourceFile {
+    /// The stamp of the file at `path` now; `None` when there is no such file, or automation may
+    /// not read it. Taken before the file's bytes are read, it tells a file replaced since.
+    pub fn stamp_of(path: &str) -> Option<SourceStamp> {
+        cmd::fileio::source_stamp(path)
+    }
+
+    /// Whether the file has changed on disk since it was read. A file that is gone, or whose stamp
+    /// wasn't known when it was read, has not.
+    pub(crate) fn changed(&self) -> bool {
+        self.stamp.is_some_and(|was| Self::stamp_of(&self.path).is_some_and(|now| now != was))
+    }
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -269,6 +304,11 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The file the document was converted from as a whole, which Save does not write back to:
+    /// opening that file again brings the document to the front while it has no file of its own
+    /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
+    pub source_file: Option<SourceFile>,
     /// The `textAs` the document's file was opened with (`document.open`): File › Revert reads the
     /// file again with it. Not saved.
     pub opened_text_as: vectorcraft_pdf::TextAs,
@@ -761,6 +801,7 @@ impl DocState {
             imported_from: None,
             import_losses: vec![],
             links_from: None,
+            source_file: None,
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
             preview_only: false,
@@ -846,6 +887,12 @@ impl DocState {
             }
             None => SelectionRecord { doc: Arc::downgrade(&self.doc), objects: objects.clone(), settled: Some(guides_locked), paints: None },
         });
+    }
+
+    /// The file the document was converted from ([`Self::source_file`]), until a save gives the
+    /// document a file of its own.
+    pub fn converted_from(&self) -> Option<&SourceFile> {
+        self.source_file.as_ref().filter(|_| self.path.is_none())
     }
 
     /// The document, its file and the file it was read from as the person last left them, for the
