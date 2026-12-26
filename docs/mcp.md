@@ -2954,6 +2954,12 @@ at most 64 KiB, checked by size before it is read; a file whose device is a prof
 with an error naming the profile, and nothing changes.
 Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
 `view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
+A spot ink that only a placed file has, or a file placed in it, has a plate of its own in the panel, `view.separationsPreview`,
+`color.plates` and `color.samplePlate`, as in printed separations. An ink that the document also names is one ink, defined by the document's swatch.
+`color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
+and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
+The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.
+If `color.samplePlate` rejects an unknown plate and a placed file could not be read, the error also mentions the read failure.
 
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every

@@ -937,6 +937,70 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// Separations Preview lists a spot ink that only a placed file has, shows it on its own plate and
+/// samples it there.
+#[test]
+fn separations_preview_lists_a_spot_ink_only_a_placed_file_has() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _view = crate::tests_colormgmt::DefaultView::new();
+    let dir = Folder::new("placed-preview-spot");
+    let src = dir.file("label.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.title = "placed-preview-spot".into();
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Label Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let paint = Paint::Solid { color: red, swatch: Some("Label Red".into()), tint: 1.0 };
+    let look = Appearance::basic(paint, Paint::None, 0.0);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look)).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    place(&mut s, &src);
+    assert!(s.doc().unwrap().doc.swatch("Label Red").is_none(), "the placing document has no swatch of that name");
+
+    let names = |r: &Value| -> Vec<String> { r["plates"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect() };
+    let all = ["Cyan", "Magenta", "Yellow", "Black", "Label Red"];
+    assert_eq!(names(&s.execute("color.plates", &json!({})).unwrap()), all);
+    s.execute("view.separationsPreview", &json!({"on": true})).unwrap();
+    assert_eq!(vectorcraft_render::proof::view().separations.unwrap(), all, "every plate shows");
+    s.execute("view.separationsPreview", &json!({"only": "Label Red"})).unwrap();
+    assert_eq!(vectorcraft_render::proof::view().separations.unwrap(), ["Label Red"]);
+    let mut percent = |plate: &str| {
+        let r = s.execute("color.samplePlate", &json!({"x": 200, "y": 150, "plate": plate})).unwrap();
+        r["percent"].as_f64().unwrap()
+    };
+    assert!(percent("Label Red") > 95.0, "solid ink on its own plate");
+    assert!(percent("Magenta") < 1.0, "nothing on the Magenta plate");
+}
+
+#[test]
+fn color_plates_reports_an_unreadable_placed_file() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("color-plates-incomplete");
+    for (missing, expected) in [(true, Some(json!(true))), (false, None)] {
+        let name = format!("color-plates-incomplete-{missing}");
+        let src = dir.file(&format!("{name}.vectorcraft"));
+        let saved = dir.file(&format!("{name}-parent.vectorcraft"));
+        star_source(&src, &name);
+
+        let mut s = session();
+        let id = place(&mut s, &src);
+        save(&mut s, &saved);
+        if missing {
+            std::fs::remove_file(&src).unwrap();
+        }
+        open(&mut s, &saved);
+        let key = placed(&s, id).key;
+        assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+        let reply = s.execute("color.plates", &json!({})).unwrap();
+        assert_eq!(reply.get("incomplete"), expected.as_ref(), "missing {missing}: {reply}");
+        let sample = s.execute("color.samplePlate", &json!({"x": 200, "y": 150, "plate": "Magenta"})).unwrap();
+        assert_eq!(sample.get("incomplete"), reply.get("incomplete"), "missing {missing}: {sample}");
+    }
+}
+
 /// The round calligraphic brush `Nib`, `size` points across.
 fn nib(size: f64) -> vectorcraft_brush::Brush {
     let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
@@ -2111,6 +2175,8 @@ fn print_preview_lists_ink_from_a_placement_recovered_through_an_excluded_layer(
     let printed = s.execute("file.print", &params).unwrap();
     assert!(!printed["warnings"].to_string().contains("output as its preview"), "{}", printed["warnings"]);
     assert!(printed["pages"].as_u64().unwrap() > without_source["pages"].as_u64().unwrap(), "the recovered ink adds a plate to the print job");
+    let plates = s.execute("color.plates", &json!({})).unwrap();
+    assert_eq!(plates["plates"][4]["name"], ink, "Separations Preview finds the ink through the other placement: {plates}");
     let preview = s.execute("print.preview", &params).unwrap();
     assert!(preview["sheets"].as_array().unwrap().iter().any(|sheet| sheet["ink"] == ink), "{}", preview["inks"]);
     assert_eq!(preview["pages"], printed["pages"]);

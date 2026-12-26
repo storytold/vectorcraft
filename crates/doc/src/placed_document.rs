@@ -712,6 +712,7 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     while total > FULL_BYTES && c.len() > 1 {
         total = total.saturating_sub(c.remove(0).2.len());
     }
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
 
@@ -1180,12 +1181,10 @@ struct Cache {
 
 static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
 
-/// How many times a read has been kept in the cache or let go from it ([`reads_revision`]).
+/// The revision of the placed-file caches ([`reads_revision`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes whenever a file or preview read is kept in the cache or let go from it,
-/// so that [`read_cached`] and [`PlacedDocument::art`] can give art they did not give before: what
-/// is measured from placed documents' art is measured again once it changes.
+/// A number that changes when the caches gain or lose full file bytes or a parsed file or preview.
 pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1567,7 +1566,203 @@ fn show_unsliced(art: &mut Node, doc: &Document, xf: Affine, prefix: &str) {
 /// Most placed documents [`Document::with_placed_art`] reads for one export, nested ones included.
 pub const MAX_PLACED_READS: usize = 256;
 
+/// Most paths [`Document::placed_swatches`] tries for one file that several placements link.
+const MAX_LINK_PATHS: usize = 16;
+
+/// Which placed files [`Document::placed_swatches`] looks in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacedFiles {
+    /// Those read already.
+    Read,
+    /// Those the canvas can draw: the files read already, the files whose bytes are at hand
+    /// ([`full_bytes_cached`]), and the files placed in either.
+    Drawn,
+    /// Every file, read again from disk when only its preview is stored, as an export reads them.
+    Every,
+}
+
+/// What [`Document::placed_swatches`] finds.
+#[derive(Clone, Debug, Default)]
+pub struct PlacedSwatches {
+    pub swatches: Vec<Swatch>,
+    /// False if a placed file could not be read or was past the limits on nested files.
+    pub complete: bool,
+    pub sources: PlacedSources,
+}
+
+/// The preview-only files placed in the scanned document itself, which the canvas draws in full only
+/// while their full bytes are cached.
+#[derive(Clone, Debug, Default)]
+pub struct PlacedSources(Vec<PlacedSource>);
+
+impl PlacedSources {
+    /// Whether every tracked source had its full bytes cached at the end of the scan.
+    pub fn has_full_bytes(&self) -> bool {
+        self.0.iter().all(|source| source.cached)
+    }
+
+    /// Whether every tracked source has the same cached full-byte availability as at the end of the scan.
+    pub fn unchanged(&self) -> bool {
+        self.0.iter().all(|source| source.cached == source.full_bytes_available())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlacedSource {
+    links: Vec<PlacedDocument>,
+    blob: ImageBlob,
+    cached: bool,
+}
+
+impl PlacedSource {
+    fn full_bytes_available(&self) -> bool {
+        self.links.iter().any(|link| full_bytes_cached(link, &self.blob).is_some())
+    }
+}
+
+/// A file that [`Document::placed_swatches`] has still to look in: its placements, one for each path
+/// they link it by, its blob, the read that the document placing it keeps, and how many files it is
+/// placed in.
+struct PlacedFile {
+    links: Vec<PlacedDocument>,
+    blob: ImageBlob,
+    kept: Option<Arc<ReadDocument>>,
+    depth: usize,
+}
+
+impl PlacedFile {
+    fn read(&self, files: PlacedFiles) -> Option<Arc<ReadDocument>> {
+        let of_link = |p: &PlacedDocument| match files {
+            PlacedFiles::Read => read_cached_file(p, &full_bytes_cached(p, &self.blob)?),
+            PlacedFiles::Drawn if self.depth == 0 => read(p, &full_bytes_cached(p, &self.blob)?),
+            PlacedFiles::Drawn | PlacedFiles::Every => read(p, &full_bytes(p, &self.blob)?),
+        };
+        // The file that one path no longer leads to can still be at another.
+        self.kept.clone().or_else(|| self.links.iter().find_map(of_link))
+    }
+
+    /// Try the path that `p`, another placement of this file, links it by too.
+    fn add_link(&mut self, p: &PlacedDocument) {
+        if self.links.len() < MAX_LINK_PATHS && self.links.iter().all(|other| other.link.path != p.link.path) {
+            self.links.push(p.clone());
+        }
+    }
+
+    /// Add to `left` the files placed in `art`, which `d` holds and which is `depth` files deep, in
+    /// the order placed. `dependencies` adds the files that brushes place.
+    fn push_all(d: &Document, art: &[&Node], dependencies: Option<PlacementDependencies>, depth: usize, left: &mut Vec<Self>) {
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut add = |p: &PlacedDocument| {
+            if let Some(&at) = seen.get(&p.key) {
+                left[at].add_link(p);
+            } else if let Some(blob) = d.images.get(&p.key) {
+                let mounted = d.placed_reads.files.get(&p.key).cloned().flatten();
+                let kept = mounted.or_else(|| d.prepared_placed.get(&p.key).cloned());
+                seen.insert(p.key.clone(), left.len());
+                left.push(Self { links: vec![p.clone()], blob: blob.clone(), kept, depth });
+            }
+        };
+        for root in art {
+            walk_all(root, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    add(p);
+                }
+            });
+        }
+        for p in dependencies.into_iter().flat_map(|placed| placed(d, art)) {
+            add(&p);
+        }
+    }
+}
+
+/// Take the hidden layers out of `nodes`, and out of the layers kept.
+fn drop_hidden_layers(nodes: &mut Vec<Arc<Node>>) {
+    fn holds_hidden(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::Layer { .. }) && (!c.visible || holds_hidden(c)))
+    }
+    nodes.retain_mut(|n| {
+        if !matches!(n.kind, NodeKind::Layer { .. }) {
+            return true;
+        }
+        if n.visible
+            && holds_hidden(n)
+            && let Some(children) = Arc::make_mut(n).children_mut()
+        {
+            drop_hidden_layers(children);
+        }
+        n.visible
+    });
+}
+
 impl Document {
+    /// Whether a file read already can be placed in this document, found from the document's images
+    /// without looking through its art.
+    pub fn may_show_placed_reads(&self) -> bool {
+        !self.images.is_empty() && (!self.prepared_placed.is_empty() || !read_keys(self).is_empty())
+    }
+
+    /// The swatches that the art of the placed files brings to this document, in the order
+    /// [`Self::with_placed_art`] adds them: those with a name that neither this document nor a file
+    /// before theirs has. The files placed in those files count too, with the depth and the number of
+    /// nested reads limited as there. The hidden layers of this document bring none, as in print,
+    /// which leaves them out; a file placed on one and elsewhere too can be read by either path.
+    /// Other hidden objects count, as they do there. [`Self::scope_placed_brushes`] adds the files
+    /// that brushes place.
+    pub fn placed_swatches(&self, files: PlacedFiles) -> PlacedSwatches {
+        let mut found = PlacedSwatches { complete: true, ..PlacedSwatches::default() };
+        if self.images.is_empty() {
+            return found;
+        }
+        if files == PlacedFiles::Read && !self.may_show_placed_reads() {
+            found.complete = false;
+            return found;
+        }
+        let dependencies = self.placed_reads.brush_dependencies;
+        let mut left = Vec::new();
+        {
+            let mut layers = self.layers.clone();
+            drop_hidden_layers(&mut layers);
+            let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
+            PlacedFile::push_all(self, &shown, dependencies, 0, &mut left);
+            let at: BTreeMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
+            self.visit_placed(|_, p| {
+                if let Some(&i) = at.get(&p.key) {
+                    left[i].add_link(p);
+                }
+            });
+        }
+        let mut names: HashSet<String> = self.swatches_iter().map(|w| w.name.clone()).chain([REGISTRATION.to_string()]).collect();
+        let mut nested = 0;
+        while let Some(file) = left.pop() {
+            if file.depth > 0 {
+                if file.depth >= MAX_DEPTH || nested >= MAX_PLACED_READS {
+                    found.complete = false;
+                    continue;
+                }
+                nested += 1;
+            }
+            let read = file.read(files);
+            let depth = file.depth;
+            // Drawing reads the files placed in other files from disk again when it needs them.
+            if depth == 0 && file.blob.is_proxy() && file.kept.is_none() {
+                found.sources.0.push(PlacedSource { links: file.links, blob: file.blob, cached: false });
+            }
+            let Some(e) = read else {
+                found.complete = false;
+                continue;
+            };
+            found.swatches.extend(e.doc.swatches_iter().filter(|w| names.insert(w.name.clone())).cloned());
+            let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
+            PlacedFile::push_all(&e.doc, &art, dependencies, depth + 1, &mut left);
+        }
+        for source in &mut found.sources.0 {
+            source.cached = source.full_bytes_available();
+            // Drawing and cached reads require full bytes even for a file read earlier in the scan.
+            found.complete &= files == PlacedFiles::Every || source.cached;
+        }
+        found
+    }
+
     /// Resolve a writer's linked brushes in their own files and mount the placements they use.
     pub fn scope_placed_brushes(&mut self, dependencies: PlacementDependencies) {
         self.placed_reads.brush_dependencies = Some(dependencies);
@@ -2119,6 +2314,75 @@ mod tests {
         want.extend((0..NEW).map(|i| swatch(&format!("Ink {i}"), 0.5)));
         assert_eq!(d.swatches.to_vec(), want);
         assert_eq!(d.swatch_groups[0].swatches, [swatch("Grouped", 0.2)]);
+    }
+
+    /// The swatches of the placed files, one placed in another included, are those that mounting the
+    /// files for output adds, each defined by the same file.
+    #[test]
+    fn placed_swatches_are_those_that_output_adds() {
+        let swatch = |name: &str, k: f32| Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let file = |swatches: Vec<Swatch>, inner: Option<(&str, (Document, Node, Rect))>| {
+            let mut d = Document::new(40.0, 20.0);
+            d.layers.clear();
+            (d.swatches, d.swatch_groups) = (swatches.into(), Default::default());
+            let mut children = Vec::new();
+            if let Some((key, read)) = inner {
+                place(&mut d, &mut children, key, read);
+            }
+            (d, Node::group(NodeId(60), children), frame)
+        };
+        /// Adds the file `read` to `d` under `key`, and an object showing it to `children`.
+        fn place(d: &mut Document, children: &mut Vec<Arc<Node>>, key: &str, read: (Document, Node, Rect)) {
+            let p = placed(key);
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            d.keep_placed_read(&p, blob.bytes.clone(), read);
+            d.images.insert(key.into(), blob);
+            children.push(Arc::new(Node::new(NodeId(70 + children.len() as u64), NodeKind::PlacedDocument(Box::new(p)))));
+        }
+        let inner = file(vec![swatch("Shared", 0.7), swatch("Inner", 0.7)], None);
+        let first = file(vec![swatch("First", 0.5), swatch("Shared", 0.5), swatch("Own", 0.5)], None);
+        let last = file(vec![swatch("Last", 0.6), swatch("Shared", 0.6), swatch(REGISTRATION, 0.6)], Some(("swatches-inner", inner)));
+
+        let mut host = Document::new(100.0, 100.0);
+        (host.swatches, host.swatch_groups) = (vec![swatch("Own", 0.1)].into(), Default::default());
+        let mut children = Vec::new();
+        place(&mut host, &mut children, "swatches-first", first);
+        place(&mut host, &mut children, "swatches-last", last);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), children)).unwrap();
+
+        let want = [swatch("Last", 0.6), swatch("Shared", 0.6), swatch("Inner", 0.7), swatch("First", 0.5)];
+        for files in [PlacedFiles::Read, PlacedFiles::Drawn, PlacedFiles::Every] {
+            let found = host.placed_swatches(files);
+            assert_eq!(found.swatches, want, "{files:?}");
+            assert!(found.complete, "{files:?}");
+        }
+        {
+            let _reads = host.use_prepared_placed_reads();
+            assert_eq!(host.with_placed_art().swatches[1..], want);
+        }
+
+        // Output adds the swatches of a file placed in a hidden group.
+        host.node_mut(NodeId(80)).unwrap().visible = false;
+        assert_eq!(host.placed_swatches(PlacedFiles::Every).swatches, want);
+        {
+            let _reads = host.use_prepared_placed_reads();
+            assert_eq!(host.with_placed_art().swatches[1..], want);
+        }
+        host.node_mut(NodeId(80)).unwrap().visible = true;
+
+        // A file that only a hidden layer places brings no swatch.
+        let group = host.remove(NodeId(80)).unwrap();
+        let mut sublayer = Node::layer(NodeId(81), "Notes", crate::LayerColor::Preset(1));
+        sublayer.visible = false;
+        if let NodeKind::Layer { children, .. } = &mut sublayer.kind {
+            children.push(group);
+        }
+        host.insert(Some(layer), 0, sublayer).unwrap();
+        let found = host.placed_swatches(PlacedFiles::Every);
+        assert!(found.swatches.is_empty());
+        assert!(found.complete);
     }
 
     /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the

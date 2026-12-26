@@ -478,6 +478,184 @@ fn separations_preview_uses_the_placed_documents_separated_art() {
     assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
 }
 
+/// The four process plates.
+const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// A swatch `name` of `color`, a spot ink or a process color.
+fn ink_swatch(name: &str, color: Color, spot: bool) -> vectorcraft_color::Swatch {
+    vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot }
+}
+
+/// What a file with the spot ink `ink`, a red, reads as: a 40×20 CMYK page filled with the ink.
+fn spot_page(ink: &str) -> (Document, Node, Rect) {
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut d = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.layers.clear();
+    d.swatches.push(ink_swatch(ink, red, true));
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let fill = Paint::Solid { color: red, swatch: Some(ink.into()), tint: 1.0 };
+    let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(fill, Paint::None, 0.0));
+    (d, Node::group(NodeId(0), vec![Arc::new(page)]), frame)
+}
+
+/// `d` keeps `read` as the file `key`, which `node` shows.
+fn keep_file(d: &mut Document, key: &str, node: &Node, read: (Document, Node, Rect)) {
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("a placed file") };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    d.keep_placed_read(p, blob.bytes.clone(), read);
+    d.images.insert(key.into(), blob);
+}
+
+/// A 100×100 CMYK document showing the file `key`, read as `read`, in the box (10, 10)–(90, 50).
+fn cmyk_host(key: &str, read: (Document, Node, Rect)) -> Document {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let node = placed_node(50, key, 40.0, 20.0, Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+    keep_file(&mut d, key, &node, read);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, node).unwrap();
+    d
+}
+
+/// The red, green and blue in the left half of [`cmyk_host`]'s box with only `plates` visible.
+fn on_plates(renderer: &mut Renderer, d: &Document, plates: &[&str]) -> [u8; 3] {
+    let _reads = d.use_prepared_placed_reads();
+    let proof = proof::ProofSetup { separations: Some(plates.iter().map(|p| p.to_string()).collect()), ..Default::default() };
+    let opts =
+        RenderOptions { background: Some([255; 4]), proof: Some(proof), overprint_preview: true, smooth_images: false, ..Default::default() };
+    let [r, g, b, _] = renderer.render(d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30);
+    [r, g, b]
+}
+
+/// The names of the plates of `d`, its placed files' included.
+fn plate_names(d: &Document) -> Vec<String> {
+    proof::plates_with_placed(d, proof::PlacedFiles::Read).into_iter().map(|p| p.name).collect()
+}
+
+/// A spot ink that only a placed file has gets a plate of its own and marks no process plate.
+#[test]
+fn a_spot_ink_only_a_placed_file_has_shows_on_its_own_plate() {
+    let _serial = serial();
+    let d = cmyk_host("own-spot-ink", spot_page("Placed Ink"));
+    assert_eq!(plate_names(&d), ["Cyan", "Magenta", "Yellow", "Black", "Placed Ink"]);
+    let mut renderer = Renderer::new();
+    for plate in PROCESS {
+        assert_eq!(on_plates(&mut renderer, &d, &[plate]), [255; 3], "{plate}");
+    }
+    assert_eq!(on_plates(&mut renderer, &d, &PROCESS), [255; 3], "the four process plates together");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Placed Ink"]);
+    assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Cyan", "Magenta", "Yellow", "Black", "Placed Ink"]);
+    assert!(r > 150 && g < 100 && b < 100, "the red ink with every plate visible: {r}, {g}, {b}");
+}
+
+/// The ink of a file placed in a placed file has a plate too.
+#[test]
+fn a_spot_ink_of_a_file_placed_in_a_placed_file_shows_on_its_own_plate() {
+    let _serial = serial();
+    let mut outer = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    outer.layers.clear();
+    let inner = placed_node(2, "own-spot-inner", 40.0, 20.0, Affine::IDENTITY);
+    keep_file(&mut outer, "own-spot-inner", &inner, spot_page("Inner Ink"));
+    let d = cmyk_host("own-spot-outer", (outer, Node::group(NodeId(3), vec![Arc::new(inner)]), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    assert_eq!(plate_names(&d), ["Cyan", "Magenta", "Yellow", "Black", "Inner Ink"]);
+    let mut renderer = Renderer::new();
+    assert_eq!(on_plates(&mut renderer, &d, &PROCESS), [255; 3], "nothing on the process plates");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Inner Ink"]);
+    assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
+}
+
+/// An ink that the document and a placed file both name is one ink, defined by the document. A
+/// picture of the file kept for one document is not shown in another that defines the ink otherwise.
+#[test]
+fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
+    let _serial = serial();
+    let without = cmyk_host("own-spot-shared", spot_page("Shared Ink"));
+    let mut spot = without.clone();
+    spot.swatches.push(ink_swatch("Shared Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), true));
+    let mut process = without.clone();
+    process.swatches.push(ink_swatch("Shared Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), false));
+    assert_eq!(plate_names(&spot), ["Cyan", "Magenta", "Yellow", "Black", "Shared Ink"], "one plate for both");
+    assert_eq!(plate_names(&process), PROCESS, "the document's process swatch has no plate");
+
+    let mut renderer = Renderer::new();
+    let all = ["Cyan", "Magenta", "Yellow", "Black", "Shared Ink"];
+    for pass in 0..2 {
+        assert_eq!(on_plates(&mut renderer, &without, &["Magenta"]), [255; 3], "pass {pass}: the file's own spot ink");
+        let [r, g, b] = on_plates(&mut renderer, &process, &["Magenta"]);
+        assert!(r < 20 && g < 20 && b < 20, "pass {pass}: the process swatch prints magenta: {r}, {g}, {b}");
+        let [r, _, b] = on_plates(&mut renderer, &spot, &all);
+        assert!(r < 100 && b > 150, "pass {pass}: the document's cyan ink: {r}, {b}");
+        let [r, _, b] = on_plates(&mut renderer, &without, &all);
+        assert!(r > 150 && b < 100, "pass {pass}: the file's red ink: {r}, {b}");
+    }
+}
+
+/// Removing the placed file that defines an ink draws the whole preview again, since the other file
+/// that uses the ink takes its color from its own swatch now; removing the other one does not.
+#[test]
+fn removing_the_placed_file_that_defines_an_ink_redraws_everything() {
+    let _serial = serial();
+    let mut both = cmyk_host("own-spot-first", spot_page("Common Ink"));
+    let mut read = spot_page("Common Ink");
+    read.0.swatch_mut("Common Ink").unwrap().paint = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let last = placed_node(51, "own-spot-last", 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut both, "own-spot-last", &last, read);
+    let layer = both.layers[0].id;
+    both.insert(Some(layer), 1, last).unwrap();
+    let found = both.placed_swatches(proof::PlacedFiles::Read);
+    assert_eq!(found.swatches, [ink_swatch("Common Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), true)], "the file placed last defines the ink");
+
+    let proof = proof::ProofSetup { separations: Some(vec!["Common Ink".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), overprint_preview: true, ..Default::default() };
+    let without = |id: u64| {
+        let mut d = both.clone();
+        d.remove(NodeId(id)).unwrap();
+        Renderer::new().changed(&both, &d, &opts)
+    };
+    assert_eq!(without(51), Changed::Everything);
+    let other = without(50);
+    assert!(matches!(other, Changed::Area(_)), "the ink stays the same: {other:?}");
+}
+
+/// The spot plate of an image in a placed file marks no process plate, also when an effect on the
+/// placed file draws the image.
+#[test]
+fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let _serial = serial();
+    let red = [0.0, 1.0, 1.0, 0.0];
+    // Two pixels: the ink solid on the left, nothing on the right.
+    let s = Separated::new(2, 1, vec![InkPlate { name: "Image Ink".into(), cmyk: red, data: vec![255, 0] }]).unwrap();
+    let mut file = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.layers.clear();
+    file.swatches.push(ink_swatch("Image Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true));
+    file.images.insert("own-spot-pixels".into(), ImageBlob::separated_tiff(&s, None, &[]).unwrap());
+    let im = vectorcraft_doc::ImageObject {
+        key: "own-spot-pixels".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(1), NodeKind::Image(Box::new(im))))]);
+    let plain = cmyk_host("own-spot-image", (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let mut moved = plain.clone();
+    let params = serde_json::json!({"moveV": 1});
+    moved.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params,
+        visible: true,
+    });
+    for (what, d) in [("plain", &plain), ("with an effect", &moved)] {
+        let mut renderer = Renderer::new();
+        assert_eq!(on_plates(&mut renderer, d, &PROCESS), [255; 3], "{what}: nothing on the process plates");
+        let [r, g, b] = on_plates(&mut renderer, d, &["Image Ink"]);
+        assert!(r < 20 && g < 20 && b < 20, "{what}: solid ink on its own plate: {r}, {g}, {b}");
+    }
+}
+
 /// Two vector placements of one document filter its effect at their own device pixel phases.
 #[test]
 fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {

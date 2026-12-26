@@ -17,15 +17,15 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
-    ToggleColumn, TooltipSpec, clicked,
+    Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, ToggleColumn, TooltipSpec, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::notices::Notice;
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
@@ -134,18 +134,21 @@ fn chip(rgb: [f32; 3]) -> Color32 {
     Color32::from_rgb(q(rgb[0]), q(rgb[1]), q(rgb[2]))
 }
 
-/// The plate catalog and display colors depend on document content and color settings, while
-/// each eye's visibility is read from the current preview independently.
+/// The plate catalog and display colors depend on document content, the placed files read and color
+/// settings, while each eye's visibility is read from the current preview independently.
 struct PlateCatalog {
     document: Weak<Document>,
     revision: u64,
     colors: u64,
-    plates: Rc<Vec<proof::Plate>>,
+    files: proof::PlacedFiles,
+    plates: Rc<proof::PlacedPlates>,
 }
 
-fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<Vec<proof::Plate>> {
+/// The document's plates, including inks from files the canvas can draw during preview.
+fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64, preview: bool) -> Rc<proof::PlacedPlates> {
+    let files = if preview { proof::PlacedFiles::Drawn } else { proof::PlacedFiles::Read };
     if app.session.in_interaction() || app.session.tool_busy() {
-        return Rc::new(proof::plates(doc));
+        return Rc::new(proof::placed_plates(doc, files));
     }
     thread_local! {
         static CATALOG: RefCell<Option<PlateCatalog>> = const { RefCell::new(None) };
@@ -157,11 +160,13 @@ fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<
             && cached.document.as_ptr() == Arc::as_ptr(doc)
             && cached.revision == revision
             && cached.colors == colors
+            && cached.files == files
+            && cached.plates.is_current()
         {
             return Rc::clone(&cached.plates);
         }
-        let plates = Rc::new(proof::plates(doc));
-        *held = Some(PlateCatalog { document: Arc::downgrade(doc), revision, colors, plates: Rc::clone(&plates) });
+        let plates = Rc::new(proof::placed_plates(doc, files));
+        *held = Some(PlateCatalog { document: Arc::downgrade(doc), revision, colors, files, plates: Rc::clone(&plates) });
         plates
     })
 }
@@ -176,6 +181,8 @@ struct InkPoint {
     color_generation: u64,
     color_settings: u64,
     plugin_revision: u64,
+    /// The plates sampled, in the panel's order: reading a placed file can add one.
+    plates: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -201,6 +208,7 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
         color_generation: cms::profiles_generation(),
         color_settings: crate::panels::color_key(),
         plugin_revision: vectorcraft_render::effects::plugin_revision(),
+        plates: panel_plates(app, &st.doc, st.revision, true).plates.iter().map(|plate| plate.name.clone()).collect(),
     })
 }
 
@@ -223,7 +231,7 @@ pub(crate) fn ink_readout_pending(app: &VectorcraftApp, ctx: &egui::Context) -> 
 /// Sample one point at a time off the UI thread; only display values that match the current
 /// document revision, point and proof settings. Further pointer moves replace the next sample.
 #[cfg(not(target_arch = "wasm32"))]
-fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[proof::Plate]) -> Option<InkValues> {
+fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView) -> Option<InkValues> {
     let point = ink_point(app, view)?;
     let ctx = ui.ctx().clone();
     let id = ink_readout_id(&ctx);
@@ -240,7 +248,6 @@ fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[pr
     let effects = st.plugin_effects.clone();
     let color = cms::active();
     let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-    let plates: Vec<_> = plates.iter().map(|plate| plate.name.clone()).collect();
     let worker_ctx = ctx.clone();
     ctx.data_mut(|data| data.insert_temp(id, InkReadout::Sampling(point.clone())));
     let error_point = point.clone();
@@ -248,7 +255,7 @@ fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[pr
         let mut renderer = vectorcraft_render::Renderer::new();
         let result = scope.run(|| {
             cms::with_active(color, || {
-                effects.view(|| plates.iter().map(|name| proof::sample_plate(&mut renderer, &doc, &point.setup, name, point.at)).collect())
+                effects.view(|| point.plates.iter().map(|name| proof::sample_plate(&mut renderer, &doc, &point.setup, name, point.at)).collect())
             })
         });
         worker_ctx.data_mut(|data| {
@@ -271,11 +278,12 @@ pub(crate) fn ink_readout_pending(_: &VectorcraftApp, _: &egui::Context) -> bool
 
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let v = proof::view();
-    let on = v.separations.is_some();
-    if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
+    let mut v = proof::view();
+    if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), v.separations.is_some(), app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
+        v = proof::view();
     }
+    let on = v.separations.is_some();
     let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
@@ -283,9 +291,10 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
         act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
     }
-    let plates = panel_plates(app, &doc, revision);
+    let catalog = panel_plates(app, &doc, revision, on);
+    let plates = &catalog.plates;
     #[cfg(not(target_arch = "wasm32"))]
-    let coverage = coverage(app, ui, &v, &plates);
+    let coverage = coverage(app, ui, &v);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {
@@ -324,6 +333,12 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             list_row.cells(item.cells()).state(item.row.clone())
         });
+    if on && !catalog.complete {
+        Notice::new(Tone::Warn, tl!("A placed file could not be read, so its inks may be missing."))
+            .layout(NoticeLayout::Inline)
+            .announce(Politeness::Polite)
+            .show(ui);
+    }
     let target_id = out.response.id.with("ink-menu-target");
     for event in out.events {
         if let CollectionEvent::ContextMenu(request) = &event {
@@ -682,6 +697,45 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn incomplete_plates_are_announced_only_during_preview() {
+        use vectorcraft_doc::{ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+        if !crate::testing::in_own_process("panels::separations::tests::incomplete_plates_are_announced_only_during_preview") {
+            return;
+        }
+        const WARNING: &str = "A placed file could not be read, so its inks may be missing.";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        assert!(!panel.shows(WARNING));
+
+        let mut doc = Document::new(100.0, 100.0);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("missing-ink.vectorcraft"),
+            key: "missing-ink-preview".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut blob = ImageBlob::new("image/png", Vec::new());
+        blob.proxy = Some(blob.bytes.clone());
+        doc.images.insert(placed.key.clone(), blob);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(NodeId(50), NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        assert!(panel.app().session.replace_document(0, doc));
+        panel.frame();
+        assert!(panel.is_live(WARNING));
+
+        panel.app().run("view.separationsPreview", json!({"on": false})).unwrap();
+        panel.frame();
+        assert!(!panel.is_live(WARNING));
+    }
 
     #[test]
     fn plate_menu_keyboard_focus_and_actions() {
