@@ -34,6 +34,7 @@ use super::pathops::{
     assemble, node_path, outlinable, replace_leaves, stroke_brush, styled_copy, try_outline_strokes, with_transparency, with_trim_param,
 };
 use super::place::document::Passes;
+use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
             has_selection,
             expand
         ),
@@ -425,7 +426,7 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
 }
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
-    with_trim_param(s, p, C, |s| {
+    let mut reply = with_trim_param(s, p, C, |s| {
         // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
         // document and selection it started from while that interaction is still open, and the
         // interaction's step names its objects as it did before.
@@ -438,7 +439,11 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
             // entries carry their own byte costs.
             (h.redo.clone(), std::mem::replace(&mut h.limit, usize::MAX), std::mem::replace(&mut h.byte_budget, usize::MAX))
         });
-        let result = expand_steps(s, p);
+        // Each step notes the text wrap options it drops: the reply warns once for all of them.
+        let result = with_dropped(|| expand_steps(s, p)).map(|(mut reply, wrap_dropped)| {
+            warn_dropped(&mut reply, wrap_dropped);
+            reply
+        });
         if let Some(scope) = scope {
             if let Some((redo, limit, byte_budget)) = saved
                 && let Some(st) = s.document_mut(scope.uid)
@@ -466,7 +471,14 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
             super::globaledit::follow_history(st);
         }
         result
-    })
+    })?;
+    // Stroke trimming can supply the only warning after the expansion steps finish.
+    if reply.get("warningDetails").is_none()
+        && let Some(warning) = reply["warning"].as_str()
+    {
+        reply["warningDetails"] = json!([warning]);
+    }
+    Ok(reply)
 }
 
 fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
@@ -636,9 +648,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         if contour {
             return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
         }
-        let _ = expand_gradient_fills(s, to, &mut fills_left);
+        let _ = with_dropped(|| expand_gradient_fills(s, to, &mut fills_left));
         let held = super::intertwine::refused_under(&s.doc()?.doc, &selected_roots(s)?);
-        let _ = expand_pattern_fills(s, &mut fills_left);
+        let _ = with_dropped(|| expand_pattern_fills(s, &mut fills_left));
         brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
     }
     if s.doc()?.revision == rev0 {
@@ -692,11 +704,9 @@ const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied i
 
 /// Add [`FILLS_LEFT`] to Expand's `result`, unless Expand Appearance gave the same reason there.
 fn add_fills_warning(result: &mut Value) {
-    result["warning"] = match result.get("warning").and_then(Value::as_str) {
-        Some(before) if before.contains(EFFECTS_LEFT) => return,
-        Some(before) => json!(format!("{before}; {FILLS_LEFT}")),
-        None => json!(FILLS_LEFT),
-    };
+    if !result["warning"].as_str().is_some_and(|warning| warning.contains(EFFECTS_LEFT)) {
+        append_warning(result, FILLS_LEFT);
+    }
 }
 
 /// Drop candidate IDs that later expansion consumed or discarded.
@@ -726,8 +736,11 @@ fn surviving_sampled_symbols(doc: &Document, mut linked: Vec<NodeId>) -> Vec<Nod
 /// What the Expand Appearance step of Expand reported about art it left as it is.
 enum AppearanceExpansion {
     NoWarning,
-    /// The step's own warning.
-    Warning(Value),
+    /// The step's joined warning and its individual warnings in order.
+    Warning {
+        warning: Value,
+        details: Vec<Value>,
+    },
     /// The step left the selection unchanged and reported why.
     Skipped {
         error: EngineError,
@@ -740,7 +753,14 @@ impl AppearanceExpansion {
     /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies.
     fn run(s: &mut Session, linked: &mut Vec<NodeId>) -> Result<Self> {
         match super::effectcmd::expand_appearance_except(s, &json!({}), linked, true) {
-            Ok(result) => Ok(result.get("warning").cloned().map_or(Self::NoWarning, Self::Warning)),
+            Ok(mut result) => {
+                let warning = result["warning"].take();
+                let Value::Array(details) = result["warningDetails"].take() else {
+                    return Ok(Self::NoWarning);
+                };
+                note_dropped(details.iter().any(|detail| detail == WRAPS_DROPPED));
+                Ok(Self::Warning { warning, details })
+            }
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
                 Ok(Self::Skipped { error, warning: STROKES_LEFT })
             }
@@ -769,17 +789,21 @@ impl AppearanceExpansion {
         }
     }
 
-    /// Add what the step left as it is to Expand's `result`, before a warning `result` holds.
+    /// Put the step's warnings before the warnings already in Expand's reply.
     fn add_warning(self, result: &mut Value) {
-        let warning = match self {
-            Self::Warning(warning) => warning,
-            Self::Skipped { warning, .. } => json!(warning),
+        let (warning, mut details) = match self {
+            Self::Warning { warning, details } => (warning, details),
+            Self::Skipped { warning, .. } => (json!(warning), vec![json!(warning)]),
             Self::NoWarning => return,
         };
         result["warning"] = match (warning.as_str(), result.get("warning").and_then(Value::as_str)) {
             (Some(step), Some(before)) => json!(format!("{step}; {before}")),
             _ => warning,
         };
+        if let Some(later) = result["warningDetails"].as_array_mut() {
+            details.append(later);
+        }
+        result["warningDetails"] = Value::Array(details);
     }
 }
 
@@ -2291,5 +2315,23 @@ mod blend_id_tests {
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
         fresh_ids(&mut doc, &mut group);
         assert_eq!(blend_middle(&group.children().unwrap()[0]), expected);
+    }
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::{AppearanceExpansion, FILLS_LEFT, NodeId, WRAPS_DROPPED, add_fills_warning, json, warn_dropped};
+    use crate::cmd::patterncmds::report_linked_sampled_symbols;
+
+    #[test]
+    fn expand_lists_each_warning_with_dropped_wrap_options() {
+        let mut reply = json!({});
+        report_linked_sampled_symbols(&mut reply, &[NodeId(1)]);
+        let linked = reply["warning"].as_str().unwrap().to_owned();
+        AppearanceExpansion::Warning { warning: json!(WRAPS_DROPPED), details: vec![json!(WRAPS_DROPPED)] }.add_warning(&mut reply);
+        add_fills_warning(&mut reply);
+        warn_dropped(&mut reply, true);
+        assert_eq!(reply["warning"], json!(format!("{WRAPS_DROPPED}; {linked}; {FILLS_LEFT}")));
+        assert_eq!(reply["warningDetails"], json!([WRAPS_DROPPED, linked, FILLS_LEFT]));
     }
 }

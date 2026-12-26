@@ -512,10 +512,11 @@ impl Node {
     /// moving type. Options that the art itself has are replaced, and what it holds keeps its own. An
     /// object whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
     /// not even options it held already, and its parts lose their copies in the same way. Nothing
-    /// changes when `from` has no text wrap.
-    pub fn take_text_wrap(&mut self, from: &Node) {
+    /// changes when `from` has no text wrap. Returns whether the outline limit drops the options.
+    #[must_use = "a command warns when the outline limit drops the options"]
+    pub fn take_text_wrap(&mut self, from: &Node) -> bool {
         if from.extras().wrap.is_none() {
-            return;
+            return false;
         }
         let size = crate::text::wrap_outline_units(self);
         let too_large = size > crate::text::MAX_TAKEN_WRAP && size > crate::text::wrap_outline_units(from);
@@ -525,10 +526,11 @@ impl Node {
                     self.clear_text_wrap();
                 }
             }
-            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if self.extras().wrap.is_none() && self.holds_text_wrap() => return,
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if self.extras().wrap.is_none() && self.holds_text_wrap() => return false,
             _ => {}
         }
         self.extras_mut().wrap = from.extras().wrap.filter(|_| !too_large);
+        too_large
     }
 
     /// Does this object or anything in it have text wrap options?
