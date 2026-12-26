@@ -17,6 +17,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::{ByRun, FontDb, PositionedGlyph, TextLayout};
 
 use crate::drawn::{BrushArt, MAX_NEST, item_path};
+use crate::reshape::{type_outline, whole_type_outline};
 use crate::stroke::{self, without_lobe_fallback};
 
 /// The warning for pattern fills written as one color because [`TileWork::reserve`] had no room.
@@ -218,21 +219,23 @@ pub fn type_beside_text(
     items: &[AppearanceItem],
     as_text: &mut dyn FnMut(&TextRun, usize, &PositionedGlyph) -> bool,
 ) -> TypePieces {
-    let bars = vectorcraft_text::decorations(layout, FontDb::global(), t);
+    let all_bars = vectorcraft_text::decorations(layout, FontDb::global(), t);
     let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
     let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
-    let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+    let bars = ByRun::new(&all_bars, t.runs.len(), |(run, _)| *run);
     let mut placed: Vec<Arc<Node>> = n.type_path_shape().map(Arc::new).into_iter().collect();
     let mut in_type = vec![];
     let piece = |outlines: &BezPath, items: Vec<AppearanceItem>| {
         (!outlines.elements().is_empty() && !items.is_empty())
             .then(|| Arc::new(Node::path(n.id, PathData::from_bezpath(outlines), Appearance { items, ..Default::default() })))
     };
-    let mut all = BezPath::new();
     for (i, run) in t.runs.iter().enumerate() {
+        let stroked = run.style.has_stroke();
         let (mut whole, mut drawn) = (BezPath::new(), BezPath::new());
         for (at, glyph) in glyphs.of(i) {
-            whole.extend(glyph.outline.iter());
+            if stroked {
+                whole.extend(type_outline(&glyph.outline, true).iter());
+            }
             let shown = as_text(run, at, glyph);
             if !shown {
                 drawn.extend(glyph.outline.iter());
@@ -243,7 +246,9 @@ pub fn type_beside_text(
             }
         }
         for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
-            whole.extend(outline.iter());
+            if stroked {
+                whole.extend(type_outline(outline, true).iter());
+            }
             drawn.extend(outline.iter());
         }
         if !run.style.fill.is_none() {
@@ -251,16 +256,19 @@ pub fn type_beside_text(
             let fill = FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf)) };
             placed.extend(piece(&drawn, vec![AppearanceItem::Fill(fill)]));
         }
-        if run.style.has_stroke() {
+        if stroked {
             let mut stroke = run.style.stroke_layer();
             stroke.paint = laid_out(&stroke.paint, stroke.paint_bounds(layout.bounds), Affine::IDENTITY);
             in_type.extend(piece(&whole, vec![AppearanceItem::Stroke(stroke)]));
         }
-        all.extend(whole.iter());
     }
     // The object's own fills and strokes are drawn outside the type's space, at their own size.
-    all.apply_affine(t.xf);
-    placed.extend(piece(&all, items.iter().filter(|item| crate::paints(item)).cloned().collect()));
+    let own: Vec<AppearanceItem> = items.iter().filter(|item| crate::paints(item)).cloned().collect();
+    if !own.is_empty() {
+        let mut all = whole_type_outline(layout, &all_bars, &own);
+        all.apply_affine(t.xf);
+        placed.extend(piece(&all, own));
+    }
     TypePieces { placed: Node::group(n.id, placed), in_type: (!in_type.is_empty()).then(|| Node::group(n.id, in_type)) }
 }
 

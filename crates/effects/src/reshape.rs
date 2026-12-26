@@ -1453,26 +1453,96 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath) {
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    collect_glyph_outlines(t, db, &layout, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+    let unstroked = (|_: &vectorcraft_doc::CharStyle| false, false);
+    collect_glyph_outlines(t, db, &layout, unstroked, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
 }
 
-/// Collect one path per painted run, reserving it when its first contour is encountered.
+/// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
+/// components before running the Boolean sweep. Keep the exact original if the sweep fails or
+/// yields no boundary. Equal signed areas can still enclose different outlines. The boundary runs
+/// the way the glyph's contours do, so dashes run the same way along every letter of a font, and a
+/// letter that overlaps the next one in the same path doesn't cut a hole in it.
+pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
+    use craft_geom::Shape;
+
+    let path = PathData::from_bezpath(glyph);
+    if path.subpaths.iter().any(|part| !part.closed) {
+        return None;
+    }
+    let mut contours: Vec<_> = path
+        .subpaths
+        .iter()
+        .map(|part| {
+            let mut curve = kurbo::BezPath::new();
+            part.to_bezpath_into(&mut curve);
+            (curve.area(), curve.bounding_box())
+        })
+        .collect();
+    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    let overlaps = contours.iter().enumerate().any(|(i, (a, box_a))| {
+        contours[i + 1..].iter().take_while(|(_, box_b)| box_b.x0 < box_a.x1).any(|(b, box_b)| a * b > 0.0 && box_a.intersect(*box_b).area() > 0.0)
+    });
+    if !overlaps {
+        return None;
+    }
+    let boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
+    if boundary.elements().is_empty() {
+        return None;
+    }
+    let direction: f64 = contours.iter().map(|(area, _)| area).sum();
+    Some(if boundary.area() * direction < 0.0 { boundary.reverse_subpaths() } else { boundary })
+}
+
+/// `glyph`, a glyph or bar of laid-out type, as the outline to paint it on. A `stroked` one whose
+/// contours overlap is its [`stroke_boundary`], as the canvas strokes it. A nonzero fill covers the
+/// same area on both, so a path that holds a fill and a stroke takes this outline too.
+pub fn type_outline(glyph: &kurbo::BezPath, stroked: bool) -> Cow<'_, kurbo::BezPath> {
+    if !stroked || glyph.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_none() {
+        return Cow::Borrowed(glyph);
+    }
+    stroke_boundary(glyph).map_or(Cow::Borrowed(glyph), Cow::Owned)
+}
+
+/// The whole outline of type laid out as `layout`, in text space, that the object's own fills and
+/// strokes `items` paint: every glyph, ruby glyph and underline and strikethrough bar in `bars`
+/// ([`vectorcraft_text::decorations`]), each as its [`type_outline`].
+pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], items: &[AppearanceItem]) -> kurbo::BezPath {
+    let stroked = paints_a_stroke(items);
+    let mut all = kurbo::BezPath::new();
+    for outline in layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline).chain(bars.iter().map(|(_, bar)| bar)) {
+        all.extend(type_outline(outline, stroked).iter());
+    }
+    all
+}
+
+/// Does a stroke in `items` paint?
+fn paints_a_stroke(items: &[AppearanceItem]) -> bool {
+    items.iter().any(|i| !i.is_fill() && crate::paints(i))
+}
+
+/// Collect one path per painted run, reserving it when its first contour is encountered, and one
+/// path of all runs. The paths of the runs whose style `run_stroked` is true for take the outlines
+/// of stroked glyphs ([`type_outline`]), and so does the path of all runs when `all_stroked`.
 fn collect_glyph_outlines<E>(
     t: &TextObject,
     db: &vectorcraft_text::FontDb,
     layout: &vectorcraft_text::TextLayout,
+    (run_stroked, all_stroked): (impl Fn(&vectorcraft_doc::CharStyle) -> bool, bool),
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<(Vec<kurbo::BezPath>, kurbo::BezPath), E> {
+    let stroked_runs: Vec<bool> = t.runs.iter().map(|r| run_stroked(&r.style)).collect();
     let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
     let mut all = kurbo::BezPath::new();
     let mut append = |run: usize, path: &kurbo::BezPath| -> Result<(), E> {
+        let stroked = stroked_runs.get(run).copied().unwrap_or(false);
+        let outline = type_outline(path, stroked || all_stroked);
         if let Some(r) = runs.get_mut(run).filter(|_| !path.elements().is_empty()) {
             if r.elements().is_empty() {
                 reserve(1)?;
             }
-            r.extend(path.iter());
+            r.extend(if stroked { outline.iter() } else { path.iter() });
         }
-        all.extend(path.iter());
+        all.extend(if all_stroked { outline.iter() } else { path.iter() });
         Ok(())
     };
     // Ruby (furigana) glyphs are painted with their base text's run, as the renderer paints them.
@@ -2403,7 +2473,10 @@ fn outline_text_art<E>(
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
+    // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
+    let hidden = n.extras().hidden_text_strokes;
+    let stroked = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
+    let (runs, all) = collect_glyph_outlines(t, db, &layout, (stroked, paints_a_stroke(&n.appearance.items)), &reserve)?;
     let bounds = layout.bounds;
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
     let object = ShapeSources::next_object();

@@ -2449,6 +2449,41 @@ pub fn wedge_type(origin: craft_geom::Point, style: vectorcraft_doc::CharStyle) 
     added.then_some(t)
 }
 
+/// The family of the font [`overlap_type`] is set in.
+const OVERLAP_FAMILY: &str = "Overlap Contour Sans";
+
+/// Point type at `origin` that shows `text` in `style`, in a font of three characters drawn with
+/// rectangles, its layout bounds kept. In units of 1/1000 em, the crossbar of `H` (170 to 530
+/// across, 280 to 420 up) ends inside its two stems (80 to 210 and 490 to 620 across, 0 to 700
+/// up). `O` has a counter, and the stem and the dot of `i` are apart. The font goes into
+/// [`crate::FontDb::global`]. `None` when it can't be built.
+pub fn overlap_type(origin: craft_geom::Point, text: &str, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    use kurbo::{Rect, Shape};
+
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| {
+        let bars = |rects: &[Rect]| rects.iter().flat_map(|r| r.to_path(0.1)).collect::<kurbo::BezPath>();
+        let h = bars(&[Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)]);
+        let mut o = bars(&[Rect::new(80.0, 0.0, 620.0, 700.0)]);
+        o.extend(bars(&[Rect::new(210.0, 130.0, 490.0, 570.0)]).reverse_subpaths());
+        let i = bars(&[Rect::new(80.0, 0.0, 210.0, 500.0), Rect::new(80.0, 570.0, 210.0, 700.0)]);
+        let info = crate::FileFontInfo {
+            family: OVERLAP_FAMILY.into(),
+            style: "Regular".into(),
+            postscript: "OverlapContourSans-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            ..Default::default()
+        };
+        let glyphs = [('H', h, 700.0), ('O', o, 700.0), ('i', i, 290.0)].map(|(ch, outline, advance)| crate::FileGlyph { ch, outline, advance });
+        crate::build_file_font(&info, &glyphs).is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
+    });
+    let style = vectorcraft_doc::CharStyle { font_family: OVERLAP_FAMILY.into(), ..style };
+    let mut t = vectorcraft_doc::TextObject::point(origin, text, style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
 /// The family of [`tall_ideograph_font`].
 pub const TALL_IDEOGRAPH_FAMILY: &str = "Tall Ideograph Sans";
 

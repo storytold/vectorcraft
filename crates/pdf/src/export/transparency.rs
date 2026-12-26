@@ -1053,10 +1053,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         let mut text_source = None;
         let bp = if let Some(text) = text {
-            let mut bp = text.layout.to_bezpath();
-            for (_, bar) in &text.bars {
-                bp.extend(bar.iter());
-            }
+            let bp = vectorcraft_effects::whole_type_outline(&text.layout, &text.bars, &n.appearance.items);
             text_source = vectorcraft_doc::placed_document::mounted_source_xf(n, text.text.xf, self.mounted_origin).map(|xf| xf * &bp);
             text.text.xf * bp
         } else if let Some(bp) = vectorcraft_brush::node_bezpath(n) {

@@ -235,10 +235,8 @@ impl Writer<'_> {
             self.node_body(&frame);
             self.suppress_identity = suppressed;
         }
-        let mut all = lay.to_bezpath();
-        for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
-            all.extend(bar.iter());
-        }
+        let bars = vectorcraft_text::decorations(&lay, db, t);
+        let all = vectorcraft_effects::whole_type_outline(&lay, &bars, &n.appearance.items);
         let pd = PathData::from_bezpath(&all).transformed(t.xf);
         let d = self.path_d(&pd, self.xf);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
@@ -366,8 +364,8 @@ impl Writer<'_> {
             .chain(lay.ruby.iter().map(|g| (g.run, &g.outline)))
             .chain(bars.iter().map(|(r, b)| (*r, b)))
         {
-            if let Some(bp) = runs.get_mut(run) {
-                bp.extend(outline.iter());
+            if let (Some(bp), Some(run)) = (runs.get_mut(run), t.runs.get(run)) {
+                bp.extend(vectorcraft_effects::type_outline(outline, run.style.has_stroke()).iter());
             }
         }
         let id = self.id_attr(n);
@@ -726,7 +724,7 @@ impl Writer<'_> {
         let mut outlines = vec![BezPath::new(); t.runs.len()];
         for (run, outline) in lay.glyphs.iter().map(|g| (g.run, &g.outline)).chain(bars.iter().map(|(r, b)| (*r, b))) {
             if let Some(bp) = outlines.get_mut(run).filter(|_| t.runs.get(run).is_some_and(|r| aligned(&r.style))) {
-                bp.extend(outline.iter());
+                bp.extend(vectorcraft_effects::type_outline(outline, true).iter());
             }
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.

@@ -13,7 +13,7 @@ use super::{
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::FillLayer;
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_effects::glyphs_overlap;
+use vectorcraft_effects::{glyphs_overlap, type_outline, whole_type_outline};
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
@@ -80,10 +80,8 @@ impl Exporter<'_> {
         // row under the characters, the others over them.
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty() && fill_stroke.is_none()).then(|| {
-            let mut all = layout.to_bezpath();
-            for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
-                all.extend(bar.iter());
-            }
+            let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+            let mut all = whole_type_outline(&layout, &bars, &n.appearance.items);
             let source = source_xf.map(|xf| xf * all.clone());
             all.apply_affine(t.xf);
             to_path(s, &all).map(|p| (all, source, p))
@@ -116,14 +114,15 @@ impl Exporter<'_> {
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
+            let stroked = run.style.has_stroke();
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
-                bp.extend(g.outline.iter());
+                bp.extend(type_outline(&g.outline, stroked).iter());
             }
             // Underline and strikethrough bars are paths, with real text too (#847).
             let mut run_bars = BezPath::new();
             for (_, (_, bar)) in bars.of(i) {
-                run_bars.extend(bar.iter());
+                run_bars.extend(type_outline(bar, stroked).iter());
             }
             bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
@@ -445,7 +444,7 @@ impl Exporter<'_> {
             }
             if !drawn && stands_in {
                 for g in glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
-                    rest.extend(g.outline.iter());
+                    rest.extend(type_outline(&g.outline, stroke.is_some()).iter());
                 }
             }
             glyphs.clear();
