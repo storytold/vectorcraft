@@ -1986,7 +1986,7 @@ impl Writer<'_> {
             if depth >= MAX_REACH_DEPTH {
                 return None;
             }
-            let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+            let (g, _) = vectorcraft_effects::expand_painted(self.doc, || vectorcraft_effects::expand_live_deep(Some(self.doc), n));
             let Some(gb) = g.visual_bounds_with(symbols) else { return Some(own) };
             let past = [b.x0 - gb.x0, b.y0 - gb.y0, gb.x1 - b.x1, gb.y1 - b.y1].into_iter().fold(0.0, f64::max);
             return Some(own + past + self.paint_reach(symbols, art_reach, &g, gb, depth + 1)?);
@@ -2040,6 +2040,17 @@ impl Writer<'_> {
         let is_isolated = masked || svg_isolates(n);
         // SVG Tiny has no blend modes.
         if is_isolated && !n.isolate && !self.tiny() && self.blends_in(n).written { MIXES_ATTR } else { "" }
+    }
+
+    /// The art that live object or distorted image `n` is written as, with the fills and strokes of
+    /// the groups in it as elements ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -2980,7 +2991,7 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                let g = self.live_art(n);
                 self.wrapped = isolated;
                 self.node_body(&g);
             }

@@ -969,6 +969,30 @@ fn image_and_fill_doc(fill: Paint) -> Document {
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which is hatched as the fills of the other steps and the
+/// path are.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_hatched() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let d = doc_with(|d| {
+        let left = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        let clip = path(d, left.clone(), Paint::None, Paint::None, 0.0);
+        let member = path(d, left, Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let blue = Paint::solid(Color::rgb8(0, 0, 255));
+        let last = path(d, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), blue, Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        vec![Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec })]
+    });
+    let out = export(&d, &opts(&d)).unwrap();
+    let hatches = |color: &str| entities(&out).iter().filter(|e| kind(e) == "HATCH" && get(e, 420) == Some(color)).count();
+    assert_eq!((hatches("16711680"), hatches("255")), (2, 4), "the red members of the group and its step; three steps and the path");
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+}
+
 #[test]
 fn fills_without_hatches_keep_their_outlines() {
     let d = shapes_doc();

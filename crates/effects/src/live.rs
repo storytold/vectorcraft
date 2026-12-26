@@ -16,7 +16,7 @@ use vectorcraft_doc::placed_document::{FileArt, rebase_materialized_art};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::bake::bake_appearance_for_effects;
-use crate::{bake_appearance, bake_type_appearance, outline_text, separate_clipping_text_paint};
+use crate::{bake_appearance, bake_type_appearance, outline_text, paint_groups, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -304,6 +304,44 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
 /// ones placed directly.
 pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
     for_page(placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
+}
+
+/// The warning of a writer whose live art kept the fills and strokes of a group unpainted
+/// ([`expand_painted`]).
+pub const GROUP_PAINT_LEFT_OUT: &str = "fills and strokes of groups in live artwork exceeded the live expansion limit";
+
+/// The art that `expand` makes of a live object in `doc`, for a writer that does not write the fills
+/// and strokes that a group has of its own: they are art among the group's members
+/// ([`paint_groups`]), as the canvas draws them on the steps of a blend. The expansion and that paint
+/// share one budget ([`live::MAX_GENERATED`]). `false` when it has no room for the paint of some
+/// group, which then keeps its fills and strokes as they are.
+pub fn expand_painted(doc: &Document, expand: impl FnOnce() -> Node) -> (Node, bool) {
+    live::with_generation_budget(live::MAX_GENERATED, || {
+        let mut art = expand();
+        let painted = paint_groups(Some(doc), &mut art);
+        (art, painted)
+    })
+}
+
+/// [`paint_groups`] on `art`, one level of evaluated live art, within the `left` objects that live art
+/// may still make and any active generation budget. Both budgets pay for the paint and the
+/// evaluation of live members' shapes, including work charged on refusal. On refusal, returns
+/// `false` and leaves `art` unchanged.
+pub fn paint_groups_charged(doc: &Document, art: &mut Node, left: &mut usize) -> bool {
+    paint_groups_charged_where(doc, art, left, |_| true)
+}
+
+/// Like [`paint_groups_charged`], skipping subtrees rejected by `visit`.
+pub fn paint_groups_charged_where(doc: &Document, art: &mut Node, left: &mut usize, visit: fn(&Node) -> bool) -> bool {
+    let mut painted = art.clone();
+    let whole = live::with_inner_generation_budget(left, || {
+        let refusals = live::generation_refusals();
+        crate::group::paint_groups_where(Some(doc), &mut painted, visit) && live::generation_refusals() == refusals
+    });
+    if whole {
+        *art = painted;
+    }
+    whole
 }
 
 /// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
@@ -1146,6 +1184,79 @@ mod tests {
                     assert_eq!(clipped, region, "the frame and the strokes are no part of the region");
                 }
             }
+        }
+    }
+
+    /// Three steps between a clipping group and a path: the first is the clipping group with the path's
+    /// fill as its own, made as art in the same budget as the steps. With room for one object less, the
+    /// steps are made and that group keeps its fill.
+    #[test]
+    fn expanded_art_and_the_paint_of_its_groups_share_one_budget() {
+        use vectorcraft_doc::live::{generation_left, with_generation_budget};
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let doc = Document::new(200.0, 40.0);
+        let square = |id, x: f64, fill| {
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut window = Node::group(NodeId(1), vec![square(2, 10.0, Paint::None), square(3, 10.0, red)]);
+        window.set_clips(true);
+        let last = square(4, 150.0, Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(window), last], spec });
+        // Whether all the paint is art, the first step's members, whether it keeps paint, and the room left.
+        let expand = |room: usize| {
+            with_generation_budget(room, || {
+                let (art, painted) = expand_painted(&doc, || expand_live_deep(Some(&doc), &blend));
+                let children = art.children().unwrap();
+                assert_eq!(children.len(), 5, "two keys and three steps in room for {room}");
+                (painted, children[1].children().unwrap().len(), crate::has_plain_group_paint(&children[1]), generation_left().unwrap())
+            })
+        };
+        let (painted, members, kept, left) = expand(1000);
+        assert_eq!((painted, members, kept), (true, 3, false), "the clipping path, the member and the fill");
+        let spent = 1000 - left;
+        assert_eq!(expand(spent), (true, 3, false, 0));
+        let (painted, members, kept, _) = expand(spent - 1);
+        assert_eq!((painted, members, kept), (false, 2, true));
+    }
+
+    /// A group's fill paints each of its live blend's five shapes. Both budgets pay for this work.
+    #[test]
+    fn the_paint_of_a_group_counts_each_shape_of_a_live_member() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let doc = Document::new(200.0, 40.0);
+        let square = |id, x: f64| {
+            let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![square(1, 10.0), square(2, 150.0)], spec });
+        let mut group = Node::group(NodeId(4), vec![Arc::new(blend)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        let before = group.count_with_masks();
+        let paint = |room: usize| {
+            let (mut art, mut left) = (group.clone(), room);
+            let painted = paint_groups_charged(&doc, &mut art, &mut left);
+            (painted, art.count_with_masks() - before, left)
+        };
+        let (painted, made, left) = paint(1000);
+        assert_eq!((painted, made), (true, 6), "five paths in a group");
+        let spent = 1000 - left;
+        assert!(spent >= made, "{spent} spent");
+        assert_eq!(paint(spent), (true, 6, 0));
+        assert_eq!(paint(spent - 1), (false, 0, 0));
+
+        for (outer, local) in [(1000, 0), (1000, spent - 1), (1000, spent), (spent, 1000), (spent - 1, 1000)] {
+            let limit = outer.min(local);
+            let (whole, made, rest) = paint(limit);
+            let charged = limit - rest;
+            live::with_generation_budget(outer, || {
+                assert_eq!(paint(local), (whole, made, local - charged), "local {local}, outer {outer}");
+                assert_eq!(live::generation_left(), Some(outer - charged));
+            });
         }
     }
 

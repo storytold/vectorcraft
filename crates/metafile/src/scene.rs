@@ -437,7 +437,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
+                let g = self.live_art(n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -452,6 +452,17 @@ impl<'a> Scene<'a> {
         self.raster = raster;
         self.note_losses(n, self.painted > painted, self.cropped > cropped);
         self.note_group_losses(n, first, self.painted - painted);
+    }
+
+    /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
+    /// paths ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
     }
 
     /// Warn when the writer draws the parts of `n`, `painted` of them from operation `first` on,

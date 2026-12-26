@@ -705,11 +705,7 @@ impl<'a> Walk<'a> {
             self.warn(TOO_MANY_POINTS);
             return;
         }
-        if !force && !n.visible {
-            return;
-        }
-        // Art at no opacity shows nothing, and nor does anything inside it.
-        if n.opacity <= 0.0 {
+        if skips_plot_paint(n, force) {
             return;
         }
         // Bounds don't measure the effects in symbol art, which apply only once an instance is
@@ -1091,7 +1087,7 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let art = vectorcraft_effects::expand_live(Some(self.doc), n);
+                let mut art = vectorcraft_effects::expand_live(Some(self.doc), n);
                 let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
                 if self.generated.saturating_add(count) > MAX_GENERATED {
                     self.generated = MAX_GENERATED;
@@ -1099,6 +1095,7 @@ impl<'a> Walk<'a> {
                     return;
                 }
                 self.generated += count;
+                self.paint_groups(&mut art);
                 self.nest += 1;
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
@@ -1109,6 +1106,17 @@ impl<'a> Walk<'a> {
             }
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// Convert group fills and strokes in evaluated live art to paths within the export budget.
+    fn paint_groups(&mut self, art: &mut [Node]) {
+        let mut left = usize::try_from(MAX_GENERATED.saturating_sub(self.generated)).unwrap_or(usize::MAX);
+        for c in art {
+            if !vectorcraft_effects::paint_groups_charged_where(self.doc, c, &mut left, |n| !skips_plot_paint(n, false)) {
+                self.warn(LIVE_LEFT_OUT);
+            }
+        }
+        self.generated = MAX_GENERATED - left as u64;
     }
 
     /// A symbol instance's art, placed (clip groups included), within the budget for the export.
@@ -1450,6 +1458,11 @@ fn shown(nodes: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
 /// The box that `a` and `b` share, if any.
 fn common(a: Rect, b: Rect) -> Option<Rect> {
     overlaps(a, b).then(|| a.intersect(b))
+}
+
+/// Is `n` left out of a plot with all that is in it: hidden, unless `force`, or at no opacity?
+fn skips_plot_paint(n: &Node, force: bool) -> bool {
+    (!force && !n.visible) || n.opacity <= 0.0
 }
 
 /// Has `n` an opacity mask that applies?

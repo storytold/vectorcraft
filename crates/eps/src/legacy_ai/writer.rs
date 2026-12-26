@@ -494,7 +494,7 @@ impl<'a> Writer<'a> {
                     if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }
-                    let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.to_art);
+                    let g = self.live_art(n);
                     self.nest += 1;
                     if let Some(children) = g.children() {
                         self.group(children, false, locked);
@@ -505,6 +505,17 @@ impl<'a> Writer<'a> {
             // Ruler guides are kept in the document's native copy only.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// The art that live object or distorted image `n` is written as, with the fills and strokes of
+    /// the groups in it as paths ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.to_art);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
     }
 
     /// A group (`u` … `U`), or a clipping group (`q` … `Q`).

@@ -32,6 +32,34 @@ fn within(a: [u8; 3], b: [u8; 3], tol: i32) -> bool {
     a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
 }
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member in the file as on the canvas.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let mut d = Document::new(200.0, 40.0);
+    let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let mut clip = rect(&mut d, left, [0, 0, 0]);
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let member = rect(&mut d, left, [200, 0, 0]);
+    let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+    window.set_clips(true);
+    let last = rect(&mut d, Rect::new(150.0, 10.0, 170.0, 30.0), [0, 0, 200]);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec });
+    add(&mut d, blend);
+    let svg = export(&d, &ExportOptions::default());
+    let (file, canvas) = (resvg_render(&svg, 200, 40), render_artboard(&d));
+    let (red, blue) = ([200, 0, 0], [0, 0, 200]);
+    for (x, want) in [(20, red), (38, [255; 3]), (55, blue), (90, blue), (125, blue), (160, blue)] {
+        for (what, image) in [("file", &file), ("canvas", &canvas)] {
+            let got = image.over_white(x, 20);
+            assert!(within(got, want, 1), "{what} at {x}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
 #[test]
 fn every_blend_mode_follows_the_reference_formulas() {
     // (backdrop, source, whether a non-separable result leaves the gamut). resvg's rasteriser

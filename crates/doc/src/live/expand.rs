@@ -1657,6 +1657,36 @@ pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Run within both `left` and the active generation budget, charging both for the objects spent.
+pub fn with_inner_generation_budget<T>(left: &mut usize, run: impl FnOnce() -> T) -> T {
+    let outer = GENERATED_LEFT.get();
+    let limit = outer.map_or(*left, |remaining| remaining.min(*left));
+    let unfinished = UNFINISHED_FROM.get();
+    if let Some(outer) = outer {
+        // Preserve the work already spent on the unfinished object.
+        UNFINISHED_FROM.set(unfinished.map(|from| limit + from.saturating_sub(outer)));
+    }
+    GENERATED_LEFT.set(Some(limit));
+    let _budget = InnerGenerationBudget { left, outer, limit, unfinished };
+    run()
+}
+
+struct InnerGenerationBudget<'a> {
+    left: &'a mut usize,
+    outer: Option<usize>,
+    limit: usize,
+    unfinished: Option<usize>,
+}
+
+impl Drop for InnerGenerationBudget<'_> {
+    fn drop(&mut self) {
+        let spent = self.limit.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
+        *self.left -= spent;
+        GENERATED_LEFT.set(self.outer.map(|remaining| remaining - spent));
+        UNFINISHED_FROM.set(self.unfinished);
+    }
+}
+
 /// Charge deferred artwork drawn inside a generation budget.
 pub fn charge_generated(n: usize) -> bool {
     Generating::charge(n)
