@@ -39,6 +39,7 @@ mod long_stroke;
 mod nodes;
 mod paint;
 mod text;
+mod tile_inks;
 mod transparency;
 mod writer;
 
@@ -52,6 +53,8 @@ use images::png_16_bit;
 pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
+#[cfg(test)]
+pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
 
 /// Layout against the document's current inline symbol dimensions.
@@ -115,8 +118,8 @@ pub(crate) struct Exporter<'a> {
     /// its parts, which would put transparency back in the file ([`Self::masks_parts`]). While
     /// [`Writer::page`] draws art, this is false on a page the flattener left some transparency on.
     pub flattened: bool,
-    /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
-    /// drawing the art of a page.
+    /// Whether a long path was drawn through a soft mask of its parts, or an overprinting pattern in a
+    /// transparency group, since [`Writer::page`] started drawing the art of a page.
     masked: bool,
     translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
@@ -178,6 +181,16 @@ pub(crate) struct Exporter<'a> {
     page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
+    /// Whether what is drawn is in a form or a pattern cell marked to overprint: a tiling pattern filled
+    /// there overprints too ([`Self::overprinted_tiles`]).
+    tiles_overprint: bool,
+    /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
+    /// unless they can overprint.
+    tiles_knock_out: bool,
+    /// How the objects in the tiles of the overprinting patterns written so far overlap.
+    tile_inks: tile_inks::KnownTiles,
+    /// Which patterns nested too deep in such tiles are written as one paint with a blend mode.
+    blending_stand_ins: tile_inks::BlendingStandIns,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
     /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
     pub darken_overprints: bool,
