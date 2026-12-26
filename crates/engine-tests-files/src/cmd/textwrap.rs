@@ -434,6 +434,26 @@ mod tests {
         }
     }
 
+    /// Type wraps around the part of the art that Rasterize puts in its image: with `clipBounds` and
+    /// `clippingMask`, it runs through the place of an object outside the rectangle.
+    #[test]
+    fn a_cropped_image_in_a_clip_group_has_the_text_wrap_of_the_art_in_it() {
+        let (mut s, t, _) = type_page();
+        let outside = run(&mut s, "shape.rectangle", json!({"x": 250, "y": 110, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+        let sources = [square(&mut s), outside];
+        wrap_each(&mut s, &[(sources[0], Some(WRAP))]);
+        let first = lines(&s, t);
+        wrap_each(&mut s, &[(sources[1], Some(WRAP))]);
+        assert_ne!(lines(&s, t), first);
+
+        let p = json!({"ppi": 72, "clippingMask": true, "clipBounds": [0, 90, 150, 190]});
+        let made = apply(&mut s, &sources, "object.rasterize", &p).unwrap();
+        assert_eq!(above_type(&s), (vec![made], vec![(made, WRAP)]));
+        let after = lines(&s, t);
+        let near = |a: &(f64, f64), b: &(f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert!(after.len() == first.len() && after.iter().zip(&first).all(|(a, b)| near(a, b)), "{after:?} for {first:?}");
+    }
+
     /// A square of 170 pt at (`x`, 20) with a square hole of 60 pt in its middle.
     fn frame(s: &mut Session, x: i32) -> u64 {
         let ids = [(x, 20, 170), (x + 55, 75, 60)].map(|(x, y, side)| {

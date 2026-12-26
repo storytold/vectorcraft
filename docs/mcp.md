@@ -19422,7 +19422,9 @@ holds a guide or a template layer and the objects have other art. The gap betwee
 does not clip and has no effects, fills or strokes of its own holds no art; any other object counts as its whole box.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
-`imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
+`imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group. With `clipBounds`, the
+clipping path of that group is the part of the art's outline inside the image, or the whole outline when none of it is
+inside or it is too complex to cut, and the result's `warning` then says so.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.rasterEffectsSettings","params":{"resolution":"high","background":"white","addAround":36}}}
