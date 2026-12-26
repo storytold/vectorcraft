@@ -2884,7 +2884,7 @@ fn replaced(was: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
 }
 
 fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
-    use vectorcraft_doc::live::{generation_refusals, subtree_has_live};
+    use vectorcraft_doc::live::generation_refusals;
 
     let container = is_container(c);
     let refusals = generation_refusals();
@@ -2897,7 +2897,7 @@ fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
             None
         }
     });
-    if container && generation_refusals() != refusals && subtree_has_live(c) {
+    if container && generation_refusals() != refusals && crate::reshape::holds_drawn_live(c) {
         crate::reshape::note_unexpanded_live_art();
         return;
     }

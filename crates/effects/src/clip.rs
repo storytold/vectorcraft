@@ -564,7 +564,7 @@ fn keep_clipping_path(n: &mut Node) {
 fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
     use vectorcraft_doc::live::{Hooks, expanded_group_hooks, is_live};
 
-    let expands = is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty());
+    let expands = is_live(n) || crate::reshape::is_plain_distorted_image(n);
     let hooks =
         Hooks { outline: Some(&crate::reshape::outline_text), clipping: region, without_masks: region, reserve: Some(reserve), ..Default::default() };
     expands.then(|| expanded_group_hooks(n, hooks))

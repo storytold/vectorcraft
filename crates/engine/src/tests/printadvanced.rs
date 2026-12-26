@@ -1411,6 +1411,47 @@ fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
     });
 }
 
+/// The inline graphics of type in a blend with Offset Path draw as deep as those of the same type in a
+/// plain group, and no deeper.
+#[test]
+fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let draws_chip = |parents: usize, blended: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Blend chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let keys = vec![Arc::new(text(&mut doc, false, &["Chip"])), Arc::new(text(&mut doc, false, &["Chip"]))];
+        let mut member = if blended {
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec })
+        } else {
+            Node::group(doc.alloc_id(), keys)
+        };
+        if blended {
+            member.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+        }
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(member)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        let art = nested_instances(&mut doc, placed, parents);
+        insert(&mut doc, art);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        named(&doc.layers[0], "Blend chip").is_some()
+    };
+    with_deep_stack(|| {
+        let mut seen = [false; 2];
+        for parents in MAX_DRAWN_DEPTH - 9..MAX_DRAWN_DEPTH - 2 {
+            let drawn = draws_chip(parents, false);
+            assert_eq!(draws_chip(parents, true), drawn, "{parents} instances around");
+            seen[usize::from(drawn)] = true;
+        }
+        assert_eq!(seen, [true; 2], "the depths reach both sides of the limit");
+    });
+}
+
 #[test]
 fn simulated_character_outlines_report_sliced_envelope_depth_exhaustion() {
     use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
