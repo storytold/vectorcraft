@@ -407,7 +407,7 @@ fn add_near_key(keys: &mut Vec<NearKey>, key: NearKey, limit: usize, near: Optio
     if keys.iter().any(|k| k.contours == key.contours && (k.compact - key.compact).abs() <= SAME_KEY * k.compact) {
         return true;
     }
-    if !near.map_or_else(|| keys.len() < limit, |near| near.admit(key)) {
+    if !near.map_or(keys.len() < limit, |near| near.admit(key)) {
         return false;
     }
     keys.push(key);
