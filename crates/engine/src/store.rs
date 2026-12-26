@@ -894,9 +894,18 @@ struct CaseRename {
     /// The bytes of the file that had the new name beside it, on a volume that tells the two names
     /// apart.
     replaced: Option<Vec<u8>>,
-    /// The number of the change that made the rename ([`PdfPresetJournal::record`]). A later change of
-    /// the file holds the rename once that change is taken back, so files saved or deleted under the
-    /// old name between the two are not the renamed one.
+    /// The number of the change that freed `from`.
+    number: u64,
+    /// The number of the change that displaced `replaced`.
+    replaced_at: u64,
+}
+
+/// A preset's file that is back once a change is taken back, though a later change moved the file that
+/// took its place, or its name.
+struct FreedPreset {
+    file: String,
+    bytes: Vec<u8>,
+    /// The number of the change that took its place or its name.
     number: u64,
 }
 
@@ -921,6 +930,7 @@ impl PdfPresetJournal {
         self.last += 1;
         if let Some(rename) = &mut change.moved_from {
             rename.number = self.last;
+            rename.replaced_at = self.last;
         }
         self.changes.push((self.last, by, change));
         if by.is_none() {
@@ -944,6 +954,13 @@ impl PdfPresetJournal {
             }
         }
         self.changes = kept;
+    }
+
+    /// The first change of `dir/file` after the change with the number `number`, by the name's own
+    /// spelling.
+    fn next_of(&mut self, number: u64, dir: &Path, file: &str) -> Option<&mut PdfPresetChange> {
+        let after = self.changes.iter_mut().filter(|(n, _, _)| *n > number);
+        after.map(|(_, _, change)| change).find(|change| change.dir == dir && change.file == file)
     }
 }
 
@@ -973,27 +990,26 @@ impl SavedPdfPresets {
                 continue;
             }
             let (number, _, change) = journal.changes.remove(i);
-            if let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(number, &change)) {
-                next.start_before(change);
+            let dir = change.dir.clone();
+            if let Some((next_number, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(number, &change)) {
+                for FreedPreset { file, bytes, number } in next.start_before(*next_number, number, change) {
+                    if let Some(next) = journal.next_of(number, &dir, &file) {
+                        next.start_from(bytes);
+                    } else if dir.is_dir() && std::fs::symlink_metadata(dir.join(&file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        put(&dir, &file, &bytes);
+                    }
+                }
                 continue;
             }
             // A file made under the name a rename freed, after the rename, starts from the file that had
             // it. One deleted under that name since stays deleted.
-            let freed = change.moved_from.as_ref().map(|rename| {
-                let since = journal.changes.partition_point(|(number, _, _)| *number <= rename.number);
-                let of_old = |(_, _, next): &(u64, Option<Setter>, PdfPresetChange)| next.dir == change.dir && next.file == rename.from;
-                let next = journal.changes[since..].iter().position(of_old).map(|at| since + at);
-                (next, change.before.clone())
-            });
-            let old_changed = matches!(freed, Some((Some(_), _)));
+            let freed = change.moved_from.as_ref().map(|rename| (rename.from.clone(), rename.number, change.before.clone()));
+            let old_changed = freed.as_ref().is_some_and(|(old, number, _)| journal.next_of(*number, &dir, old).is_some());
             if change.restore(old_changed)
-                && let Some((Some(next), before)) = freed
-                && let Some((_, _, next)) = journal.changes.get_mut(next)
+                && let Some((old, number, Some(before))) = freed
+                && let Some(next) = journal.next_of(number, &dir, &old)
             {
-                let start = next.moved_from.as_mut().map_or(&mut next.before, |rename| &mut rename.replaced);
-                if start.is_none() {
-                    *start = before;
-                }
+                next.start_from(before);
             }
         }
     }
@@ -1075,25 +1091,58 @@ impl PdfPresetChange {
         self.is_of(&earlier.dir, &earlier.file) && (self.file == earlier.file || from_old_name)
     }
 
-    /// `earlier`, the change this one follows, is taken back: this one starts from what came before
-    /// `earlier`, unless another program changed the file in between.
-    fn start_before(&mut self, earlier: Self) {
+    /// There was a file with this change's name before it, which held `bytes`, unless one is known.
+    fn start_from(&mut self, bytes: Vec<u8>) {
+        self.moved_from.as_mut().map_or(&mut self.before, |rename| &mut rename.replaced).get_or_insert(bytes);
+    }
+
+    /// `earlier`, the change with the number `number` that this one follows, is taken back: this one
+    /// starts from what came before `earlier`, unless another program changed the file in between.
+    /// Returns the files that can have their names back.
+    fn start_before(&mut self, own_number: u64, number: u64, earlier: Self) -> Vec<FreedPreset> {
         if self.old_name() != earlier.file && self.file == earlier.file {
             // This one moved another file over the one `earlier` left.
-            if let Some(rename) = &mut self.moved_from
-                && rename.replaced == earlier.after
-            {
-                rename.replaced = earlier.before;
-            }
-        } else if self.before == earlier.after {
-            self.before = earlier.before;
-            if let Some(mut rename) = earlier.moved_from {
+            let Some(own) = self.moved_from.as_mut().filter(|own| own.replaced == earlier.after) else { return vec![] };
+            let Some(rename) = earlier.moved_from else {
+                own.replaced = earlier.before;
+                return vec![];
+            };
+            own.replaced = rename.replaced;
+            return earlier.before.into_iter().map(|bytes| FreedPreset { file: rename.from, bytes, number: rename.number }).collect();
+        }
+        if self.before != earlier.after {
+            return vec![];
+        }
+        let deleted = earlier.after.is_none() && earlier.before.is_some();
+        self.before = earlier.before;
+        let mut freed = Vec::new();
+        if let Some(mut rename) = earlier.moved_from {
+            if self.file != earlier.file {
+                // The file that `earlier` moved left its name again with this change.
+                if let Some(bytes) = rename.replaced.take() {
+                    freed.push(FreedPreset { file: earlier.file, bytes, number: rename.replaced_at });
+                }
                 if let Some(own) = self.moved_from.take() {
                     rename.replaced = own.replaced;
+                    rename.replaced_at = own.replaced_at;
+                } else {
+                    rename.replaced_at = own_number;
                 }
-                self.moved_from = (rename.from != self.file).then_some(rename);
             }
+            if rename.from == self.file {
+                // A change under the old name gets the original file, or this change gets it.
+                if let Some(bytes) = self.before.take() {
+                    freed.push(FreedPreset { file: rename.from, bytes, number: rename.number });
+                }
+                self.before = rename.replaced;
+            } else {
+                self.moved_from = Some(rename);
+            }
+        } else if deleted && self.file != earlier.file {
+            // A file made in another case after `earlier` deleted the preset goes back to the first name.
+            self.moved_from = Some(CaseRename { from: earlier.file, replaced: None, number, replaced_at: own_number });
         }
+        freed
     }
 
     /// Takes the change back when the file still holds what it left → whether it did and every
@@ -1196,8 +1245,8 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         let original = if let [name] = names.as_slice() { name.clone() } else { old.to_string() };
         if original != file {
             let replaced = if names.contains(&file) { preset_before(dir, &file).unwrap_or_default() } else { None };
-            // The journal gives the rename its number.
-            moved_from = Some(CaseRename { from: original, replaced, number: 0 });
+            // The journal gives the rename its numbers.
+            moved_from = Some(CaseRename { from: original, replaced, number: 0, replaced_at: 0 });
         }
     }
     // A rename that can be taken back leaves the file that a link leads to alone: the renamed one is a

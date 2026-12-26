@@ -62,6 +62,18 @@ impl<T> ProcessSetting<T> {
         self.forget_covered();
     }
 
+    /// Puts `value`, which nobody can take back, under the first value that `later` holds for and the ones set after
+    /// it: `value` is in force once they are taken back, and right away when there is none. `value` is dropped when
+    /// `later` holds for the last value that nobody can take back.
+    pub fn set_under(&mut self, value: T, later: impl Fn(&T) -> bool) {
+        if later(&self.base) {
+            return;
+        }
+        let first = self.sets.iter().position(|set| later(&set.value)).unwrap_or(self.sets.len());
+        self.sets.drain(..first);
+        self.base = value;
+    }
+
     /// Marks this time for a later [`Self::take_back`] of what `setter` sets from now on. `close` runs when the result
     /// is dropped, and calls [`Self::close`] on this setting; it takes the setting's lock, so the result is not dropped
     /// under it.
@@ -203,6 +215,26 @@ mod tests {
         setting.close(&inner);
         assert!(setting.take_back(&outer));
         assert_eq!(*setting.get(), 0);
+    }
+
+    /// A value put under later ones covers the earlier ones, and is in force once the later ones are taken back. Under a
+    /// later one that nobody can take back it is dropped.
+    #[test]
+    fn a_value_set_under_later_ones_is_in_force_once_they_are_taken_back() {
+        let (a, b) = (Setter::unique(), Setter::unique());
+        let mut setting = ProcessSetting::new(1);
+        let (saved_a, saved_b) = (setting.save(a, |_| {}), setting.save(b, |_| {}));
+        setting.set(2, Some(a));
+        setting.set(4, Some(b));
+        setting.set_under(3, |value| *value > 3);
+        assert_eq!(*setting.get(), 4);
+        assert!(!setting.take_back(&saved_a), "3 covers 2");
+        assert!(setting.take_back(&saved_b));
+        assert_eq!(*setting.get(), 3);
+        setting.set_under(2, |value| *value > 2);
+        assert_eq!(*setting.get(), 3, "nobody can take 3 back");
+        setting.set_under(5, |value| *value > 5);
+        assert_eq!(*setting.get(), 5, "nothing is later");
     }
 
     /// A change of the values kept is no set: the ones changed under a later value have it once that is taken back.

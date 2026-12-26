@@ -2702,11 +2702,12 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
         let mut last = last_folder();
         if !load.reload {
             folder_load_ended(&mut last, token, recorded.as_ref().map(|value| (value, retry)));
-        } else if last.values_mut().flatten().all(|(_, _, _, kept, _)| *kept < token) && report.get("error").is_none() {
-            // A `plugin.reload`'s report replaces the record unless one is kept of a load started after
-            // it, which a batch taken back can list again, or the folder couldn't be loaded. Its plug-ins stay when a batch is
-            // taken back, and so does its report: no setter can take it back.
-            last.set(recorded.map(|value| (load.folder.clone(), load.store.clone(), FolderReport::shared(value), token, retry)), None);
+        } else if report.get("error").is_none() {
+            // A `plugin.reload`'s report replaces the record unless the folder couldn't be loaded. The record of a load
+            // started after it stays, and once a batch takes that load back, this report is listed. Its plug-ins stay
+            // when a batch is taken back, and so does its report: no setter can take it back.
+            let record = recorded.map(|value| (load.folder.clone(), load.store.clone(), FolderReport::shared(value), token, retry));
+            last.set_under(record, |kept| kept.as_ref().is_some_and(|(_, _, _, kept, _)| *kept > token));
         }
     }
     // A file retry sanitizes its rows before updating the shared report.

@@ -1172,6 +1172,36 @@ fn a_reload_replaces_the_record_after_a_later_load_is_taken_back() {
     assert_eq!(listed["folder"]["loaded"], json!([reloaded]), "{listed}");
 }
 
+/// The same when the batch is taken back only after the reload ended: until then its own folder is the one
+/// listed.
+#[test]
+fn a_reload_that_ended_under_a_later_load_is_listed_once_that_is_taken_back() {
+    if !in_own_process("a_reload_that_ended_under_a_later_load_is_listed_once_that_is_taken_back") {
+        return;
+    }
+    let (reloaded, later) = ("test.engine.reloadunder.reloaded", "test.engine.reloadunder.later");
+    let (reload_folder, _) = store_with("plugin-reload-under-reloaded", reloaded);
+    let (later_folder, _) = store_with("plugin-reload-under-later", later);
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let started = kept.clone();
+    let path = later_folder.0.display().to_string();
+    crate::cmd::plugin::BEFORE_RELOAD_INSTALLS.set(Some(Box::new(move || {
+        let mut other = session();
+        let saved = crate::cmd::prefscmds::SavedPrefs::of(&other);
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": path}}));
+        *started.borrow_mut() = Some((other, saved));
+    })));
+    let mut s = session();
+    run(&mut s, "plugin.reload", json!({"path": reload_folder.0.display().to_string()}));
+    let (mut other, saved) = kept.borrow_mut().take().expect("the other session set its folder while the reload loaded");
+    let during = run(&mut s, "plugin.list", json!({}));
+    saved.restore(&mut other);
+    let after = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(reloaded) && vectorcraft_plugins::registry::remove(later));
+    assert_eq!(during["folder"]["loaded"], json!([later]), "{during}");
+    assert_eq!(after["folder"]["loaded"], json!([reloaded]), "{after}");
+}
+
 /// A batch that clears the plug-ins folder and is taken back has the later load's report listed again,
 /// also when an older `plugin.reload` ended in between.
 #[test]

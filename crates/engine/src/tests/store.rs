@@ -545,6 +545,186 @@ fn preset_rollbacks_keep_a_delete_of_the_renamed_file_beside_a_later_save() {
     assert!(file_names(&dir).is_empty());
 }
 
+/// A preset that one session deleted and another saved again in another case goes back to its file under
+/// its first name once both are taken back, in either order.
+#[test]
+fn a_deleted_preset_saved_again_in_another_case_goes_back_to_its_first_name() {
+    for delete_first in [true, false] {
+        let root = fresh_dir("rollback-case-saved-again");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        b.attach_pdf_preset_store(dir.clone());
+        a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+        let first = format!("{}.vcpdfpresets", file_stem("Web"));
+        let before = std::fs::read(dir.join(&first)).unwrap();
+        let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+        let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+        a.execute("pdf.preset.delete", &json!({"name": "Web"})).unwrap();
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "description": "theirs"})).unwrap();
+
+        if delete_first {
+            saved_a.restore(&mut a);
+            assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))], "the later save stays");
+            saved_b.restore(&mut b);
+        } else {
+            saved_b.restore(&mut b);
+            saved_a.restore(&mut a);
+        }
+        assert_eq!(file_names(&dir), [first.as_str()]);
+        assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
+    }
+}
+
+/// Where file names keep case apart, a file that a case rename replaced is back once that rename and a
+/// later one of the same file are both taken back, in either order.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_file_a_case_rename_replaced_is_back_after_two_renames_are_taken_back() {
+    for first_rolls_back_first in [true, false] {
+        let root = fresh_dir("rollback-case-replaced-twice");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        b.attach_pdf_preset_store(dir.clone());
+        a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "description": "theirs"})).unwrap();
+        let files = ["Web", "WEB"].map(|name| format!("{}.vcpdfpresets", file_stem(name)));
+        let before = files.clone().map(|file| std::fs::read(dir.join(file)).unwrap());
+        let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+        let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+        a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "newName": "web"})).unwrap();
+        assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("web"))]);
+
+        if first_rolls_back_first {
+            saved_a.restore(&mut a);
+            assert_eq!(std::fs::read(dir.join(&files[1])).unwrap(), before[1], "the replaced file is back under the later rename");
+            assert_eq!(file_names(&dir).len(), 2);
+            saved_b.restore(&mut b);
+        } else {
+            saved_b.restore(&mut b);
+            saved_a.restore(&mut a);
+        }
+        assert_eq!(file_names(&dir).len(), 2);
+        assert_eq!(files.map(|file| std::fs::read(dir.join(file)).unwrap()), before);
+    }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_file_the_middle_case_rename_replaced_is_back_while_the_last_rename_stays() {
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        check_case_rename_rollbacks("web", &order, true);
+    }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_case_rename_back_to_the_first_name_keeps_the_save_under_it() {
+    for order in [[0, 1], [1, 0]] {
+        check_case_rename_rollbacks("Web", &order, true);
+    }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_case_rename_back_to_the_first_name_keeps_the_delete_under_it() {
+    for order in [[0, 1], [1, 0]] {
+        check_case_rename_rollbacks("Web", &order, false);
+    }
+}
+
+/// `Web` is renamed over `WEB`, then to `destination`, and with three `renames` to `wEb`, each by a session of
+/// its own, after another one saved or deleted `destination` between the first two. The renames are taken back
+/// in the order of `renames`.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+fn check_case_rename_rollbacks(destination: &str, renames: &[usize], save_between: bool) {
+    use crate::cmd::prefscmds::SavedPrefs;
+
+    // Take the intervening change back at each position, or keep it.
+    for at in 0..=renames.len() + 1 {
+        let mut order = renames.to_vec();
+        let keep = at > order.len();
+        if !keep {
+            order.insert(at, renames.len());
+        }
+        let root = fresh_dir("rollback-case-rename-chain");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b, mut c, mut between) = (Session::new(), Session::new(), Session::new(), Session::new());
+        for session in [&mut a, &mut c, &mut between] {
+            session.attach_pdf_preset_store(dir.clone());
+        }
+        a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+        if destination == "Web" {
+            between.attach_pdf_preset_store(dir.clone());
+        }
+        c.execute("pdf.preset.save", &json!({"name": "WEB", "description": "first destination"})).unwrap();
+        let file = |name| format!("{}.vcpdfpresets", file_stem(name));
+        let [first, upper, target, last] = ["Web", "WEB", destination, "wEb"].map(file);
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let (original, displaced) = (read(&first), read(&upper));
+
+        let saved_a = SavedPrefs::of(&a);
+        a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+        assert_eq!(file_names(&dir), [upper.as_str()]);
+        b.attach_pdf_preset_store(dir.clone());
+        let saved_between = (!keep).then(|| SavedPrefs::of(&between));
+        let intervening = if save_between {
+            between.execute("pdf.preset.save", &json!({"name": destination, "description": "intervening save"})).unwrap();
+            Some(read(&target))
+        } else {
+            between.execute("pdf.preset.delete", &json!({"name": destination})).unwrap();
+            None
+        };
+        let saved_b = SavedPrefs::of(&b);
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "newName": destination, "description": "second rename"})).unwrap();
+        assert_eq!(file_names(&dir), [target.as_str()]);
+        let second = read(&target);
+        let mut batches = vec![Some((saved_a, a)), Some((saved_b, b))];
+        let last_bytes = if renames.len() == 3 {
+            c.attach_pdf_preset_store(dir.clone());
+            let saved_c = SavedPrefs::of(&c);
+            c.execute("pdf.preset.save", &json!({"name": destination, "newName": "wEb"})).unwrap();
+            assert_eq!(file_names(&dir), [last.as_str()]);
+            batches.push(Some((saved_c, c)));
+            Some(read(&last))
+        } else {
+            None
+        };
+        batches.push(saved_between.map(|saved| (saved, between)));
+        let assert_files = |expected: &[(&String, &[u8])]| {
+            let mut names = file_names(&dir);
+            names.sort();
+            let mut expected_names: Vec<_> = expected.iter().map(|(name, _)| name.as_str()).collect();
+            expected_names.sort();
+            assert_eq!(names, expected_names, "{order:?}");
+            for (name, bytes) in expected {
+                assert_eq!(read(name), *bytes, "{order:?}, {name}");
+            }
+        };
+        for (step, &i) in order.iter().enumerate() {
+            let (saved, mut session) = batches[i].take().unwrap();
+            saved.restore(&mut session);
+            if let Some(last_bytes) = &last_bytes {
+                if order[..=step] == [0, 1] {
+                    assert_files(&[(&upper, &displaced), (&target, intervening.as_deref().unwrap()), (&last, last_bytes)]);
+                }
+            } else if order[..=step] == [0] {
+                assert_files(&[(&upper, &displaced), (&target, &second)]);
+            }
+        }
+        let mut expected = vec![(&upper, displaced.as_slice())];
+        if !keep || destination != "Web" {
+            expected.push((&first, &original));
+        }
+        if keep && let Some(bytes) = &intervening {
+            expected.push((&target, bytes));
+        }
+        assert_files(&expected);
+    }
+}
+
 /// Where file names keep case apart, the preset is back once a case rename, a save under the old name after
 /// it and a later delete of the renamed file are all taken back, in any order. The save can hold the same
 /// bytes as the preset did.
