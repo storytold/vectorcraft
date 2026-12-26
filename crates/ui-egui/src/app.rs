@@ -1151,6 +1151,7 @@ impl VectorcraftApp {
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }

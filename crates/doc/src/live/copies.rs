@@ -10,12 +10,19 @@ use crate::{Node, NodeId, NodeKind, TextKind};
 /// evaluation can expand an object more than once: to measure it, and to draw it.
 const EXPANSIONS: usize = 4;
 
+/// The copies of all Transform effects in one evaluation hold at most this many times the room
+/// together. It is more than for live objects ([`EXPANSIONS`]): an effect runs again for each group
+/// around it that is measured or evaluated, and effects one after another copy each other's copies.
+const EFFECT_RUNS: usize = 16;
+
 #[derive(Clone, Copy)]
 struct Room {
-    /// The most anchors that the copies of one effect or live object hold.
+    /// The most anchors that the copies of one effect hold.
     each: usize,
     /// The anchors that the copies of all live objects may still hold.
     left: usize,
+    /// The anchors that the copies of all effects may still hold.
+    effects_left: usize,
     /// No copies are made at all, those without anchors included ([`without_copies`]).
     none: bool,
     made: CopiesMade,
@@ -48,15 +55,24 @@ impl Drop for Outer {
 /// places on its own) and the keys of a blend are no copies. Copies that hold no anchors take no room.
 /// Once some copies don't fit, no more are made. What `make` returns can hold more than `room` anchors
 /// of copies: those of several objects or of nested ones, and those of art that is outlined after it
-/// was copied.
+/// was copied. All the copies it makes, but for those in [`without_copy_room`], hold at most
+/// [`EXPANSIONS`] times the room for live objects and [`EFFECT_RUNS`] times the room for effects.
 pub fn with_copy_room<T>(room: usize, make: impl FnOnce() -> T) -> (T, CopiesMade) {
-    within(Room { each: room, left: room.saturating_mul(EXPANSIONS), none: false, made: CopiesMade::default() }, make)
+    with_copy_room_of(room, room, make)
+}
+
+/// [`with_copy_room`] where `room` is what is left of a limit of `limit` anchors for more than `make`.
+/// The copies of effects are held to [`EFFECT_RUNS`] times the whole limit: those that are united
+/// later, as in a Pathfinder group, can fit in what is left.
+pub fn with_copy_room_of<T>(room: usize, limit: usize, make: impl FnOnce() -> T) -> (T, CopiesMade) {
+    let (left, effects_left) = (room.saturating_mul(EXPANSIONS), limit.saturating_mul(EFFECT_RUNS));
+    within(Room { each: room, left, effects_left, none: false, made: CopiesMade::default() }, make)
 }
 
 /// `make` run without making any copies: the art in the form that [`with_copy_room`]'s is compared
 /// with to count what its copies hold.
 pub fn without_copies<T>(make: impl FnOnce() -> T) -> T {
-    within(Room { each: 0, left: 0, none: true, made: CopiesMade::default() }, make).0
+    within(Room { each: 0, left: 0, effects_left: 0, none: true, made: CopiesMade::default() }, make).0
 }
 
 fn within<T>(room: Room, make: impl FnOnce() -> T) -> (T, CopiesMade) {
@@ -84,7 +100,8 @@ pub fn copies_left_out() -> bool {
 }
 
 /// `make`, where an evaluation that is dropped for another (`None`) gives back the room its copies took,
-/// and the copies it left out don't count.
+/// and the copies it left out don't count. The copies that its effects made still count toward what all
+/// effects make ([`with_copy_room`]).
 pub fn dropping_unused_copies<T>(make: impl FnOnce() -> Option<T>) -> Option<T> {
     let room = CopyRoom::now();
     let out = make();
@@ -102,14 +119,38 @@ impl CopyRoom {
         Self(ROOM.get())
     }
 
+    /// What the copies of effects took stays taken: their room is for the work of making them.
     pub(super) fn put_back(self) {
-        ROOM.set(self.0);
+        let effects_left = ROOM.get().map(|room| room.effects_left);
+        ROOM.set(self.0.map(|room| Room { effects_left: effects_left.unwrap_or(room.effects_left), ..room }));
     }
 }
 
-/// Whether an effect may make one more copy, with which its copies hold `anchors` anchors in all.
-pub fn copies_fit(anchors: usize) -> bool {
-    allow(|| anchors, |room| anchors <= room.each)
+/// The copies that one run of an effect has made.
+#[derive(Default)]
+pub struct EffectCopies {
+    /// The anchors they hold.
+    anchors: usize,
+}
+
+impl EffectCopies {
+    /// Whether the effect may make one more copy (or more at once), of `anchors` anchors, which are
+    /// then taken from the room that all effects share ([`with_copy_room`]).
+    pub fn take(&mut self, anchors: usize) -> bool {
+        let held = self.anchors.saturating_add(anchors);
+        let fits = allow(
+            || anchors,
+            |room| {
+                let left = room.effects_left.checked_sub(anchors).filter(|_| held <= room.each);
+                room.effects_left = left.unwrap_or(room.effects_left);
+                left.is_some()
+            },
+        );
+        if fits {
+            self.anchors = held;
+        }
+        fits
+    }
 }
 
 /// Whether a live object may make one more copy, of the anchors that `anchors` counts, which are then
@@ -175,6 +216,11 @@ pub fn own_anchors(n: &Node) -> usize {
 mod tests {
     use super::*;
 
+    /// Whether an effect may make copies of `anchors` anchors.
+    fn copies_fit(anchors: usize) -> bool {
+        EffectCopies::default().take(anchors)
+    }
+
     /// Copies fit while they stay within the room. Once some don't, no others do, and the enclosing
     /// room comes back afterwards. Copies without anchors take no room, but they are copies.
     #[test]
@@ -198,6 +244,33 @@ mod tests {
             assert!(!without_copies(fits));
         }
         assert!(!copy_room_limited());
+    }
+
+    /// The copies of one effect stay within the room, and those of all effects within the room they
+    /// share. The room of live objects is another.
+    #[test]
+    fn the_copies_of_all_effects_share_their_room() {
+        let (taken, made) = with_copy_room(10, || {
+            let mut copies = EffectCopies::default();
+            (0..5).filter(|_| copies.take(4)).count()
+        });
+        assert_eq!((taken, made), (2, CopiesMade { copied: true, cut: true }), "one effect, copies of 4 anchors in 10");
+        // GUARDS: each effect was held to the room alone, however many effects there were.
+        let (taken, made) = with_copy_room(10, || (0..EFFECT_RUNS + 5).filter(|_| copies_fit(10)).count());
+        assert_eq!((taken, made), (EFFECT_RUNS, CopiesMade { copied: true, cut: true }));
+        // The copies of an evaluation that is dropped were made all the same.
+        let (_, made) = with_copy_room(10, || {
+            let dropped = dropping_unused_copies(|| (0..EFFECT_RUNS).all(|_| copies_fit(10)).then_some(()).filter(|()| false));
+            assert!(dropped.is_none() && !copies_left_out());
+            assert!(take_copy(|| 10) && !copies_fit(1));
+        });
+        assert_eq!(made, CopiesMade { copied: true, cut: true });
+        // What is left of a limit holds each effect, and the whole limit all of them.
+        let (taken, _) = with_copy_room_of(1, 10, || (0..1000).filter(|_| copies_fit(1)).count());
+        assert_eq!(taken, 10 * EFFECT_RUNS);
+        // GUARDS: more room than the limit, as in a copy of art, gave all effects that much more.
+        let (taken, _) = with_copy_room_of(40, 10, || (0..1000).filter(|_| copies_fit(1)).count());
+        assert_eq!(taken, 10 * EFFECT_RUNS);
     }
 
     /// The anchors of a copy are counted by evaluating it, which has room of its own.
