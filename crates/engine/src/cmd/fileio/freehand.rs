@@ -3,6 +3,8 @@
 //! never written back.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hasher as _};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
@@ -50,8 +52,34 @@ struct Builder {
     /// The symbols of shapes in lines of text by the address of the shape, `None` for one that was left
     /// out. Each entry holds its shape, so no other shape can take the address.
     shapes: HashMap<usize, (Arc<fh::TextShape>, Option<(String, Rect)>)>,
-    /// Addresses in `shapes` by the width and height of the shape.
-    shape_sizes: HashMap<(u64, u64), Vec<usize>>,
+    /// Addresses in `shapes` by the [`Print`] of the shape.
+    shape_prints: HashMap<u64, Vec<usize>>,
+}
+
+/// A hash of the size and the first art of a shape: shapes that are the same have the same print.
+/// It takes in at most [`Print::READ`] bytes of the shape's debug text.
+struct Print {
+    hash: DefaultHasher,
+    left: usize,
+}
+
+impl Print {
+    const READ: usize = 1 << 14;
+
+    fn of(shape: &fh::TextShape) -> u64 {
+        let mut print = Self { hash: DefaultHasher::new(), left: Self::READ };
+        // An error means that the shape has more art than is read.
+        let _ = write!(print, "{:?} {:?} {:?}", shape.width, shape.height, shape.items);
+        print.hash.finish()
+    }
+}
+
+impl std::fmt::Write for Print {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.left = self.left.checked_sub(text.len()).ok_or(std::fmt::Error)?;
+        self.hash.write(text.as_bytes());
+        Ok(())
+    }
 }
 
 /// A decoded image file, or why it was left out.
@@ -80,7 +108,7 @@ impl Builder {
             images_lost: 0,
             arrows: HashMap::new(),
             shapes: HashMap::new(),
-            shape_sizes: HashMap::new(),
+            shape_prints: HashMap::new(),
         }
     }
 
@@ -413,19 +441,19 @@ impl Builder {
     /// The name of the symbol that draws `shape`, and the symbol's bounds. `None` when it is left out.
     /// Shapes that are the same share a symbol.
     fn shape_symbol(&mut self, shape: &Arc<fh::TextShape>) -> Option<(String, Rect)> {
-        /// How many shapes of one size a new one is compared with.
+        /// How many shapes of one print a new one is compared with.
         const COMPARED: usize = 8;
         let address = Arc::as_ptr(shape) as usize;
         if let Some((_, made)) = self.shapes.get(&address) {
             return made.clone();
         }
-        let size = (shape.width.to_bits(), shape.height.to_bits());
-        let alike = self.shape_sizes.get(&size).and_then(|others| {
+        let print = Print::of(shape);
+        let alike = self.shape_prints.get(&print).and_then(|others| {
             let same = others.iter().filter_map(|other| self.shapes.get(other)).find(|(other, _)| other == shape);
             same.map(|(_, made)| made.clone())
         });
         let made = alike.unwrap_or_else(|| {
-            let others = self.shape_sizes.entry(size).or_default();
+            let others = self.shape_prints.entry(print).or_default();
             if others.len() < COMPARED {
                 others.push(address);
             }
@@ -736,6 +764,25 @@ mod tests {
                 assert!((next.xf.translation().x - 36.0).abs() < 1e-6, "{:?}", next.xf);
             }
         }
+    }
+
+    /// Two copies of each of 20 shapes that have the same width and height.
+    #[test]
+    fn shapes_of_one_size_in_text_share_a_symbol_only_when_they_are_the_same() {
+        let fill = Fill::Solid(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let mut made = vec![vec![]; 2];
+        for names in &mut made {
+            for corner in 1..=20 {
+                let cubics = [[f64::from(corner), -10.0], [30.0, 0.0]].map(|p| [p; 3]).to_vec();
+                let subpaths = vec![fh::Subpath { start: [0.0, 0.0], cubics, closed: true }];
+                let path = FhPath { subpaths, even_odd: false, fill: fill.clone(), stroke: None };
+                let shape = Arc::new(fh::TextShape { items: vec![Item::Path(path)], width: 30.0, height: 20.0 });
+                names.push(builder.shape_symbol(&shape).unwrap().0);
+            }
+        }
+        assert_eq!(made[0], made[1]);
+        assert_eq!(builder.doc.symbols.len(), 20);
     }
 
     fn encoded(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {

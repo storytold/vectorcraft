@@ -175,7 +175,8 @@ mod tests {
         let [first, second] = shapes.as_slice() else { panic!("{shapes:?}") };
         assert!(Arc::ptr_eq(first, second));
         assert_eq!((first.width, first.height), (11.0, 13.0));
-        assert!(runs.iter().all(|run| run.size == 26.0));
+        let sizes: Vec<_> = runs.iter().map(|run| run.size).collect();
+        assert_eq!(sizes, [26.0; 4]);
     }
 
     #[test]

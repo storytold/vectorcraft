@@ -73,7 +73,9 @@ A shape in a line of text is left out, with a warning, when its record is missin
 when it has no width, height or art, when it holds text of its own, and when it would be drawn more
 than 100 times as large as the type. Its `F005` character never opens as a letter. A shape whose art
 starts left of its place, or more than one em to its right, is moved, with a warning when it moves by
-more than a hundredth of the type size. Room past the tracking limits is changed with a warning. The
+more than a hundredth of the type size. Room past the tracking limits is changed with a warning. A
+shape stands on the baseline in the font the text opens in; like other graphics in a line, it moves by
+half the difference of the cap heights when the font is changed or loaded later. The
 kerning a text stores is not applied.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
 row, in every version. The files that were checked all store five rows, 46 bytes.
