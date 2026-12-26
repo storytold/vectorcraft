@@ -6675,7 +6675,8 @@ through `$`:
   and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
   text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
-  through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
+  through edits made through the story's ranges, and through `duplicate`, `move`, `changeCaseTo`, `app.cut()` and
+  `app.paste()` on the text of one of its frames. It throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
 - A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
@@ -17046,7 +17047,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
-  inside the area elsewhere hits nothing.
+  inside the area elsewhere hits nothing. A gradient mesh that its own effects draw elsewhere is hit on its outline
+  there, and not on the edges between its colored pieces.
 - `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
   default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
   in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
@@ -27491,7 +27493,9 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 `object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
 edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
-adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
+adds a row and a column where it clicks inside. When a geometry effect of its own, such as Transform, draws an envelope
+or a gradient mesh away from its mesh, a Mesh tool click on the drawn art off the mesh selects the object (Shift adds it to
+the selection), and once it is selected the tool adds lines where the mesh shows. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
 point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
