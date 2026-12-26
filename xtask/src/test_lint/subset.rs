@@ -17,6 +17,10 @@
 //! (`shown.len() <= 3`) does not count. A size check or a panicking first item of something other than
 //! a plain local counts only when the set reads the same local (`report.rows.len()` and a set made
 //! from `ids(&report)`).
+//!
+//! Two checks that show nothing are still accepted: a saved `bool` (`let none = shown.is_empty();
+//! assert!(none);`), and a size check of a field or a call that changes before the relation
+//! (`view.shown.clear()`).
 
 use super::name_scopes::binders;
 use super::{
@@ -590,6 +594,9 @@ mod tests {
             "let list = [1, 2];\nlet want: BTreeSet<_> = list.iter().copied().collect();",
             "let mut want = BTreeSet::new();\nwant.insert(id);",
             "let mut want = BTreeSet::new();\nassert!(want.insert(id));",
+            // The message runs only when the assertion has failed.
+            "let mut want = BTreeSet::new();\nassert!(want.insert(id), \"{:?}\", std::mem::take(&mut want));",
+            "let mut want = BTreeSet::from([1]);\nassert!(ready(), \"{:?}\", std::mem::take(&mut want));",
             "let mut want = BTreeSet::new();\nwant.extend([1, 2]);",
         ] {
             assert_eq!(in_test(&format!("{set}\nassert!(want.is_subset(&shown));")), NONE, "{set}");

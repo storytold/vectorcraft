@@ -3830,6 +3830,15 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
     }
     others.extend(panicking_first_receivers(&body));
     let members = subset::members(v);
+    // The test before a set relation. A failure message runs only when its assertion has failed, so
+    // what it takes out of the set (`assert!(xs.insert(1), "{:?}", take(&mut xs))`) does not count.
+    // An argument of another macro (`assert_matches!(…)`) can be one that it checks.
+    let mut unmessaged = v.file.m[v.t.open..v.t.close].to_vec();
+    for a in v.asserts.iter().filter(|a| guard_arg_count(&a.name) > 0) {
+        for &(from, to) in a.args.iter().skip(guard_arg_count(&a.name)) {
+            blank(&mut unmessaged, from - v.t.open, to - v.t.open);
+        }
+    }
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
@@ -3920,6 +3929,7 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
             // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
             // guards `.all(…)` only, and a check of `others` counts when it is about a source of the set.
             let shown = |set: &str, call: usize| {
+                let test_body = &unmessaged[..at];
                 let sources = subset::sources(set, test_body);
                 // The condition may take the items out of the set before the relation reads it.
                 let kept = !plain_local(set) || !may_shrink(&body[..call], set.as_bytes(), at);
