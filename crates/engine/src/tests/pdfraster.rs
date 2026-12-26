@@ -392,6 +392,35 @@ fn pdf_keeps_a_blurred_type_fill_blended_with_its_frame() {
     }
 }
 
+/// A blurred fill in Multiply, alone or below a stroke, blends with the art below its path, and a fill in
+/// Normal covers it.
+#[test]
+fn pdf_keeps_a_blurred_path_fill_blended_with_the_art_below() {
+    for (stroked, multiplied) in [(false, true), (true, true), (false, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        let back = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
+        add(&mut d, back);
+        let mut n = rect(&mut d, Rect::new(60.0, 60.0, 140.0, 140.0), Color::rgb(1.0, 0.0, 0.0));
+        if stroked {
+            n.appearance.set_stroke(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+            n.appearance.stroke_mut().unwrap().width = 8.0;
+        }
+        let fill = n.appearance.fill_mut().unwrap();
+        if multiplied {
+            fill.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        fill.effects.push(blur());
+        add(&mut d, n);
+
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        for (what, picture) in [("canvas", render(&d)), ("PDF", render(&vectorcraft_pdf::import(&pdf).unwrap()))] {
+            let at = (100 * 200 + 100) * 4;
+            let (red, blue) = (picture.pixels[at], picture.pixels[at + 2]);
+            assert!(blue < 8 && if multiplied { red < 8 } else { red > 247 }, "{what}, stroked {stroked}, Multiply {multiplied}: {red}, {blue}");
+        }
+    }
+}
+
 #[test]
 fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
     let mut d = Document::new(200.0, 200.0);
