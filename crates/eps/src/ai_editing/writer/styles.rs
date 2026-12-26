@@ -82,11 +82,26 @@ pub(super) type LentStyles = Vec<(NodeId, Option<Arc<Node>>)>;
 /// style, as [`styled_objects`] finds them on the layers. A definition's other objects outside its
 /// masks' art are not among them, and definitions without such objects are left out. A symbol's
 /// objects are as its definition holds them ([`crate::symbol_guides::definition_art`]), its art's root
-/// shown.
+/// shown. Objects whose id another object that would look for a style has are left out, because the id
+/// doesn't tell which of them is being written: any object of the masks' art looks for one, and in a
+/// symbol an object outside them does for type ([`Writer::styled_symbol_type`]).
 pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
+    let styled = |art: &[Arc<Node>], own: fn(&Node) -> bool| {
+        let mut out = styled_in(art, own, true);
+        if !out.is_empty() {
+            // How many objects have each of the ids, and how many of them are outside the masks' art.
+            let mut times: HashMap<NodeId, (usize, usize)> = out.keys().map(|id| (*id, (0, 0))).collect();
+            for n in art {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.0 += 1));
+                n.walk(&mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.1 += 1));
+            }
+            out.retain(|id, n| times.get(id).is_some_and(|(all, outside)| if own(n) { *all == 1 } else { all - outside == 1 }));
+        }
+        out
+    };
     let art = |s| shown(&crate::symbol_guides::definition_art(doc, s));
-    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(&[art(s)], is_type, true)));
-    let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, |_| false, true)));
+    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled(&[art(s)], is_type)));
+    let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled(&p.art, |_| false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
 }

@@ -30619,8 +30619,9 @@ fn a_fill_given_to_type_that_shares_its_id_is_written_as_the_instances_art() {
     dynamic_instance_as_art(&doc);
     // The type given the fill is red outlines on its line, at 24. The other, on the line at 17, is type
     // that isn't red.
+    let back = read_back(&doc);
     let mut all = vec![];
-    paths(&read_back(&doc).layers, &mut all);
+    paths(&back.layers, &mut all);
     let tops: Vec<f64> = all.iter().filter(|n| n.appearance.fill_paint() == red).map(|n| n.geometric_bounds().unwrap().y0).collect();
     assert!(!tops.is_empty(), "{all:?}");
     for top in tops {
@@ -30634,6 +30635,60 @@ fn a_fill_given_to_type_that_shares_its_id_is_written_as_the_instances_art() {
     }
     assert_eq!(types.len(), 1, "{all:?}");
     assert_ne!(types[0], red);
+    // The definition holds both as outlines: written as type, one would have the place and the stroke of
+    // the other.
+    let mut defined = vec![];
+    paths(std::slice::from_ref(&back.symbols[0].art), &mut defined);
+    assert!(defined.len() > 1, "{defined:?}");
+    assert!(!defined.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "{defined:?}");
+}
+
+/// The art of two opacity masks of a symbol or a pattern tile that has one id is written without art
+/// styles: neither mask opens with the Offset Path distance of the other. Art that shares its id with a
+/// plain path outside the masks keeps its style.
+#[test]
+fn mask_art_that_shares_its_id_in_a_definition_takes_no_other_masks_style() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let members = |doc: &mut Document| {
+        let mut grown = |d: f64| {
+            let effect = fx("path.offsetPath", serde_json::json!({"offset": d}));
+            styled_rect(doc, "Grown", Rect::new(25.0, 20.0, 45.0, 40.0), solid(Color::BLACK), Paint::None, vec![effect])
+        };
+        let (first, mut second, third) = (grown(3.0), grown(9.0), grown(6.0));
+        second.id = first.id;
+        let mut plain = square(doc, Rect::new(0.0, 0.0, 5.0, 5.0), LEAF);
+        plain.id = third.id;
+        [masked_square(doc, first), masked_square(doc, second), masked_square(doc, third), plain]
+    };
+    let art = Vec::from(members(&mut doc));
+    let art = group(&mut doc, art, false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(art) });
+    let art = Vec::from(members(&mut doc).map(Arc::new));
+    let tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Masked", art) });
+    let placed = instance(&mut doc, "Picture", Affine::translate((100.0, 0.0)));
+    doc.insert(Some(layer), usize::MAX, placed).unwrap();
+    let fill = Paint::Pattern { pattern: "Masked".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 60.0)), Appearance::basic(fill, Paint::None, 0.0));
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+    let back = read_back(&doc);
+    let symbol = std::slice::from_ref(&back.symbols.iter().find(|s| s.name == "Picture").expect("the symbol").art);
+    let tile = &back.pattern("Masked").expect("the pattern").art;
+    for (what, art) in [("symbol", symbol), ("pattern", tile.as_slice())] {
+        let (mut masks, mut widths) = (vec![], vec![]);
+        for n in art {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                if let Some(mask) = n.extras().mask.as_ref() {
+                    masks.push(offset_path_of(&mask.art));
+                    widths.push(mask.art.geometric_bounds().unwrap().width());
+                }
+            });
+        }
+        assert_eq!(masks, [None, None, Some(6.0)], "{what}");
+        // Each is grown by its own distance, from the 20 pt of its square.
+        assert!(widths[0] > 21.0 && widths[1] > widths[0] + 1.0, "{what}: {widths:?}");
+    }
 }
 
 /// A gradient with a place of its own that an instance gives scaled point type with an Offset Path runs
