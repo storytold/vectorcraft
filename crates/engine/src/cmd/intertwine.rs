@@ -28,7 +28,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
@@ -440,27 +440,53 @@ fn bare(g: &Node) -> bool {
         && extras == *plain.extras()
 }
 
-/// After objects moved in the Layers panel: each of `placed` (the objects now in place, each with
-/// the container it came from, None for a copy) that is not in the container it came from loses
-/// the areas it was drawn over other members in, so it joins an Intertwine group at no tier and
-/// leaves one as ordinary art. One that left a live object or compound path has its text wrap options
-/// ([`super::textwrap::wrap_to_take_along`]). Then each of `left` (the Intertwine groups objects came
-/// from) that has fewer than two members is taken apart: its one member goes in its place without
-/// areas and with the group's text wrap options, and an empty one is removed. A group with one member
-/// and something of its own ([`bare`]) becomes a plain group of that member instead, keeping its id
-/// and all it has but its visible Pathfinder effects, which do nothing on an Intertwine group. The
+/// An object that a command puts in another place, as [`settle_members`] takes it.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed {
+    id: NodeId,
+    /// The container it came from, `None` for a copy.
+    from: Option<NodeId>,
+    /// The text wrap options it takes along ([`super::textwrap::wrap_to_take_along`]).
+    wrap: Option<TextWrap>,
+}
+
+impl Placed {
+    /// The objects `ids` before they move into container `to`. What they leave is measured here, while
+    /// the objects still count in it, and once for all of them.
+    pub(crate) fn leaving(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Vec<Self> {
+        let mut outlines = HashMap::new();
+        ids.iter()
+            .map(|&id| {
+                let from = d.parent_of(id);
+                Self { id, from, wrap: from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines)) }
+            })
+            .collect()
+    }
+
+    /// A copy, which has the text wrap options it takes along already.
+    pub(crate) fn copy(id: NodeId) -> Self {
+        Self { id, from: None, wrap: None }
+    }
+}
+
+/// After objects moved in the Layers panel: each of `placed` (the objects now in place) that is not in
+/// the container it came from loses the areas it was drawn over other members in, so it joins an
+/// Intertwine group at no tier and leaves one as ordinary art. One that left a live object or compound
+/// path has its text wrap options ([`Placed::leaving`]). Then each of `left` (the Intertwine groups
+/// objects came from) that has fewer than two members is taken apart: its one member goes in its place
+/// without areas and with the group's text wrap options, and an empty one is removed. A group with one
+/// member and something of its own ([`bare`]) becomes a plain group of that member instead, keeping its
+/// id and all it has but its visible Pathfinder effects, which do nothing on an Intertwine group. The
 /// other members keep their areas.
-pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>)], left: &[NodeId]) -> Result<()> {
-    for (id, from) in placed {
+pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId]) -> Result<()> {
+    for Placed { id, from, wrap } in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
             && from.is_none_or(|f| d.parent_of(*id) != Some(f))
         {
             without_areas(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?);
         }
-        if let Some(from) = *from
-            && let Some(wrap) = super::textwrap::wrap_to_take_along(d, *id, from, d.parent_of(*id))
-        {
-            d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(wrap);
+        if wrap.is_some() {
+            d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = *wrap;
         }
     }
     let lone: Vec<NodeId> =

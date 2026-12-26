@@ -161,7 +161,27 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
-    wrap_from_holder(wrap_holder_left(d, id, from, to)?, d.node(id)?)
+    wrap_to_take_along_among(d, id, from, to, &mut HashMap::new())
+}
+
+/// [`wrap_to_take_along`] for one of several objects that leave together. `outlines` keeps the size of
+/// the outline of each object they leave, so that it is measured once.
+pub(crate) fn wrap_to_take_along_among(
+    d: &Document,
+    id: NodeId,
+    from: NodeId,
+    to: Option<NodeId>,
+    outlines: &mut HashMap<NodeId, usize>,
+) -> Option<TextWrap> {
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
+
+    let holder = wrap_holder_left(d, id, from, to)?;
+    let units = wrap_outline_units(d.node(id)?);
+    // An object is no larger than the compound path it was in.
+    let fits = matches!(holder.kind, NodeKind::Compound { .. })
+        || units <= MAX_TAKEN_WRAP
+        || units <= *outlines.entry(holder.id).or_insert_with(|| wrap_outline_units(holder));
+    holder.extras().wrap.filter(|_| fits)
 }
 
 /// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None

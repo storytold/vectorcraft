@@ -800,6 +800,41 @@ mod tests {
         assert_eq!(above_type(&s).1, [(compound, WRAP), (large, WRAP)]);
     }
 
+    /// A path past the outline limit that was drawn in a Live Paint group has the group's text wrap
+    /// options when it leaves the group, whose outline held the path's until then.
+    #[test]
+    fn a_large_path_takes_the_text_wrap_of_the_live_paint_group_it_leaves() {
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        for command in ["layer.move", "layer.merge", "layer.collectInNew", "node.move"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let path = ellipse(&mut s);
+            let group = apply(&mut s, &[path], "livePaint.make", &json!({})).unwrap();
+            let large = s
+                .edit("Draw", |d, _| {
+                    let n = Node::path(d.alloc_id(), zigzag(MAX_TAKEN_WRAP), Appearance::default_art());
+                    let at = d.children(Some(NodeId(group))).map_or(0, Vec::len);
+                    Ok(d.insert(Some(NodeId(group)), at, n)?)
+                })
+                .unwrap()
+                .0;
+            wrap_each(&mut s, &[(group, Some(WRAP))]);
+            assert_eq!((wrap_of(&s, group), wrap_of(&s, large)), (Some(WRAP), None), "{command}");
+
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            let params = match command {
+                "layer.move" => json!({"ids": [large], "target": group, "place": "above"}),
+                "layer.merge" => json!({"ids": [large, layer]}),
+                "layer.collectInNew" => json!({"ids": [large]}),
+                _ => json!({"id": large, "parent": layer}),
+            };
+            run(&mut s, command, params);
+            assert_ne!(s.doc().unwrap().doc.parent_of(NodeId(large)), Some(NodeId(group)), "{command}");
+            assert_eq!((wrap_of(&s, group), wrap_of(&s, large)), (Some(WRAP), Some(WRAP)), "{command}");
+        }
+    }
+
     /// Make Compound Path of a wrapped clip group takes its text wrap options, and none when the paths
     /// it holds are past the outline limit, which its clipping path is not.
     #[test]
