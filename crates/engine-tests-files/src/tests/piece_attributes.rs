@@ -126,7 +126,7 @@ fn data_that_tools_keep_on_a_path_stays_on_the_pieces() {
             linked += usize::from(!a.url.is_empty());
             if matches!(n.kind, NodeKind::Path { .. }) {
                 folded += 1;
-                assert_eq!(a.data, [angle.clone()], "{what}");
+                assert_eq!(a.data, std::slice::from_ref(&angle), "{what}");
                 assert!(a.svg_id.is_none() && a.events.is_empty(), "{what}");
             }
         });
