@@ -5,6 +5,8 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1386,16 +1388,24 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
 /// [`expandable_except`] of object `id` of `d` where it is: as a clipping path or in one
 /// ([`clip_expandable`]), or as ordinary art.
 pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
+    expandable_in(&DrawnFills::of(d), id, skip)
+}
+
+/// [`expandable_at`] of an object of `drawn`.
+pub(super) fn expandable_in(drawn: &DrawnFills, id: NodeId, skip: &[NodeId]) -> bool {
+    let d = drawn.d;
     d.node(id).is_some_and(|n| match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::children).and_then(|ch| ch.first()).is_some_and(|clip| {
             let skipped = |id: &NodeId| skip.contains(id);
-            !skip.contains(&group) && clip_expandable(clip, &skipped) && (!hides_fills(d, clip) || clip_expandable(&drawn_clip(d, clip).0, &skipped))
+            !skip.contains(&group)
+                && clip_expandable(clip, &skipped)
+                && (!hides_fills(d, clip) || clip_expandable(&drawn_clip(drawn, clip).0, &skipped))
         }),
         Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| skip.contains(id)),
         None if !expandable_except(n, skip) => false,
         None if !hides_fills(d, n) => true,
         None => {
-            let unseen = unseen_in(d, n, false);
+            let unseen = drawn.unseen_in(n, false);
             let form = d.expandable_with_open_fills_hidden(n, false, &BAKES, &unseen);
             expandable_except(&form, &skip.iter().chain(&unseen.left).copied().collect::<Vec<_>>())
         }
@@ -1407,17 +1417,44 @@ fn hides_fills(d: &Document, n: &Node) -> bool {
     !d.hides_open_fills() && d.hides_open_fill_of(n.id)
 }
 
-/// Does object `n` of `d` draw nothing because Don't Fill Open Paths hides its fills?
-pub(super) fn only_hidden_fills(d: &Document, n: &Node) -> bool {
-    hides_fills(d, n) && !effects::has_crop_marks(n) && unseen_in(d, n, false).objects.contains(&n.id)
+/// A document with the form that Don't Fill Open Paths draws it in, made once for all the objects that
+/// are looked at, when the first of them needs it.
+pub(super) struct DrawnFills<'a> {
+    d: &'a Document,
+    /// The drawn form, and whether the setting leaves the art of the symbols and patterns alone. That
+    /// art shows in objects that the setting does not change.
+    shown: OnceCell<(Cow<'a, Document>, bool)>,
 }
 
-/// The objects in object `n` of `d`, with what they hold, that Expand Appearance leaves as they are
+impl<'a> DrawnFills<'a> {
+    pub(super) fn of(d: &'a Document) -> Self {
+        Self { d, shown: OnceCell::new() }
+    }
+
+    /// [`unseen_in`] of an object of the document.
+    fn unseen_in(&self, n: &Node, clip: bool) -> open_fills::Unseen {
+        let d = self.d;
+        let (shown, direct) = self.shown.get_or_init(|| {
+            let shown = d.with_open_fills_hidden();
+            let direct = d.symbols.iter().zip(&shown.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art))
+                && d.patterns.iter().zip(&shown.patterns).all(|(a, b)| a.art.iter().zip(&b.art).all(|(a, b)| Arc::ptr_eq(a, b)));
+            (shown, direct)
+        });
+        unseen_as_shown((d, shown, *direct), n, clip)
+    }
+}
+
+/// Does object `n` of `drawn` draw nothing because Don't Fill Open Paths hides its fills?
+pub(super) fn only_hidden_fills(drawn: &DrawnFills, n: &Node) -> bool {
+    hides_fills(drawn.d, n) && !effects::has_crop_marks(n) && drawn.unseen_in(n, false).objects.contains(&n.id)
+}
+
+/// The objects in object `n` of `drawn`, with what they hold, that Expand Appearance leaves as they are
 /// because Don't Fill Open Paths keeps them from drawing.
-pub(super) fn left_unseen(d: &Document, n: &Node) -> HashSet<NodeId> {
+pub(super) fn left_unseen(drawn: &DrawnFills, n: &Node) -> HashSet<NodeId> {
     let mut all = HashSet::new();
-    if hides_fills(d, n) {
-        let left = unseen_in(d, n, false).left;
+    if hides_fills(drawn.d, n) {
+        let left = drawn.unseen_in(n, false).left;
         n.walk(&mut |c| {
             if left.contains(&c.id) {
                 c.walk(&mut |c| {
@@ -1429,10 +1466,11 @@ pub(super) fn left_unseen(d: &Document, n: &Node) -> HashSet<NodeId> {
     all
 }
 
-/// Clipping path `clip` of `d` as Expand Appearance takes it apart
+/// Clipping path `clip` of `drawn` as Expand Appearance takes it apart
 /// ([`Document::expandable_with_open_fills_hidden`]), and what in it only the setting hides.
-fn drawn_clip(d: &Document, clip: &Node) -> (Node, open_fills::Unseen) {
-    let unseen = if hides_fills(d, clip) { unseen_in(d, clip, true) } else { Default::default() };
+fn drawn_clip(drawn: &DrawnFills, clip: &Node) -> (Node, open_fills::Unseen) {
+    let d = drawn.d;
+    let unseen = if hides_fills(d, clip) { drawn.unseen_in(clip, true) } else { Default::default() };
     (d.expandable_with_open_fills_hidden(clip, true, &BAKES, &unseen).into_owned(), unseen)
 }
 
@@ -1611,6 +1649,11 @@ fn expand_as_drawn(
 /// The objects in `n`, an object of `d`, that draw something only without Don't Fill Open Paths, which
 /// is on. `clip`: `n` is a clipping path or in one.
 fn unseen_in(d: &Document, n: &Node, clip: bool) -> open_fills::Unseen {
+    DrawnFills::of(d).unseen_in(n, clip)
+}
+
+/// [`unseen_in`] of an object of a document that is drawn as `shown`. `direct`: see [`DrawnFills`].
+fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, clip: bool) -> open_fills::Unseen {
     /// Does `n` draw anything besides its own Crop Marks?
     fn draws(d: &Document, n: &Node) -> bool {
         // Art at 0% opacity counts: it is there with the setting off too.
@@ -1658,14 +1701,10 @@ fn unseen_in(d: &Document, n: &Node, clip: bool) -> open_fills::Unseen {
             }
         }
     }
-    let shown = d.with_open_fills_hidden();
     let drawn = d.with_open_fills_hidden_in(n);
-    // Art of a symbol or pattern that the setting changes shows in objects that it does not change.
-    let direct = d.symbols.iter().zip(&shown.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art))
-        && d.patterns.iter().zip(&shown.patterns).all(|(a, b)| a.art.iter().zip(&b.art).all(|(a, b)| Arc::ptr_eq(a, b)));
     let mut out = open_fills::Unseen::default();
-    if !(direct && matches!(drawn, std::borrow::Cow::Borrowed(_))) {
-        look((d, &shown, direct), n, &drawn, clip, &mut out);
+    if !(direct && matches!(drawn, Cow::Borrowed(_))) {
+        look((d, shown, direct), n, &drawn, clip, &mut out);
     }
     out
 }
@@ -1701,8 +1740,8 @@ fn without_blank_images(d: &Document, art: &mut Node, own: &Node) {
 }
 
 /// Does a directly targeted clipping path have an expandable appearance?
-pub(super) fn clipping_expandable_at(d: &Document, id: NodeId) -> bool {
-    clip_place(d, id).is_some() && expandable_at(d, id, &[])
+pub(super) fn clipping_expandable_at(drawn: &DrawnFills, id: NodeId) -> bool {
+    clip_place(drawn.d, id).is_some() && expandable_in(drawn, id, &[])
 }
 
 fn can_expand(s: &Session) -> std::result::Result<(), String> {
@@ -1714,7 +1753,12 @@ fn can_expand(s: &Session) -> std::result::Result<(), String> {
     // A dimension selected with the art it measures is left as it is.
     let mut kept = super::dimension::with_their_art(d, &ids);
     kept.extend(super::appearance::design_art_in(d, &ids));
-    if ids.iter().any(|id| expandable_at(d, *id, &kept)) { Ok(()) } else { Err("select (or target) objects whose appearance isn't basic".into()) }
+    let drawn = DrawnFills::of(d);
+    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) {
+        Ok(())
+    } else {
+        Err("select (or target) objects whose appearance isn't basic".into())
+    }
 }
 
 fn is_container(n: &Node) -> bool {
@@ -2331,7 +2375,7 @@ fn expanded_clip_alone(
     let appearance = std::mem::take(&mut g.appearance);
     // The clipping path as Don't Fill Open Paths draws what it paints.
     let clip = g.children()?.first()?.clone();
-    let (mut form, unseen) = drawn_clip(d, &clip);
+    let (mut form, unseen) = drawn_clip(&DrawnFills::of(d), &clip);
     let formed = form != *clip;
     if formed {
         d.name_expandable(&clip, &mut form, &unseen);

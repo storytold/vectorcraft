@@ -93,7 +93,8 @@ pub fn has_appearance(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
-    roots.iter().any(|r| super::effectcmd::expandable_at(&st.doc, *r, &kept))
+    let drawn = super::effectcmd::DrawnFills::of(&st.doc);
+    roots.iter().any(|r| super::effectcmd::expandable_in(&drawn, *r, &kept))
 }
 
 /// The error when `object.expand` changes nothing and left nothing as it was because of a stroke, a
@@ -217,9 +218,10 @@ struct Expandable {
 impl Expandable {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
         let mut e = Self::default();
+        let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {
-            e.add(d, n);
-            e.effects |= super::effectcmd::clipping_expandable_at(d, n.id);
+            e.add(d, &drawn, n);
+            e.effects |= super::effectcmd::clipping_expandable_at(&drawn, n.id);
         }
         let own = [e.fill, e.stroke, e.gradient];
         // The Fill and Stroke options also reach the art of the symbol instances that Object
@@ -232,9 +234,9 @@ impl Expandable {
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
             let mut a = Self::default();
             if !inst.extras().symbol_overrides.is_empty() {
-                a.add(d, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst));
+                a.add(d, &drawn, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst));
             } else if seen.insert(symbol.clone()) {
-                a.add(d, &sym.art);
+                a.add(d, &drawn, &sym.art);
             }
             e.fill |= a.fill;
             e.gradient |= a.gradient;
@@ -244,8 +246,8 @@ impl Expandable {
         e
     }
 
-    /// Adds what `n` and the nodes under it hold.
-    fn add(&mut self, d: &Document, n: &Node) {
+    /// Adds what `n` and the nodes under it hold. `drawn` is of `d`.
+    fn add(&mut self, d: &Document, drawn: &super::effectcmd::DrawnFills, n: &Node) {
         let e = self;
         // The members that a Pathfinder operation joins fill their open paths. A symbol's art is not
         // in the document's layers, so they are found from `n`.
@@ -259,7 +261,7 @@ impl Expandable {
                 }
             });
         }
-        let left = super::effectcmd::left_unseen(d, n);
+        let left = super::effectcmd::left_unseen(drawn, n);
         n.walk(&mut |c| {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));

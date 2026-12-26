@@ -669,6 +669,10 @@ fn own_paints(
         if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0) {
             continue;
         }
+        // Don't Fill Open Paths leaves nothing of a group's own fill when all its members are open.
+        if vectorcraft_doc::open_fills::fills_nothing(n, item) {
+            continue;
+        }
         for name in label(item.paint()) {
             if shaped.as_ref().is_none_or(|s| s.contains(&name)) && !out.contains(&name) {
                 out.push(name);

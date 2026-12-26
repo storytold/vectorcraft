@@ -1192,7 +1192,8 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if !background && !roots.is_empty() {
         // An image without a background would hold nothing of these, and take their hidden fills.
-        roots.retain(|id| st.doc.node(*id).is_none_or(|n| !super::effectcmd::only_hidden_fills(&st.doc, n)));
+        let drawn = super::effectcmd::DrawnFills::of(&st.doc);
+        roots.retain(|id| st.doc.node(*id).is_none_or(|n| !super::effectcmd::only_hidden_fills(&drawn, n)));
         if roots.is_empty() {
             return Err(bad(C, "Don't Fill Open Paths hides the fills, and nothing else would be drawn"));
         }

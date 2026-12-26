@@ -700,6 +700,28 @@ fn the_eraser_leaves_nothing_of_a_ring_beside_an_open_path() {
     assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
 }
 
+/// Under the painted stroke of a group, the Eraser cuts a path of open and closed subpaths as an outline,
+/// with the setting on or off: a marquee inside the square makes no hole for that stroke to go around.
+#[test]
+fn the_eraser_makes_no_hole_in_a_mixed_path_under_a_stroke_of_its_group() {
+    for setting in [false, true] {
+        let mut s = session();
+        let id = filled(&mut s, MIXED);
+        let group = grouped(&mut s, &[id]);
+        s.edit("t", |d, _| {
+            let black = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 2.0);
+            d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Stroke(black));
+            Ok(())
+        })
+        .unwrap();
+        set(&mut s, setting);
+        run(&mut s, "select.none", json!({}));
+        let before = paths(doc(&s));
+        run(&mut s, "path.eraseRegion", json!({"rect": [20, 20, 10, 10]}));
+        assert_eq!(paths(doc(&s)), before, "setting {setting}");
+    }
+}
+
 /// Live Paint colors its faces from closed paths, so an open path gives none with the setting on or off.
 #[test]
 fn live_paint_takes_no_color_from_an_open_path() {
@@ -817,7 +839,7 @@ fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
     let red = || AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
     // What each makes, and a point in the area that a hidden fill paints.
     type Case = (&'static str, fn(&mut Session, Effect, AppearanceItem) -> NodeId, Point);
-    let cases: [Case; 8] = [
+    let cases: [Case; _] = [
         (
             "a path with Crop Marks around it",
             |s, _, _| {
@@ -1143,7 +1165,7 @@ fn images(s: &Session) -> usize {
 /// Art that a hidden fill alone would paint, with effects that Expand Appearance bakes or makes images
 /// of. Each gives the object to expand.
 type Hidden = (&'static str, fn(&mut Session) -> NodeId);
-const HIDDEN: [Hidden; 9] = [
+const HIDDEN: &[Hidden] = &[
     ("a blurred path", |s| {
         let id = filled(s, BENT);
         own_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
@@ -1547,6 +1569,30 @@ fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
         set(&mut s, setting);
         run(&mut s, "select.set", json!({"ids": [id.0]}));
         assert_eq!([json!({}), json!({"selectionOnly": true})].map(|p| count(&mut s, p)), [want; 2], "setting {setting}");
+    }
+}
+
+/// Document Info leaves out the gradient fill of a group whose members are all open paths, and counts
+/// it when one of them is closed.
+#[test]
+fn document_info_leaves_out_the_fill_of_a_group_of_open_paths() {
+    for (what, member, want) in [("open members", "M10 60 L30 60 L30 80", 0), ("a closed member", "M10 60 L30 60 L30 80 L10 80 Z", 1)] {
+        let mut s = session();
+        let ids = [BENT, member].map(|d| filled(&mut s, d));
+        run(&mut s, "paint.setFill", json!({"ids": [ids[0].0], "gradient": {"kind": "linear"}}));
+        let gradient = doc(&s).node(ids[0]).unwrap().appearance.items.iter().find(|i| matches!(i, AppearanceItem::Fill(_))).unwrap().clone();
+        run(&mut s, "paint.setFill", json!({"none": true, "ids": [ids[0].0, ids[1].0]}));
+        let group = grouped(&mut s, &ids);
+        s.edit("t", |d, _| {
+            d.node_mut(group).unwrap().appearance.items.push(gradient);
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "select.none", json!({}));
+        let count = |s: &mut Session| run(s, "document.info", json!({}))["gradientObjects"].as_array().unwrap().len();
+        assert_eq!(count(&mut s), 1, "{what}, the setting off");
+        set(&mut s, true);
+        assert_eq!(count(&mut s), want, "{what}, the setting on");
     }
 }
 
