@@ -2410,10 +2410,7 @@ impl SavedFolder {
         let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
         s.plugin_loads = before.into();
         for load in since {
-            if let PluginLoad::Folder(mut folder) = load {
-                folder.cancel();
-                s.finish_plugin_load(PluginLoad::Folder(folder));
-            }
+            s.cancel_plugin_load(load);
         }
         last_folder().take_back(&self.last);
     }

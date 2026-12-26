@@ -1162,6 +1162,7 @@ type PressOptions = (String, Map<String, Value>);
 /// changes of them. [`SavedPrefs::restore`] puts them back.
 pub(crate) struct SavedPrefs {
     prefs: Prefs,
+    pdf_presets: crate::store::SavedPdfPresets,
     /// The options the tools have and did not store in the preferences yet
     /// ([`Session::unstored_tool_options`]): commands that choose another tool or document store them.
     tool_options: Vec<(&'static str, Map<String, Value>)>,
@@ -1185,6 +1186,7 @@ impl SavedPrefs {
     pub(crate) fn of(s: &Session) -> Self {
         Self {
             prefs: s.prefs.clone(),
+            pdf_presets: crate::store::SavedPdfPresets::save(s.setter),
             tool_options: s.unstored_tool_options(),
             press_options: (s.press_options.clone(), s.press_options_stored),
             resets: s.prefs_resets.clone(),
@@ -1225,7 +1227,7 @@ impl SavedPrefs {
         if s.prefs.trace_presets != was.trace_presets {
             s.trace_preset_changes.replaced();
         }
-        s.put_back_pdf_presets(&was.pdf_presets);
+        self.pdf_presets.restore();
         s.follow_prefs(&was);
         self.shared.take_back(s);
         self.plugin_folder.put_back(s);

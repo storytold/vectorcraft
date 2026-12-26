@@ -20061,7 +20061,8 @@ the preset's own settings; `newName` renames it; built-in presets are read-only;
 is refused);
 `pdf.preset.delete {name}` deletes one. `pdf.preset.export {names?, path?}` writes them as a `.vcpdfpresets` JSON file
 (without `path` it returns `data`), and `pdf.preset.import {path? | data? | dataBase64?, replace?}` adds a file's
-presets (names in use get a number unless `replace`). Saved presets work as `preset`
+presets (names in use get a number unless `replace`). A preset that takes over 1 MB as a file is refused by both `save`
+and `import`. Saved presets work as `preset`
 in `document.exportPdf`, `document.pdfSettings`, `document.export`/`serialize` with format `pdf` and `.ai` saves.
 They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike (see
 [What a headless session remembers](#what-a-headless-session-remembers)).

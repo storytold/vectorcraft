@@ -99,6 +99,124 @@ fn preset_files_another_session_changed_since_are_not_put_back() {
     assert_eq!(read("Own"), own, "no one else changed it, so it is as it was");
 }
 
+fn save_proof(s: &mut Session, description: &str) {
+    s.execute("pdf.preset.save", &json!({"name": "Proof", "description": description})).unwrap();
+}
+
+#[test]
+fn a_failed_batch_restores_the_newer_preset_file_from_another_session() {
+    let root = fresh_dir("rollback-newer-preset");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    save_proof(&mut a, "original");
+    b.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut b, "newer");
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let mut newer = std::fs::read(&path).unwrap();
+    newer.push(b'\n');
+    std::fs::write(&path, &newer).unwrap();
+
+    let steps = json!([
+        {"command": "pdf.preset.save", "params": {"name": "Proof", "description": "after"}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    a.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+    assert_eq!(a.prefs.pdf_presets[0].description, "original");
+    assert_eq!(std::fs::read(path).unwrap(), newer);
+}
+
+/// Overlapping snapshots restore the file from before either session wrote it, in either order.
+#[test]
+fn overlapping_preset_rollbacks_restore_the_original_file() {
+    for first_rolls_back_first in [true, false] {
+        let root = fresh_dir("rollback-overlapping-presets");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        save_proof(&mut a, "original");
+        b.attach_pdf_preset_store(dir.clone());
+        let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+        let original = std::fs::read(&path).unwrap();
+        let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+        let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+        save_proof(&mut a, "first");
+        let first = std::fs::read(&path).unwrap();
+        save_proof(&mut b, "second");
+        let second = std::fs::read(&path).unwrap();
+
+        if first_rolls_back_first {
+            saved_a.restore(&mut a);
+            assert_eq!(std::fs::read(&path).unwrap(), second);
+            saved_b.restore(&mut b);
+        } else {
+            saved_b.restore(&mut b);
+            assert_eq!(std::fs::read(&path).unwrap(), first);
+            saved_a.restore(&mut a);
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+}
+
+#[test]
+fn preset_rollback_keeps_a_write_between_two_of_its_own() {
+    let root = fresh_dir("rollback-between-preset-writes");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    b.attach_pdf_preset_store(dir.clone());
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "first");
+    let committed = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    save_proof(&mut b, "theirs");
+    drop(committed);
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let theirs = std::fs::read(&path).unwrap();
+    save_proof(&mut a, "last");
+
+    saved.restore(&mut a);
+    assert_eq!(std::fs::read(path).unwrap(), theirs);
+}
+
+#[test]
+fn dropping_a_nested_snapshot_keeps_its_writes_for_outer_rollback() {
+    let root = fresh_dir("rollback-nested-presets");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let original = std::fs::read(&path).unwrap();
+    let outer = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "outer");
+    let inner = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "inner");
+    drop(inner);
+
+    outer.restore(&mut a);
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn preset_rollback_holds_the_file_lock_between_checking_and_writing() {
+    let root = fresh_dir("rollback-preset-lock");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(root.join("PDF Presets"));
+    save_proof(&mut a, "original");
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "changed");
+
+    // Another thread tries the lock, as another window's session would.
+    crate::store::BEFORE_PRESET_RESTORE.set(Some(Box::new(|| {
+        let free = std::thread::spawn(|| crate::store::PDF_PRESET_FILES.try_lock().is_ok()).join().unwrap();
+        assert!(!free, "another session can save the preset between the check and the write");
+    })));
+    saved.restore(&mut a);
+    assert!(crate::store::BEFORE_PRESET_RESTORE.take().is_none());
+}
+
 #[test]
 fn a_rename_that_cannot_be_written_keeps_the_preset_under_its_old_name() {
     let root = fresh_dir("rename-fails");
@@ -124,6 +242,9 @@ fn a_rename_that_only_changes_case_keeps_one_file() {
     let mut a = Session::new();
     a.attach_pdf_preset_store(dir.clone());
     a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    let old = format!("{}.vcpdfpresets", file_stem("Web"));
+    let before = std::fs::read(dir.join(&old)).unwrap();
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
     a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB", "description": "renamed"})).unwrap();
 
     let mut b = Session::new();
@@ -131,6 +252,109 @@ fn a_rename_that_only_changes_case_keeps_one_file() {
     assert_eq!(saved_names(&mut b), ["WEB"]);
     assert_eq!(b.prefs.pdf_presets[0].description, "renamed");
     assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))]);
+
+    saved.restore(&mut a);
+    assert_eq!(std::fs::read(dir.join(&old)).unwrap(), before);
+    assert_eq!(file_names(&dir), [old]);
+}
+
+/// Two sessions that each changed only the case of a preset's name, and take that back in either
+/// order, leave the file under its first name.
+#[test]
+fn overlapping_case_renames_go_back_to_the_first_name() {
+    for first_rolls_back_first in [true, false] {
+        let root = fresh_dir("rollback-overlapping-case");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+        let first = format!("{}.vcpdfpresets", file_stem("Web"));
+        let before = std::fs::read(dir.join(&first)).unwrap();
+        let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+        a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+        b.attach_pdf_preset_store(dir.clone());
+        let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "newName": "web"})).unwrap();
+
+        if first_rolls_back_first {
+            saved_a.restore(&mut a);
+            assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("web"))]);
+            saved_b.restore(&mut b);
+        } else {
+            saved_b.restore(&mut b);
+            assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))]);
+            saved_a.restore(&mut a);
+        }
+        assert_eq!(file_names(&dir), [first.clone()]);
+        assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
+    }
+}
+
+/// A session deletes a preset under the name it had before another session changed its case: taking
+/// both back leaves the preset as it was, also where the two names are one file.
+#[test]
+fn a_delete_under_the_old_case_goes_back_to_the_first_preset() {
+    let root = fresh_dir("rollback-case-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    let first = format!("{}.vcpdfpresets", file_stem("Web"));
+    let before = std::fs::read(dir.join(&first)).unwrap();
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.execute("pdf.preset.delete", &json!({"name": "Web"})).unwrap();
+
+    saved_a.restore(&mut a);
+    saved_b.restore(&mut b);
+    assert_eq!(file_names(&dir), [first.clone()]);
+    assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
+}
+
+/// Where file names keep case apart, a rename that replaced a file another session added and took back
+/// does not bring that file back.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_case_rename_taken_back_does_not_bring_a_canceled_file_back() {
+    let root = fresh_dir("rollback-case-replaced");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    b.attach_pdf_preset_store(dir.clone());
+    b.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    let first = format!("{}.vcpdfpresets", file_stem("Web"));
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    a.execute("pdf.preset.save", &json!({"name": "WEB", "description": "theirs"})).unwrap();
+    b.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+
+    saved_a.restore(&mut a);
+    saved_b.restore(&mut b);
+    assert_eq!(file_names(&dir), [first]);
+}
+
+/// Where file names keep case apart, a preset another session saved under the old name meanwhile stays
+/// when the rename is taken back, and the renamed file goes.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_case_rename_taken_back_leaves_a_file_saved_under_the_old_name() {
+    let root = fresh_dir("rollback-case-both");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.execute("pdf.preset.save", &json!({"name": "Web", "description": "theirs"})).unwrap();
+    let old = format!("{}.vcpdfpresets", file_stem("Web"));
+    let theirs = std::fs::read(dir.join(&old)).unwrap();
+
+    saved.restore(&mut a);
+    assert_eq!(file_names(&dir), [old.clone()]);
+    assert_eq!(std::fs::read(dir.join(old)).unwrap(), theirs);
 }
 
 fn file_names(dir: &std::path::Path) -> Vec<String> {
@@ -238,6 +462,46 @@ fn a_saved_preset_replaces_an_oversized_file_in_its_place() {
 
     a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), saved);
+}
+
+/// The store does not read a preset file over the limit, so saving or importing such a preset is an
+/// error, and the saved one stays.
+#[test]
+fn a_preset_too_large_for_the_store_is_refused() {
+    let root = fresh_dir("oversized-save");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let original = std::fs::read(&path).unwrap();
+    let exported = a.execute("pdf.preset.export", &json!({"names": ["Proof"]})).unwrap();
+    let oversized = "x".repeat(usize::try_from(MAX_PRESET_FILE).unwrap());
+    let large = exported["data"].as_str().unwrap().replace("original", &oversized);
+
+    a.execute("pdf.preset.save", &json!({"name": "Proof", "description": oversized})).unwrap_err();
+    a.execute("pdf.preset.import", &json!({"data": large, "replace": true})).unwrap_err();
+    assert_eq!(a.prefs.pdf_presets[0].description, "original");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+/// A failed batch that saved a preset over a file the store can't read leaves no preset there.
+#[test]
+fn a_preset_saved_over_an_unreadable_file_goes_with_its_batch() {
+    let root = fresh_dir("rollback-unreadable-preset");
+    let dir = root.join("PDF Presets");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    std::fs::write(&path, vec![b' '; usize::try_from(MAX_PRESET_FILE).unwrap() + 1]).unwrap();
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "added");
+    assert!(std::fs::read(&path).unwrap().len() < usize::try_from(MAX_PRESET_FILE).unwrap());
+
+    saved.restore(&mut a);
+    assert_eq!(saved_names(&mut a), [""; 0]);
+    assert!(file_names(&dir).is_empty());
 }
 
 #[test]

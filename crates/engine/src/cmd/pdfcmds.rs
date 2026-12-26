@@ -9,6 +9,7 @@ use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_pr
 
 use super::fileio::pdf::{find_preset, resolve};
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, str_param};
+use crate::store::preset_file;
 
 /// The `format` of a PDF presets file, also its extension.
 pub const PRESET_FORMAT: &str = "vcpdfpresets";
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save PDF Preset",
             [],
             None,
-            "{name?: (default: a new \"PDF Preset N\"), newName?: rename it, description?, preset?: the preset to start from (default: the saved preset `name`, else VectorCraft Default), …options of document.exportPdf (but tagged, which no preset keeps)} create or change a saved preset (built-in presets are read-only; passwords are never stored) → {name, created, settings}. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused",
+            "{name?: (default: a new \"PDF Preset N\"), newName?: rename it, description?, preset?: the preset to start from (default: the saved preset `name`, else VectorCraft Default), …options of document.exportPdf (but tagged, which no preset keeps)} create or change a saved preset (built-in presets are read-only; passwords are never stored) → {name, created, settings}. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused, and so is a preset that takes over 1 MB as a file",
             always,
             save
         ),
@@ -65,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import PDF Presets",
             [],
             None,
-            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones → {imported: [names]}",
+            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones → {imported: [names]}. A file with a preset that takes over 1 MB on its own is refused",
             always,
             import
         ),
@@ -154,6 +155,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
+    preset_file(&preset).map_err(|e| bad(C, format!("`{name}` can't be kept: {e}")))?;
     s.store_pdf_preset(old_name.as_deref(), &preset);
     let changed = match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
         Some(slot) if *slot == preset => false,
@@ -226,6 +228,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // Values a hand-edited file may carry are refused as the export options refuse them.
     for q in &file.presets {
         q.settings.check_values().map_err(|e| bad(C, format!("`{}`: {e}", q.name)))?;
+        preset_file(q).map_err(|e| bad(C, format!("`{}` can't be kept: {e}", q.name)))?;
     }
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a PDF presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));

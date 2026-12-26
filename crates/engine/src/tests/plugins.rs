@@ -899,6 +899,36 @@ fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
     assert_eq!((&listed["folder"]["loading"], &listed["folder"]["loaded"]), (&Value::Null, &json!([loading])), "{listed}");
 }
 
+#[test]
+fn folder_rollback_does_not_wait_for_the_plugin_store() {
+    if !in_own_process("folder_rollback_does_not_wait_for_the_plugin_store") {
+        return;
+    }
+    let (before, canceled) = ("test.engine.rollbacklock.before", "test.engine.rollbacklock.canceled");
+    let (before_folder, _) = store_with("plugin-rollback-lock-before", before);
+    let (canceled_folder, _) = store_with("plugin-rollback-lock-canceled", canceled);
+    let store = crate::tests_links::Folder::new("plugin-rollback-locked-store");
+    let mut s = other_process(store.0.clone());
+    s.load_plugins_in_background(true);
+    run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": before_folder.0.display().to_string()}}));
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&s);
+    s.prefs.plugins_folder = canceled_folder.0.display().to_string();
+    crate::cmd::plugin::sync_prefs(&mut s);
+    assert_eq!(s.plugin_loads.len(), 2);
+
+    let holder = other_process(store.0.clone());
+    let turn = holder.plugin_store_turn().unwrap();
+    crate::store::WHILE_STORE_LOCKED.set(Some(Box::new(move || drop(turn))));
+    saved.restore(&mut s);
+    assert!(crate::store::WHILE_STORE_LOCKED.take().is_some(), "folder rollback waited for the plug-in store");
+
+    assert_eq!(s.plugin_loads.len(), 1);
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert_eq!(listed["folder"]["loaded"], json!([before]), "{listed}");
+    assert!(vectorcraft_plugins::registry::get(canceled).is_none());
+    assert!(vectorcraft_plugins::registry::remove(before));
+}
+
 /// Two sessions that both set the plug-ins folder and both take their preferences back leave no folder
 /// reported, whichever goes back first: the one that goes back last doesn't bring the other's back.
 #[test]

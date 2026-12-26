@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
+use vectorcraft_doc::process_setting::Setter;
 use vectorcraft_pdf::{APP, PdfPreset, builtin_preset};
 use vectorcraft_plugins::loader::{Job, Loads};
 use vectorcraft_plugins::permissions::GrantToken;
@@ -59,7 +60,7 @@ pub mod grant_keys;
 
 /// Files read from one store folder, at most (the rest are ignored).
 pub const MAX_STORE_FILES: usize = 1000;
-/// The largest PDF presets file read (a preset is a few kilobytes).
+/// The largest PDF presets file read or written by the store (a preset is a few kilobytes).
 pub const MAX_PRESET_FILE: u64 = 1 << 20;
 /// The largest ICC profile file read or loaded (CMYK profiles with large tables are a few MB).
 pub const MAX_PROFILE_FILE: u64 = 32 << 20;
@@ -804,6 +805,9 @@ thread_local! {
     /// Tests: writing the `.delete` file beside a folder about to be deleted ([`delete_aside`])
     /// fails on this thread, as on a full volume.
     pub(crate) static MARKER_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: runs once on this thread when a rollback has checked a PDF preset's file and before it
+    /// changes the file.
+    pub(crate) static BEFORE_PRESET_RESTORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: runs once on this thread when locking the plug-in store ([`lock_store`]) finds it
     /// locked and waits.
     pub(crate) static WHILE_STORE_LOCKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -815,18 +819,17 @@ thread_local! {
     pub(crate) static AFTER_SETTINGS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The name and the bytes of the file the store holds `preset` in, without its passwords.
-fn preset_file(preset: &PdfPreset) -> Option<(String, Vec<u8>)> {
+/// The name and the bytes of the file the store holds `preset` in, without its passwords. A preset
+/// whose file would be larger than [`MAX_PRESET_FILE`] is an error: the store would not read it back.
+pub(crate) fn preset_file(preset: &PdfPreset) -> Result<(String, Vec<u8>), String> {
     let mut clean = preset.clone();
     clean.settings.clear_passwords();
     let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
-    match serde_json::to_vec_pretty(&PresetFile::new(vec![clean])) {
-        Ok(bytes) => Some((file, bytes)),
-        Err(e) => {
-            log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
-            None
-        }
+    let bytes = serde_json::to_vec_pretty(&PresetFile::new(vec![clean])).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PRESET_FILE {
+        return Err(too_large(MAX_PRESET_FILE));
     }
+    Ok((file, bytes))
 }
 
 /// Remove `dir/file` → whether it is gone; a file that isn't there is what was wanted.
@@ -846,6 +849,261 @@ fn take(dir: &Path, file: &str) -> bool {
             false
         }
         _ => true,
+    }
+}
+
+/// Held by this process's sessions while one of them changes a PDF preset's file, or checks the file
+/// and puts it back.
+pub(crate) static PDF_PRESET_FILES: Mutex<PdfPresetJournal> = Mutex::new(PdfPresetJournal { changes: Vec::new(), last: 0, open: Vec::new() });
+
+/// The changes that sessions made to PDF preset files, each while its session keeps a
+/// [`SavedPdfPresets`].
+pub(crate) struct PdfPresetJournal {
+    /// Each change with its number and who made it, the oldest first.
+    changes: Vec<(u64, Setter, PdfPresetChange)>,
+    /// The number of the last change.
+    last: u64,
+    /// Whose each [`SavedPdfPresets`] kept is.
+    open: Vec<Setter>,
+}
+
+/// A time that a session can take its changes of the PDF preset store's files back to.
+pub(crate) struct SavedPdfPresets {
+    setter: Setter,
+    /// The number of the last change recorded by then.
+    last: u64,
+}
+
+/// One change of a file in the PDF preset store.
+struct PdfPresetChange {
+    dir: PathBuf,
+    file: String,
+    /// The file's bytes before the change; `None`: there was no file.
+    before: Option<Vec<u8>>,
+    /// The bytes the change left; `None`: it removed the file.
+    after: Option<Vec<u8>>,
+    /// The name a rename that only changed the case took the file from, and the bytes of the file
+    /// that had the new name beside it, on a volume that tells the two names apart.
+    moved_from: Option<(String, Option<Vec<u8>>)>,
+}
+
+impl PdfPresetJournal {
+    /// Adds a change to the end of the open journal.
+    fn record(&mut self, setter: Setter, change: PdfPresetChange) {
+        self.last += 1;
+        self.changes.push((self.last, setter, change));
+    }
+}
+
+impl SavedPdfPresets {
+    /// Records changes while this snapshot is kept.
+    pub(crate) fn save(setter: Setter) -> Self {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        journal.open.push(setter);
+        Self { setter, last: journal.last }
+    }
+
+    /// Takes back this session's changes since the snapshot, the last one first. A later change
+    /// that started from one of them now starts from what came before it.
+    pub(crate) fn restore(self) {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let first = journal.changes.partition_point(|(number, _, _)| *number <= self.last);
+        for i in (first..journal.changes.len()).rev() {
+            if journal.changes[i].1 != self.setter {
+                continue;
+            }
+            let (_, _, change) = journal.changes.remove(i);
+            // A rename that replaced the file this change left replaces what came before it instead.
+            for (_, _, next) in &mut journal.changes[i..] {
+                if next.dir == change.dir
+                    && next.file == change.file
+                    && let Some((_, replaced)) = &mut next.moved_from
+                    && replaced.is_some()
+                    && *replaced == change.after
+                {
+                    replaced.clone_from(&change.before);
+                }
+            }
+            // Names that differ only in case can be one file. Two files hold their own names, so their
+            // bytes differ.
+            let name = change.file.to_lowercase();
+            if let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| {
+                let from = next.moved_from.as_ref().map_or(&next.file, |(old, _)| old);
+                next.dir == change.dir && from.to_lowercase() == name && next.before == change.after
+            }) {
+                next.before = change.before;
+                if let Some((from, replaced)) = change.moved_from {
+                    let replaced = next.moved_from.take().map_or(replaced, |(_, replaced)| replaced);
+                    next.moved_from = (from != next.file).then_some((from, replaced));
+                }
+            } else {
+                change.restore();
+            }
+        }
+    }
+}
+
+impl Drop for SavedPdfPresets {
+    /// The changes of a session that keeps no other one can't be taken back any more.
+    fn drop(&mut self) {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = journal.open.iter().position(|setter| *setter == self.setter) {
+            journal.open.swap_remove(i);
+        }
+        if !journal.open.contains(&self.setter) {
+            journal.changes.retain(|(_, setter, _)| *setter != self.setter);
+        }
+    }
+}
+
+/// The bytes of `dir/file`, `None` when it isn't there. An error (not a plain file, or larger than
+/// [`MAX_PRESET_FILE`]) is logged.
+fn preset_before(dir: &Path, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = dir.join(file);
+    let read = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => read_capped_plain(&path, MAX_PRESET_FILE).map(Some),
+    };
+    read.inspect_err(|e| log::warn!("can't read {}: {e}", path.display()))
+}
+
+/// The names in `dir` of the preset that `file` is named for: the ones with its hash ([`file_stem`]),
+/// however the case or the volume spells the rest. A folder that can't be listed is logged and has none.
+fn preset_spellings(dir: &Path, file: &str) -> Vec<String> {
+    let ending = |name: &str| name.rsplit_once('-').map(|(_, ending)| ending.to_string());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("can't list {}: {e}", dir.display());
+            return vec![];
+        }
+    };
+    let names = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| ending(name) == ending(file)).collect()
+}
+
+/// Renames `dir/from` to `to` → whether it did. A failure is logged.
+fn rename_preset(dir: &Path, from: &str, to: &str) -> bool {
+    if let Err(e) = std::fs::rename(dir.join(from), dir.join(to)) {
+        log::warn!("can't rename {} to {to}: {e}", dir.join(from).display());
+        return false;
+    }
+    true
+}
+
+impl PdfPresetChange {
+    /// Takes the change back when the file still holds what it left.
+    fn restore(self) {
+        let Self { dir, file, before, after, moved_from } = self;
+        let path = dir.join(&file);
+        let current = match &after {
+            Some(bytes) => match std::fs::symlink_metadata(&path) {
+                Ok(_) => match open_plain(&path) {
+                    Ok(old) => holds(old, bytes),
+                    Err(e) => {
+                        log::warn!("can't put back {}: {e}", path.display());
+                        false
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    log::warn!("can't put back {}: {e}", path.display());
+                    false
+                }
+            },
+            None => std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        };
+        if !current {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(check) = BEFORE_PRESET_RESTORE.take() {
+            check();
+        }
+        if let Some((old, replaced)) = moved_from {
+            let names = preset_spellings(&dir, &file);
+            // A single name is the file itself, however the volume spells it. Another file that has the
+            // old name was saved since and stays.
+            let old_free = !names.contains(&old) || (after.is_some() && names.len() == 1);
+            match before {
+                Some(bytes) if old_free && after.is_some() => {
+                    if !rename_preset(&dir, &file, &old) {
+                        return;
+                    }
+                    if !put(&dir, &old, &bytes) {
+                        rename_preset(&dir, &old, &file);
+                        return;
+                    }
+                }
+                Some(bytes) if old_free => {
+                    put(&dir, &old, &bytes);
+                }
+                _ if after.is_some() && replaced.is_none() => {
+                    take(&dir, &file);
+                }
+                _ => {}
+            }
+            if let Some(bytes) = replaced {
+                put(&dir, &file, &bytes);
+            }
+        } else if let Some(bytes) = before {
+            put(&dir, &file, &bytes);
+        } else {
+            take(&dir, &file);
+        }
+    }
+}
+
+/// Writes `after` to `dir/file`, or removes the file when `after` is `None` → whether it did. The
+/// change goes to the open journal. A file that can't be read counts as none there: the store holds no
+/// preset in it.
+fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
+    let before = journal.open.contains(&setter).then(|| preset_before(dir, &file).unwrap_or_default());
+    let saved = match &after {
+        Some(bytes) => put(dir, &file, bytes),
+        None => take(dir, &file),
+    };
+    if saved
+        && let Some(before) = before
+        && before != after
+    {
+        journal.record(setter, PdfPresetChange { dir: dir.to_path_buf(), file, before, after, moved_from: None });
+    }
+    saved
+}
+
+/// Writes `bytes` to the file `old` and renames it to `file`, a name that differs only in case. When
+/// the rename fails, the old file gets its content back.
+///
+/// Names equal in any case get file names that differ only in case. A file system that ignores case
+/// holds them as one file, which removing the old name would delete.
+fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
+    let Ok(Some(before)) = preset_before(dir, old) else {
+        change_preset_file(dir, file, Some(bytes), journal, setter);
+        return;
+    };
+    let recorded = journal.open.contains(&setter);
+    let mut moved_from = None;
+    if recorded {
+        let names = preset_spellings(dir, &file);
+        // The name the file has in the folder: a file system that ignores case can have it in another
+        // one than `old`.
+        let original = if let [name] = names.as_slice() { name.clone() } else { old.to_string() };
+        if original != file {
+            let replaced = if names.contains(&file) { preset_before(dir, &file).unwrap_or_default() } else { None };
+            moved_from = Some((original, replaced));
+        }
+    }
+    if !put(dir, old, &bytes) {
+        return;
+    }
+    if !rename_preset(dir, old, &file) {
+        put(dir, old, &before);
+        return;
+    }
+    if recorded {
+        journal.record(setter, PdfPresetChange { dir: dir.to_path_buf(), file, before: Some(before), after: Some(bytes), moved_from });
     }
 }
 
@@ -870,86 +1128,34 @@ impl Session {
 
     /// Write the saved preset `preset` to the store, which held it as `old_name` when that is set
     /// (a rename). A rename writes the new file first and removes the old one only when that write
-    /// succeeded: after a failed write the store still holds the preset under its old name. When
-    /// the two names differ only in case, the old file is written and then renamed to the new name;
-    /// when that rename fails, the old file gets its content back. Without a store, nothing happens.
+    /// succeeded: after a failed write the store still holds the preset under its old name. A rename
+    /// that only changes the case goes through [`change_preset_case`]. Without a store, nothing
+    /// happens.
     pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
         let Some(dir) = &self.pdf_preset_dir else { return };
-        let Some((file, bytes)) = preset_file(preset) else { return };
-        match old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file) {
-            // Names equal in any case get file names that differ only in case. A file system that
-            // ignores case holds them as one file, which removing the old name would delete.
-            Some(old) if old.to_lowercase() == file.to_lowercase() => match read_capped(&dir.join(&old), MAX_PRESET_FILE) {
-                Ok(before) => {
-                    if put(dir, &old, &bytes)
-                        && let Err(e) = std::fs::rename(dir.join(&old), dir.join(&file))
-                    {
-                        log::warn!("can't rename {} to {file}: {e}", dir.join(&old).display());
-                        put(dir, &old, &before);
-                    }
-                }
-                Err(_) => {
-                    put(dir, &file, &bytes);
-                }
-            },
-            Some(old) => {
-                if put(dir, &file, &bytes) {
-                    take(dir, &old);
-                }
+        let (file, bytes) = match preset_file(preset) {
+            Ok(file) => file,
+            Err(e) => {
+                log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
+                return;
             }
-            None => {
-                put(dir, &file, &bytes);
-            }
+        };
+        let old = old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file);
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = old.as_ref().filter(|old| old.to_lowercase() == file.to_lowercase()) {
+            change_preset_case(dir, old, file, bytes, &mut journal, self.setter);
+        } else if change_preset_file(dir, file, Some(bytes), &mut journal, self.setter)
+            && let Some(old) = old
+        {
+            change_preset_file(dir, old, None, &mut journal, self.setter);
         }
     }
 
     /// Remove the preset `name` from the store.
     pub(crate) fn unstore_pdf_preset(&self, name: &str) {
         if let Some(dir) = &self.pdf_preset_dir {
-            take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name)));
-        }
-    }
-
-    /// The saved presets are back as they were before commands that left `was`: so are their files in
-    /// the store. A file that no longer holds what those commands left in it stays as it is: another
-    /// session or program saved or deleted it since.
-    pub(crate) fn put_back_pdf_presets(&self, was: &[PdfPreset]) {
-        let Some(dir) = &self.pdf_preset_dir else { return };
-        let kept = &self.prefs.pdf_presets;
-        // Every file is read before any is written.
-        let as_left = |preset: &PdfPreset| {
-            let Some((file, bytes)) = preset_file(preset) else { return false };
-            let path = dir.join(file);
-            match open_regular_for_read(&path) {
-                Ok(old) => holds(old, &bytes),
-                Err(e) => {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        log::warn!("can't put back {}: {e}", path.display());
-                    }
-                    false
-                }
-            }
-        };
-        let changed: Vec<(&PdfPreset, bool)> = was.iter().filter(|q| !kept.contains(q)).map(|q| (q, as_left(q))).collect();
-        // The names that are gone are removed first: a name that only changed its case can share the
-        // file of the one that comes back.
-        for (preset, as_left) in &changed {
-            if *as_left && !kept.iter().any(|k| k.name == preset.name) {
-                self.unstore_pdf_preset(&preset.name);
-            }
-        }
-        for preset in kept.iter().filter(|q| !was.contains(q)) {
-            // Names equal in any case are one preset, also when the commands changed only the case.
-            let put_back = match changed.iter().find(|(q, _)| q.name.eq_ignore_ascii_case(&preset.name)) {
-                Some((_, as_left)) => *as_left,
-                None => {
-                    let file = format!("{}.{PRESET_FORMAT}", file_stem(&preset.name));
-                    std::fs::symlink_metadata(dir.join(file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                }
-            };
-            if put_back {
-                self.store_pdf_preset(None, preset);
-            }
+            let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            change_preset_file(dir, format!("{}.{PRESET_FORMAT}", file_stem(name)), None, &mut journal, self.setter);
         }
     }
 
@@ -1369,29 +1575,34 @@ impl Session {
     /// then ends as one that finished does for what it installed; a folder's end saves the disabled
     /// list only when the store's turn can be taken without waiting.
     pub fn cancel_plugin_loads(&mut self) {
-        while let Some(mut load) = self.plugin_loads.pop_front() {
-            load.cancel();
-            // A stored load's grants were settled as each module installed: its end writes nothing.
-            if !load.creates_store() {
-                self.end_plugin_load(load, &StoreTurn::unheld());
-                continue;
-            }
-            // Another session changing the plug-ins isn't waited for either: the folder's load then
-            // ends without the store's turn, so the grants of what it installed are still forgotten
-            // and the store isn't written.
-            let Some(held) = crate::cmd::plugin::try_hold_plugin_changes() else {
-                self.end_plugin_load(load, &StoreTurn::unheld());
-                continue;
-            };
-            // A store another window or process is using isn't waited for: the turn then isn't
-            // held, and the folder's end writes nothing to the store.
-            let turn = match self.plugin_dir.as_deref().map(try_lock_store) {
-                Some(Ok(Some(file))) => StoreTurn { lock: Some(file) },
-                _ => StoreTurn::unheld(),
-            };
-            self.end_plugin_load(load, &turn);
-            drop((turn, held));
+        while let Some(load) = self.plugin_loads.pop_front() {
+            self.cancel_plugin_load(load);
         }
+    }
+
+    /// Ends a load without installing more modules or waiting for the plug-in store.
+    pub(crate) fn cancel_plugin_load(&mut self, mut load: PluginLoad) {
+        load.cancel();
+        // A stored load's grants were settled as each module installed: its end writes nothing.
+        if !load.creates_store() {
+            self.end_plugin_load(load, &StoreTurn::unheld());
+            return;
+        }
+        // Another session changing the plug-ins isn't waited for either: the folder's load then
+        // ends without the store's turn, so the grants of what it installed are still forgotten
+        // and the store isn't written.
+        let Some(held) = crate::cmd::plugin::try_hold_plugin_changes() else {
+            self.end_plugin_load(load, &StoreTurn::unheld());
+            return;
+        };
+        // A store another window or process is using isn't waited for: the turn then isn't
+        // held, and the folder's end writes nothing to the store.
+        let turn = match self.plugin_dir.as_deref().map(try_lock_store) {
+            Some(Ok(Some(file))) => StoreTurn { lock: Some(file) },
+            _ => StoreTurn::unheld(),
+        };
+        self.end_plugin_load(load, &turn);
+        drop((turn, held));
     }
 
     /// Waits for `load`'s modules and installs them as they load, in turns on the store, then
