@@ -22247,7 +22247,8 @@ couldn't be decoded and is missing from the image; the files are written all the
 background. The defaults write the page described above.
 
 - HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
-  every image, whatever the next keys say. A slice's own HTML is written as given, so it has to be valid XHTML itself.
+  every image, whatever the next keys say. A No Image slice's own HTML is written as well-formed XML; HTML that cannot be
+  (elements that overlap, say) is written as given, and `warnings` names its slice.
   `tagCase` and `attributeCase` are `lower` (default) or `upper`.
   `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
   without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
