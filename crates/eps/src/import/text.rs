@@ -12,7 +12,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
-use super::cid::{Base, Known};
+use super::cid::{Base, Known, extends_unicode};
 use super::graphics::MAX_APART;
 use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, ps_err};
@@ -1817,7 +1817,8 @@ impl Interp<'_> {
                 c.cid = Some(cid);
             }
         }
-        // The CID → Unicode CMap of each descendant the string uses that the file only names.
+        // Each descendant the string uses that the file only names, with its CID → Unicode CMap. One
+        // without that CMap still sets the characters that a Unicode CMap's codes are.
         let mut tables = std::collections::BTreeMap::new();
         let used = chars.iter().filter(|c| c.base.is_none()).flat_map(|c| std::iter::once(c.font).chain(c.notdef.map(|(font, _)| font)));
         for number in used {
@@ -1829,14 +1830,14 @@ impl Interp<'_> {
                     let d = d.borrow();
                     type_size(self.xf() * outer * em_matrix(&d)).is_some()
                 };
-                slot.insert(if sets { self.missing_cid_unicode(d, &cmap, number)? } else { None });
+                slot.insert(if sets && self.missing_cid_font(d) { Some(self.missing_cid_unicode(d, &cmap, number)?) } else { None });
             }
         }
         let text_for = |font: usize, cid: u32, source: Option<char>| {
             let unicode = tables.get(&font)?.as_ref()?;
             match source {
                 Some(c) => (!c.is_control()).then(|| c.to_string()),
-                None => super::predefined_cmap::cid_text(unicode, cid),
+                None => super::predefined_cmap::cid_text(unicode.as_ref()?, cid),
             }
         };
         let mut glyphs = Vec::with_capacity(chars.len());
@@ -1965,7 +1966,8 @@ impl Interp<'_> {
     /// [`Self::named_cid_type`] when the current font is a CID-keyed font over a CMap whose
     /// mappings to CIDs are known (`Identity-H`, one the file defines) and every character of `s`
     /// is in one CIDFont that the file only names, whose character collection is known: each code
-    /// stands for the characters its CID has in the collection's CID → Unicode CMap. A code whose
+    /// stands for the characters its CID has in the collection's CID → Unicode CMap. The codes a CMap
+    /// takes from a Unicode CMap stand for their characters in any collection. A code whose
     /// CID has none moves the point one em, with a warning. `None` when no code stands for a
     /// character or the characters are in several descendants: [`missing_cid_run`] then gives each
     /// stretch of characters.
@@ -1984,10 +1986,11 @@ impl Interp<'_> {
         };
         // Looking for a descendant's character collection costs about as much as 32 operations.
         self.spend((deps.len() as u64).saturating_mul(32))?;
+        let unicode = extends_unicode(&cmap.borrow());
         let mut missing = false;
         for (i, dep) in deps.iter().enumerate() {
             if let Obj::Dict(d) = dep
-                && self.missing_cid_unicode(d, &cmap, i)?.is_some()
+                && (unicode && self.missing_cid_font(d) || self.missing_cid_unicode(d, &cmap, i)?.is_some())
             {
                 missing = true;
                 break;

@@ -1696,6 +1696,38 @@ fn cmaps_over_predefined_cmaps_keep_their_characters() {
     }
 }
 
+/// A CMap that gives Adobe-Identity leaves the character collection of a CIDFont the file only names
+/// to the CIDFont's name, and to the predefined CMap it extends when the name tells none. A CMap that
+/// gives no collection has that of the predefined CMap.
+#[test]
+fn cmaps_over_predefined_cmaps_with_adobe_identity_take_the_collection_of_the_cidfont() {
+    let info = format!("/CIDSystemInfo {} def", system_info("Identity"));
+    // CID 4559 is 中 in Adobe-GB1, the collection of STSong-Light, and CID 3284 is 日 in Adobe-Japan1.
+    let cases = [(info.as_str(), "STSong-Light", 4559, "中"), (&info, "NotInFile", 3284, "日"), ("", "STSong-Light", 3284, "日")];
+    for (info, font, cid, want) in cases {
+        let cmap = extending_cmap("Own-H", "90ms-RKSJ-H", &format!("{info} 1 begincidchar <42> {cid} endcidchar"));
+        let r = super::tests::read(&format!("{cmap}/X /Own-H [/{font}] composefont 20 scalefont setfont 10 20 moveto (B) show"));
+        assert_eq!(plain_texts(&r), [want], "{info} {font}: {:?}", r.warnings);
+        assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{info} {font}: {:?}", r.warnings);
+    }
+}
+
+/// The codes a CMap takes from a Unicode CMap are the characters, also in a CIDFont the file only
+/// names whose own character collection has no CID to Unicode CMap. A CID the CMap maps itself has no
+/// character there.
+#[test]
+fn cmaps_over_unicode_cmaps_keep_their_characters_in_any_collection() {
+    let font = "/Own << /CIDFontName /Own /CIDFontType 0 /FontType 9 /FontMatrix [0.001 0 0 0.001 0 0]\n\
+                /CIDSystemInfo << /Registry (Test) /Ordering (Shapes) /Supplement 0 >> >> /CIDFont defineresource pop\n";
+    let cases: [(&str, &str, &[&str]); 2] = [("65e50041", "日A", &[]), ("65e50042", "日", &[super::text::MISSING_CID_FONT])];
+    for (hex, want, warnings) in cases {
+        let cmap = extending_cmap("Own-H", "UniJIS-UTF16-H", "1 begincidchar <0042> 3722 endcidchar");
+        let r = super::tests::read(&format!("{cmap}{font}/X /Own-H [/Own] composefont 20 scalefont setfont 10 20 moveto <{hex}> show"));
+        assert_eq!(plain_texts(&r), [want], "{hex}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings).as_slice(), warnings, "{hex}: {:?}", r.warnings);
+    }
+}
+
 /// A CMap over a CMap of the file that extends a predefined one reads its codes through both, the
 /// nearest mapping first. A CMap that has the name of the predefined CMap it extends takes the
 /// predefined one's mappings, and one of that name after it takes those of the first.
