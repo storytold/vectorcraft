@@ -116,11 +116,8 @@ fn a_library_file_that_cannot_be_read_is_not_overwritten() {
 fn a_text_item_names_flow_around_wrap_objects_only_when_lines_move() {
     for (x, moved) in [(150, true), (600, false)] {
         let mut s = session();
-        let id = run(
-            &mut s,
-            "text.create",
-            json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}),
-        )["id"]
+        let id = run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}))
+            ["id"]
             .as_u64()
             .unwrap();
         let art = run(&mut s, "shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100}))["id"].clone();
