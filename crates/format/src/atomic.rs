@@ -1,7 +1,9 @@
 //! [`write_atomic_with`] writes and flushes a temporary file, then renames it over its destination.
 //! A failure while writing or flushing the temporary file leaves the original file unchanged.
 //! On Unix, saves also flush the destination directory after the complete file is written.
-//! An error at that step reports that the file was written.
+//! An error at that step reports that the file was written. A flush that does not answer within two
+//! seconds does not hold the save, which is then reported as done with the directory not known to
+//! be flushed ([`sync_parent`]).
 //! [`write_new_with`] creates a file the same way without ever replacing one.
 //!
 //! Where a folder refuses the temporary file or the rename (some network shares, a file another
@@ -23,6 +25,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use crate::folder_flush::flush_folder;
 
 /// Reports whether a write error identifies a read-only location.
 /// It returns false for recovery errors and for errors flushing a directory after a completed write, including PermissionDenied.
@@ -190,10 +195,14 @@ fn write_checked_in(
             .map_err(|_| io::Error::other(format!("{}: the folder moved while the file was written", target.display())))
     };
     let synced = || {
-        // Opened for reading here: the folder handle above may allow name lookups only.
-        let flushed =
-            rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).and_then(|d| rustix::fs::fsync(&d));
-        flushed.map_err(|e| io::Error::new(io::Error::from(e).kind(), WrittenError { path: now(&name), error: e.into() }))
+        // A second handle to the same open folder: a flush that does not answer in time keeps it.
+        let flushed = dir.try_clone().map(File::from).and_then(|dir| {
+            flush_folder((&dir.metadata()?).into(), move || {
+                // Opened for reading here: the folder handle above may allow name lookups only.
+                Ok(File::from(rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?))
+            })
+        });
+        flushed.map_err(|error| io::Error::new(error.kind(), WrittenError { path: now(&name), error }))
     };
     let open_target = |write: bool| -> io::Result<File> {
         // Opened without `O_CREAT`: a missing target, one removed meanwhile included, is created
@@ -811,15 +820,22 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 }
 
 /// This function flushes the directory containing `path` with `fsync`.
-/// It returns errors from opening or flushing the directory.
+/// It returns errors from opening or flushing the directory when they come within two seconds.
+/// A directory that has not answered by then is `Ok`, as is every further call for it until a flush
+/// of it answers: the files in it are whole, but a power failure or system crash can still undo a
+/// rename or creation that the directory has not stored, and an error that comes later is not reported.
+/// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     if DIRECTORY_SYNC_FAILS.with(std::cell::Cell::get) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory flush failed"));
     }
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    rustix::fs::fsync(&File::open(parent)?).map_err(io::Error::from)
+    let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
+    // Looked up by its path only, as the write into it just did: opening it is what may not answer.
+    // A relative path is not made absolute here: on macOS, `getcwd` opens the working directory.
+    let id = (&std::fs::metadata(&folder)?).into();
+    flush_folder(id, move || File::open(&folder))
 }
 
 /// `Err` wrapping [`vectorcraft_doc::cancel::Cancelled`] when the work running on this thread has

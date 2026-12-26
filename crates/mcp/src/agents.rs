@@ -118,7 +118,12 @@ impl Window {
         stream.set_write_timeout(Some(CALL_TIMEOUT)).map_err(|e| e.to_string())?;
         let mut conn = (BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), stream);
         let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
-        let challenge = round_trip(&mut conn, 0, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}), false)?
+        let unanswered = |e| match e {
+            NoAnswer::Lost(why) => why,
+            NoAnswer::Refused(why) => format!("the window refused the connection: {why}"),
+        };
+        let challenge = round_trip(&mut conn, 0, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}), false)
+            .map_err(unanswered)?
             .map_err(|e| format!("{} refused challenge authentication ({e}); the agent token was not used", self.addr))?;
         let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
         let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
@@ -128,23 +133,63 @@ impl Window {
             return Err(format!("{} could not prove it holds VectorCraft's agent token; nothing was sent to it", self.addr));
         }
         let proof = security::handshake_proof(&self.token, ProofRole::Client, &client_nonce, &server_nonce).map_err(|e| e.to_string())?;
-        round_trip(&mut conn, 0, security::AUTH_METHOD, json!({"proof": proof}), false)?
+        round_trip(&mut conn, 0, security::AUTH_METHOD, json!({"proof": proof}), false)
+            .map_err(unanswered)?
             .map_err(|e| format!("VectorCraft refused the agent token: {e}"))?;
         self.conn = Some(conn);
         Ok(())
     }
+
+    /// Whether a request can be sent now: false before the first connection, once the app closed it
+    /// (one left idle, a restart), and while it holds bytes no request asked for.
+    pub(crate) fn is_usable(&self) -> bool {
+        let Some((reader, stream)) = &self.conn else { return false };
+        if !reader.buffer().is_empty() || stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let probe = stream.peek(&mut [0]);
+        stream.set_nonblocking(false).is_ok() && probe.is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+    }
 }
 
-/// Sends one request and reads the reply with its `id` (lines for other ids are skipped): `Err`
-/// when the connection failed or the call was cancelled while it waited, `Ok(Err)` when the app
-/// answered with an error. With `cancellable`, a cancelled MCP call stops waiting.
+/// Why [`round_trip`] has no answer with its request's `id`.
+enum NoAnswer {
+    /// The connection failed or the call was cancelled: the app may have run the request.
+    Lost(String),
+    /// The app refused the request (a line over its size limit, one it can't parse) or the
+    /// connection (over its connection limit) without an `id`, for the reason given: it ran nothing.
+    Refused(String),
+}
+
+impl From<String> for NoAnswer {
+    fn from(why: String) -> Self {
+        Self::Lost(why)
+    }
+}
+
+/// The app's reason when `reply` is a refusal without an `id` (`ok` is false, and `id` is null or
+/// absent). A success or any other line without an `id` is no refusal.
+fn refusal_without_id(reply: &Value) -> Option<String> {
+    let no_id = reply.get("id").is_none_or(Value::is_null);
+    (no_id && reply.get("ok") == Some(&Value::Bool(false))).then(|| error_text(reply))
+}
+
+/// The `error` of a reply that isn't `ok`.
+fn error_text(reply: &Value) -> String {
+    reply.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_owned()
+}
+
+/// Sends one request and reads the reply with its `id`, or a refusal without one (every other line
+/// is skipped): `Err` when the connection failed, the call was cancelled while it waited or the app
+/// refused it without an `id`, `Ok(Err)` when the app answered with an error. With `cancellable`, a
+/// cancelled MCP call stops waiting.
 fn round_trip(
     conn: &mut (BufReader<TcpStream>, TcpStream),
     id: u64,
     method: &str,
     params: Value,
     cancellable: bool,
-) -> Result<Result<Value, String>, String> {
+) -> Result<Result<Value, String>, NoAnswer> {
     let (reader, writer) = conn;
     let line = json!({"id": id, "method": method, "params": params}).to_string();
     writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).and_then(|()| writer.flush()).map_err(|e| e.to_string())?;
@@ -152,13 +197,16 @@ fn round_trip(
     loop {
         let reply = read_line(reader, deadline, cancellable)?;
         let v: Value = serde_json::from_slice(&reply).map_err(|e| format!("bad reply from the window: {e}"))?;
+        if let Some(why) = refusal_without_id(&v) {
+            return Err(NoAnswer::Refused(why));
+        }
         if v.get("id").and_then(Value::as_u64) != Some(id) {
             continue;
         }
         return Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("result").cloned().unwrap_or(Value::Null))
         } else {
-            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_owned())
+            Err(error_text(&v))
         });
     }
 }
@@ -192,7 +240,9 @@ fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant, cancellable: 
 
 impl Backend for Window {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        if self.conn.is_none() {
+        // Checked before anything is sent: a request written to a connection the app closed can't be
+        // told from one that ran.
+        if !self.is_usable() {
             self.connect().map_err(|e| format!("the VectorCraft window is not reachable: {e}; `{method}`: nothing was sent"))?;
         }
         let id = self.next_id;
@@ -201,8 +251,13 @@ impl Backend for Window {
         let cancellable = vectorcraft_engine::cancel::is_cancellable();
         match round_trip(conn, id, method, params, cancellable) {
             Ok(answer) => answer,
+            // The app closes a connection after most refusals: the next call reconnects.
+            Err(NoAnswer::Refused(why)) => {
+                self.conn = None;
+                Err(format!("the VectorCraft window refused `{method}`: {why}; nothing was run"))
+            }
             // Never sent again: the request may have run. The next call reconnects.
-            Err(e) => {
+            Err(NoAnswer::Lost(e)) => {
                 self.conn = None;
                 if e == "cancelled" {
                     return Err(format!(

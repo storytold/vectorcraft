@@ -88,11 +88,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
-        || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
-    {
+    if dialogs::import_opens::offer(app, name, bytes, path.as_deref(), p) {
         return Ok(Value::Null);
     }
     open_document(app, name, bytes, path, p)
@@ -236,6 +232,13 @@ pub(crate) fn caller_notes_recent(name: &str) -> bool {
 /// before writing over it), else the first note, and keeps the notes in that order for its hover.
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
+    follow_opened(app, r);
+    let notes = open_notes(app, r);
+    crate::dialogs::missing_links::after_open(app, r, notes);
+}
+
+/// The views follow the document just opened (`r`), and Save compares its file with the version read.
+fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
     app.sync_views();
     let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok());
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
@@ -254,8 +257,59 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
             app.saves.known_now(st.uid, Path::new(path));
         }
     }
-    let notes = open_notes(app, r);
-    crate::dialogs::missing_links::after_open(app, r, notes);
+}
+
+/// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
+/// for its profile question or its import options, asked or queued, is being read too. One read as a
+/// template is not: it opens as another document.
+fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
+    app.opening.pending.iter().any(|p| !p.template && same(&p.path))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
+        || dialogs::profile_mismatch::waits_for(app, same)
+        || dialogs::import_opens::waits_for(app, same)
+}
+
+/// Opens the document at `path`, or shows it when it is open, for a program that answers no
+/// question → `document.open`'s result. Where File › Open asks, it opens with `document.open`'s
+/// defaults, the saved import choices and Color Settings' policy. Missing fonts and linked files
+/// are not asked about: the status bar shows the open's notes. A file that opens as no document
+/// ([`opens_as`]) is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
+    vectorcraft_engine::file_access::check_read(path)?;
+    app.session.finish_plugin_loads();
+    // Checked again after the wait, as in [`open_file_with`].
+    vectorcraft_engine::file_access::check_read(path)?;
+    let canonical = std::fs::canonicalize(path).ok();
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+        return Ok(r);
+    }
+    // A second read would open a second copy.
+    if being_read(app, path, canonical.as_deref()) {
+        return Err("the file is already opening".into());
+    }
+    const NO_DOCUMENT: &str = "the file is not a document";
+    // Only a zip's contents tell whether it is a material.
+    if opens_as(path).is_some() && fileio::extension(path) != "zip" {
+        return Err(NO_DOCUMENT.into());
+    }
+    check_import_size(path, false)?;
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+    if opens_as_content(path, &bytes).is_some() {
+        return Err(NO_DOCUMENT.into());
+    }
+    let p = app.session.prefs.with_open_import_choices(&Value::Null);
+    let p = dialogs::import_pdf::with_preferred_text_as(app, p);
+    let update_links = app.session.prefs.update_links == "automatically";
+    let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
+    let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    follow_opened(app, &r);
+    note_recent(app, path);
+    let notes = open_notes(app, &r);
+    show_opened(app, None, notes);
+    Ok(r)
 }
 
 /// Show what an open says in the status bar: `notice`, a line about the document's linked files,
@@ -934,7 +988,7 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
 
 /// Use the engine's content-first decision before reading past the FreeHand limit.
 /// The desktop keeps the same file open so a replacement cannot bypass the probe.
-fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
 }
 
@@ -945,22 +999,34 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     let Some(head) = &app.services.read_head else {
         return read(app, path);
     };
+    if let Some(max) = fileio::importer_probe(path, limit, mode) {
+        let probe = head(path, max + 1)?;
+        // The probe holds the whole file.
+        if probe.len() <= max {
+            return Ok(probe);
+        }
+        if fileio::past_importer_limit(path, &probe, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
+    }
     let bytes = head(path, limit + 1)?;
     if bytes.len() <= limit {
         return Ok(bytes);
     }
     let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
     drop(bytes);
-    if let Some(max) = cap {
+    if let Some(max) = cap.or_else(|| fileio::importer_reach(path, limit, mode)) {
         let bytes = head(path, max + 1)?;
-        if bytes.len() > max {
-            return Err(vectorcraft_plugins::import::too_large().to_string());
-        }
         // A head-only service may have reopened a replaced file.
         if bytes.len() > limit {
             fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
         }
-        return Ok(bytes);
+        if bytes.len() <= max {
+            return Ok(bytes);
+        }
+        if cap.is_some() || fileio::past_importer_limit(path, &bytes, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
     }
     read(app, path)
 }
@@ -1016,12 +1082,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    // A file that waits for its profile question, asked or queued, is being read too.
-    if app.opening.pending.iter().any(|p| same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
-        || dialogs::profile_mismatch::waits_for(app, same)
-    {
+    if being_read(app, path, canonical.as_deref()) {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -1063,11 +1124,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
-            || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
-        {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
@@ -1137,7 +1194,22 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
         assert!(current.is_dirty());
         assert_eq!(current.doc, before);
     }
-    assert_eq!(new_from_path(&mut app, "renamed.bin".into()).unwrap_err(), "the FreeHand file is larger than can be read");
+    for background in [false, true] {
+        let refused = new_from_path(&mut app, "renamed.bin", background).unwrap_err();
+        assert_eq!(refused, "the FreeHand file is larger than can be read");
+        assert!(app.opening.pending.is_empty());
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+    // Picked in File › New from Template…, it is reported as a file that File › Open can't open.
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::asks(&mut app, "file.newFromTemplate");
+    picker.answer(&["renamed.bin"]);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(
+        dialogs::confirm::open_message(&app),
+        Some(("Can't open “renamed.bin”.".into(), "the FreeHand file is larger than can be read".into()))
+    );
     assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
@@ -1199,7 +1271,9 @@ fn material_file_open_in_presentation_reports_the_committed_import_as_success() 
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
 /// a path the open dialog starts in the Templates folder. The browser supplies the picked file's
-/// name and bytes for the same template loader.
+/// name and bytes for the same template loader. A file the user picked is decoded off the UI thread
+/// where that is available ([`crate::opening::start_template`]); with `path` the document opens before
+/// the reply, as automation needs.
 pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
     let Some(path) = path else {
         let filters = std::iter::once(("Templates", TEMPLATE_EXTS)).chain(fileio::builtin_open_filters());
@@ -1213,18 +1287,24 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
                 Ok(Value::Null)
             }
             picked => {
-                let path = picked.first_path().ok_or("cancelled")?;
-                new_from_path(app, path.to_string_lossy().into_owned())
+                let path = picked.first_path().ok_or("cancelled")?.to_string_lossy().into_owned();
+                Ok(new_from_path(app, &path, crate::opening::available()).unwrap_or_else(|error| {
+                    report_open_error(app, &fileio::file_name(&path), &error);
+                    Value::Null
+                }))
             }
         }));
     };
-    new_from_path(app, path)
+    new_from_path(app, &path, false)
 }
 
-/// [`new_from_template`] for the file at `path`.
-fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
-    let bytes = read_document(app, &path, fileio::freehand_input_limit(), None)?;
-    open_template(app, &path, &bytes, Some(&path))
+/// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
+fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
+    let bytes = read_document(app, path, fileio::freehand_input_limit(), None)?;
+    if background {
+        return Ok(crate::opening::start_template(app, path, bytes));
+    }
+    open_template(app, path, &bytes, Some(path))
 }
 
 fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {

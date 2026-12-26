@@ -6,16 +6,21 @@ fn opts_14() -> AiEditingOptions {
     AiEditingOptions { version: AiVersion::V14, ..opts() }
 }
 
-/// `doc` written in version 14's form: the program with LF line ends, the document read back from
-/// the private data alone, and what was left out.
-fn written(doc: &Document) -> (String, Document, Vec<String>) {
-    let (p, warnings) = private_data(doc, &opts_14()).unwrap();
+/// `doc` written in the form of `version`: the program with LF line ends, the document read back
+/// from the private data alone, and what was left out.
+pub(super) fn written_as(doc: &Document, version: AiVersion) -> (String, Document, Vec<String>) {
+    let (p, warnings) = private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap();
     let program = String::from_utf8_lossy(&crate::decode_ai_private(p.data.as_slice()).unwrap()).replace("\r\n", "\n");
     (program, crate::ai_alone(&p.data).unwrap().0, warnings)
 }
 
+/// [`written_as`] version 14.
+fn written(doc: &Document) -> (String, Document, Vec<String>) {
+    written_as(doc, AiVersion::V14)
+}
+
 /// Does `nodes` hold an object that `is` names, groups' members included?
-fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
+pub(super) fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
     nodes.iter().any(|n| is(n) || n.children().is_some_and(|c| any(c, is)))
 }
 
@@ -50,10 +55,12 @@ fn artboards_are_crop_areas_and_read_back() {
     assert!(written(&doc).2.iter().any(|w| w == ARTBOARD_NAMES_14));
 }
 
-/// Artboards too far apart for the canvas are refused, version 14 having no large canvas, and so
-/// are more of them than it holds.
+/// Artboards too far apart for the canvas are refused, the older versions having no large canvas,
+/// and so are more of them than they hold. The error names the version asked for.
 #[test]
-fn artboards_version_14_cannot_hold_are_refused() {
+fn artboards_an_older_version_cannot_hold_are_refused() {
+    let refused = |doc: &Document, version| private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap_err();
+    let limit = |n: u32| format!("version {n} files hold at most 100 artboards, together within 16,381 pt by 16,381 pt");
     let mut many = Document::new(10.0, 10.0);
     while many.artboards.len() < 100 {
         let mut board = many.artboards[0].clone();
@@ -62,10 +69,11 @@ fn artboards_version_14_cannot_hold_are_refused() {
     }
     assert!(private_data(&many, &opts_14()).is_ok());
     many.artboards.push(many.artboards[0].clone());
-    assert_eq!(private_data(&many, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&many, AiVersion::V14), limit(14));
     let doc = Document::new(20_000.0, 100.0);
     assert!(private_data(&doc, &opts()).is_ok());
-    assert_eq!(private_data(&doc, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&doc, AiVersion::V14), limit(14));
+    assert_eq!(refused(&doc, AiVersion::V16), limit(16));
 }
 
 /// Type, symbols and blends stay live, written without the parts newer versions added.
@@ -107,10 +115,33 @@ fn linked_images_are_embedded() {
     let doc = images_doc();
     let (program, back, warnings) = written(&doc);
     assert!(!program.contains("%AI5_BeginPlace") && !program.contains("%AI17_"));
-    assert_eq!(warnings, [writer::LINKS_EMBEDDED_14]);
+    assert_eq!(warnings, [writer::LINKS_EMBEDDED_OLDER]);
     let want: Vec<String> =
         images_of(&doc).iter().map(|i| i.replace(r#"Some(("/Users/someone/Job (1)/art/pic.png", Some("art/pic.png")))"#, "None")).collect();
     assert_eq!(images_of(&back), want);
+}
+
+/// A linked image with a live Warp is embedded too, so it is a copy of the same linked image written
+/// before it: past the image data limit it is left out whole, as an embedded one is.
+#[test]
+fn a_linked_warped_image_past_the_image_data_limit_is_left_out() {
+    // GUARDS: the copy was looked for among placed files, which the data of versions 14 to 16 has
+    // none of, and was written past the limit.
+    let mut doc = photo_doc(|d| linked_warped_photo(d, vec![]));
+    let warped = linked_warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+    put(&mut doc, warped);
+    for version in AiVersion::OLDER {
+        let (_, back, warnings) = written_as(&doc, version);
+        assert_eq!(back.layers[0].children().unwrap().len(), 2, "{version:?}: {warnings:?}");
+        // Room for the first image's 8 × 8 pixels of three bytes.
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3));
+        let (_, back, warnings) = written_as(&doc, version);
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert!(warnings.iter().any(|w| w == writer::IMAGE_DATA), "{version:?}: {warnings:?}");
+        let art = back.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{version:?}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{version:?}: {:?}", art[0].kind);
+    }
 }
 
 /// A stroke's gradient, width profile and Art brush are newer than version 14 or have another form
@@ -162,16 +193,30 @@ fn dynamic_instances_around_a_gradient_stroke_keep_their_changes() {
     }
 }
 
-/// A gradient along a stroke and a freeform one on a stroke are written as their average color, on
-/// the path itself: an instance of a dynamic symbol that changes the fill of such a part stays live.
+/// A freeform gradient on a stroke that overprints, or that has a see-through point in version 14, is
+/// written as its average color, on the path itself: an instance of a dynamic symbol that changes the
+/// fill of such a part stays live. Other freeform gradients on strokes and gradients along strokes are
+/// art of their own, and the instance is written as its art.
 #[test]
-fn a_dynamic_instance_that_changes_a_part_with_an_averaged_stroke_stays_live() {
+fn a_dynamic_instance_that_changes_a_part_with_a_stroke_gradient_is_live_only_where_it_is_averaged() {
     let mut along = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
     along.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
-    let free = ramp(GradientKind::Freeform, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
-    let free = StrokeLayer::new(gradient_paint(free, None, None), 2.0);
+    let free = |opacity| {
+        let free = ramp(GradientKind::Freeform, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::BLACK, opacity, 0.5)]);
+        let mut paint = gradient_paint(free, None, None);
+        if let Paint::Gradient(g) = &mut paint {
+            g.seed_freeform(Rect::new(0.0, 0.0, 10.0, 10.0), &|_| true);
+        }
+        StrokeLayer::new(paint, 2.0)
+    };
     let red = solid(Color::rgb(1.0, 0.0, 0.0));
-    for (what, stroke) in [("a gradient along the stroke", along), ("a freeform gradient", free)] {
+    // Whether the instance is live in version 14, and in version 15 and the current form.
+    for (what, stroke, live_in_14, live_now) in [
+        ("a gradient along the stroke", along, false, false),
+        ("a freeform gradient", free(1.0), false, false),
+        ("one that overprints", StrokeLayer { overprint: true, ..free(1.0) }, true, true),
+        ("one with a see-through point", free(0.5), true, false),
+    ] {
         let doc = dynamic_instance_doc(
             |doc| {
                 let items = vec![clear_fill(solid(LEAF), 1.0, BlendMode::Normal), AppearanceItem::Stroke(stroke)];
@@ -179,9 +224,17 @@ fn a_dynamic_instance_that_changes_a_part_with_an_averaged_stroke_stays_live() {
             },
             vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
         );
-        for (form, back) in [("version 14", written(&doc).1), ("the current form", read_back(&doc))] {
+        for (form, back, live) in [
+            ("version 14", written(&doc).1, live_in_14),
+            ("version 15", written_as(&doc, AiVersion::V15).1, live_now),
+            ("the current form", read_back(&doc), live_now),
+        ] {
             let got = &back.layers[0].children().unwrap()[0];
-            assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }), "{what}, {form}: {got:?}");
+            assert_eq!(matches!(got.kind, NodeKind::SymbolInstance { .. }), live, "{what}, {form}: {got:?}");
+            if !live {
+                assert!(any(&back.layers, &|n| n.appearance.fill_paint() == red), "{what}, {form}: the changed fill is missing");
+                continue;
+            }
             let [change] = got.extras().symbol_overrides.as_slice() else { panic!("{what}, {form}: {got:?}") };
             assert_eq!(change.fill, Some(red.clone()), "{what}, {form}");
             let part = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &change.path).unwrap();

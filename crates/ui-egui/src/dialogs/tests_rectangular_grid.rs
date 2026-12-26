@@ -505,3 +505,23 @@ fn the_documented_tool_options_reference_is_an_index() {
         assert_eq!(app.session.tool_options_of(tool)["reference"], json!(8), "{tool}: confirm keeps the bottom right");
     }
 }
+
+/// The Arc and grid Tool Options refuse a `reference` that is not an index from 0 to 8, and confirm keeps the one before.
+#[test]
+fn tool_options_refuse_a_reference_that_is_not_an_index() {
+    for tool in ["arc", KIND, "polarGrid"] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"reference": 2}})).unwrap();
+        app.run("tool.options", json!({"tool": tool})).unwrap();
+        super::tests::frame(&mut app, vec![]);
+        for value in [json!("bottomRight"), json!(9), json!(-1), json!(4.5), json!(null)] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "reference", "value": value}));
+            assert_eq!(r["error"], format!("`reference` can't take {value}"), "{tool}: {r}");
+            assert_eq!(super::tests::num(&app, "reference"), 2.0, "{tool}: {value} leaves the reference as it was");
+        }
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], true, "{tool}: {r}");
+        assert_eq!(app.session.tool_options_of(tool)["reference"], json!(2), "{tool}: confirm keeps the top right");
+    }
+}

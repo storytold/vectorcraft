@@ -4,7 +4,7 @@ use craft_geom::Point;
 
 use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
-use super::images::embed;
+use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
@@ -13,9 +13,19 @@ use super::{
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::FillLayer;
 use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_effects::glyphs_overlap;
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
+    /// Paint character stroke `st` of the glyphs `bp`, drawn as `path`, in the text space `text_xf`
+    /// places, with its cap, join and dashes. `bounds` places its unplaced gradients.
+    fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
+        let overprint = PaintOverprint::Character(st.overprint);
+        if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
+            self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&xf(text_xf)));
+        }
+    }
+
     /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
@@ -48,7 +58,7 @@ impl Exporter<'_> {
         // PDF editor changes the text that shows (#9311).
         let fill_stroke = plain
             .as_ref()
-            .and_then(|_| fill_stroke_text(n, t, &layout))
+            .and_then(|_| fill_stroke_text(n, t, &layout, self.tile_placement))
             .filter(|_| layout.glyphs.iter().enumerate().all(|(gi, g)| self.writes_as_text(&layout, gi, g)));
         // Underline and strikethrough bars are painted with that style as paths: filled under the
         // text and stroked over it, so the stroke stays above every fill. So are the outlines of a
@@ -82,6 +92,18 @@ impl Exporter<'_> {
         if let Some((bp, source, path)) = &all {
             self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
         }
+        // A see-through solid fill of the object's own right over characters without paint is
+        // written as the characters' fill, in a group with its opacity: as text, not as outlines
+        // with an invisible copy. The outlines real text leaves are filled in the same group, on the
+        // page: their coordinates can be beyond the limit in the type's own space.
+        let mut faded_rest = BezPath::new();
+        let faded = if plain.is_some() && fill_stroke.is_none() { see_through_fill(n, t, &layout) } else { None };
+        let filled = faded.map(|fl| filled_with(t, &fl.paint));
+        let t = filled.as_ref().unwrap_or(t);
+        let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
+        if let Some(fl) = faded {
+            s.push_opacity(norm(fl.opacity));
+        }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
         // stroke overprints.
@@ -106,7 +128,7 @@ impl Exporter<'_> {
             bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
-                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), true, None);
+                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), true, None, true);
                 s.pop();
                 fill_stroke_rest.extend(left.iter());
                 continue;
@@ -120,9 +142,13 @@ impl Exporter<'_> {
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
                     Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, true, Some(false));
+                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, true, Some(false), faded.is_some());
                         images = Some(unwritten);
                         left.extend(run_bars.iter());
+                        if faded.is_some() {
+                            faded_rest.extend(left.iter());
+                            left = BezPath::new();
+                        }
                         Cow::Owned(left)
                     }
                     None => Cow::Borrowed(&bp),
@@ -165,7 +191,7 @@ impl Exporter<'_> {
                     s.push_transform(&text_space);
                     // The paint only lets the writer write the text; the glyphs it can't write
                     // as text draw nothing, and colour bitmap glyphs are drawn already.
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, None);
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, None, false);
                     s.pop();
                 });
             } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
@@ -175,7 +201,7 @@ impl Exporter<'_> {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true));
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true), false);
                     s.pop();
                 });
             }
@@ -183,11 +209,13 @@ impl Exporter<'_> {
             let path = run.style.has_stroke().then(|| to_path(s, &bp)).flatten();
             s.pop();
             if let Some(path) = path {
-                // Character strokes are drawn in text space, with their cap, join and dashes.
-                let st = run.style.stroke_layer();
-                let overprint = PaintOverprint::Character(st.overprint);
-                self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
+                self.character_stroke(s, (&bp, &path), &run.style.stroke_layer(), page, layout.bounds, t.xf);
             }
+        }
+        if let Some(fl) = faded {
+            faded_rest.apply_affine(t.xf);
+            self.fill_opaque(s, fl, &faded_rest, page, tb);
+            s.pop();
         }
         if let Some((fl, st, _)) = fill_stroke {
             let mut rest_source = source_xf.map(|xf| xf * fill_stroke_rest.clone());
@@ -312,6 +340,14 @@ impl Exporter<'_> {
         }
     }
 
+    /// Fill a type object's glyph outlines `bp` with its own fill `fl` at full opacity, in a group
+    /// that has the fill's (`tb`: the type's bounds).
+    fn fill_opaque(&mut self, s: &mut Surface, fl: &FillLayer, bp: &BezPath, page: Rect, tb: Rect) {
+        let Some(path) = to_path(s, bp) else { return };
+        let opaque = AppearanceItem::Fill(FillLayer { opacity: 1.0, ..fl.clone() });
+        self.text_items(s, &[opaque], (bp, None), &path, page, tb);
+    }
+
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
     /// `tb`: their bounds). Strokes take every stroke option, as on paths, and one without a paint
     /// draws nothing, not even its brush art.
@@ -376,6 +412,9 @@ impl Exporter<'_> {
     /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`])
     /// as outlines, not text (text is set straight); `Some(true)` writes only those, as text where
     /// they stand straight; `None` writes all of them as text.
+    ///
+    /// `stands_in`: the text stands in for the object's own paint, drawn as outlines otherwise: a
+    /// line it leaves out ([`Self::draw_glyph_line`]) comes back as its glyphs' outlines too.
     #[allow(clippy::too_many_arguments)]
     fn glyph_text(
         &mut self,
@@ -388,6 +427,7 @@ impl Exporter<'_> {
         stroke: Option<(&StrokeLayer, f64)>,
         images: bool,
         bent: Option<bool>,
+        stands_in: bool,
     ) -> (BezPath, Vec<usize>) {
         let (mut rest, mut unwritten) = (BezPath::new(), vec![]);
         let mut line: Option<GlyphLine> = None;
@@ -397,14 +437,13 @@ impl Exporter<'_> {
         let text_of = |l: &GlyphLine| l.marker.and_then(|m| layout.marker_of(m)).map_or(text, |m| m.text.as_str());
         // The characters of the list marker being written that each of its glyphs stands for.
         let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
-        // The glyphs of `line`. Filled and stroked text stands in for outlines: a line it leaves
-        // out is drawn as their outlines instead.
+        // The glyphs of `line`, for a line left out of text that stands in for outlines.
         let mut in_line: Vec<usize> = vec![];
         let left_out = |ex: &mut Self, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
             if !written && let Tagging::Inside(shown) = &mut ex.tagging {
                 shown.written = false;
             }
-            if !drawn && stroke.is_some() {
+            if !drawn && stands_in {
                 for g in glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
                     rest.extend(g.outline.iter());
                 }
@@ -535,7 +574,7 @@ impl Exporter<'_> {
         if !writable(s, to_text, image.rect()) {
             return;
         }
-        let cache = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
+        let cache = ImageKey::glyph(image.blob.content_key());
         let img = match self.images.get(&cache) {
             Some(img) => img.clone(),
             None => {
@@ -802,8 +841,8 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke keeps its width and shape as text. The width in text space is within the writer's
 /// coordinate limit, the stroke leaves no glyph's inner lobe out (Trim Inner Stroke Lobes), and
 /// the glyphs stay apart, stroke included ([`glyphs_overlap`]). → the fill, the stroke and its
-/// width in text space.
-fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
+/// width in text space. `placed` is the placement of the pattern tiles the type is in.
+fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout, placed: Affine) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
     let fill_ok = fl.visible && solid(&fl.paint) && fl.opacity >= 1.0 && fl.blend == BlendMode::Normal && fl.effects.is_empty() && !fl.overprint;
@@ -830,101 +869,34 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     // With Trim Inner Stroke Lobes on, a stroke whose outline leaves out a glyph's inner lobe is
     // drawn as that trimmed outline, which text can't paint. Lobes are found on the page, where
     // the outline route strokes the type.
-    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&(t.xf * g.outline.clone()), st));
+    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along_placed(&(t.xf * g.outline.clone()), st, placed));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 
-/// Whether one glyph of `layout`, stroked `width` wide with `st`'s join, meets another's fill.
-/// Filled and stroked text paints glyph by glyph, so a later glyph's fill would cover an earlier
-/// one's stroke (miter tips included), which the style paints over every fill. The stroke and fill
-/// outlines are compared, flattened; past [`OVERLAP_CHECKS`] segment pairs it says they do.
-fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool {
-    let tolerance = (width / 32.0).max(1e-3);
-    let join = match st.join {
-        LineJoin::Miter => kurbo::Join::Miter,
-        LineJoin::Round => kurbo::Join::Round,
-        LineJoin::Bevel => kurbo::Join::Bevel,
-    };
-    let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(st.miter_limit.max(1.0));
-    let glyphs: Vec<Shapes> = layout
-        .glyphs
-        .iter()
-        .filter(|g| !g.outline.elements().is_empty())
-        .map(|g| {
-            let stroke = kurbo::stroke(g.outline.iter(), &style, &kurbo::StrokeOpts::default(), tolerance);
-            let fill = (segments(&g.outline, tolerance), &g.outline);
-            (stroke.bounding_box().union(g.outline.bounding_box()), fill, (segments(&stroke, tolerance), stroke))
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..glyphs.len()).collect();
-    order.sort_by(|&a, &b| glyphs.get(a).map_or(0.0, |g| g.0.x0).total_cmp(&glyphs.get(b).map_or(0.0, |g| g.0.x0)));
-    let mut budget = OVERLAP_CHECKS;
-    for (i, &a) in order.iter().enumerate() {
-        let Some((ra, fa, sa)) = glyphs.get(a) else { continue };
-        for &b in order.get(i + 1..).unwrap_or_default() {
-            let Some((rb, fb, sb)) = glyphs.get(b) else { continue };
-            if rb.x0 > ra.x1 {
-                break;
-            }
-            let cost = (sa.0.len().saturating_mul(fb.0.len())).saturating_add(sb.0.len().saturating_mul(fa.0.len())).saturating_add(1);
-            if cost > budget {
-                return true;
-            }
-            budget -= cost;
-            if rb.y0 > ra.y1 || ra.y0 > rb.y1 {
-                continue;
-            }
-            if meet((&sa.0, &sa.1), (&fb.0, fb.1), tolerance) || meet((&sb.0, &sb.1), (&fa.0, fa.1), tolerance) {
-                return true;
-            }
-        }
+/// `t` with all of its characters filled with `paint`, without overprint.
+fn filled_with(t: &TextObject, paint: &Paint) -> TextObject {
+    let mut t = t.clone();
+    for r in &mut t.runs {
+        r.style.fill = paint.clone();
+        r.style.overprint_fill = false;
     }
-    false
+    t
 }
 
-/// A glyph's bounds, its fill outline and its stroke outline, each with its flattened segments.
-type Shapes<'a> = (Rect, (Vec<kurbo::Line>, &'a BezPath), (Vec<kurbo::Line>, BezPath));
-
-/// Whether the filled outlines `p` and `q` (with their segments, flattened within `tolerance`)
-/// meet: their edges come together, or a contour of one lies inside the other. A stroke outline
-/// is itself approximated within `tolerance` before it is flattened, so with the other's
-/// flattening the edges may lie up to three tolerances nearer than their segments.
-fn meet((ps, p): (&[kurbo::Line], &BezPath), (qs, q): (&[kurbo::Line], &BezPath), tolerance: f64) -> bool {
-    let inside = |p: &BezPath, q: &BezPath| q.elements().iter().any(|el| matches!(el, kurbo::PathEl::MoveTo(at) if p.winding(*at) != 0));
-    inside(p, q) || inside(q, p) || ps.iter().any(|x| qs.iter().any(|y| distance(x, y) <= 3.0 * tolerance))
+/// The fill of type `n` (`t`, laid out as `layout`) that its characters' own text can be filled with
+/// in a group of the fill's opacity: the one right over its characters, which have no paint or
+/// inline graphic of their own and draw no color glyphs. It is solid, less than opaque, normal, and
+/// has no effects or overprint.
+fn see_through_fill<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<&'n FillLayer> {
+    let ap = &n.appearance;
+    let Some(AppearanceItem::Fill(fl)) = ap.split_contents().1.first() else { return None };
+    let fill_ok = fl.visible
+        && matches!(fl.paint, Paint::Solid { .. })
+        && fl.opacity < 1.0
+        && fl.blend == BlendMode::Normal
+        && fl.effects.is_empty()
+        && !fl.overprint
+        && ap.effects.is_empty();
+    let runs_ok = t.runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke() && r.inline.is_none());
+    (fill_ok && runs_ok && layout.glyphs.iter().all(|g| g.image.is_none() && g.colour.is_none())).then_some(fl)
 }
-
-/// The outline `bp` flattened to segments within `tolerance`.
-fn segments(bp: &BezPath, tolerance: f64) -> Vec<kurbo::Line> {
-    let mut out = vec![];
-    let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
-    kurbo::flatten(bp.iter(), tolerance, |el| match el {
-        kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
-        kurbo::PathEl::LineTo(p) => {
-            out.push(kurbo::Line::new(at, p));
-            at = p;
-        }
-        kurbo::PathEl::ClosePath => {
-            out.push(kurbo::Line::new(at, start));
-            at = start;
-        }
-        _ => {}
-    });
-    out
-}
-
-/// The distance between segments `a` and `b` (0 where they cross).
-fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
-    let cross = |o: kurbo::Point, p: kurbo::Point, q: kurbo::Point| (p - o).cross(q - o);
-    let crosses = cross(a.p0, a.p1, b.p0).signum() * cross(a.p0, a.p1, b.p1).signum() < 0.0
-        && cross(b.p0, b.p1, a.p0).signum() * cross(b.p0, b.p1, a.p1).signum() < 0.0;
-    if crosses {
-        return 0.0;
-    }
-    let to = |p: kurbo::Point, l: &kurbo::Line| kurbo::ParamCurveNearest::nearest(l, p, 1e-9).distance_sq.sqrt();
-    to(a.p0, b).min(to(a.p1, b)).min(to(b.p0, a)).min(to(b.p1, a))
-}
-
-/// The most segment pairs [`glyphs_overlap`] compares before it gives up (and the type goes out
-/// as outlines): some tens of milliseconds.
-const OVERLAP_CHECKS: usize = 20_000_000;

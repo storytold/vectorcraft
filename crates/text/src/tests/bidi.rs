@@ -177,6 +177,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
         }
         l.lines.push(LineInfo {
             rtl,
+            para_rtl: rtl,
             baseline,
             x0: 0.0,
             x1: x,
@@ -556,6 +557,58 @@ fn paragraph_direction_is_per_paragraph() {
     assert_eq!(shown(&l.lines[1]), "Hello.", "the second runs left to right");
     assert!(l.lines[0].x1.abs() < 1e-6, "Auto aligns the right-to-left paragraph right: {}", l.lines[0].x1);
     assert!(l.lines[1].x0.abs() < 1e-6, "…and the left-to-right one left: {}", l.lines[1].x0);
+}
+
+/// A line of vertical type reads down the column (`rtl` false) and still tells that its paragraph
+/// runs right to left, in point type, area type and type on a path, one without a length included.
+#[test]
+fn vertical_lines_tell_their_paragraphs_direction() {
+    let on_path = |to: f64| {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((to, 0.0));
+        TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None }
+    };
+    let area = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    for (case, kind) in [("point", TextKind::Point), ("area", area), ("path", on_path(300.0)), ("path without a length", on_path(0.0))] {
+        for (vertical, direction) in [(true, ParaDirection::RightToLeft), (true, ParaDirection::LeftToRight), (false, ParaDirection::RightToLeft)] {
+            let mut t = TextObject::point(Point::ZERO, "Wave", CharStyle::default());
+            (t.kind, t.vertical, t.para.direction) = (kind.clone(), vertical, Some(direction));
+            let l = layout(FontDb::global(), &t);
+            let right_to_left = direction == ParaDirection::RightToLeft;
+            let told: Vec<_> = l.lines.iter().map(|line| (line.para_rtl, line.rtl)).collect();
+            assert_eq!(told, [(right_to_left, right_to_left && !vertical)], "{case}, vertical {vertical}, {direction:?}");
+        }
+    }
+}
+
+/// An empty paragraph runs in the direction set for it, so its caret is where the text typed in it
+/// is going to start: in point type, area type and type on a path.
+#[test]
+fn an_empty_paragraph_runs_in_its_set_direction() {
+    use vectorcraft_doc::Justify;
+    let area = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((300.0, 0.0));
+    let path = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    for (case, kind, end) in [("point", TextKind::Point, 0.0), ("area", area, 200.0), ("path", path, 300.0)] {
+        for vertical in [false, true] {
+            for (direction, right_to_left) in [(Some(ParaDirection::RightToLeft), true), (Some(ParaDirection::LeftToRight), false), (None, false)] {
+                let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+                (t.kind, t.vertical, t.para.direction, t.para.justify) = (kind.clone(), vertical, direction, Justify::Auto);
+                let l = layout(FontDb::global(), &t);
+                let told: Vec<_> = l.lines.iter().map(|line| (line.para_rtl, line.rtl)).collect();
+                assert_eq!(told, [(right_to_left, right_to_left && !vertical)], "{case}, vertical {vertical}, {direction:?}");
+                if !vertical {
+                    let x = if right_to_left { end } else { 0.0 };
+                    assert!((l.lines[0].x0 - x).abs() < 1e-6, "{case}, {direction:?}: the empty line is at {}", l.lines[0].x0);
+                }
+            }
+        }
+    }
+    assert!(crate::paragraph_is_rtl("", Some(ParaDirection::RightToLeft)));
+    assert!(!crate::paragraph_is_rtl("", Some(ParaDirection::LeftToRight)) && !crate::paragraph_is_rtl("", None));
 }
 
 #[test]
