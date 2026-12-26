@@ -418,8 +418,14 @@ struct ReplacedRun {
     start: usize,
     /// Its text up to this byte offset is drawn by the glyphs so far.
     drawn: usize,
-    /// They drew no other character.
+    /// They drew no other character, whitespace aside.
     alike: bool,
+    /// The whitespace they drew so far is the text's own, each character of it.
+    spaces_alike: bool,
+    /// The glyph noted last draws whitespace.
+    space: bool,
+    /// A glyph that draws whitespace has an outline.
+    inked_space: bool,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -895,9 +901,8 @@ impl<'a> DrawnLine<'a> {
         let over = drawn_glyphs(&laid);
         let moved = below.first()?.at - over.first()?.at;
         let near = stroke.first_style().size.abs() * 1e-3;
-        let alike = |(a, b): (&DrawnGlyph, &DrawnGlyph)| {
-            a.byte == b.byte.saturating_add(first) && a.id == b.id && (a.at - b.at - moved).hypot() <= near
-        };
+        let alike =
+            |(a, b): (&DrawnGlyph, &DrawnGlyph)| a.byte == b.byte.saturating_add(first) && a.id == b.id && (a.at - b.at - moved).hypot() <= near;
         if below.len() != over.len() || !below.iter().zip(&over).all(alike) {
             return None;
         }
@@ -1080,6 +1085,11 @@ impl TextLine {
         self.ink.push(outline.bounding_box());
         self.ink_areas.push(OutlineArea::of(outline));
         self.ink_chars.push(self.authored.len().saturating_sub(1));
+        if let Some(replaced) = self.replaced.last_mut()
+            && self.authored.last().copied().unwrap_or(false)
+        {
+            replaced.inked_space |= replaced.space;
+        }
     }
 
     /// Note that the glyph of an ActualText span just added, with `text` of the replacement or none,
@@ -1087,15 +1097,32 @@ impl TextLine {
     pub fn note_span_glyph(&mut self, text: &str, draws: &str) {
         if !text.is_empty() {
             let start = self.authored.len().saturating_sub(text.chars().count());
-            self.replaced.push(ReplacedRun { run: self.runs.len().saturating_sub(1), start, drawn: 0, alike: true });
+            let run = self.runs.len().saturating_sub(1);
+            self.replaced.push(ReplacedRun { run, start, drawn: 0, alike: true, spaces_alike: true, space: false, inked_space: false });
         } else if !self.authored.last().copied().unwrap_or(false) {
             return;
         }
-        let Some(replaced) = self.replaced.last_mut().filter(|replaced| replaced.alike) else { return };
+        let Some(replaced) = self.replaced.last_mut() else { return };
+        replaced.space = !draws.is_empty() && draws.trim().is_empty();
+        if !replaced.alike {
+            return;
+        }
         let text = self.runs.get(replaced.run).map_or("", |(.., text)| text.as_str());
-        let mut rest = text.get(replaced.drawn..).unwrap_or_default().chars();
-        replaced.alike = shown(draws).all(|c| rest.find(|next| !next.is_whitespace()) == Some(c));
-        replaced.drawn = text.len().saturating_sub(rest.as_str().len());
+        let mut rest = text.get(replaced.drawn..).unwrap_or_default();
+        for c in draws.chars() {
+            // A character that shows is drawn past whitespace no glyph drew.
+            let next = if c.is_whitespace() { rest } else { rest.trim_start() };
+            if let Some(after) = next.strip_prefix(c) {
+                replaced.spaces_alike &= next.len() == rest.len();
+                rest = after;
+            } else if c.is_whitespace() {
+                replaced.spaces_alike = false;
+            } else {
+                replaced.alike = false;
+                break;
+            }
+        }
+        replaced.drawn = text.len().saturating_sub(rest.len());
     }
 
     /// The paint the last glyph is filled with.
@@ -1505,7 +1532,9 @@ impl TextLine {
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
     /// [`NOWHERE`] for one of spaces, unless its font [draws them](draws_spaces). Replacement text has
     /// the ink of the file's glyphs only where they draw its characters: others, such as a `W` for an
-    /// `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks).
+    /// `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks). Where a glyph drew
+    /// a space with an outline, that goes for the spaces too, each of them: the ink of others, such as
+    /// two spaces for one, isn't known.
     fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut replaced = self.replaced.iter().peekable();
@@ -1519,9 +1548,21 @@ impl TextLine {
                 ink = Some(ink.map_or(*glyph, |all| all.union(*glyph)));
             }
             let own = replaced.next_if(|run| run.start < end);
-            let drawn = own.is_some_and(|run| run.alike && shown(text.get(run.drawn..).unwrap_or_default()).next().is_none());
-            if text.chars().all(is_space) {
-                return ink.filter(|_| (!replaces || drawn) && draws_spaces(self.file_font, look, text)).unwrap_or(NOWHERE);
+            let rest = |run: &ReplacedRun| text.get(run.drawn..).unwrap_or_default();
+            let drawn = own.is_some_and(|run| run.alike && shown(rest(run)).next().is_none());
+            let blank = text.chars().all(is_space);
+            // Where the glyphs draw other spaces than the text has, or another number of them, and the font
+            // draws those of the text, the glyphs' ink doesn't tell where they are.
+            let spaces_drawn = own.is_some_and(|run| run.alike && run.spaces_alike && rest(run).is_empty());
+            let inked = if blank { ink.is_some() } else { own.is_some_and(|run| run.inked_space) };
+            if replaces && !spaces_drawn && inked {
+                let spaces: String = text.chars().filter(|c| c.is_whitespace()).collect();
+                if draws_spaces(self.file_font, look, &spaces) {
+                    return EVERYWHERE;
+                }
+            }
+            if blank {
+                return ink.filter(|_| draws_spaces(self.file_font, look, text)).unwrap_or(NOWHERE);
             }
             if replaces && !drawn {
                 return laid.get_or_insert_with(|| self.laid_inks()).get(i).copied().unwrap_or(EVERYWHERE);
@@ -3009,10 +3050,10 @@ pub(crate) fn draws_spaces(file_font: bool, look: &Look, text: &str) -> bool {
         })
 }
 
-/// Whether a run of `text` whose ink is `ink` ([`TextLine::run_inks`]) shows a stroke: whitespace does
-/// only where its ink is known.
+/// Whether a run of `text` whose ink is `ink` ([`TextLine::run_inks`]) shows a stroke: spaces do where
+/// their font draws them, also where their ink isn't known, and other whitespace only where it is.
 fn shows_stroke(text: &str, ink: Rect) -> bool {
-    !text.trim().is_empty() || (!text.is_empty() && ink != NOWHERE && ink != EVERYWHERE)
+    !text.trim().is_empty() || (!text.is_empty() && ink != NOWHERE && (ink != EVERYWHERE || text.chars().all(is_space)))
 }
 
 /// The characters of `text` that show something: all but whitespace.

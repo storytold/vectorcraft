@@ -679,7 +679,9 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
 /// The space of a font kept with the document may have an outline, here that of a `W`. A see-through
 /// stroke on it is an object of its own between the strokes at another opacity before and after it that
 /// it touches, and one on such a space after a span is kept too. In the substitute font of an import
-/// that keeps no fonts, the space shows nothing and has none.
+/// that keeps no fonts, the space shows nothing and has none. Two spaces in place of the one the file
+/// draws may reach farther than its glyph, so the stroke after them stays over theirs; one in place of
+/// one reaches no farther. A no-break space in place of the space it draws has the stroke on it too.
 #[test]
 fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     const HALF: f32 = 128.0 / 255.0;
@@ -715,6 +717,18 @@ fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     let after_span = format!("2 Tr /Span << /ActualText (M) >> BDC {span}EMC {after}0 Tr {}", show("O", 72, letter));
     let want = [line(1.0, "M M", vec![]), line(HALF, "M", vec![0]), line(1.0, " ", vec![0])];
     assert_eq!(stroked(&after_span, true), want, "{after_span}");
+    // The glyphs set apart, and which characters the stroke of each object is over.
+    let shown = show("Q", 20, letter) + &show("H", 50, space) + &show("Q", 80, letter);
+    let apart = [(QUARTER, "M"), (QUARTER, "M"), (HALF, " ")];
+    let two_spaces = [(QUARTER, "M"), (HALF, "  "), (QUARTER, "M")];
+    for (text, want) in [("M M", apart), ("M  M", two_spaces)] {
+        let content = format!("1 j 2 Tr /Span << /ActualText ({text}) >> BDC {shown}EMC");
+        let over = stroked(&content, true).into_iter().filter(|(.., strokes)| !strokes.is_empty());
+        let over: Vec<(f32, String)> = over
+            .map(|(opacity, text, strokes)| (opacity, text.chars().enumerate().filter(|(i, _)| strokes.contains(i)).map(|(_, c)| c).collect()))
+            .collect();
+        assert_eq!(over, want.map(|(opacity, text)| (opacity, text.to_string())), "{content}");
+    }
 }
 
 /// The union of the bounds of the paths `report` imported that draw.
