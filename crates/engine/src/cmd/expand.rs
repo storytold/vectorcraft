@@ -1056,7 +1056,7 @@ fn with_path(l: &Node, path: PathData) -> Node {
 /// ([`places_item_images`](vectorcraft_render::effects::places_item_images)): a plain path reshaped by
 /// its visible geometry effects before the Transform effects at their end, with those Transform
 /// effects as its only effects. `None` when they place no such image.
-fn placing_images(doc: &Document, l: &Node) -> Option<Node> {
+pub(super) fn placing_images(doc: &Document, l: &Node) -> Option<Node> {
     use vectorcraft_render::effects::{is_geometry, pin_transforms, places_item_images};
     if !places_item_images(l) {
         return None;
@@ -1080,12 +1080,31 @@ fn placing_images(doc: &Document, l: &Node) -> Option<Node> {
     Some(placing)
 }
 
-/// The fills and strokes of path `l` at the indices `items`, which stay beside its expanded fills, on
-/// a copy of the path ([`styled_copy`]) with their own effects. When the Transform effects of the
-/// path place an image of theirs, the copy is one of `placing` ([`placing_images`]) and has those
-/// Transform effects. The Transform effects with Random on get the values that they take by the id of
-/// `l`, with Random off: the copy has another id.
-fn unexpanded_copy(d: &mut Document, l: &Node, placing: Option<&Node>, items: &[usize]) -> Node {
+/// The indices of the fills of path `l`, and of the strokes that Outline Stroke does not outline
+/// ([`outlinable`]), whose Rasterize image a Transform effect of theirs or of the path places
+/// ([`places_item_images`](vectorcraft_render::effects::places_item_images)).
+pub(super) fn placed_image_items(l: &Node) -> Vec<usize> {
+    use vectorcraft_render::effects::places_item_images;
+    if !places_item_images(l) {
+        return vec![];
+    }
+    let mut probe = l.clone();
+    probe.appearance.items.clear();
+    let places = |item: &AppearanceItem| {
+        let mut alone = probe.clone();
+        alone.appearance.items = vec![item.clone()];
+        places_item_images(&alone)
+    };
+    let stays = |item: &AppearanceItem| !matches!(item, AppearanceItem::Stroke(st) if outlinable(st));
+    l.appearance.items.iter().enumerate().filter(|(_, i)| stays(i) && places(i)).map(|(at, _)| at).collect()
+}
+
+/// The fills and strokes of path `l` at the indices `items`, which stay beside its expanded fills or
+/// outlined strokes, on a copy of the path ([`styled_copy`]) with their own effects. When the Transform
+/// effects of the path place an image of theirs, the copy is one of `placing` ([`placing_images`]) and
+/// has those Transform effects. The Transform effects with Random on get the values that they take by
+/// the id of `l`, with Random off: the copy has another id.
+pub(super) fn unexpanded_copy(d: &mut Document, l: &Node, placing: Option<&Node>, items: &[usize]) -> Node {
     let painted = |n: &Node| {
         let mut own = n.clone();
         own.appearance.items = items.iter().filter_map(|i| n.appearance.items.get(*i)).cloned().collect();

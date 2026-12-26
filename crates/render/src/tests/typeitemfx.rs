@@ -155,15 +155,22 @@ fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
 /// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
 /// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
 /// shadow here is clear, so both images show the same letters.
+///
+/// At 39 pt the advance of an I in the bundled font is 10.257 pt, so the four letters start 0, 0.257,
+/// 0.514 and 0.771 of a pixel past a whole one from the first, at one pixel a point. Wherever the pixels
+/// start, one of the letters is then at least 0.37 of a pixel from a whole one. Moving its left edge that
+/// far changes a pixel's coverage by 0.18 or more, and its green channel by 47 or more.
 #[test]
 fn type_with_a_row_effect_snaps_to_the_pixels_of_an_image_that_a_transform_places() {
     let _fonts = fonts_steady();
     let made = |effects: Vec<Effect>, anti_alias: &str| {
         let mut d = Document::new(200.0, 200.0);
         let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(effects)), false);
-        n.transform(Affine::translate((0.37, 0.61)), false);
-        n.appearance.effects =
-            vec![fx("rasterize", json!({"antiAlias": anti_alias})), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.runs[0].text = "IIII".into();
+        t.runs[0].style.size = 39.0;
+        let image = json!({"antiAlias": anti_alias, "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = vec![fx("rasterize", image), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
         draw(d, n, Affine::IDENTITY)
     };
     let (plain, shadowed, unsnapped) = with_fonts_unchanged(|| {
