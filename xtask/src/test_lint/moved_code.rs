@@ -331,7 +331,10 @@ fn starts_group(m: &[u8], last: usize) -> bool {
         b'>' => last > 0 && matches!(m[last - 1], b'-' | b'='),
         b')' | b']' | b'}' | b'!' | b'?' => false,
         c if is_ident(c) || c >= 0x80 => {
-            [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word_before(m, last))
+            let word = word_before(m, last);
+            // A lifetime comes before a type.
+            let is_lifetime = m[..last + 1 - word.len()].ends_with(b"'");
+            is_lifetime || [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word)
         }
         _ => true,
     }
@@ -737,8 +740,9 @@ impl<'a> Pairs<'a> {
                 continue;
             }
             let Some((old_side, new_side)) = self.sides(o, n) else { continue };
-            // Another import can change what an item that did not move does.
-            if of == nf && self.keeps_head(o, n) && old_side.imports(before) != new_side.imports(after) {
+            // Another import can change what an item that stayed in its module does.
+            let in_place = of == nf && (self.keeps_head(o, n) || (&before.name, &before.scope) == (&after.name, &after.scope));
+            if in_place && old_side.imports(before) != new_side.imports(after) {
                 continue;
             }
             let compared = compare(old_side, before, new_side, after);
@@ -952,6 +956,16 @@ mod tests {
         let (first, second) = (imports("first"), imports("second"));
         assert_eq!(since(&[(A, &first)], &[(A, &second)]), [(A.to_owned(), 2, "no-assertion")], "another import in place");
         assert_eq!(since(&[(A, &first)], &[(B, &second)]), [], "another import with the move");
+        let calls = |name: &str, call: &str| imports(name).replace("    run();\n", &format!("    {call};\n").repeat(3));
+        let broken = calls("first", "run(\n        1,\n        2,\n        3,\n    )");
+        let visible = calls("second", "run(1, 2, 3)").replace("fn reads", "pub(crate) fn reads");
+        assert_eq!(since(&[(A, &broken)], &[(A, &visible)]), [(A.to_owned(), 2, "no-assertion")], "another import and visibility in place");
+        let blocks = |a: &str, b: &str| {
+            let block = |name: &str| format!("    {{\n        use crate::{name} as run;\n        run();\n    }}\n");
+            format!("#[test]\nfn reads() {{\n{}{}}}\n", block(a), block(b))
+        };
+        let swapped = since(&[(A, &blocks("first", "second"))], &[(A, &blocks("second", "first"))]);
+        assert_eq!(swapped, [(A.to_owned(), 2, "no-assertion")], "the imports of two blocks swapped");
         let listed = first.replace("first as run", "{first as run, last}");
         let broken = first.replace("first as run", "{\n        first as run,\n        last,\n    }");
         assert_eq!(since(&[(A, &listed)], &[(A, &broken)]), [], "an import with other line breaks");
@@ -1029,7 +1043,9 @@ mod tests {
         assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
         assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
         let whole = |src: &str| joined(&keys(src), 1..=src.lines().count()).0;
-        let starts = [("f", false), ("f::<A>", false), ("vec!", false), ("&mut ", true), ("return ", true), ("fn f() -> ", true), ("f(b, ", true)];
+        let calls = [("f", false), ("f::<A>", false), ("vec!", false)];
+        let types = [("&mut ", true), ("&'static ", true), ("&'a ", true), ("&'_ ", true), ("fn f() -> ", true)];
+        let starts = calls.into_iter().chain(types).chain([("return ", true), ("f(b, ", true)]);
         for element in ["f::<Vec<A>, B>(a)", "|a, b| c", "move |a, b| -> R<(), ()> { c }"] {
             assert_ne!(whole(&format!("(\n    {element},\n)")), whole(&format!("({element})")), "{element}");
         }
