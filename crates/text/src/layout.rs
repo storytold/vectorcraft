@@ -195,6 +195,9 @@ fn keep_lone_ligature_carets(glyphs: &mut [PositionedGlyph]) {
     }
 }
 
+/// The face that draws a hyphen, with its glyph there.
+type HyphenGlyph = (Arc<FontFace>, u32);
+
 struct Ctx<'a> {
     on_path: bool,
     db: &'a FontDb,
@@ -210,7 +213,7 @@ struct Ctx<'a> {
     faces: Vec<std::cell::OnceCell<Option<Arc<FontFace>>>>,
     /// The resolved hyphen face and glyph for each source face ID, in type with or without a
     /// stroke color ([`Self::find_hyphens`]).
-    hyphens: HashMap<(u32, bool), Option<(Arc<FontFace>, u32)>>,
+    hyphens: HashMap<(u32, bool), Option<HyphenGlyph>>,
     default: CharStyle,
     opts: &'a LayoutOptions,
     /// Vertical type: lines are laid out as horizontal lines in line space, upright glyphs turned
