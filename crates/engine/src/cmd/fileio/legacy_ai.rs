@@ -45,7 +45,7 @@ use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_eps::HiddenObjects;
+use vectorcraft_eps::{AiVersion, HiddenObjects};
 
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
@@ -55,10 +55,18 @@ use super::{ArtboardPick, Encoded, Format};
 enum Version {
     /// `"pdf"`, the default: PDF-compatible, with the newest editing data.
     Pdf,
-    /// `"14"`: PDF-compatible, with the editing data of version 14 files.
-    V14,
+    /// `"14"`, `"15"` or `"16"`: PDF-compatible, with the editing data of that version's files.
+    Older(AiVersion),
     /// `"7"`: a legacy file.
     V7,
+}
+
+/// Is `v`, a version as text or a number, version `number`?
+fn names(v: &Value, number: u32) -> bool {
+    match v {
+        Value::String(s) => s.trim() == number.to_string(),
+        v => v.as_f64() == Some(f64::from(number)),
+    }
 }
 
 /// The version `p` asks a save in `f` for. An unknown version is an error, and so is an older one
@@ -67,20 +75,24 @@ fn version(cmd: &str, f: &Format, p: &Value) -> Result<Version> {
     let version = match p.get("aiVersion") {
         None | Some(Value::Null) => Version::Pdf,
         Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => Version::Pdf,
-        Some(Value::String(v)) if v.trim() == "14" => Version::V14,
-        Some(Value::Number(n)) if n.as_f64() == Some(14.0) => Version::V14,
-        Some(Value::String(v)) if v.trim() == "7" => Version::V7,
-        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => Version::V7,
-        Some(v) => {
-            return Err(bad(
-                cmd,
-                format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default), \"14\" (PDF-compatible, version 14) or \"7\" (legacy .ai, version 7)"),
-            ));
-        }
+        Some(v) if names(v, 7) => Version::V7,
+        Some(v) => match AiVersion::OLDER.into_iter().find(|older| older.number().is_some_and(|n| names(v, n))) {
+            Some(older) => Version::Older(older),
+            None => {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "aiVersion {v}: \"pdf\" (PDF-compatible, the default), \"16\", \"15\" or \"14\" (PDF-compatible, in the form of that version) or \"7\" (legacy .ai, version 7)"
+                    ),
+                ));
+            }
+        },
     };
     match version {
         Version::V7 if f.id == "ait" => Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates")),
-        Version::V14 if f.id == "ait" => Err(bad(cmd, "aiVersion 14 writes .ai files, not .ait templates")),
+        Version::Older(older) if f.id == "ait" => {
+            Err(bad(cmd, format!("aiVersion {} writes .ai files, not .ait templates", older.number().unwrap_or_default())))
+        }
         version => Ok(version),
     }
 }
@@ -92,9 +104,12 @@ pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
 }
 
 /// The form of the editing data that a PDF-compatible save in `f` with options `p` carries for
-/// other apps: version 14's with `aiVersion: "14"`, else the newest.
-pub(super) fn editing_version(cmd: &str, f: &Format, p: &Value) -> Result<vectorcraft_eps::AiVersion> {
-    Ok(if version(cmd, f, p)? == Version::V14 { vectorcraft_eps::AiVersion::V14 } else { vectorcraft_eps::AiVersion::Current })
+/// other apps: that of the version `aiVersion` names (`"14"`, `"15"` or `"16"`), else the newest.
+pub(super) fn editing_version(cmd: &str, f: &Format, p: &Value) -> Result<AiVersion> {
+    Ok(match version(cmd, f, p)? {
+        Version::Older(older) => older,
+        Version::Pdf | Version::V7 => AiVersion::Current,
+    })
 }
 
 /// `f` (the `.ai` format, whose label names the PDF-compatible file) named, in its errors, as the

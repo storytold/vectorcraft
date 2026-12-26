@@ -20,7 +20,6 @@ use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::SaveMode;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::{VectorcraftApp, background, export_progress, io};
@@ -182,9 +181,23 @@ fn writing(app: &VectorcraftApp, subject: Subject) -> bool {
     }
 }
 
-/// The document whose Save answer the close in progress waits for while its file is being written.
+/// The document whose Save answer the close in progress waits for while its file is being compared, asked about or written.
 fn answer_writing(app: &VectorcraftApp) -> Option<u64> {
-    app.closing.as_ref().and_then(|c| c.saving).filter(|uid| app.background.writes_for(*uid))
+    let saving = app.closing.as_ref().and_then(|c| c.saving);
+    saving.filter(|uid| app.background.writes_for(*uid) || io::save::checking(app, *uid) || io::save::asks(app, *uid))
+}
+
+/// Whether the prompt's close waits: its files are being written, or its Save answer's file is being compared.
+fn waits_for(app: &VectorcraftApp, about: Subject) -> bool {
+    writing(app, about) || about.1.is_some() && about.1 == answer_writing(app)
+}
+
+/// When what the prompt's close waits for started. A comparison whose save could not go on under the prompt is left out:
+/// that of a document behind another one, or of one with a drag or a preview in it ([`io::save::held`]).
+fn waiting_since(app: &VectorcraftApp, about: Subject) -> Option<f64> {
+    let front = app.session.active().map(|d| d.uid);
+    let compared = about.1.filter(|uid| front == Some(*uid) && !io::save::held(app, *uid));
+    compared.and_then(|uid| io::save::checking_since(app, uid)).or_else(|| app.background.oldest())
 }
 
 /// Whether the close in progress, which waits for a save of document `doc` or asks about it, already
@@ -212,6 +225,9 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
         // Its answer to a replace question may be younger than the last frame.
         crate::file_asks::settle_replace_answer(app);
         let answered = answer_writing(app);
+        if let Some(uid) = answered {
+            io::save::finish_check(app, uid);
+        }
         if writing(app, subject) || answered.is_some() {
             if subject.0 == Then::Quit {
                 background::wait_before_quit(app);
@@ -230,7 +246,7 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
         if asked.is_none() && app.saves.replace_unanswered.iter().any(follows) {
             return Some(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
         }
-        if asked.is_none() && !writing(app, subject) {
+        if asked.is_none() && !writing(app, subject) && answer_writing(app).is_none() {
             return None;
         }
     }
@@ -253,7 +269,12 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-    Some(json!({ "pending": if asked.is_some() { KIND } else { SAVING } }))
+    let pending = match asked {
+        Some(_) => KIND,
+        None if answer_writing(app).is_some_and(|uid| io::save::asks(app, uid)) => io::save::CHANGED_ON_DISK,
+        None => SAVING,
+    };
+    Some(json!({ "pending": pending }))
 }
 
 /// Whether the window's close waits for files still being written: Quit goes on once they are.
@@ -281,11 +302,19 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     app.close_waits.finished = false;
     read_prompt(app);
-    let waits = subject(app).filter(|s| writing(app, *s));
+    // Continue in Background also hides the write that starts once the comparison ends.
+    if let (Some((_, Some(uid))), Some(saving)) = (app.close_waits.hidden, answer_writing(app))
+        && uid == saving
+    {
+        app.background.hide_saves_of(uid);
+    }
+    let waits = subject(app).filter(|s| waits_for(app, *s));
     // Queued work starts only while no dialog is open over its document, so the prompt goes once no job is left before it.
-    let now = waits.filter(|_| app.background.oldest().is_some());
+    let now = waits.filter(|s| waiting_since(app, *s).is_some());
     // Queued work of another document does not cut into typing either, and a close ends the typing.
-    if waits.is_some() && now.is_none() && app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Typing")) {
+    // A comparison is not queued work: it leaves the typing alone.
+    let queued = now.is_none() && waits.is_some_and(|s| writing(app, s));
+    if queued && app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Typing")) {
         crate::panels::character::end_typing(app);
         ctx.request_repaint();
     }
@@ -349,12 +378,12 @@ fn go_on(app: &mut VectorcraftApp) -> bool {
 /// Shows the prompt of the first waiting close once the work it waits for has run
 /// [`export_progress::DELAY`] seconds and nothing else asks.
 fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(about) = subject(app).filter(|s| writing(app, *s)) else { return };
+    let Some(about) = subject(app).filter(|s| waits_for(app, *s)) else { return };
     let waiting = &app.close_waits;
     if waiting.prompt.is_some() || waiting.hidden == Some(about) || app.asking_dialog_open() || app.file_dialog_open() {
         return;
     }
-    let Some(started) = app.background.oldest() else { return };
+    let Some(started) = waiting_since(app, about) else { return };
     let age = export_progress::now(app) - started;
     if age < export_progress::DELAY {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(export_progress::DELAY - age));
@@ -508,10 +537,10 @@ pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> 
 }
 
 /// Must document `d` be asked about before `then`? Quit Without Waiting asks about every modified
-/// document but one whose changes are all in the save being written and in a recovery copy.
+/// document but one whose changes are all in the save being written, or comparing its file, and in a recovery copy.
 fn must_ask(app: &VectorcraftApp, d: &DocState, then: Then) -> bool {
     let kept = || {
-        app.background.saves_content(d)
+        (app.background.saves_content(d) || io::save::checking(app, d.uid))
             && d.recovery.as_ref().is_some_and(|copy| d.same_content(&copy.doc))
             && !app.ui.svg_source_editor.dirty_for(d.uid)
     };
@@ -574,6 +603,10 @@ fn ask(app: &mut VectorcraftApp, i: usize, then: Then) -> Result<Value, String> 
     let guard = CloseGuard::new(then.scope(), uids);
     show_question(app, &guard, uid)?;
     app.closing = Some(Closing { guard, front, then, saving: None, written: false, answered: access(app) });
+    // Continue in Background was the answer about an earlier close of the document.
+    if app.close_waits.hidden.is_some_and(|(_, hidden)| hidden == Some(uid)) {
+        app.close_waits.hidden = None;
+    }
     Ok(json!({ "pending": KIND }))
 }
 
@@ -610,11 +643,11 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<V
 }
 
 /// Saves document `i` and closes it. `false` when the save asked first (replacing a file that
-/// would lose what opening it left out) or is still being written: the document stays open and the
-/// guard waits.
+/// would lose what opening it left out, or that another app changed), compares its file or is still
+/// being written: the document stays open and the guard waits.
 fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<bool, String> {
     app.session.set_active(i);
-    let r = io::save(app, SaveMode::Save, &json!({}), false)?;
+    let r = io::save::save_before_close(app)?;
     close_if_saved(app, i, front, &r)
 }
 

@@ -5156,6 +5156,25 @@ fn the_style_popover_gives_focus_back_and_closes_with_its_controls() {
     assert!(style_popovers(&bar).is_empty(), "the popover stays closed until a click opens it");
 }
 
+/// A bar too narrow for the Style controls leaves them out and closes their popover, which stays closed once the bar
+/// has room for them again.
+#[test]
+fn the_style_popover_closes_when_a_narrow_bar_leaves_its_controls_out() {
+    let mut bar = style_bar();
+    let hidden = control_bar_widths(&mut bar, &["Style:"]).iter().position(|shown| !shown[0]).expect("some width leaves the Style: link out");
+    let (wide, narrow) = (egui::vec2(2400.0, 900.0), egui::vec2(2400.0 - 10.0 * hidden as f32, 900.0));
+    bar.room(wide).settle();
+    let link = caption(&bar, "Style:").expect("the Style: link");
+    bar.click_on(&link).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "the link opens the popover");
+    bar.room(narrow).settle();
+    bar.advance(1.0).settle();
+    assert!(caption(&bar, "Style:").is_none() && style_popovers(&bar).is_empty(), "the narrow bar leaves the Style controls out");
+    bar.room(wide).settle();
+    assert!(caption(&bar, "Style:").is_some(), "the wide bar shows the Style controls");
+    assert!(style_popovers(&bar).is_empty(), "the popover stays closed until a click opens it");
+}
+
 #[test]
 fn both_style_controls_announce_the_same_open_state() {
     let mut bar = style_bar();
@@ -5456,8 +5475,8 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
 
 /// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
 /// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
-/// keep their widths either way. Without the condensed face, the preference has no visible effect.
-/// Source Sans 3 Semibold stands in for the condensed face.
+/// follow the preference too and are as wide as standard-size ones. Without the condensed face, the preference has no
+/// visible effect. Source Sans 3 Semibold stands in for the condensed face.
 #[test]
 fn regular_width_tab_titles_widens_the_document_tabs() {
     use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
@@ -5502,7 +5521,8 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let large_regular = widths(&mut bar, "regularWidthTabTitles", true);
     assert_eq!(large.len(), 2, "both large tabs are shown: {large:?}");
     for at in 0..2 {
-        assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
+        assert!((large[at] - condensed[at]).abs() < 0.01, "large tab {at} is as wide as a standard-size one: {large:?} vs {condensed:?}");
+        assert!((large_regular[at] - regular[at]).abs() < 0.01, "large tab {at} widens as a standard-size one: {large_regular:?} vs {regular:?}");
     }
 
     fonts(&[]).install(bar.fixture.ctx());

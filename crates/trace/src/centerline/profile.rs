@@ -376,6 +376,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_corner_at_an_end_is_a_turn() {
+        use super::super::turned;
+        // Discs that grow by `rate` px along the run, from half a pixel to `widest`.
+        let run = |rate: f64, widest: f64| (0..200).map(f64::from).map(move |s| (s, (0.5 + rate * s).min(widest)));
+        // To the corner of a wide line it is 35 px, and the direction is clear just past it.
+        let corner = turned(run(0.5, 18.0));
+        assert!((35..=40).contains(&corner), "{corner} points");
+        // A long taper to a point, and a line as wide up to its end.
+        assert_eq!(turned(run(0.25, 15.0)), 0);
+        assert_eq!(turned(run(0.0, 15.0)), 0);
+    }
+
+    #[test]
     fn soft_and_hard_runs_of_one_line_are_told_apart() {
         use super::super::{Grid, Ink, Reading, Shape, graph, read_ink};
         // Two bars: one with sharp edges, and one with half a pixel of ink more along each side.

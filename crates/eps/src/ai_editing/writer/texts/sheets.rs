@@ -92,12 +92,7 @@ impl Sheets {
     /// Does type in the style of sheet `at` have the value `v` of attribute `key`, as they are
     /// written?
     pub(super) fn gives(&self, at: usize, key: u32, v: &V) -> bool {
-        let written = |v: &V| {
-            let mut out = vec![];
-            v.write(&mut out);
-            out
-        };
-        self.sheets.get(at).is_some_and(|s| s.whole.iter().any(|(k, own)| *k == key && written(own) == written(v)))
+        self.sheets.get(at).is_some_and(|s| s.whole.iter().any(|(k, own)| *k == key && same(own, v)))
     }
 
     /// The attributes the sheets write.
@@ -109,6 +104,21 @@ impl Sheets {
     /// `based_on`, the sheet they are based on in that key.
     pub(super) fn resources(&self, attributes: u32, based_on: Option<u32>) -> Vec<V> {
         self.sheets.iter().enumerate().map(|(i, s)| resource(&s.name, &s.own, attributes, based_on.filter(|_| i > 0))).collect()
+    }
+}
+
+/// Are `a` and `b` written the same? Lists of different lengths are not looked into, so a paragraph
+/// without tab stops costs nothing against a style with many.
+pub(super) fn same(a: &V, b: &V) -> bool {
+    let written = |v: &V| {
+        let mut out = vec![];
+        v.write(&mut out);
+        out
+    };
+    match (a, b) {
+        (V::List(a), V::List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        (V::Dict(a), V::Dict(b)) => a.len() == b.len() && a.iter().zip(b).all(|((j, a), (k, b))| j == k && same(a, b)),
+        _ => written(a) == written(b),
     }
 }
 

@@ -66,6 +66,19 @@ fn open(app: &mut VectorcraftApp) {
     assert_eq!(kind(app).as_deref(), Some(export_for_screens::KIND));
 }
 
+/// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_assets_tab() {
+    let fields = Rc::new(RefCell::new(Map::new()));
+    let drawn = Rc::clone(&fields);
+    let app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+    });
+    panel.pick_hidden_tab("Assets");
+    assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));
+}
+
 #[test]
 fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
     let (mut app, log) = app(2, true);
@@ -1870,6 +1883,18 @@ fn setting_the_export_preset_field_applies_the_preset() {
     let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!((field(&app, "exportPreset"), field(&app, "subfolderBy")), (json!("Logo Package"), json!("scale")));
+}
+
+/// A refused batch keeps the choice of folder per item, which the older field for it would replace.
+#[test]
+fn a_refused_batch_keeps_a_folder_per_item() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    set(&mut app, "folders", json!("item"));
+    let prefix = field(&app, "prefix");
+    let batch = [("prefix", json!("x")), ("exportPreset", json!("Never saved"))];
+    super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &batch);
+    assert_eq!((field(&app, "folders"), field(&app, "prefix")), (json!("item"), prefix));
 }
 
 /// The Asset Export panel menu's Import Preset… and Export Preset… show their file dialogs off the UI

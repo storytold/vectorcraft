@@ -75,6 +75,7 @@ const ICONS: &[(&str, &str)] = &[
     ("path.join", "dc-join"),
     ("type.applyBullets", "dc-para-bullets"),
     ("type.applyNumbers", "dc-para-numbers"),
+    ("library.add", "library"),
     ("view.grid", "grid-3x3"),
     ("view.rulers", "ruler"),
     ("view.guides.lock", "lock"),

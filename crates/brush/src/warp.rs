@@ -11,7 +11,10 @@ use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point,
 use kurbo::ParamCurveNearest;
 use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ArrowAlign, Document, Effect, EnvelopeKind, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextKind,
+    WidthProfile,
+};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -1272,8 +1275,8 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
-/// without a recording). The copies come off `room` ([`charge`]).
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
+/// without a recording). The copies come off `room`.
+pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
     let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
     let profile = active_profile(stroke);
     let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
@@ -1315,11 +1318,11 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if *room == 0 {
+            if !room.start(&art) {
                 return out;
             }
             if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
-                charge(room, &n, || anchors_of(&n));
+                room.charge(&n, || anchors_of(&n));
                 out.push(n);
             }
         }
@@ -1372,8 +1375,8 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-/// A scatter brush's copies along `bp`, taken off `room` ([`charge`]).
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut usize) -> Vec<Node> {
+/// A scatter brush's copies along `bp`, taken off `room`.
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut Room<'_>) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
@@ -1415,10 +1418,12 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             // Page rotation is counter-clockwise on screen (y-down), like the calligraphic angle.
             let base = if sc.rotation_relative_to_path { tg.y.atan2(tg.x) } else { 0.0 };
             let xf = Affine::translate(place.to_vec2()) * Affine::rotate(base - rot) * Affine::scale(size) * Affine::translate(-b.center().to_vec2());
-            let mut n = sc.art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
-            if out.full() {
+            let copy = || {
+                let mut n = sc.art.clone();
+                n.transform(xf, true);
+                Some(n)
+            };
+            if !out.place(&sc.art, copy) {
                 break;
             }
         }
@@ -1450,50 +1455,150 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
-/// Take the objects of piece `n`, their `anchors` and the size of their type ([`crate::type_size`])
-/// off `room`, what the caller still wants made (`usize::MAX`: all of it).
-fn charge(room: &mut usize, n: &Node, anchors: impl FnOnce() -> usize) {
-    if *room != usize::MAX {
-        let mut size = n.count_with_masks().saturating_add(anchors());
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            if let NodeKind::Text(t) = &n.kind {
-                size = size.saturating_add(crate::type_size(t));
-            }
-        });
-        *room = room.saturating_sub(size);
+fn path_anchors(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum()
+}
+
+/// The points `n` itself holds other than the anchors of a path it draws: the points of its mesh, the
+/// size of its type ([`crate::type_size`]), and the anchors of the paths type runs in, along or
+/// around, of a blend's spine and of an envelope.
+fn held_points(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Text(t) => {
+            let frame = match &t.kind {
+                TextKind::Area { frame } | TextKind::OnPath { path: frame, .. } => path_anchors(frame),
+                TextKind::Point => 0,
+            };
+            t.wrap.iter().map(|w| path_anchors(&w.path)).fold(crate::type_size(t).saturating_add(frame), usize::saturating_add)
+        }
+        NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, path_anchors),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { points, .. } => points.len(),
+            EnvelopeKind::TopObject { path, .. } => path_anchors(path),
+            EnvelopeKind::Warp { .. } => 0,
+        },
+        _ => 0,
     }
 }
 
-/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room` ([`charge`]).
+/// How much of a stroke's pieces the caller still wants made. None is made once it is spent.
+pub(crate) enum Room<'a> {
+    /// All of the pieces.
+    All,
+    /// Pieces of this many objects, their anchors and the size of their type ([`crate::type_size`]).
+    Size(&'a mut usize),
+    /// Pieces of strokes in `doc` within `left`, with what [`crate::draws_brushed`] found of `doc`.
+    Objects { left: &'a mut crate::PieceRoom, doc: &'a Document, known: &'a mut crate::Known },
+}
+
+impl Room<'_> {
+    fn spent(&self) -> bool {
+        match self {
+            Room::All => false,
+            Room::Size(left) => **left == 0,
+            Room::Objects { left, .. } => left.spent(),
+        }
+    }
+
+    /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps
+    /// of the art. False when nothing is left for the piece.
+    fn start(&mut self, art: &Node) -> bool {
+        if let Room::Objects { left, .. } = self
+            && !left.spent()
+        {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                left.copied = left.copied.saturating_sub(1);
+                left.points = left.points.saturating_sub(held_points(n));
+            });
+        }
+        !self.spent()
+    }
+
+    /// Take piece `n`, whose paths hold `anchors` anchors ([`anchors_of`]), off what is left.
+    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+        match self {
+            Room::All => {}
+            Room::Size(left) => {
+                let mut size = n.count_with_masks().saturating_add(anchors());
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        size = size.saturating_add(crate::type_size(t));
+                    }
+                });
+                **left = left.saturating_sub(size);
+            }
+            Room::Objects { left, doc, known } => {
+                // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
+                // The mask of an instance that is left out later is one of them: it was made for the
+                // piece too, and only its objects come off the room for copies.
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Path { path, .. } = &n.kind {
+                        left.points = left.points.saturating_sub(path_anchors(path));
+                    }
+                });
+                left.objects = left.objects.saturating_sub(crate::kept_objects(doc, n, known));
+            }
+        }
+    }
+}
+
+/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room`.
 ///
 /// A piece is taken whole or not at all, so the art a brush places is never half-drawn; the
 /// total is therefore the budget plus at most one piece.
-struct Budget<'a> {
+struct Budget<'a, 'r> {
     out: Vec<Node>,
     anchors: usize,
-    room: &'a mut usize,
+    room: &'a mut Room<'r>,
 }
 
-impl<'a> Budget<'a> {
-    fn new(room: &'a mut usize) -> Self {
+impl<'a, 'r> Budget<'a, 'r> {
+    fn new(room: &'a mut Room<'r>) -> Self {
         Self { out: vec![], anchors: 0, room }
     }
 
-    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing.
+    /// Whether there is room for a piece made of `art`, whose copy comes off it ([`Room::start`]).
+    fn start(&mut self, art: &Node) -> bool {
+        !self.full() && self.room.start(art)
+    }
+
+    /// Whether there is room for the pieces [`auto_corner`] makes of `side`, one on each side of the
+    /// corner unless one is centered on it. Their copies come off it even where the corner has no room
+    /// for a piece or turns by nearly 180°.
+    fn start_corner(&mut self, source: CornerSource, side: &Node) -> bool {
+        let copies = match source {
+            CornerSource::None => 0,
+            CornerSource::AutoCentered => 1,
+            CornerSource::AutoBetween | CornerSource::AutoSliced | CornerSource::AutoOverlap => 2,
+        };
+        (0..copies).all(|_| self.start(side))
+    }
+
+    /// Take the piece `make` makes of `art`. False, with nothing made, when there is no room.
+    fn place(&mut self, art: &Node, make: impl FnOnce() -> Option<Node>) -> bool {
+        let room = self.start(art);
+        if room {
+            self.take(make());
+        }
+        room
+    }
+
+    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing more.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
             return;
         }
         let anchors = anchors_of(&n);
-        charge(self.room, &n, || anchors);
+        self.room.charge(&n, || anchors);
         self.anchors = self.anchors.saturating_add(anchors);
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS || *self.room == 0
+        self.anchors >= MAX_ANCHORS || self.room.spent()
     }
 }
 
@@ -1721,7 +1826,7 @@ fn recount(tiles: &mut Vec<(f64, f64)>, avail: f64, add_space: bool, natural: &d
 /// to fill the run, Add Space keeps the lengths and shares out what is left between the tiles
 /// (around a lone tile), and Approximate keeps both and centers the tiles on the run.
 fn varied_side_tiles(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     t: &Track,
     pb: &PatternBrush,
     side: &(Node, Rect),
@@ -1772,8 +1877,7 @@ fn varied_side_tiles(
     let mut s0 = a + lead;
     for &(w, g) in &tiles {
         let w = w * stretch;
-        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks)));
-        if out.full() {
+        if !out.place(&side.0, || tile_scaled(t, side, s0, s0 + w, k, Some(marks))) {
             break;
         }
         s0 += w + space.unwrap_or(g * stretch);
@@ -2015,7 +2119,7 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 
 /// Place a start or end tile whose length is sized at its midpoint, returning how much path it uses.
 fn place_end_tile(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     art: &(Node, Rect),
     (start, end): (f64, f64),
     is_start: bool,
@@ -2031,7 +2135,7 @@ fn place_end_tile(
         return 0.0;
     }
     let next = edge + direction * length;
-    out.take(paint(art, edge.min(next), edge.max(next)));
+    out.place(&art.0, || paint(art, edge.min(next), edge.max(next)));
     length
 }
 
@@ -2106,8 +2210,8 @@ fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<Patt
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
-/// middle, and each corner tile at the scale at its corner. The tiles come off `room` ([`charge`]).
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
+/// middle, and each corner tile at the scale at its corner. The tiles come off `room`.
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
     // The corner artwork arms point along the tile axes, as left by its flips.
     let arms = Vec2::new(if pb.flip_along { -1.0 } else { 1.0 }, if pb.flip_across { -1.0 } else { 1.0 });
     let arm_angle = arms.y.atan2(arms.x);
@@ -2180,6 +2284,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
+                    if !out.start_corner(source, &side.0) {
+                        break;
+                    }
                     let (pieces, trim) =
                         auto_corner(&t, i, source, &side, base_scale, corner_room(&corners, ci, l, t.closed), profile_width.as_ref());
                     for n in pieces {
@@ -2215,9 +2322,11 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                 * Affine::rotate(angle)
                 * Affine::scale(kc)
                 * Affine::translate(-bb.center().to_vec2());
-            let mut n = art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
+            out.place(art, || {
+                let mut n = art.clone();
+                n.transform(xf, true);
+                Some(n)
+            });
         }
         let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or((0.0, 0.0), |t| t.unwrap_or((corner_half, corner_half)));
         let runs = pattern_runs(&corners, l, t.closed);
@@ -2280,8 +2389,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let (w, g) = (tw * f, gap * f);
                     for i in 0..n.min(20000) {
                         let s0 = a + i as f64 * (w + g);
-                        out.take(tile(&side, s0, s0 + w, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + w, k)) {
                             break;
                         }
                     }
@@ -2292,8 +2400,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = if n == 1 { (avail - tw) / 2.0 } else { 0.0 };
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * (tw + g.max(0.0));
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
@@ -2304,8 +2411,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = (avail - used) / 2.0;
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * unit;
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
@@ -2684,6 +2790,44 @@ mod tests {
         let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
         let origin = got * Point::ORIGIN;
         assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
+    }
+
+    /// The points an object holds beside the anchors of a path: the bytes of its type with the anchors
+    /// of its frame, its path and what it wraps round, the anchors of a blend's spine, and the points
+    /// or the path of an envelope.
+    #[test]
+    fn held_points_count_type_blends_and_envelopes() {
+        use vectorcraft_doc::{BlendSpec, TextObject, TextWrap, WrapShape};
+        // Four and three anchors.
+        let square = || craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let bent = || PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(5.0, 5.0), Point::new(10.0, 0.0)], false));
+        let text = |kind: TextKind, wraps: usize| {
+            let wrap = vec![WrapShape { path: bent(), member_ends: vec![], wrap: TextWrap::default() }; wraps];
+            NodeKind::Text(Box::new(TextObject { kind, wrap, ..TextObject::point(Point::ZERO, "Ag", Default::default()) }))
+        };
+        let envelope = |kind: EnvelopeKind| NodeKind::Envelope {
+            content: vec![],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let spine = BlendSpec { spine: Some(bent()), ..Default::default() };
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        for (what, kind, points) in [
+            ("point type", text(TextKind::Point, 0), 2),
+            ("area type", text(TextKind::Area { frame: square() }, 0), 6),
+            ("area type round two objects", text(TextKind::Area { frame: square() }, 2), 12),
+            ("type on a path", text(TextKind::OnPath { path: bent(), start: 0.0, end: None }, 0), 5),
+            ("blend", NodeKind::Blend { children: vec![], spec: Default::default() }, 0),
+            ("blend along a spine", NodeKind::Blend { children: vec![], spec: Box::new(spine) }, 3),
+            ("warp", envelope(arc), 0),
+            ("mesh envelope", envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 4),
+            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None }), 3),
+        ] {
+            assert_eq!(held_points(&Node::new(NodeId(1), kind)), points, "{what}");
+        }
     }
 
     /// The strokes of what an envelope, blend, Repeat or Intertwine object in a mask's art holds, of

@@ -370,6 +370,16 @@ impl GuideEdit {
         })
     }
 
+    /// Takes the pressed guide's position in the document as it is `now`, for a press that also moved it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_moved(&mut self, now: &ToolContext) {
+        if let Some(d) = self.drag.as_mut()
+            && let Some(g) = now.doc.ruler_guides().into_iter().find(|g| g.id == Some(d.id))
+        {
+            (d.from, d.at) = (g.pos, g.pos);
+        }
+    }
+
     /// The drag and release of a guide [`Self::press`] picked; None when no guide is pressed.
     pub fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         let mut d = self.drag?;

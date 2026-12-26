@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 use crate::import::OutlinedLines;
-use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph};
+use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph, same_opacity};
 
 /// Which page each imported object is on, and which are clipped to it.
 #[derive(Default)]
@@ -149,7 +149,7 @@ impl PageClips {
 /// (`outlined`) has the stroke of its mean weight.
 fn line_of<'a>(n: &Node, outlined: &'a OutlinedLines) -> Option<(Cow<'a, BezPath>, StrokeLayer)> {
     let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return None };
-    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
+    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal || n.isolate {
         return None;
     }
     match (outlined.get(&n.id), n.appearance.items.as_slice()) {
@@ -312,7 +312,7 @@ fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer, replaces
         return None;
     }
     // An object's opacity applies to its fill and stroke together, so no fill shows through the stroke.
-    let together = replaces && (below.opacity - above.opacity).abs() < 0.001;
+    let together = replaces && same_opacity(below.opacity, above.opacity);
     let (object, opacity) = if together { (below.opacity, 1.0) } else { (1.0, above.opacity) };
     let mut n = if together || below.opacity >= OPAQUE {
         (!has_color_glyphs(t)).then(|| Node { opacity: object, ..below.clone() })?

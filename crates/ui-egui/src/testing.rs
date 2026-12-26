@@ -79,6 +79,19 @@ pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
     }
 }
 
+/// Held by a test that counts which memoized views of the window run: while it is, only this thread changes the
+/// installed plug-ins and the fonts. Both are the whole process's, and tests run in parallel. A plug-in another test
+/// installs or removes moves the generation of the menus' catalog, a new keymap is built from it, and every view that
+/// read a shortcut runs once more, as the tool rail does for its tooltips. The control bar's and the docked columns'
+/// versions hold the plug-ins' revision and the fonts' generation as well. It waits for the first scan of the installed
+/// fonts, which the app starts and which changes that generation when it ends.
+pub(crate) fn steady_inputs() -> SteadyInputs {
+    (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
+}
+
+/// What [`steady_inputs`] holds.
+pub(crate) type SteadyInputs = (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins);
+
 /// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
 /// hand it when they create the app, gives the input of the frame
 /// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime

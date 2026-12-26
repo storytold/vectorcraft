@@ -2,19 +2,20 @@
 //! the document and measures it once, and an instance's bounds are its art's box placed by the
 //! instance's transform ([`Node::geometric_bounds_with`]).
 
+mod blending;
 mod empty_instances;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_geom::{Affine, Point, Rect};
 pub use empty_instances::EmptyInstances;
 
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
-use crate::symbol_nine_slice::transformed;
-use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
+use crate::symbol_nine_slice::{MAX_SLICE_DEPTH, draws_symbol_art_with, plain_paint, transformed};
+use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
 /// ([`SymbolBoxes::art`]), and in [`Node::geometric_bounds`]: the 20 × 20 square around the origin
@@ -64,6 +65,15 @@ impl ArtChange<'_> {
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
 
+/// The most objects, path points and copies of nested repeats that are placed to measure the turned
+/// and flipped copies of one object, or of one symbol's art, by what they draw
+/// ([`SymbolBoxes::charge_placed_copy`]).
+const MAX_PLACED_COPY_WORK: u64 = 1_000_000;
+
+/// Most objects copied and Repeat copies laid out within one query to estimate boxes through nested
+/// 9-slice guides. Past it, an estimate places the box the object has in the art.
+const MAX_ESTIMATE_COPIES: u64 = 1_000_000;
+
 /// Most objects of nested symbol art expanded to measure the art of one inline graphic
 /// ([`SymbolBoxes::inline_outset`]).
 const MAX_INLINE_ART_WORK: u64 = 100_000;
@@ -94,6 +104,10 @@ pub(crate) struct ArtBox {
     pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
+    /// The art, or the art of a symbol an instance in it shows, holds a Repeat.
+    holds_repeats: bool,
+    /// A Repeat or an instance in the art turns or flips a Repeat ([`SymbolBoxes::turns_repeats`]).
+    turns_repeats: bool,
     /// The art or a nested symbol rebuilds Repeat layout or live corners under scaling.
     rebuilds_when_scaled: bool,
     /// Lower bound for a positive uniform scale that preserves grid pitch. Infinity marks art
@@ -176,6 +190,95 @@ struct WholeReach {
     typed: crate::symbol_overrides::TypeReach,
 }
 
+/// The objects of symbol art that count in its box, by how 9-slice guides place them
+/// ([`SymbolBoxes::sliced_art`]), measured in symbol space.
+#[derive(Debug, Default)]
+struct SlicedArt {
+    /// The box of the objects that the guides cut, or clip to their cells.
+    cut: Option<Rect>,
+    /// The objects that the guides can place in one piece, by the cell of their center.
+    pieces: Vec<SlicedPiece>,
+    /// The clipping paths that clip by the overlap of their members and hold objects that the guides
+    /// can place in one piece.
+    overlaps: Vec<SlicedOverlap>,
+}
+
+impl SlicedArt {
+    /// The box of the placed objects, where `sides` places a box that the guides cut, `piece` an
+    /// object of [`Self::pieces`] and `overlap` a clipping path of [`Self::overlaps`] (`None` when it
+    /// shows nothing). `None` when there are none.
+    fn placed(
+        &self,
+        sides: &dyn Fn(Rect) -> Rect,
+        piece: &dyn Fn(&SlicedPiece) -> Rect,
+        overlap: &dyn Fn(&SlicedOverlap) -> Option<Rect>,
+    ) -> Option<Rect> {
+        let pieces = self.pieces.iter().fold(self.cut.map(sides), |b, p| craft_geom::union_opt(b, Some(piece(p))));
+        self.overlaps.iter().fold(pieces, |b, o| craft_geom::union_opt(b, overlap(o)))
+    }
+}
+
+/// A clipping path in symbol art that clips by the overlap of its members
+/// ([`Node::clips_by_overlap`]).
+#[derive(Debug)]
+struct SlicedOverlap {
+    /// A clip group of the clipping path alone.
+    mask: Node,
+    /// The box that decides which cells it reaches ([`SymbolBoxes::slicing_box`]).
+    slicing: Rect,
+    /// The quick box of `mask`.
+    drawn: Rect,
+    /// Its visible members.
+    members: Vec<SlicedArt>,
+}
+
+impl SlicedOverlap {
+    /// The box that the boxes of the members share, where `cells` are the cells of the guides and
+    /// `sides` and `piece` place boxes and objects as in [`SlicedArt::placed`]: it holds the region
+    /// where the members overlap. The guides place a clipping path that lies in one cell whole. `None`
+    /// when the boxes share nothing.
+    fn estimate(&self, cells: &NineSliceMap, sides: &dyn Fn(Rect) -> Rect, piece: &dyn Fn(&SlicedPiece) -> Rect) -> Option<Rect> {
+        if let [cell] = cells.cells_reached(self.slicing)[..] {
+            return Some(cell.transform_rect_bbox(self.drawn));
+        }
+        let mut boxes = self.members.iter().map(|m| m.placed(sides, piece, &|o| o.estimate(cells, sides, piece)));
+        let first = boxes.next()??;
+        boxes.try_fold(first, |a, b| {
+            let b = b?;
+            (a.x0.max(b.x0) <= a.x1.min(b.x1) && a.y0.max(b.y0) <= a.y1.min(b.y1)).then(|| a.intersect(b))
+        })
+    }
+}
+
+/// An object of symbol art that 9-slice guides place in one piece.
+#[derive(Debug)]
+struct SlicedPiece {
+    /// Whether it stays in one piece when it crosses a guide too: it draws symbol art. The guides cut
+    /// any other object there, and place one that rebuilds when scaled in one piece inside a cell.
+    whole: bool,
+    /// How many objects `art` holds and copies its Repeats can lay out ([`placement_work`]), when it
+    /// shows symbols with 9-slice guides of their own ([`SymbolBoxes::draws_sliced_symbols`]), which
+    /// place their art again when a cell scales it.
+    resliced: Option<u64>,
+    /// The box that picks the cell it is placed by ([`SymbolBoxes::slicing_box`]).
+    slicing: Rect,
+    /// The quick box of `art`.
+    drawn: Rect,
+    /// The object without its hidden members.
+    art: Node,
+}
+
+/// What an instance changes in its symbol's art that decides how 9-slice guides place it: the paints
+/// it overrides, and whether it draws every visible paint in one color
+/// ([`crate::node::NodeExtras::repeater_color`]).
+type SlicedPaints = (crate::symbol_overrides::PaintKey, bool);
+
+/// The [`SlicedPaints`] of instance `inst`.
+fn sliced_paints(inst: &Node) -> SlicedPaints {
+    let extras = inst.extras();
+    (crate::symbol_overrides::paint_key(&extras.symbol_overrides), extras.repeater_color.is_some())
+}
+
 /// The art boxes of a document's symbols, which [`Node::geometric_bounds_with`],
 /// [`Node::visual_bounds_with`] and [`Node::reach_bounds_with`] measure symbol instances by. Each
 /// symbol's art is measured the first time an instance of it is measured; make a new one after the
@@ -197,6 +300,9 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
+    /// Whether blending in the art of each symbol checked so far reaches the art below its
+    /// instances, by symbol name ([`Self::art_blends`]).
+    blending: RefCell<HashMap<String, bool>>,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -216,6 +322,22 @@ pub struct SymbolBoxes<'a> {
     /// Set while the frame of symbol art is measured ([`Self::measuring_frames`]): instances are
     /// then measured by their art's frame, hidden objects included.
     frames: Cell<bool>,
+    /// Set in boxes made by [`Self::with_drawn_envelopes`].
+    drawn_envelopes: bool,
+    /// How much work is left to place and measure copies of repeats that turn or flip their source,
+    /// `None` once it ran out ([`Self::charge_placed_copy`]).
+    copies_left: Cell<Option<u64>>,
+    /// Set when a copy did not fit in the work left ([`Self::charge_shrunk_copy`]).
+    copy_refused: Cell<bool>,
+    /// The reaches [`Self::shrunk_estimate`] has measured, by symbol name.
+    turned_grids: RefCell<HashMap<String, (f64, f64)>>,
+    /// The reaches of shrunk Grids that [`Self::with_shrunk_grids`] has measured, by symbol name and
+    /// the bits of the scale.
+    shrunk_grids: RefCell<HashMap<(String, u64), f64>>,
+    /// The boxes of the art that [`Self::with_shrunk_grids`] has placed, each with the work it took.
+    shrunk_boxes: RefCell<HashMap<Placing, (Option<Rect>, u64)>>,
+    /// The work of placing the art of each symbol there, by symbol name.
+    shrunk_works: RefCell<HashMap<String, u64>>,
     /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
     /// name.
     drawn: RefCell<HashMap<String, Arc<Node>>>,
@@ -227,6 +349,17 @@ pub struct SymbolBoxes<'a> {
     empty_clips: RefCell<HashMap<String, HashMap<Vec<u32>, bool>>>,
     /// The paint reaches [`Self::whole_art_reach`] has measured, by symbol name.
     whole_reaches: RefCell<HashMap<String, WholeReach>>,
+    /// What [`Self::sliced_art`] has found in symbol art, by symbol name and the paints that the
+    /// instances change.
+    sliced_arts: RefCell<HashMap<(String, SlicedPaints), Arc<SlicedArt>>>,
+    /// The boxes [`Self::placed_in_cells`] has measured, by the placement and the paints that the
+    /// instances change.
+    sliced_instances: RefCell<HashMap<(Placing, SlicedPaints), Rect>>,
+    /// The boxes [`Self::placed_in_cells`] has estimated without the measuring work, by the same.
+    /// `None` when the placed art shows nothing.
+    sliced_estimates: RefCell<HashMap<(Placing, SlicedPaints), Option<Rect>>>,
+    /// Whether the tiles [`Self::tile_draws_symbols`] has searched draw symbol art, by pattern name.
+    symbol_tiles: RefCell<HashMap<String, bool>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -251,6 +384,11 @@ pub struct SymbolBoxes<'a> {
     measured_placements: RefCell<HashMap<PlacementMeasure, Option<Rect>>>,
     /// Remaining measurement work, including live Repeat layout and cache misses.
     geometric_work: Cell<Option<u64>>,
+    /// Set while boxes that lay out copies charge for measuring Repeats, as the boxes whose work they
+    /// spend do ([`Self::charging_layout`]).
+    layout_charged: Cell<bool>,
+    /// How many more objects and Repeat copies [`Self::placed_in_cells`] may place to estimate boxes.
+    estimate_work: Cell<u64>,
     preview_work_limited: Cell<bool>,
     /// What [`Self::measure_sliced`] has measured, by symbol name and the bits of the linear part of
     /// the transform that placed the art.
@@ -296,7 +434,82 @@ pub struct SymbolBoxes<'a> {
     /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
     /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
     placed_resources: RefCell<Option<PlacedResources>>,
+    /// In boxes made by [`Self::pooled_boxes`], what they are for.
+    pooled: Option<Pooled>,
+    /// The art boxes shared by the boxes that [`Self::pooled_boxes`] makes from these, and from one
+    /// another, made with the first of them.
+    pool: OnceCell<Arc<Mutex<ArtPool>>>,
+    /// In boxes made by [`Self::pooled_boxes`], whether an art box they use was measured by boxes
+    /// that ran out of work.
+    art_ran_out: Cell<bool>,
+    /// The boxes [`Self::repeat_measured_apart`] keeps, by the addresses of the sources of the
+    /// Repeats.
+    apart_repeats: RefCell<HashMap<Vec<usize>, ApartRepeat>>,
 }
+
+/// What boxes that share an [`ArtPool`] are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pooled {
+    /// Measuring exactly within a small amount of work ([`SymbolBoxes::measured_apart`]).
+    Apart,
+    /// Laying out the copies of a Repeat ([`SymbolBoxes::own_layout_boxes`]).
+    Layout,
+}
+
+/// The art boxes that boxes made by [`SymbolBoxes::pooled_boxes`] share. Each one is measured by new
+/// boxes with all the work they start with, so it is the same whatever was measured before.
+#[derive(Default)]
+struct ArtPool {
+    /// The art boxes that boxes for [`Pooled::Apart`] measure, by symbol name.
+    apart: HashMap<String, PooledArt>,
+    /// Those that boxes for [`Pooled::Layout`] measure.
+    layout: HashMap<String, PooledArt>,
+    /// How deep symbols nest ([`SymbolBoxes::depth`]).
+    depths: HashMap<String, Option<usize>>,
+    /// The work of the measurements made apart and of measuring this art
+    /// ([`SymbolBoxes::bounds_work_used`]).
+    work: u64,
+}
+
+impl ArtPool {
+    fn art(&mut self, pooled: Pooled) -> &mut HashMap<String, PooledArt> {
+        match pooled {
+            Pooled::Apart => &mut self.apart,
+            Pooled::Layout => &mut self.layout,
+        }
+    }
+}
+
+/// An art box in an [`ArtPool`], and whether the work to measure it ran out.
+type PooledArt = (Option<ArtBox>, bool);
+
+/// The box of a Repeat measured apart, and whether the work ran out.
+type ApartBox = (Option<Rect>, bool);
+
+/// The boxes of Repeats with the same sources, measured apart.
+#[derive(Clone)]
+struct ApartRepeat {
+    /// The sources. While these point to them, they are not changed in place, and no other node takes
+    /// their addresses.
+    sources: Vec<Weak<Node>>,
+    /// The kinds are shared, as [`Document::symbol_boxes_from_kept`] copies the boxes and a Template can
+    /// have many areas.
+    boxes: Vec<(Arc<RepeatKind>, ApartBox)>,
+}
+
+/// How many Repeats with the same sources [`SymbolBoxes::repeat_measured_apart`] keeps the boxes of.
+const KEPT_REPEATS: usize = 8;
+
+/// The box of a Template with more areas than this takes the place of the boxes kept before it for the
+/// same sources. Its areas are kept with its box.
+const KEPT_AREAS: usize = 1000;
+
+/// The most sets of sources whose Repeats [`KeptBoxes`] keep the boxes of.
+const KEPT_SOURCES: usize = 4096;
+
+/// The work [`SymbolBoxes::measured_apart`] gives each measurement, in the units of
+/// [`MAX_SYMBOL_NODES`].
+const MAX_APART_WORK: u64 = 1 << 16;
 
 type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
@@ -313,64 +526,105 @@ pub(crate) enum Reads {
     SharedWork,
 }
 
+/// What boxes depend on outside the document: the inputs of the regions that clipping paths with live
+/// effects or member overlap clip to ([`crate::hit::set_clip_region`]), and the number that changes
+/// with what envelopes measure type by ([`crate::live::set_type_ink`]).
+pub(crate) type OutsideInputs = ((u64, bool), Option<u64>);
+
+/// The [`OutsideInputs`] now.
+pub(crate) fn outside_inputs() -> OutsideInputs {
+    (crate::hit::clip_region_inputs(), crate::live::type_ink_inputs())
+}
+
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
-/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), the
-/// inputs of the live geometry effects of clipping paths ([`crate::hit::set_clip_region`]), and the
-/// symbols' natural sizes (how far the strokes of inline graphics reach,
-/// [`SymbolBoxes::inline_outset`]). Each symbol's art is held by a weak pointer. While a weak
-/// pointer to an art's allocation is held, nothing else can be at that address, and the art can't be
-/// changed in place (`Arc::make_mut` moves it), so art changed in any way no longer matches, as in
-/// the cache of `Document::inline_cycles`.
+/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
+/// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
+/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), which symbols are variants
+/// of others (the area of a Template Repeater that draws an instance,
+/// [`crate::repeater_template::template_name_in`]), and the patterns of a document with 9-slice
+/// guides, with whether open paths are drawn without their fills (whether the guides cut a path
+/// filled with a pattern or place it whole, [`SymbolBoxes::draws_symbol_art`]). The art of each
+/// symbol and of each pattern's tile is held by a weak pointer. While a weak pointer to an art's
+/// allocation is held, nothing else can be at that address, and the art can't be changed in place
+/// (`Arc::make_mut` moves it), so art changed in any way no longer matches, as in the cache of
+/// `Document::inline_cycles`.
 #[derive(Clone)]
 pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
+    patterns: Vec<(String, Vec<Weak<Node>>)>,
+    open_fills_hidden: bool,
     guides: Option<serde_json::Value>,
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
-    inputs: (u64, bool),
+    variants: Option<serde_json::Value>,
+    inputs: OutsideInputs,
 }
 
 impl KeptKey {
     /// The key of the document's 9-slice guides.
     const GUIDES: &str = crate::symbol_nine_slice::SYMBOL_NINE_SLICE;
 
-    pub(crate) fn of(doc: &Document, inputs: (u64, bool)) -> Self {
+    /// The patterns that boxes of `doc` depend on: none without 9-slice guides, so hovering in such a
+    /// document does not look through its patterns.
+    fn patterns(doc: &Document) -> &[crate::PatternDef] {
+        let guided = doc.unknown.contains_key(Self::GUIDES) || !doc.placed_reads.symbol_guides.is_empty();
+        if guided { &doc.patterns } else { &[] }
+    }
+
+    pub(crate) fn of(doc: &Document, inputs: OutsideInputs) -> Self {
         KeptKey {
             symbols: doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect(),
+            patterns: Self::patterns(doc).iter().map(|p| (p.name.clone(), p.art.iter().map(Arc::downgrade).collect())).collect(),
+            open_fills_hidden: doc.hides_open_fills() || doc.setup.dont_fill_open_paths,
             guides: doc.unknown.get(Self::GUIDES).cloned(),
             placed_guides: doc.placed_reads.symbol_guides.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
             placed_sizes: doc.placed_reads.symbol_sizes.clone(),
+            variants: doc.unknown.get(crate::SYMBOL_VARIANTS).cloned(),
             inputs,
         }
     }
 
-    /// Does this describe `doc`'s symbols as they are now, with inputs `inputs`?
-    pub(crate) fn is_of(&self, doc: &Document, inputs: (u64, bool)) -> bool {
+    /// Does this describe `doc`'s symbols and patterns as they are now, with inputs `inputs`?
+    pub(crate) fn is_of(&self, doc: &Document, inputs: OutsideInputs) -> bool {
         self.inputs == inputs
             && self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)) && *name == s.name)
+            && self.patterns.len() == Self::patterns(doc).len()
+            && self.patterns.iter().zip(Self::patterns(doc)).all(|((name, art), p)| {
+                *name == p.name && art.len() == p.art.len() && art.iter().zip(&p.art).all(|(a, b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
+            })
+            && self.open_fills_hidden == (doc.hides_open_fills() || doc.setup.dont_fill_open_paths)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
             && self.placed_guides == doc.placed_reads.symbol_guides
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
             && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
+            && self.variants.as_ref() == doc.unknown.get(crate::SYMBOL_VARIANTS)
     }
 
     fn same(&self, other: &KeptKey) -> bool {
         self.inputs == other.inputs
             && self.symbols.len() == other.symbols.len()
             && self.symbols.iter().zip(&other.symbols).all(|((n, a), (m, b))| a.ptr_eq(b) && n == m)
+            && self.patterns.len() == other.patterns.len()
+            && self
+                .patterns
+                .iter()
+                .zip(&other.patterns)
+                .all(|((n, a), (m, b))| n == m && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.ptr_eq(b)))
+            && self.open_fills_hidden == other.open_fills_hidden
             && self.guides == other.guides
             && self.placed_guides == other.placed_guides
             && self.sizes == other.sizes
             && self.placed_sizes == other.placed_sizes
+            && self.variants == other.variants
     }
 }
 
-/// Art boxes, nesting depths, outlined layers, the boxes of inline graphics and the name index
-/// measured by boxes made by [`Document::kept_symbol_boxes`], kept for the next ones made for the
-/// same symbols.
+/// Art boxes, nesting depths, outlined layers, the boxes of inline graphics, the name index and the
+/// boxes of Repeats measured apart ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by
+/// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
@@ -378,6 +632,7 @@ struct Kept {
     depths: HashMap<String, Option<usize>>,
     outlined_layers: HashMap<String, bool>,
     inline_drawn: HashMap<Placing, Option<Rect>>,
+    apart_repeats: HashMap<Vec<usize>, ApartRepeat>,
 }
 
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
@@ -422,7 +677,8 @@ impl Drop for KeptBoxes<'_> {
     /// Keeps the measurements, adding them to those kept for the same symbols by other boxes alive
     /// at the same time. Art boxes of symbols whose art holds instances of symbols with 9-slice
     /// guides are left out: measuring them places art within a budget the boxes share
-    /// ([`SymbolBoxes::sliced_visual`]). So are art boxes estimated after the measuring work ran out.
+    /// ([`SymbolBoxes::sliced_visual`]). So are art boxes estimated after the measuring work ran out,
+    /// and the boxes of Repeats whose sources are gone.
     fn drop(&mut self) {
         let Some(key) = self.key.take() else { return };
         let b = &self.boxes;
@@ -442,7 +698,8 @@ impl Drop for KeptBoxes<'_> {
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced && !a.estimated));
         let inline_drawn = b.inline_drawn.take();
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, inline_drawn };
+        let apart_repeats = b.apart_repeats.take();
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, inline_drawn, apart_repeats };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -462,10 +719,17 @@ impl Drop for KeptBoxes<'_> {
                     for (placing, drawn) in other.inline_drawn.into_iter().take(room) {
                         kept.inline_drawn.entry(placing).or_insert(drawn);
                     }
+                    for (sources, r) in other.apart_repeats {
+                        kept.apart_repeats.entry(sources).or_insert(r);
+                    }
                 }
                 // A full map takes no new measurements, so the next boxes start without it.
                 if kept.inline_drawn.len() >= MAX_MEASURED_PLACEMENTS {
                     kept.inline_drawn = HashMap::new();
+                }
+                kept.apart_repeats.retain(|_, r| r.sources.iter().all(|n| n.strong_count() > 0));
+                if kept.apart_repeats.len() > KEPT_SOURCES {
+                    kept.apart_repeats.clear();
                 }
                 k.insert(0, kept);
                 k.truncate(KEPT_SETS);
@@ -484,16 +748,28 @@ impl Document {
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
+            blending: RefCell::default(),
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
+            drawn_envelopes: false,
+            copies_left: Cell::new(Some(MAX_PLACED_COPY_WORK)),
+            copy_refused: Cell::new(false),
+            turned_grids: RefCell::default(),
+            shrunk_grids: RefCell::default(),
+            shrunk_boxes: RefCell::default(),
+            shrunk_works: RefCell::default(),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
             whole_reaches: RefCell::default(),
+            sliced_arts: RefCell::default(),
+            sliced_instances: RefCell::default(),
+            sliced_estimates: RefCell::default(),
+            symbol_tiles: RefCell::default(),
             shown_placements: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
@@ -503,6 +779,8 @@ impl Document {
             runs: Cell::new(0),
             measured_placements: RefCell::default(),
             geometric_work: Cell::new(Some(MAX_SYMBOL_NODES)),
+            layout_charged: Cell::new(false),
+            estimate_work: Cell::new(MAX_ESTIMATE_COPIES),
             preview_work_limited: Cell::new(false),
             sliced: RefCell::default(),
             sliced_placed: Cell::new(0),
@@ -520,14 +798,20 @@ impl Document {
             inline_most: MAX_INLINE_ART_WORK,
             inline_strokes: true,
             placed_resources: RefCell::default(),
+            pooled: None,
+            pool: OnceCell::new(),
+            art_ran_out: Cell::new(false),
+            apart_repeats: RefCell::default(),
         }
     }
 
     /// [`Self::symbol_boxes`] that start with the art boxes, nesting depths and name index measured
     /// by the last such boxes made on this thread for the same symbols, and keep theirs for the next
     /// ones when dropped. The measurements are made again when a symbol's name or art, the symbols'
-    /// 9-slice guides or natural sizes, or the inputs of the live geometry effects of clipping paths
-    /// have changed since. Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
+    /// 9-slice guides or natural sizes, which symbols are variants of others, a pattern's name or tile
+    /// art, whether open paths are drawn without their fills, the inputs of the live geometry effects
+    /// of clipping paths, or what envelopes measure type by have changed since.
+    /// Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
     }
@@ -543,7 +827,7 @@ impl Document {
     /// [`Self::kept_symbol_boxes`], taking the kept measurements, or with `copy` copying them.
     fn kept_boxes(&self, copy: bool) -> KeptBoxes<'_> {
         let mut boxes = self.symbol_boxes();
-        let inputs = crate::hit::clip_region_inputs();
+        let inputs = outside_inputs();
         let found = KEPT
             .try_with(|k| {
                 let mut k = k.try_borrow_mut().ok()?;
@@ -557,6 +841,7 @@ impl Document {
                         depths: e.depths.clone(),
                         outlined_layers: e.outlined_layers.clone(),
                         inline_drawn: e.inline_drawn.clone(),
+                        apart_repeats: e.apart_repeats.clone(),
                     })
                 } else {
                     Some(k.remove(i))
@@ -574,6 +859,7 @@ impl Document {
                 *boxes.depths.get_mut() = e.depths;
                 *boxes.outlined_layers.get_mut() = e.outlined_layers;
                 *boxes.inline_drawn.get_mut() = e.inline_drawn;
+                *boxes.apart_repeats.get_mut() = e.apart_repeats;
                 e.key
             }
             None => KeptKey::of(self, inputs),
@@ -674,6 +960,125 @@ impl<'a> SymbolBoxes<'a> {
         doc.symbol_boxes().with_names(names)
     }
 
+    /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.
+    pub(crate) fn unmeasured_without_index(&self) -> SymbolBoxes<'a> {
+        let boxes = self.document().symbol_boxes();
+        match self.names.get() {
+            Some(names) => boxes.with_names(names),
+            None => boxes,
+        }
+    }
+
+    /// Runs `measure` with new boxes that measure exactly ([`Self::with_exact_geometry`]) within a
+    /// small amount of work ([`MAX_APART_WORK`]), and says whether they ran out of it. Every
+    /// measurement starts with the same amount and takes nothing from the work of these boxes, so its
+    /// result does not depend on what was measured before. The measurements share the art boxes of
+    /// symbols ([`ArtPool`]). `None`, without running `measure`, for boxes that measure exactly
+    /// themselves and for those made by [`Self::pooled_boxes`], so that measurements do not start
+    /// others at each level of nested symbols.
+    pub(crate) fn measured_apart<R>(&self, measure: impl FnOnce(&SymbolBoxes<'a>) -> R) -> Option<(R, bool)> {
+        if self.pooled.is_some() || self.measures_exact_geometry() {
+            return None;
+        }
+        let boxes = self.pooled_boxes(Pooled::Apart);
+        let r = measure(&boxes);
+        self.note(boxes.reads.get().min(Reads::Symbols));
+        let work = boxes.placed_work(MAX_APART_WORK);
+        self.with_pool(|pool| pool.work = pool.work.saturating_add(work));
+        Some((r, boxes.ran_out()))
+    }
+
+    /// Whether these boxes ran out of work, or use an art box measured by boxes that did.
+    fn ran_out(&self) -> bool {
+        self.geometric_work_limit_hit() || self.art_ran_out.get()
+    }
+
+    /// New boxes for `pooled`, which share art boxes with these and with the others made from them.
+    fn pooled_boxes(&self, pooled: Pooled) -> SymbolBoxes<'a> {
+        // Layouts seldom read symbols, so they make the index when they do.
+        let mut boxes = if pooled == Pooled::Layout && self.pooled.is_none() { self.unmeasured_without_index() } else { self.unmeasured() };
+        boxes.pooled = Some(pooled);
+        boxes.pool = OnceCell::from(Arc::clone(self.pool.get_or_init(Arc::default)));
+        if pooled == Pooled::Apart {
+            boxes.exact_geometry = true;
+            boxes.geometric_work = Cell::new(Some(MAX_APART_WORK));
+            boxes.sliced_most = MAX_APART_WORK;
+            boxes.reach_left = Cell::new(MAX_APART_WORK);
+            boxes.estimate_work = Cell::new(MAX_APART_WORK);
+        }
+        boxes
+    }
+
+    /// Runs `f` on the art boxes these boxes share. `f` measures nothing.
+    fn with_pool<R>(&self, f: impl FnOnce(&mut ArtPool) -> R) -> R {
+        f(&mut self.pool.get_or_init(Arc::default).lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The objects these boxes, which started with `work`, have placed.
+    fn placed_work(&self, work: u64) -> u64 {
+        work.saturating_sub(self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get())
+    }
+
+    /// [`Self::measured_art`] for boxes made by [`Self::pooled_boxes`] for `pooled`, once for all the
+    /// boxes that share it. New boxes measure it, with nothing of the work these have left.
+    fn pooled_art(&self, pooled: Pooled, name: &str) -> Option<ArtBox> {
+        let known = self.with_pool(|pool| pool.art(pooled).get(name).copied());
+        let (b, ran_out) = known.unwrap_or_else(|| {
+            let boxes = self.pooled_boxes(pooled);
+            let limit = boxes.geometric_work.get().unwrap_or(0);
+            let art = (boxes.measured_art(name), boxes.ran_out());
+            let read = self.depth(name).and(self.symbol_art(name)).map_or(0, |art| placement_work(art, false, true, true));
+            let work = boxes.placed_work(limit).saturating_add(read);
+            self.with_pool(|pool| {
+                pool.work = pool.work.saturating_add(work);
+                pool.art(pooled).insert(name.to_string(), art);
+            });
+            art
+        });
+        self.art_ran_out.set(self.art_ran_out.get() || ran_out);
+        b
+    }
+
+    /// The box that `measure` gives for Repeat `r` with [`Self::measured_apart`], and whether the
+    /// work ran out. These boxes keep it, so measuring `r` again takes no work, and [`KeptBoxes`] keep
+    /// it for the next ones.
+    pub(crate) fn repeat_measured_apart(&self, r: &RepeatSpec, measure: impl FnOnce(&SymbolBoxes<'a>) -> Option<Rect>) -> Option<ApartBox> {
+        let key: Vec<usize> = r.source.iter().map(|n| Arc::as_ptr(n) as usize).collect();
+        let kept = self.apart_repeats.borrow().get(&key).and_then(|same| Some(same.boxes.iter().find(|(kind, _)| **kind == r.kind)?.1));
+        if let Some(kept) = kept {
+            self.note(Reads::Symbols);
+            return Some(kept);
+        }
+        let measured = self.measured_apart(measure)?;
+        let mut repeats = self.apart_repeats.borrow_mut();
+        let same = repeats.entry(key).or_insert_with(|| ApartRepeat { sources: r.source.iter().map(Arc::downgrade).collect(), boxes: vec![] });
+        if let RepeatKind::Repeater(grid) = &r.kind
+            && grid.template.as_deref().is_some_and(|template| template.areas().len() > KEPT_AREAS)
+        {
+            same.boxes.clear();
+        }
+        if same.boxes.len() < KEPT_REPEATS {
+            same.boxes.push((Arc::new(r.kind.clone()), measured));
+        }
+        Some(measured)
+    }
+
+    /// Boxes that lay out the copies of a Repeat measured with these boxes. They give the geometric
+    /// boxes that those [`crate::pattern::RepeatSpec::expand`] uses do. They share the art boxes of
+    /// symbols ([`ArtPool`]), so the copies of nested Repeats do not measure the art again.
+    pub(crate) fn own_layout_boxes(&self) -> SymbolBoxes<'a> {
+        self.pooled_boxes(Pooled::Layout)
+    }
+
+    /// [`Self::own_layout_boxes`] for boxes made by [`Self::pooled_boxes`], and otherwise
+    /// [`Document::kept_symbol_boxes`].
+    pub(crate) fn layout_boxes(&self) -> KeptBoxes<'a> {
+        match self.pooled {
+            Some(_) => KeptBoxes { boxes: self.own_layout_boxes(), key: None, also: None },
+            None => self.document().kept_symbol_boxes(),
+        }
+    }
+
     /// Makes these boxes find symbols by `names` ([`Document::symbol_names`]), made from the
     /// document's symbols while they had the names and order they have now.
     pub(crate) fn with_names(self, names: &Arc<SymbolNames>) -> Self {
@@ -753,6 +1158,17 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Makes the geometric boxes measured with these boxes take in an envelope where it draws the
+    /// art of the symbol instances in it ([`crate::live::envelope_drawn_bounds`]), which can be past
+    /// its surface: in symbol art, blends, repeats and other envelopes too. An instance that shrinks
+    /// a Grid below its minimum pitch has a box grown to hold the tiles
+    /// ([`Self::with_shrunk_grids`]). The frames of symbol art ([`Self::art_bounds`]) and the places
+    /// of a repeat's copies stay as they are.
+    pub(crate) fn with_drawn_envelopes(mut self) -> Self {
+        self.drawn_envelopes = true;
+        self
+    }
+
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
     /// strokes by as far as their brush art can paint past it ([`Self::scaled_brush_pad`]). The visual
     /// boxes of the groups, layers and live objects that hold such an instance grow with it.
@@ -783,10 +1199,10 @@ impl<'a> SymbolBoxes<'a> {
     pub(crate) fn art(&self, name: &str) -> Option<ArtBox> {
         let cached = self.measured.borrow().get(name).copied();
         let b = cached.unwrap_or_else(|| {
-            #[cfg(any(test, feature = "symbol-read-count"))]
-            ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
-            let b =
-                self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
+            let b = match self.pooled {
+                Some(pooled) => self.pooled_art(pooled, name),
+                None => self.measured_art(name),
+            };
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
@@ -799,6 +1215,14 @@ impl<'a> SymbolBoxes<'a> {
             seen.insert(name.to_string());
         }
         b
+    }
+
+    /// Measures the art box that [`Self::art`] keeps.
+    fn measured_art(&self, name: &str) -> Option<ArtBox> {
+        #[cfg(any(test, feature = "symbol-read-count"))]
+        ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
+        let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
+        self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()
     }
 
     /// How far the strokes in the inline graphics of type `t` can paint past the room the layout
@@ -1044,7 +1468,7 @@ impl<'a> SymbolBoxes<'a> {
         let measured = cached.unwrap_or_else(|| {
             let measured = self
                 .measure_art(name, |art| {
-                    self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+                    self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
                     // Overrides use member positions in the whole art, and slicing uses its bounds.
                     let art = crate::symbol_overrides::dynamic_art(art, inst);
                     // The pieces of art placed through 9-slice guides are charged too.
@@ -1187,7 +1611,7 @@ impl<'a> SymbolBoxes<'a> {
                     #[cfg(test)]
                     SHOWN_ART_MEASURED.with(|c| c.set(c.get() + 1));
                     let art = Arc::new(Node::group(crate::NodeId(0), groups.into_iter().map(Arc::new).collect()));
-                    self.in_art(|| self.with_frames(false, || art_box(&art, &art, self)))
+                    self.with_all_copy_work(|| self.in_art(|| self.with_frames(false, || art_box(&art, &art, self))))
                 };
                 let shown = match self.groups_shown(art, inst, name) {
                     Some(groups) if groups.is_empty() => None,
@@ -1299,7 +1723,7 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(known) = self.whole_reaches.borrow().get(name) {
             return *known;
         }
-        let measured = self.in_art(|| {
+        let measure = || {
             let outset = crate::live::max_outset_turned(std::slice::from_ref(art), Some(self), true);
             // The paint of nested groups adds up in the visual box.
             let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
@@ -1311,7 +1735,8 @@ impl<'a> SymbolBoxes<'a> {
                 brush: widest_brush(art, self),
                 typed: crate::symbol_overrides::TypeReach::of(art),
             }
-        });
+        };
+        let measured = self.with_all_copy_work(|| self.in_art(measure));
         self.whole_reaches.borrow_mut().insert(name.to_string(), measured);
         measured
     }
@@ -1385,7 +1810,7 @@ impl<'a> SymbolBoxes<'a> {
         // its geometric box is measured through the guides too.
         let map = (visual || self.art(name).is_some_and(|a| a.geometric != a.frame)).then(|| self.slice_map(name, xf)).flatten();
         let art = if map.is_some() { Arc::clone(art) } else { self.drawn_art(name, art) };
-        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
         if visual || map.is_some() {
             self.measure_rebuilt(&art, map, xf, axes, visual)
         } else if axes == Affine::IDENTITY {
@@ -1404,12 +1829,140 @@ impl<'a> SymbolBoxes<'a> {
     /// Reserve the work of copying and measuring a group of symbol art that an override shows.
     fn charge_group(&self, group: &Node) -> Option<()> {
         self.geometric_work.get()?;
-        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
+        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.charges_repeats()))
     }
 
     /// Whether [`Self::measuring_frames`] runs.
     pub(crate) fn measures_frames(&self) -> bool {
         self.frames.get()
+    }
+
+    /// Whether geometric boxes hold what envelopes draw past their surfaces
+    /// ([`Self::with_drawn_envelopes`]).
+    pub(crate) fn measures_drawn_envelopes(&self) -> bool {
+        self.drawn_envelopes && !self.frames.get()
+    }
+
+    /// `bounds`, the box of an instance of the symbol named `name` placed by `xf`, grown to hold the
+    /// Grid Repeats in the art that `xf` shrinks, whose tiles keep the minimum pitch. Where they could
+    /// do so ([`crate::pattern::shrunk_grid_reach`]), the art is placed and measured, once for each
+    /// linear part of `xf`. Without enough work left for that ([`Self::charge_shrunk_copy`]), the box
+    /// grows by the farthest they can reach. A side past the largest finite number stops there, so the
+    /// box still holds the tiles at finite coordinates.
+    ///
+    /// Limitation: that estimate leaves out how an envelope in the art enlarges the tiles in it.
+    pub(crate) fn with_shrunk_grids(&self, name: &str, xf: Affine, bounds: Rect) -> Rect {
+        if !self.art(name).is_some_and(|art| art.rebuilds_when_scaled) {
+            return bounds;
+        }
+        let [a, b, c, d, x, y] = xf.as_coeffs();
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+        // The guides can shrink the middle of the art whatever the scale of `xf`.
+        let map = self.slice_map(name, linear);
+        let shrinks = if map.is_some() { Some(0.0) } else { crate::pattern::shrinking_scale(xf) };
+        let (Some(least), Some(whole)) = (shrinks, self.symbol_art(name)) else { return bounds };
+        let art = self.drawn_art(name, whole);
+        let key = (name.to_string(), least.to_bits());
+        let known = self.shrunk_grids.borrow().get(&key).copied();
+        let past = known.unwrap_or_else(|| {
+            let past = crate::pattern::shrunk_grid_reach(std::slice::from_ref(&art), least, self);
+            self.shrunk_grids.borrow_mut().insert(key, past);
+            past
+        });
+        if past <= 0.0 {
+            return bounds;
+        }
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        // A box found before takes the work it took then, so what was measured before does not leave
+        // more of it.
+        let known = self.shrunk_boxes.borrow().get(&key).copied().filter(|(_, work)| self.charge_shrunk_copy(*work));
+        let placed = match known {
+            Some((placed, _)) => placed,
+            None => {
+                let known = self.shrunk_works.borrow().get(name).copied();
+                let work = known.unwrap_or_else(|| {
+                    let work = crate::pattern::placed_copy_work(std::slice::from_ref(&art), self);
+                    self.shrunk_works.borrow_mut().insert(name.to_string(), work);
+                    work
+                });
+                let pieces = map.as_ref().map_or(0, |map| map.most_placed_with(whole, self));
+                let before = self.copies_left.get();
+                if pieces > MAX_SYMBOL_NODES || !self.charge_shrunk_copy(work.saturating_add(pieces)) {
+                    let (across, down) = self.shrunk_estimate(name, &art, linear, past);
+                    return with_finite_sides(bounds.inflate(across, down));
+                }
+                // The guides place some objects whole by the cell of their center, hidden members
+                // included.
+                let placed = match map {
+                    Some(map) => {
+                        let placed = map.place_with(whole, self);
+                        pruned_drawn_art(&placed).unwrap_or(placed)
+                    }
+                    None => transformed(&art, linear),
+                };
+                let refused = self.copy_refused.replace(false);
+                let placed = placed.geometric(Some(self));
+                // A box that holds an estimate can be smaller with more work left, so it is not kept.
+                let exact = !self.copy_refused.get();
+                self.copy_refused.set(refused || !exact);
+                let used = before.unwrap_or(0).saturating_sub(self.copies_left.get().unwrap_or(0));
+                if exact && self.shrunk_boxes.borrow().len() < MAX_MEASURED_PLACEMENTS {
+                    self.shrunk_boxes.borrow_mut().insert(key, (placed, used));
+                }
+                placed
+            }
+        };
+        placed.map_or(bounds, |placed| with_finite_sides(bounds.union(placed + Point::new(x, y).to_vec2())))
+    }
+
+    /// How far across and down the drawn art `art` of the symbol named `name` can reach past its box
+    /// placed by `xf`, whose tiles at the minimum pitch reach `past`: also by the Grids that `xf` lays
+    /// out again when it turns, flips or stretches them ([`crate::pattern::most_turned_excess`]).
+    fn shrunk_estimate(&self, name: &str, art: &Arc<Node>, xf: Affine, past: f64) -> (f64, f64) {
+        if crate::pattern::keeps_layout(xf) {
+            return (past, past);
+        }
+        let known = self.turned_grids.borrow().get(name).copied();
+        let (across, down) = known.unwrap_or_else(|| {
+            let excess = crate::pattern::most_turned_excess(std::slice::from_ref(art), self);
+            self.turned_grids.borrow_mut().insert(name.to_string(), excess);
+            excess
+        });
+        let scale = linear(xf).into_iter().fold(1.0, |most: f64, k| most.max(k.abs()));
+        (across * scale + past, down * scale + past)
+    }
+
+    /// Takes `work` from the work [`Self::charge_placed_copy`] takes from, when that much is left.
+    /// Otherwise returns `false` and leaves the rest for other copies.
+    pub(crate) fn charge_shrunk_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        match left {
+            Some(_) => self.copies_left.set(left),
+            None => self.copy_refused.set(true),
+        }
+        left.is_some()
+    }
+
+    /// Takes `work` from the work left to place copies of repeats for [`Self::with_drawn_envelopes`].
+    /// Returns `false` when too little is left, and always after that.
+    pub(crate) fn charge_placed_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        self.copies_left.set(left);
+        if left.is_none() {
+            self.copy_refused.set(true);
+        }
+        left.is_some()
+    }
+
+    /// Runs `measure` with all of [`MAX_PLACED_COPY_WORK`], whatever was used before, and leaves the
+    /// work left outside it, and whether some was refused there, as they were.
+    pub(crate) fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
+        let left = self.copies_left.replace(Some(MAX_PLACED_COPY_WORK));
+        let refused = self.copy_refused.get();
+        let r = measure();
+        self.copies_left.set(left);
+        self.copy_refused.set(refused);
+        r
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {
@@ -1429,10 +1982,12 @@ impl<'a> SymbolBoxes<'a> {
     /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
     /// work they allow once that limit was hit, the objects placed through 9-slice guides, the
     /// objects read to find how deep symbols nest, and once for each symbol whose art they measured,
-    /// the objects, path points and Repeat copies of its art. The art of a symbol that holds an
-    /// instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
+    /// the objects, path points and Repeat copies of its art. The work of measuring Repeats that turn
+    /// other Repeats, which has limits of its own ([`Self::measured_apart`]), and the art that the
+    /// layouts of copies measure ([`Self::own_layout_boxes`]) count too. The art of a symbol that holds
+    /// an instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
     pub fn bounds_work_used(&self) -> u64 {
-        let placed = (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get());
+        let placed = self.placed_work(MAX_SYMBOL_NODES);
         let measured = self.measured.borrow();
         measured
             .keys()
@@ -1440,11 +1995,45 @@ impl<'a> SymbolBoxes<'a> {
             .filter_map(|name| self.symbol_art(name))
             .fold(placed, |sum, art| sum.saturating_add(placement_work(art, false, true, true)))
             .saturating_add(self.depth_objects.get())
+            .saturating_add(self.pool.get().map_or(0, |_| self.with_pool(|pool| pool.work)))
     }
 
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
     pub(crate) fn charge_repeat_measurement(&self, work: u64) -> Option<()> {
-        if self.exact_geometry { self.charge_geometric_work(work) } else { Some(()) }
+        if self.charges_repeats() { self.charge_geometric_work(work) } else { Some(()) }
+    }
+
+    /// Whether measuring Repeats, and the path points of placed symbol art, takes work from these boxes.
+    fn charges_repeats(&self) -> bool {
+        self.exact_geometry || self.layout_charged.get()
+    }
+
+    /// Whether laying out Repeats takes work from these boxes ([`Self::charge_repeat_measurement`]):
+    /// while they measure exactly, and in [`Self::charging_layout`].
+    pub(crate) fn charges_layouts(&self) -> bool {
+        self.charges_repeats() && !self.quick.get()
+    }
+
+    /// Runs `measure`, which measures the sources of a Repeat with `layout`, with the work these boxes
+    /// have left, and takes what it used from them: the art of turned symbol instances, and the
+    /// Repeats in the sources when these boxes charge for measuring Repeats. These boxes count as
+    /// reading what `layout` read. `layout` keeps its own work. It gives the same boxes as without
+    /// this until the work runs out, which [`Self::geometric_work_limit_hit`] then tells.
+    pub(crate) fn charging_layout<R>(&self, layout: &SymbolBoxes<'_>, measure: impl FnOnce() -> R) -> R {
+        let start = self.geometric_work.get();
+        let own = layout.geometric_work.replace(start);
+        let charged = layout.layout_charged.replace(self.charges_repeats());
+        let (r, reads) = layout.reading(measure);
+        self.note(reads);
+        layout.layout_charged.set(charged);
+        match start.zip(layout.geometric_work.replace(own)) {
+            // `measure` can also have charged these boxes.
+            Some((start, left)) => {
+                self.charge_geometric_work(start.saturating_sub(left));
+            }
+            None => self.geometric_work.set(None),
+        }
+        r
     }
 
     /// Whether this query ran out of work for exact transformed symbol geometry.
@@ -1485,6 +2074,20 @@ impl<'a> SymbolBoxes<'a> {
                     && (art.needs_transformed_geometry([a, b, c, d]) || art.needs_transformed_geometry([a * scale, b * scale, c * scale, d * scale]))
             },
         )
+    }
+
+    /// Whether a Repeat or a symbol instance in `node` can turn or flip a Repeat it draws, at any
+    /// depth and in the art of symbols too: the turned Repeat lays its copies out again, past the
+    /// turned box of the ones it holds. With `turned`, `node` itself is drawn turned or flipped, and
+    /// any Repeat in it counts.
+    pub(crate) fn turns_repeats(&self, node: &Node, turned: bool) -> bool {
+        match &node.kind {
+            NodeKind::Repeat(r) => turned || r.turns_nested_repeats(self),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.art(symbol).is_some_and(|art| art.turns_repeats || art.holds_repeats && (turned || turns_or_stretches(*xf)))
+            }
+            _ => node.children().into_iter().flatten().any(|c| self.turns_repeats(c, turned)),
+        }
     }
 
     /// Whether placing this subtree by `xf` can lay out the copies of a Repeat, in symbols included,
@@ -1864,18 +2467,29 @@ impl<'a> SymbolBoxes<'a> {
     /// instance of a symbol in the document, 1 when the symbols its instances show hold none, and
     /// so on. Returns `None` when the document has no such symbol, when the symbol or a symbol
     /// nested in its art holds an instance of itself at any depth, and when symbols nest
-    /// [`MAX_DEPTH`] deep: instances of the symbol are then measured by [`SYMBOL_SQUARE`]. The
+    /// 32 (`MAX_DEPTH`) deep: instances of the symbol are then measured by [`SYMBOL_SQUARE`]. The
     /// answer depends only on the document's symbols.
-    fn depth(&self, name: &str) -> Option<usize> {
+    pub fn depth(&self, name: &str) -> Option<usize> {
         self.note(Reads::Symbols);
         if let Some(d) = self.depths.borrow().get(name) {
             return *d;
         }
+        if self.pooled.is_some()
+            && let Some(d) = self.with_pool(|pool| pool.depths.get(name).copied())
+        {
+            return d;
+        }
+        let read = self.depth_objects.get();
         let mut learned = HashMap::new();
         let d = self.find_depth(name, &mut learned);
-        let mut depths = self.depths.borrow_mut();
-        depths.extend(learned);
-        depths.insert(name.to_string(), d);
+        learned.insert(name.to_string(), d);
+        if self.pooled.is_some() {
+            self.with_pool(|pool| {
+                pool.depths.extend(learned.iter().map(|(name, d)| (name.clone(), *d)));
+                pool.work = pool.work.saturating_add(self.depth_objects.get().saturating_sub(read));
+            });
+        }
+        self.depths.borrow_mut().extend(learned);
         d
     }
 
@@ -2046,7 +2660,7 @@ impl<'a> SymbolBoxes<'a> {
                 self.charge_geometric_work(most)?;
                 let whole = self.in_art(|| map.place_with(art, self));
                 placed = pruned_drawn_art(&whole).unwrap_or(whole);
-                self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
+                self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
                 &placed
             }
             // The placement cache handles translation outside this measurement.
@@ -2126,6 +2740,255 @@ impl<'a> SymbolBoxes<'a> {
         }
     }
 
+    /// The corners (top left, top right, bottom right, bottom left) of the box that the art of
+    /// instance `inst` of the symbol named `name` fills, placed by `xf`: its art box
+    /// ([`Self::instance_art_box`]), or [`SYMBOL_SQUARE`] when it has none. For a symbol with 9-slice
+    /// guides it is the box the guides place the art in ([`Self::placed_in_cells`]), along the axes of
+    /// the instance.
+    pub(crate) fn placed_corners(&self, inst: &Node, name: &str, xf: Affine) -> [Point; 4] {
+        let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
+        let art = self.instance_art_box(inst, name);
+        let Some((art, map)) = art.and_then(|art| Some((art, self.slice_map(name, xf)?))) else {
+            return corners(art.unwrap_or(SYMBOL_SQUARE)).map(|p| xf * p);
+        };
+        let axes = map.axes();
+        corners(self.placed_in_cells(inst, name, xf, art, &map)).map(|p| axes * p)
+    }
+
+    /// The box, along the axes of the instance ([`NineSliceMap::axes`]), of the art of instance `inst`
+    /// of the symbol named `name`, placed by `xf` through `map`, the symbol's 9-slice guides. `art` is
+    /// the art's own box. The guides move the sides of the objects they cut
+    /// ([`NineSliceMap::map_point`]). An object that they place in one piece is placed by the cell of
+    /// its center, so it can draw outside the corners of the art. Such objects, and the clipping paths
+    /// that clip by an overlap with them, are measured as drawn on the page, once for the instances
+    /// that differ only in where they are and in paint that leaves the box alone. Quick boxes, and
+    /// boxes past the work limit, place the boxes the objects have in the art, and those of an object
+    /// that shows symbols with guides of their own through those guides too. When the work runs out
+    /// before the paints of the instance are looked at, the box holds the art however those paints
+    /// make the guides place it.
+    fn placed_in_cells(&self, inst: &Node, name: &str, xf: Affine, art: Rect, map: &NineSliceMap) -> Rect {
+        use vectorcraft_color::Paint;
+        let cells = &map.along_axes();
+        let sides = |r: Rect| Rect::from_points(cells.map_point(Point::new(r.x0, r.y0)), cells.map_point(Point::new(r.x1, r.y1)));
+        let quick = |piece: &SlicedPiece| {
+            if !piece.whole {
+                return sides(piece.drawn);
+            }
+            let cell = cells.cell_at(piece.slicing.center());
+            // Placing the art copies it and lays its Repeats out again, so that work is counted on its
+            // own: this also runs once the measuring work has run out.
+            let left = piece.resliced.and_then(|work| self.estimate_work.get().checked_sub(work));
+            let resliced = left.and_then(|left| {
+                self.estimate_work.set(left);
+                self.quickly(|| transformed(&piece.art, cell).geometric(Some(self)))
+            });
+            resliced.unwrap_or_else(|| cell.transform_rect_bbox(piece.drawn))
+        };
+        let quick_overlap = |overlap: &SlicedOverlap| overlap.estimate(cells, &sides, &quick);
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let placing = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        let estimate = |parts: &SlicedArt, paints: SlicedPaints| {
+            let key = (placing.clone(), paints);
+            if let Some(&placed) = self.sliced_estimates.borrow().get(&key) {
+                return placed;
+            }
+            let placed = parts.placed(&sides, &quick, &quick_overlap);
+            let mut kept = self.sliced_estimates.borrow_mut();
+            if kept.len() < MAX_MEASURED_PLACEMENTS {
+                kept.insert(key, placed);
+            }
+            placed
+        };
+        let Some(parts) = self.sliced_art(name, Some(inst)) else {
+            let extras = inst.extras();
+            let overrides = extras.symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten();
+            // These paints keep an object whole when it draws symbol art, by a brush for one.
+            let mut paints = overrides.chain(extras.repeater_color.as_deref());
+            let whole = paints.any(|p| !matches!(p, Paint::None | Paint::Solid { .. })) || self.shown_art(inst, name).is_some();
+            let placed = if whole { sides(art).union(cells.placement_bounds(art)) } else { sides(art) };
+            let parts = self.sliced_art(name, None).and_then(|parts| estimate(&parts, SlicedPaints::default()));
+            return parts.map_or(placed, |parts| placed.union(parts));
+        };
+        if parts.pieces.is_empty() && parts.overlaps.is_empty() {
+            return sides(art);
+        }
+        if self.quick.get() {
+            return estimate(&parts, sliced_paints(inst)).unwrap_or_else(|| sides(art));
+        }
+        self.note(Reads::SharedWork);
+        let key = (placing.clone(), sliced_paints(inst));
+        if let Some(placed) = self.sliced_instances.borrow().get(&key) {
+            return *placed;
+        }
+        if self.geometric_work_limit_hit() {
+            return estimate(&parts, key.1).unwrap_or_else(|| sides(art));
+        }
+        // A Grid Repeat lays out its rows and columns along the page, so in an instance that turns,
+        // slants or mirrors them the objects are placed on the page and then measured along its axes.
+        let axes = map.axes();
+        let upright = axes.with_translation(craft_geom::Vec2::ZERO) == Affine::IDENTITY;
+        let (page, to_axes) = if upright { (cells, Affine::IDENTITY) } else { (map, axes.inverse()) };
+        let measured_piece = |piece: &SlicedPiece| {
+            if !piece.whole && cells.cells_reached(piece.slicing).len() > 1 {
+                return sides(piece.drawn);
+            }
+            let measured = self
+                .charge_group(&piece.art)
+                .and_then(|()| transformed(&piece.art, page.cell_at(piece.slicing.center())).bounds_in_frame(self, to_axes, false))
+                .filter(|_| !self.geometric_work_limit_hit());
+            measured.unwrap_or_else(|| quick(piece))
+        };
+        let measured_overlap = |overlap: &SlicedOverlap| {
+            let measured = self.measure_overlap(&overlap.mask, page, to_axes);
+            if self.geometric_work_limit_hit() { quick_overlap(overlap) } else { measured }
+        };
+        let placed = parts.placed(&sides, &measured_piece, &measured_overlap).unwrap_or_else(|| sides(art));
+        if !self.geometric_work_limit_hit() && self.sliced_instances.borrow().len() < MAX_MEASURED_PLACEMENTS {
+            self.sliced_instances.borrow_mut().insert(key, placed);
+        }
+        placed
+    }
+
+    /// The box, in the frame `to_axes` maps the page to, of the region that clip group `mask` clips to
+    /// once `map` places it. `None` when it shows nothing, and when the work runs out.
+    fn measure_overlap(&self, mask: &Node, map: &NineSliceMap, to_axes: Affine) -> Option<Rect> {
+        self.charge_geometric_work(self.in_art(|| map.most_placed_with(mask, self)))?;
+        let placed = self.in_art(|| map.place_with(mask, self));
+        self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
+        placed.bounds_in_frame(self, to_axes, false)
+    }
+
+    /// The objects in the art of the symbol named `name` by how 9-slice guides place them, with the
+    /// paints that instance `inst` changes. Searched once for each symbol and [`SlicedPaints`]. The
+    /// art with changed paints is charged to the measuring work, and `None` when that runs out.
+    fn sliced_art(&self, name: &str, inst: Option<&Node>) -> Option<Arc<SlicedArt>> {
+        let paints = inst.map(sliced_paints).unwrap_or_default();
+        let repainted = inst.filter(|_| paints != SlicedPaints::default());
+        self.note(if repainted.is_some() { Reads::SharedWork } else { Reads::Symbols });
+        let key = (name.to_string(), paints);
+        if let Some(parts) = self.sliced_arts.borrow().get(&key) {
+            return Some(Arc::clone(parts));
+        }
+        let art = self.symbol_art(name)?;
+        if repainted.is_some() {
+            self.charge_group(art)?;
+        }
+        // Open paths can draw without their fills, so a fill that is held back keeps no path whole.
+        let mut art = self.doc.symbol_art_with_open_fills_hidden(name, art);
+        if let Some(inst) = repainted {
+            repaint(art.to_mut(), inst);
+        }
+        let mut parts = SlicedArt::default();
+        self.in_art(|| self.sort_sliced(&art, false, 0, &mut parts));
+        let parts = Arc::new(parts);
+        self.sliced_arts.borrow_mut().insert(key, Arc::clone(&parts));
+        Some(parts)
+    }
+
+    /// Add `n`, an object of symbol art at nesting depth `depth`, to `parts`, following
+    /// [`NineSliceMap::place_with`]: the members of groups, layers and compound paths one by one.
+    /// Hidden members are left out, and so are clip groups without art to show unless a group they are
+    /// in, as `painted` says, paints along its members. Of a clip group only the objects that shape
+    /// its clip region count.
+    fn sort_sliced(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
+        match &n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH && n.clips() => {
+                let Some(mut clip) = n.children().and_then(|c| c.first()) else { return };
+                while clip.clips()
+                    && let Some(nested) = clip.children().and_then(|c| c.first())
+                {
+                    clip = nested;
+                }
+                let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
+                    let sources = clip.clip_sources().unwrap_or_else(|| if clip.has_clip_shapes() { vec![clip] } else { vec![] });
+                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, depth + 1, parts));
+                };
+                if !clip.clips_by_overlap() {
+                    return sort(clip, parts);
+                }
+                let members = clip.children().into_iter().flatten().filter(|c| c.visible).map(|c| {
+                    let mut member = SlicedArt::default();
+                    sort(c, &mut member);
+                    member
+                });
+                let members: Vec<SlicedArt> = members.collect();
+                if members.iter().all(|m| m.pieces.is_empty()) {
+                    parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
+                } else if let (Some(slicing), Some(drawn), Some(mask)) =
+                    (self.slicing_box(n), n.geometric(Some(self)), n.children().and_then(|c| c.first()))
+                {
+                    let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(mask)], clip: true });
+                    parts.overlaps.push(SlicedOverlap { mask, slicing, drawn, members });
+                }
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH => {
+                let painted = painted || n.appearance.paints_members();
+                for c in n.drawn_children().filter(|c| painted || !c.is_clip_without_art()) {
+                    self.sort_sliced(c, painted, depth + 1, parts);
+                }
+            }
+            NodeKind::Compound { children, .. } if depth < MAX_SLICE_DEPTH && plain_paint(n) => {
+                children.iter().for_each(|c| self.sort_sliced(c, painted, depth + 1, parts));
+            }
+            _ => self.sort_sliced_object(n, painted, depth, parts),
+        }
+    }
+
+    /// Add `n` to `parts` as one object ([`Self::sort_sliced`]).
+    fn sort_sliced_object(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
+        let whole = self.stays_whole(n, depth);
+        let shown = without_hidden_members(n, painted);
+        let shown = shown.as_ref().unwrap_or(n);
+        let Some(drawn) = shown.geometric(Some(self)) else { return };
+        // The hidden members of a live object count in the box that picks its cell.
+        let slicing = if whole || self.rebuilds_when_scaled(n) { self.slicing_box(n) } else { None };
+        match slicing {
+            Some(slicing) => {
+                let resliced = (whole && self.draws_sliced_symbols(shown)).then(|| placement_work(shown, false, true, false));
+                parts.pieces.push(SlicedPiece { whole, resliced, slicing, drawn, art: shown.clone() });
+            }
+            None => parts.cut = craft_geom::union_opt(parts.cut, Some(drawn)),
+        }
+    }
+
+    /// Whether 9-slice guides place `n`, an object of symbol art at nesting depth `depth`, in one
+    /// piece: it draws symbol art ([`Self::draws_symbol_art`]) and is not a path that they cut.
+    fn stays_whole(&self, n: &Node, depth: u32) -> bool {
+        let cut = depth < MAX_SLICE_DEPTH && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && plain_paint(n);
+        !cut && self.draws_symbol_art(n)
+    }
+
+    /// Whether drawing `n` draws the art of a symbol ([`draws_symbol_art_with`]), also by a pattern of
+    /// the document whose tile, or a pattern in that tile, draws symbol art as the document is drawn
+    /// ([`Document::with_open_fills_hidden`]).
+    pub(crate) fn draws_symbol_art(&self, n: &Node) -> bool {
+        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern))
+    }
+
+    /// Whether the tile of the document's pattern `name` draws symbol art. Each tile is searched once.
+    fn tile_draws_symbols(&self, name: &str) -> bool {
+        if let Some(&draws) = self.symbol_tiles.borrow().get(name) {
+            return draws;
+        }
+        let mut draws = false;
+        let mut seen = HashSet::from([name.to_string()]);
+        let mut tiles = vec![name.to_string()];
+        while !draws && let Some(tile) = tiles.pop() {
+            draws = self.doc.pattern(&tile).is_some_and(|def| {
+                def.art.iter().any(|n| {
+                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), |nested| {
+                        if seen.insert(nested.to_string()) {
+                            tiles.push(nested.to_string());
+                        }
+                        false
+                    })
+                })
+            });
+        }
+        self.symbol_tiles.borrow_mut().insert(name.to_string(), draws);
+        draws
+    }
+
     /// The art `art` of the symbol named `name` as instances draw it, without its hidden members
     /// ([`without_hidden_members`]). `art` itself when it has none to leave out, and when nothing
     /// in it is drawn: transformed measurements then measure its outlines. Each symbol's art is
@@ -2180,6 +3043,16 @@ pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u
 /// its unlinked opacity masks ([`crate::pattern::place_art`]).
 pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
     geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node, MaskScope::default()))
+}
+
+/// The work of copying `node` alone, without its children: the node, its anchors and the art of its
+/// opacity mask. Live Repeats count as nodes, since a copy does not lay them out.
+pub(crate) fn own_copy_work(node: &Node) -> u64 {
+    fn with_children(node: &Node) -> u64 {
+        node.children().into_iter().flatten().fold(own_copy_work(node), |work, child| work.saturating_add(with_children(child)))
+    }
+    let mask = node.extras().mask.as_ref().map_or(0, |mask| with_children(&mask.art));
+    geometry_work(node).saturating_add(mask).saturating_add(1)
 }
 
 /// The geometry of the masks of `node`, in `outer`, and its descendants that
@@ -2285,6 +3158,12 @@ fn positive_uniform_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
     (a == d && b == 0.0 && c == 0.0 && a > 0.0 && (a * a).is_normal()).then_some(a)
 }
 
+/// `b` with each side that overflows at the largest finite number, so that it holds everything in `b`
+/// at finite coordinates.
+fn with_finite_sides(b: Rect) -> Rect {
+    Rect::new(b.x0.max(-f64::MAX), b.y0.max(-f64::MAX), b.x1.min(f64::MAX), b.y1.min(f64::MAX))
+}
+
 /// The linear part of `xf`.
 fn linear(xf: Affine) -> [f64; 4] {
     let [a, b, c, d, ..] = xf.as_coeffs();
@@ -2364,6 +3243,14 @@ fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64
         // Character strokes scale with the art, and its visual box holds them.
         NodeKind::Text(t) => Some((n.visual(Some(symbols)), own + t.type_path_outset())),
         _ => Some((n.geometric(Some(symbols)), own)),
+    }
+}
+
+/// Change the paints of `art`, the art of a symbol, as its instance `inst` does ([`SlicedPaints`]).
+fn repaint(art: &mut Node, inst: &Node) {
+    crate::symbol_overrides::apply(art, &inst.extras().symbol_overrides);
+    if let Some(color) = inst.extras().repeater_color.as_deref() {
+        crate::pattern::color_repeat_copy(art, color);
     }
 }
 
@@ -2497,7 +3384,8 @@ fn leaves_frame(art: &Node, symbols: &SymbolBoxes) -> bool {
 fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
     let frame = symbols.measuring_frames(|| art.geometric(Some(symbols))).filter(finite)?;
-    let geometric = shown.geometric(Some(symbols)).filter(finite).unwrap_or(frame);
+    // One object whose box overflows does not take away what the others draw past their frames.
+    let geometric = shown.geometric(Some(symbols)).map_or(frame, with_finite_sides);
     let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
     let reach = crate::live::max_outset_turned(std::slice::from_ref(shown), Some(symbols), true);
     let char_reach = crate::live::max_char_reach(shown, symbols);
@@ -2506,6 +3394,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let mut sliced = false;
     let mut estimated = false;
     let mut has_transformed_placements = false;
+    let mut holds_repeats = false;
     let mut rebuilds_when_scaled = false;
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
@@ -2516,6 +3405,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             uniform_minimum = uniform_minimum.max(minimum_uniform_scale(n));
         }
         if let NodeKind::Repeat(repeat) = &n.kind {
+            holds_repeats = true;
             // A reflected copy can rebuild live source geometry in its new frame.
             has_transformed_placements |= match repeat.kind {
                 RepeatKind::Grid { flip_rows, flip_cols, rows, cols, .. } => {
@@ -2546,6 +3436,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
                 has_transformed_placements |= !keeps_axes(linear) || nested.needs_transformed_geometry(linear);
+                holds_repeats |= nested.holds_repeats;
                 rebuilds_when_scaled |= nested.rebuilds_when_scaled;
                 uniform_minimum = uniform_minimum.max(nested.minimum_uniform_scale / positive_uniform_scale(linear).unwrap_or(1.0));
                 legacy_corners |= nested.has_legacy_corners;
@@ -2567,6 +3458,8 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         geometric,
         frame,
         has_transformed_placements,
+        holds_repeats,
+        turns_repeats: holds_repeats && symbols.turns_repeats(art, false),
         rebuilds_when_scaled,
         minimum_uniform_scale: uniform_minimum,
         has_legacy_corners: legacy_corners,
@@ -3609,6 +4502,52 @@ mod tests {
         assert_eq!(s.bounds_work_used(), used);
     }
 
+    /// An unclipped Repeater whose cells draw one of two instances of the symbol named `name`, each
+    /// centered by the box its layout measures.
+    fn cells_of(d: &mut Document, name: &str) -> Node {
+        let sources = [0.0, 3.0].map(|x| Arc::new(instance(d, name, Affine::translate((x, 0.0))))).to_vec();
+        let boundary = Arc::new(rect(d, Rect::new(0.0, 0.0, 40.0, 40.0), 0.0));
+        let mut spec = RepeatSpec::repeater(sources, boundary);
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+        grid.clipped = false;
+        grid.source_selection = crate::repeater_sources::SourceSelection::Cycle;
+        Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+    }
+
+    /// A layout measures the art of each symbol once for all the copies of the Repeats round it.
+    #[test]
+    fn turned_copies_of_a_repeater_measure_the_art_in_it_once_to_lay_it_out() {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Square", vec![square]);
+        let cells = Arc::new(cells_of(&mut d, "Square"));
+        let turned = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![cells], 30, Some(100.0))));
+        let s = d.symbol_boxes().with_exact_geometry();
+        let measured = art_boxes_measured(|| assert!(turned.geometric_bounds_with(&s).is_some()));
+        assert!((1..10).contains(&measured), "{measured} times for 30 copies");
+    }
+
+    /// Each symbol in ten levels of Repeaters is measured a few times, not again for each way down to
+    /// it.
+    #[test]
+    fn nested_symbols_of_repeaters_are_measured_apart_a_limited_number_of_times() {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Level 0", vec![square]);
+        for i in 1..=10 {
+            let cells = cells_of(&mut d, &format!("Level {}", i - 1));
+            symbol(&mut d, &format!("Level {i}"), vec![cells]);
+        }
+        let top = Arc::new(instance(&mut d, "Level 10", Affine::IDENTITY));
+        let turned = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![top], 3, Some(100.0))));
+        let s = d.symbol_boxes();
+        let apart = || assert!(s.measured_apart(|apart| turned.geometric_bounds_with(apart).is_some()).unwrap().0);
+        let measured = art_boxes_measured(apart);
+        assert!(measured > 0 && measured <= 4 * d.symbols.len(), "{measured} art boxes");
+        assert!(s.bounds_work_used() > 0);
+        assert_eq!(art_boxes_measured(apart), 0, "the next measurement takes the art boxes of the first");
+    }
+
     /// Art that is read and never measured counts its objects, and not the copies of its Repeats.
     #[test]
     fn a_symbol_inside_itself_counts_the_objects_read_and_not_the_copies() {
@@ -4269,10 +5208,21 @@ mod tests {
     #[test]
     fn kept_measurements_depend_on_the_inputs_of_clipping_path_effects() {
         let d = ten_symbols();
-        let key = KeptKey::of(&d, (0, false));
-        assert!(key.is_of(&d, (0, false)));
-        assert!(!key.is_of(&d, (1, false)), "live inputs changed");
-        assert!(!key.is_of(&d, (0, true)), "a clip region registered");
+        let key = KeptKey::of(&d, ((0, false), None));
+        assert!(key.is_of(&d, ((0, false), None)));
+        assert!(!key.is_of(&d, ((1, false), None)), "live inputs changed");
+        assert!(!key.is_of(&d, ((0, true), None)), "a clip region registered");
+    }
+
+    #[test]
+    fn kept_measurements_depend_on_what_envelopes_measure_type_by() {
+        let d = ten_symbols();
+        let key = KeptKey::of(&d, ((0, false), None));
+        assert!(!key.is_of(&d, ((0, false), Some(0))), "a type measure registered");
+        let key = KeptKey::of(&d, ((0, false), Some(0)));
+        assert!(key.is_of(&d, ((0, false), Some(0))));
+        assert!(!key.is_of(&d, ((0, false), Some(1))), "the fonts changed");
+        assert!(!key.same(&KeptKey::of(&d, ((0, false), Some(1)))));
     }
 
     /// Strokes on objects keep their weight where a symbol's natural size shrinks its art, and reach
@@ -4675,13 +5625,49 @@ mod tests {
     #[test]
     fn kept_measurements_depend_on_the_natural_sizes_of_symbols() {
         let mut d = ten_symbols();
-        let key = KeptKey::of(&d, (0, false));
+        let inputs = ((0, false), None);
+        let key = KeptKey::of(&d, inputs);
         d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S 0": [4.0, 4.0] }));
-        assert!(!key.is_of(&d, (0, false)), "a natural size was recorded");
-        let key = KeptKey::of(&d, (0, false));
-        assert!(key.is_of(&d, (0, false)));
+        assert!(!key.is_of(&d, inputs), "a natural size was recorded");
+        let key = KeptKey::of(&d, inputs);
+        assert!(key.is_of(&d, inputs));
         d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S 0": [8.0, 8.0] }));
-        assert!(!key.is_of(&d, (0, false)), "the natural size changed");
+        assert!(!key.is_of(&d, inputs), "the natural size changed");
+    }
+
+    #[test]
+    fn kept_measurements_depend_on_pattern_tiles_and_open_fills() {
+        let mut d = ten_symbols();
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        d.patterns.push(crate::PatternDef::new("Fill", vec![Arc::new(tile)]));
+        let inputs = ((0, false), None);
+        // Only 9-slice guides place art by what a pattern draws.
+        let unguided = KeptKey::of(&d, inputs);
+        let mut empty = d.clone();
+        empty.pattern_mut("Fill").unwrap().art.clear();
+        assert!(unguided.patterns.is_empty() && unguided.is_of(&empty, inputs), "no guides");
+        d.set_symbol_nine_slice("S 0", Some(crate::SymbolNineSlice::default()));
+        let key = KeptKey::of(&d, inputs);
+        assert!(key.is_of(&d, inputs));
+        assert!(key.is_of(&d.clone(), inputs));
+
+        let mut replaced = d.clone();
+        let tile = rect(&mut replaced, Rect::new(0.0, 0.0, 20.0, 10.0), 0.0);
+        replaced.pattern_mut("Fill").unwrap().art = vec![Arc::new(tile)];
+        assert!(!key.is_of(&replaced, inputs), "the tile art was replaced");
+        assert!(!key.same(&KeptKey::of(&replaced, inputs)), "the keys describe different tiles");
+
+        let mut changed = d.clone();
+        Arc::make_mut(&mut changed.pattern_mut("Fill").unwrap().art[0]).name = Some("Renamed tile member".into());
+        assert!(!key.is_of(&changed, inputs), "a tile member changed");
+
+        let mut added = d.clone();
+        let tile = Arc::clone(&d.pattern("Fill").unwrap().art[0]);
+        added.patterns.push(crate::PatternDef::new("Added", vec![tile]));
+        assert!(!key.is_of(&added, inputs), "a pattern was added");
+
+        d.setup.dont_fill_open_paths = true;
+        assert!(!key.is_of(&d, inputs), "the open fill setting changed");
     }
 
     /// The art of an inline graphic can take long to measure, so hit tests measure it at one size
@@ -5192,8 +6178,24 @@ mod tests {
         let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
         n.extras_mut().symbol_overrides =
             vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
-        symbol(&mut d, "Holder", vec![n]);
+        symbol(&mut d, "Holder", vec![n.clone()]);
         let holder = instance(&mut d, "Holder", Affine::IDENTITY);
+        // Boxes that measure apart measure art with work of its own, whatever is left to them and
+        // whatever they estimated before.
+        let measured = d.symbol_boxes().measured_apart(|apart| {
+            apart.geometric_work.set(None);
+            let estimate = n.geometric_bounds_with(apart).unwrap();
+            (estimate, apart.art("Holder").unwrap().geometric)
+        });
+        let ((estimate, b), _) = measured.unwrap();
+        assert!(estimate.x1 > 120.0, "an estimate takes in more art than the override shows: {estimate:?}");
+        assert!(near(b, Rect::new(0.0, 0.0, 110.0, 10.0)), "{b:?}");
+        // A measurement that uses an art box whose own work ran out says so.
+        let s = d.symbol_boxes();
+        let ran_out = || s.measured_apart(|apart| apart.art("Holder")).unwrap().1;
+        assert!(!ran_out());
+        s.with_pool(|pool| pool.art(Pooled::Apart).values_mut().for_each(|(_, out)| *out = true));
+        assert!(ran_out());
         KEPT.with_borrow_mut(Vec::clear);
         {
             let kept = d.kept_symbol_boxes();
@@ -5311,6 +6313,39 @@ mod tests {
     }
 
     #[test]
+    fn the_corners_of_sliced_art_that_hides_objects_lie_where_the_guides_place_it() {
+        // The guides lie 25 pt in from the sides of the 100 pt frame. Twice as wide, the right cell
+        // keeps its size, so art that ends 20 pt before the frame does ends at x 180, not 160.
+        let shown = Rect::new(0.0, 0.0, 80.0, 40.0);
+        let expected = Rect::new(0.0, 0.0, 180.0, 40.0);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, shown, 0.0), hidden(rect(&mut d, Rect::new(90.0, 0.0, 100.0, 40.0), 0.0))];
+        symbol(&mut d, "Sliced", art);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let same = |got: [Point; 4], want: [Point; 4]| got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6);
+        let corners = |r: Rect| [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        let project = craft_geom::Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]).unwrap();
+        let placings = [Affine::IDENTITY, Affine::translate((30.0, 20.0)) * Affine::rotate(0.5), Affine::scale_non_uniform(-1.0, 1.0)];
+        for place in placings {
+            let mut n = instance(&mut d, "Sliced", place * wide);
+            let want = corners(expected).map(|p| place * p);
+            let boxes = [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick()];
+            for boxes in &boxes {
+                let got = n.drawn_corners(boxes).unwrap();
+                assert!(same(got, want), "{place:?}: {got:?}, not {want:?}");
+            }
+            let record = crate::PerspectiveAttachment { projection: Some(project.to_array()), ..Default::default() };
+            n.extras_mut().perspective = Some(record.into());
+            let want = want.map(|p| project.apply(p).unwrap());
+            for boxes in &boxes {
+                let got = n.projected_corners(boxes).unwrap();
+                assert!(same(got, want), "{place:?}, projected: {got:?}, not {want:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_instance_across_a_guide_of_sliced_art_that_hides_objects_stays_in_the_box() {
         // The guides place the bar's instance whole by the middle cell, which stretches it.
         let mut d = Document::new(400.0, 200.0);
@@ -5332,6 +6367,480 @@ mod tests {
         for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
             for b in [n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap()] {
                 assert_eq!(b.union(drawn.inflate(-1e-6, -1e-6)), b, "{b:?} holds {drawn:?}");
+            }
+        }
+    }
+
+    /// The corners that quick boxes and boxes past the work limit estimate hold the bar that the
+    /// guides place in one piece, turned and mirrored with the instance.
+    #[test]
+    fn estimated_corners_of_sliced_art_hold_an_instance_placed_across_a_guide() {
+        let mut d = Document::new(400.0, 200.0);
+        let bar = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        symbol(&mut d, "Bar", vec![bar]);
+        let inner = instance(&mut d, "Bar", Affine::IDENTITY);
+        let far = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![inner, far]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let wide = Affine::scale_non_uniform(3.0, 1.0);
+        // The guides lie at x 10 and 30. The 20 pt between them grow to 100, so the middle cell places
+        // the bar from x -15 to 85, while its corners map to x 5 and 85.
+        let drawn = Rect::new(-15.0, 0.0, 85.0, 10.0);
+        let art = d.symbols.iter().find(|s| s.name == "Sliced").map(|s| Arc::clone(&s.art)).unwrap();
+        let placed = d.place_symbol_art("Sliced", &art, wide).unwrap();
+        let bar = placed.children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).unwrap();
+        assert!(near(bar.geometric_bounds_with(&d.symbol_boxes()).unwrap(), drawn), "the bar as drawn");
+        for place in [Affine::IDENTITY, Affine::translate((30.0, 20.0)) * Affine::rotate(0.5), Affine::scale_non_uniform(-1.0, 1.0)] {
+            let n = instance(&mut d, "Sliced", place * wide);
+            // The box of the corners along the axes of the instance.
+            let span = |boxes: &SymbolBoxes| {
+                let q = n.drawn_corners(boxes).unwrap().map(|p| place.inverse() * p);
+                q[1..].iter().fold(Rect::from_points(q[0], q[0]), |b, p| b.union_pt(*p))
+            };
+            let limited = d.symbol_boxes();
+            limited.geometric_work.set(Some(0));
+            for boxes in [d.symbol_boxes().quick(), limited] {
+                let got = span(&boxes);
+                assert_eq!(got.union(drawn.inflate(-1e-6, -1e-6)), got, "{place:?}: {got:?} holds {drawn:?}");
+            }
+            let got = span(&d.symbol_boxes());
+            assert!(near(got, drawn), "{place:?}, measured: {got:?}, not {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn estimated_corners_of_sliced_art_leave_out_a_hidden_instance_and_count_an_overriding_pattern() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let unseen = hidden(instance(&mut d, "Tile", Affine::IDENTITY));
+        symbol(&mut d, "Sliced", vec![shown, frame, unseen]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let mut n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
+        let estimate = |n: &Node| {
+            let [a, _, c, _] = n.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+            Rect::from_points(a, c)
+        };
+        // The path is cut at the guides, so it ends where they place its corners.
+        let got = estimate(&n);
+        assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{got:?}");
+        // The middle cell places a path painted with a pattern of symbol art from x -15 to 85.
+        let pattern = Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY };
+        n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: Some(pattern), ..Default::default() }];
+        let unknown = estimate(&n);
+        assert!(near(unknown, Rect::new(5.0, 0.0, 85.0, 10.0)), "a pattern the document lacks draws no symbol art: {unknown:?}");
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let [a, _, c, _] = n.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+        let got = Rect::from_points(a, c);
+        assert!(got.x0 <= -15.0 + 1e-6 && got.x1 >= 85.0 - 1e-6, "{got:?}");
+    }
+
+    /// The box of the corners of `n` in each kind of box: measured, exact, quick and past the work
+    /// limit.
+    fn corner_boxes(d: &Document, n: &Node) -> [Rect; 4] {
+        let limited = d.symbol_boxes();
+        limited.geometric_work.set(Some(0));
+        [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick(), limited].map(|boxes| {
+            let [a, _, c, _] = n.drawn_corners(&boxes).unwrap();
+            Rect::from_points(a, c)
+        })
+    }
+
+    #[test]
+    fn a_pattern_override_moves_the_corners_only_when_its_tile_draws_symbol_art() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Paths", vec![Arc::new(tile)]));
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        // The stroke does not count in the corners.
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 4.0);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let mut patterned = shown.clone();
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        symbol(&mut d, "Plain", vec![shown, frame.clone()]);
+        symbol(&mut d, "Patterned", vec![patterned, frame]);
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        // The guides lie at x 10 and 30, and the 20 pt between them grow to 100. A path cut or
+        // clipped at them is drawn from x 5 to 85, and one placed whole by the middle cell from -15.
+        let (cut, whole) = (Rect::new(5.0, 0.0, 85.0, 10.0), Rect::new(-15.0, 0.0, 85.0, 10.0));
+        let cases = [
+            ("Plain", None, cut),
+            ("Plain", Some(pattern("Paths")), cut),
+            ("Plain", Some(pattern("Symbols")), whole),
+            ("Patterned", None, whole),
+            ("Patterned", Some(pattern("Paths")), cut),
+            ("Patterned", Some(Paint::solid(Color::BLACK)), cut),
+        ];
+        for (name, fill, drawn) in cases {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let mut n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: fill.clone(), ..Default::default() }];
+            let [measured, exact, quick, limited] = corner_boxes(&d, &n);
+            for got in [measured, exact, quick] {
+                assert!(near(got, drawn), "{name} with {fill:?}: {got:?}, not {drawn:?}");
+            }
+            // Past the work limit the overridden art is not searched, and the box holds it.
+            assert!(near(limited.union(drawn), limited), "{name} with {fill:?}: {limited:?} holds {drawn:?}");
+            if name == "Plain" && fill.is_none() {
+                assert!(near(limited, drawn), "{name} with {fill:?}, past the limit: {limited:?}");
+            }
+        }
+        // A generated Repeater color replaces the pattern, so the guides cut the path.
+        let mut n = instance(&mut d, "Patterned", Affine::scale_non_uniform(3.0, 1.0));
+        n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let [measured, _, quick, _] = corner_boxes(&d, &n);
+        assert!(near(measured, cut) && near(quick, cut), "one color: {measured:?}, quick {quick:?}");
+        // With Don't Fill Open Paths on, an open path does not draw the pattern.
+        let line = craft_geom::SubPath::polyline(&[Point::new(5.0, 0.0), Point::new(25.0, 0.0), Point::new(25.0, 10.0)], false);
+        let open =
+            Node::path(d.alloc_id(), craft_geom::PathData::single(line), Appearance::basic(pattern("Symbols"), Paint::solid(Color::BLACK), 1.0));
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Open", vec![open, frame]);
+        d.set_symbol_nine_slice("Open", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Open", Affine::scale_non_uniform(3.0, 1.0));
+        for (withheld, drawn) in [(false, whole), (true, cut)] {
+            d.setup.dont_fill_open_paths = withheld;
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, drawn), "fill held back {withheld}: {got:?}, not {drawn:?}");
+            }
+        }
+        // The art and the tiles that a placed document brings keep the fills of their open paths,
+        // since they follow the setting of their own file.
+        let art = d.symbols.iter().find(|s| s.name == "Open").map(|s| Arc::clone(&s.art)).unwrap();
+        let open = Arc::clone(&art.children().unwrap()[0]);
+        d.symbols.push(Symbol { dynamic: false, name: "placed:file/Open".into(), art });
+        d.set_symbol_nine_slice("placed:file/Open", Some(crate::SymbolNineSlice::default()));
+        d.patterns.push(crate::PatternDef::new("placed:file/Tile", vec![Arc::clone(&open)]));
+        d.patterns.push(crate::PatternDef::new("Tile of this file", vec![open]));
+        let placed = instance(&mut d, "placed:file/Open", Affine::scale_non_uniform(3.0, 1.0));
+        let mut tiled = |tile: &str| {
+            let mut n = instance(&mut d, "Plain", Affine::scale_non_uniform(3.0, 1.0));
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: Some(pattern(tile)), ..Default::default() }];
+            n
+        };
+        let cases = [(placed, whole), (tiled("placed:file/Tile"), whole), (tiled("Tile of this file"), cut)];
+        for (i, (n, drawn)) in cases.iter().enumerate() {
+            let [measured, exact, quick, _] = corner_boxes(&d, n);
+            for got in [measured, exact, quick] {
+                assert!(near(got, *drawn), "case {i}: {got:?}, not {drawn:?}");
+            }
+        }
+    }
+
+    /// The kept box of a Mirror Repeat of a row is measured again when the tile of a pattern in the
+    /// symbol it repeats starts to draw symbol art.
+    #[test]
+    fn kept_boxes_of_turned_repeats_follow_the_tiles_of_patterns() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        d.patterns.push(crate::PatternDef::new("Fill", vec![Arc::new(tile)]));
+        let mut patterned = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Fill".into(), xf: Affine::IDENTITY });
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Patterned", vec![patterned, frame]);
+        d.set_symbol_nine_slice("Patterned", Some(crate::SymbolNineSlice::default()));
+
+        let source = instance(&mut d, "Patterned", Affine::scale_non_uniform(3.0, 1.0));
+        let mut row = RepeatSpec::grid(vec![Arc::new(source)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a Grid") };
+        (*rows, *cols) = (1, 2);
+        let row = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(row)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(1000.0, 5.0) }, source: vec![row] };
+        let id = d.alloc_id();
+        let mut node = Node::new(id, NodeKind::Repeat(mirror));
+        node.extras_mut().slice = Some(Box::default());
+        let layer = d.layers.first().map(|l| l.id);
+        d.insert(layer, usize::MAX, node).unwrap();
+        let before = d.object_slices();
+        assert_eq!(before.len(), 1);
+
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.pattern_mut("Fill").unwrap().art = vec![Arc::new(stamp)];
+        let after = d.object_slices();
+        let fresh = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes()).unwrap();
+        assert_eq!(after, vec![(id, fresh)]);
+        // A path cut at the guides starts at x 5. The middle cell places the whole path at x -15.
+        assert!((before[0].1.x0 - 5.0).abs() < 1e-6, "{before:?}");
+        assert!((fresh.x0 + 15.0).abs() < 1e-6, "{fresh:?}");
+    }
+
+    /// The instance in the clipping path adds nothing to the clip region, and an override that takes
+    /// the paint of the only object away leaves the corners where the art has them.
+    #[test]
+    fn the_corners_of_sliced_art_count_what_shapes_its_clip_groups() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let mask = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        let content = instance(&mut d, "Tile", Affine::translate((4.0, 0.0)));
+        let masks = Node::group(d.alloc_id(), vec![Arc::new(mask.clone()), Arc::new(stamp)]);
+        let clip = |d: &mut Document, children: Vec<Node>| {
+            Node::new(d.alloc_id(), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true })
+        };
+        let clipped = clip(&mut d, vec![masks, content]);
+        let painted = clip(&mut d, vec![mask]);
+        symbol(&mut d, "Clipped", vec![clipped, frame.clone()]);
+        symbol(&mut d, "Painted", vec![painted, frame]);
+        for name in ["Clipped", "Painted"] {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let mut n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            if name == "Painted" {
+                n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0, 0], fill: Some(Paint::None), ..Default::default() }];
+            }
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{name}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mask_that_clips_by_overlap_ends_where_its_placed_members_overlap() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let wide = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let mut patterned = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        let frame = hidden(wide.clone());
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(wide.clone()), Arc::new(patterned)]);
+        mask.extras_mut().clip_intersect = true;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide)], clip: true });
+        symbol(&mut d, "Masked", vec![clipped, frame]);
+        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
+        // The wide path is cut from x 0 to 120, and the patterned one is placed from -15 to 85.
+        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
+        for got in corner_boxes(&d, &n) {
+            assert!(near(got, Rect::new(0.0, 0.0, 85.0, 10.0)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_mask_whose_overlap_lies_in_one_cell_is_placed_whole_by_it() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        // The members overlap from x 8 to 9, in the left cell, which ends at x 10. The patterned one
+        // crosses the guide there, and alone the middle cell would place it from x 0 to 20.
+        let left = rect(&mut d, Rect::new(5.0, 0.0, 9.0, 2.0), 0.0);
+        let mut patterned = rect(&mut d, Rect::new(8.0, 0.0, 12.0, 2.0), 0.0);
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        let content = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let frame = hidden(content.clone());
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(left), Arc::new(patterned)]);
+        mask.extras_mut().clip_intersect = true;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        symbol(&mut d, "Masked", vec![clipped, frame]);
+        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
+        for got in corner_boxes(&d, &n) {
+            assert!(near(got, Rect::new(8.0, 0.0, 9.0, 2.0)), "{got:?}");
+        }
+    }
+
+    /// With Don't Fill Open Paths on, the tile "Open" draws only the outline of its path, so the
+    /// guides clip the shape painted with it to their cells, in the measured corners as in the
+    /// estimated ones.
+    #[test]
+    fn a_mask_painted_with_a_tile_whose_fill_is_held_back_is_cut_by_the_guides() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let line = craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)], false);
+        let open =
+            Node::path(d.alloc_id(), craft_geom::PathData::single(line), Appearance::basic(pattern("Symbols"), Paint::solid(Color::BLACK), 1.0));
+        d.patterns.push(crate::PatternDef::new("Open", vec![Arc::new(open)]));
+        let members = ["Symbols", "Open"].map(|name| {
+            let mut n = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+            n.appearance.set_fill(pattern(name));
+            Arc::new(n)
+        });
+        let content = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let frame = hidden(content.clone());
+        let mut mask = Node::group(d.alloc_id(), members.to_vec());
+        mask.extras_mut().clip_intersect = true;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        symbol(&mut d, "Masked", vec![clipped, frame]);
+        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
+        // The middle cell places a shape whole from x -15 to 85, and the guides place its sides at 5
+        // and 85.
+        for (withheld, left) in [(false, -15.0), (true, 5.0)] {
+            d.setup.dont_fill_open_paths = withheld;
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, Rect::new(left, 0.0, 85.0, 10.0)), "fill held back {withheld}: {got:?}");
+            }
+        }
+    }
+
+    /// A Grid Repeat keeps its columns along the page when the instance turns, so the corners are
+    /// those of the grid laid out again and not of the turned grid.
+    #[test]
+    fn the_corners_of_turned_sliced_art_hold_a_grid_laid_out_along_the_page() {
+        let mut d = Document::new(400.0, 200.0);
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Square", vec![square]);
+        let source = Arc::new(instance(&mut d, "Square", Affine::translate((15.0, 10.0))));
+        let mut grid = crate::RepeatSpec::grid(vec![source], 0.0, 0.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(grid));
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 80.0, 20.0), 0.0));
+        symbol(&mut d, "Sliced", vec![grid, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        let xf = turn * Affine::scale_non_uniform(3.0, 1.0);
+        // The middle cell stretches the square to 100 pt, so a quarter turn draws it 20 pt wide and
+        // 100 pt high, and the second column 20 pt to its right.
+        let drawn = Rect::new(-20.0, -55.0, 20.0, 45.0);
+        let art = d.symbols.iter().find(|s| s.name == "Sliced").map(|s| Arc::clone(&s.art)).unwrap();
+        let placed = d.place_symbol_art("Sliced", &art, xf).unwrap();
+        let shown = placed.children().unwrap()[0].geometric_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
+        assert!(near(shown, drawn), "the grid as drawn: {shown:?}");
+        let n = instance(&mut d, "Sliced", xf);
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+            let q = n.drawn_corners(&boxes).unwrap();
+            let got = q[1..].iter().fold(Rect::from_points(q[0], q[0]), |b, p| b.union_pt(*p));
+            assert!(near(got, drawn), "{got:?}, not {drawn:?}");
+        }
+    }
+
+    /// The middle cell of "Outer" stretches "Inner" by 5, whose own guides keep the outer cells of its
+    /// art at 10 pt, so its middle cell stretches by 9 and the shown path reaches past its box in the
+    /// art stretched by 5 (x 35 to 85).
+    #[test]
+    fn estimated_corners_hold_the_art_of_an_instance_that_its_own_guides_place() {
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, Rect::new(15.0, 0.0, 25.0, 10.0), 0.0), hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0))];
+        symbol(&mut d, "Inner", art);
+        d.set_symbol_nine_slice("Inner", Some(crate::SymbolNineSlice::default()));
+        let inner = instance(&mut d, "Inner", Affine::IDENTITY);
+        symbol(&mut d, "Outer", vec![inner]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Outer", Affine::scale_non_uniform(3.0, 1.0));
+        let drawn = Rect::new(15.0, 0.0, 105.0, 10.0);
+        let [measured, exact, quick, limited] = corner_boxes(&d, &n);
+        assert!(near(measured, drawn) && near(exact, drawn), "{measured:?}, exact {exact:?}");
+        for estimate in [quick, limited] {
+            assert_eq!(estimate.union(drawn.inflate(-1e-6, -1e-6)), estimate, "{estimate:?} holds {drawn:?}");
+        }
+    }
+
+    /// An estimate lays out the copies of a Repeat again for each shape a cell gives it, so it counts
+    /// them before it does, and places the box the Repeat has in the art when too little work is left.
+    #[test]
+    fn estimated_corners_count_the_copies_a_repeat_lays_out() {
+        let mut d = Document::new(400.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Inner", vec![shown]);
+        d.set_symbol_nine_slice("Inner", Some(crate::SymbolNineSlice::default()));
+        let repeat = crate::RepeatSpec {
+            kind: crate::RepeatKind::Grid {
+                h_spacing: 5.0,
+                v_spacing: 5.0,
+                rows: 4,
+                cols: 5,
+                grid_type: crate::TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![Arc::new(instance(&mut d, "Inner", Affine::IDENTITY))],
+        };
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+        let in_art = repeat.geometric_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        symbol(&mut d, "Outer", vec![repeat]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        let [wide, wider] = [3.0, 4.0].map(|x| instance(&mut d, "Outer", Affine::scale_non_uniform(x, 1.0)));
+        // The Repeat, its source and 20 copies.
+        let work = 22;
+        let boxes = d.symbol_boxes().quick();
+        for (n, placed) in [(&wide, 1), (&wide, 1), (&wider, 2)] {
+            n.drawn_corners(&boxes).unwrap();
+            assert_eq!(boxes.estimate_work.get(), MAX_ESTIMATE_COPIES - placed * work, "each shape is laid out once");
+        }
+        let limited = d.symbol_boxes().quick();
+        limited.estimate_work.set(work - 1);
+        let [a, _, c, _] = wide.drawn_corners(&limited).unwrap();
+        assert_eq!(limited.estimate_work.get(), work - 1, "the copies are not laid out");
+        // The guides keep the outer quarters of the art, so the middle cell stretches by 5.
+        let got = Rect::from_points(a, c);
+        let expected = (in_art.width() * 5.0, in_art.height());
+        assert!((got.width() - expected.0).abs() < 1e-6 && (got.height() - expected.1).abs() < 1e-6, "{got:?}, not {expected:?}");
+    }
+
+    #[test]
+    fn an_instance_the_guides_scale_is_measured_through_its_own_guides() {
+        // "Inner" keeps its right cell, 10 pt wide, at its size, and draws only in its left cell.
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0), hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0))];
+        symbol(&mut d, "Inner", art);
+        d.set_symbol_nine_slice("Inner", Some(crate::SymbolNineSlice::default()));
+        let inner = instance(&mut d, "Inner", Affine::IDENTITY);
+        symbol(&mut d, "Outer", vec![inner]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        // The middle cell of "Outer" places the 40 pt wide "Inner" 5 times as wide from x -40, and the
+        // left cell of "Inner" keeps its 10 pt there.
+        let n = instance(&mut d, "Outer", Affine::scale_non_uniform(3.0, 1.0));
+        let [measured, exact, ..] = corner_boxes(&d, &n);
+        let drawn = Rect::new(-40.0, 0.0, -30.0, 10.0);
+        assert!(near(measured, drawn) && near(exact, drawn), "{measured:?}, exact {exact:?}");
+    }
+
+    #[test]
+    fn a_hidden_instance_in_an_intertwine_still_makes_the_guides_place_it_whole() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let unseen = hidden(instance(&mut d, "Tile", Affine::translate((8.0, 0.0))));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(shown), Arc::new(unseen)] });
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![intertwine, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
+        // The middle cell places the whole intertwine, so its path is drawn from x -15 to 85.
+        for got in corner_boxes(&d, &n) {
+            assert!(near(got, Rect::new(-15.0, 0.0, 85.0, 10.0)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn the_corners_of_sliced_art_without_hidden_objects_lie_where_the_guides_place_it() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let bar = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        symbol(&mut d, "Bar", vec![bar.clone()]);
+        symbol(&mut d, "Stamped", vec![bar, stamp]);
+        let quarter = crate::SymbolNineSlice::default();
+        // Both guides lie past the right edge, so the art is in the left cell and keeps its size.
+        let past = crate::SymbolNineSlice::new(1.25, 0.25, -0.5, 0.25).unwrap();
+        let cases = [
+            ("Bar", quarter, Rect::new(0.0, 0.0, 120.0, 10.0)),
+            ("Bar", past, Rect::new(0.0, 0.0, 40.0, 10.0)),
+            // The middle cell places the instance from x -15 to 85, past the left edge of the bar.
+            ("Stamped", quarter, Rect::new(-15.0, 0.0, 120.0, 10.0)),
+        ];
+        for (name, guides, drawn) in cases {
+            d.set_symbol_nine_slice(name, Some(guides));
+            let n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, drawn), "{name} with {guides:?}: {got:?}, not {drawn:?}");
             }
         }
     }
@@ -5470,6 +6979,76 @@ mod tests {
 
         let frame = boxes.measuring_frames(|| inner.geometric_bounds_with(&boxes)).unwrap();
         assert!(near(frame, expected), "inner frame {frame:?}, expected {expected:?}");
+    }
+
+    /// A Repeater centers a turned symbol instance by placing its art. The boxes that ask for that pay
+    /// for it, whether or not they measure exactly, and their box depends on the work they share. Exact
+    /// ones pay for the points of its paths too.
+    #[test]
+    fn centering_a_turned_symbol_instance_takes_the_work_of_the_boxes_that_ask() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut members: Vec<_> = (0..100).map(|i| Arc::new(rect(&mut d, Rect::new(f64::from(i), 0.0, f64::from(i) + 5.0, 5.0), 0.0))).collect();
+        let mut dense = craft_geom::BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..5000 {
+            dense.line_to((f64::from(i) / 100.0, f64::from(i % 2)));
+        }
+        let dense = craft_geom::PathData::from_bezpath(&dense);
+        members.push(Arc::new(Node::path(d.alloc_id(), dense, Appearance::default())));
+        let art = Arc::new(Node::group(d.alloc_id(), members));
+        d.symbols.push(Symbol { dynamic: false, name: "Row".into(), art });
+        let source = instance(&mut d, "Row", Affine::IDENTITY);
+        let turned = Affine::rotate(0.5);
+        for exact in [false, true] {
+            let boxes = || if exact { d.symbol_boxes().with_exact_geometry() } else { d.symbol_boxes() };
+            let measure = |symbols: &SymbolBoxes<'_>, layout: &SymbolBoxes<'_>| {
+                symbols.reading(|| symbols.charging_layout(layout, || source.bounds_in_frame(layout, turned, false)))
+            };
+            let symbols = boxes();
+            let layout = symbols.own_layout_boxes();
+            let own = layout.geometric_work.get();
+            let (bounds, reads) = measure(&symbols, &layout);
+            assert!(bounds.is_some());
+            assert_eq!(reads, Reads::SharedWork, "exact: {exact}");
+            assert_eq!(layout.geometric_work.get(), own, "the layout keeps its own work");
+            let used = MAX_SYMBOL_NODES - symbols.geometric_work.get().unwrap();
+            let least = if exact { 5000 } else { 100 };
+            assert!(used >= least, "{used} for 101 objects with 5,400 points, exact: {exact}");
+
+            let limited = boxes();
+            limited.geometric_work.set(Some(used - 1));
+            measure(&limited, &limited.own_layout_boxes());
+            assert!(limited.geometric_work_limit_hit(), "exact: {exact}");
+        }
+    }
+
+    /// Repeats measured apart with the same sources are kept beside each other, except that a Template
+    /// with many areas leaves only itself.
+    #[test]
+    fn the_box_of_a_template_with_many_areas_replaces_those_kept_for_its_sources() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut d = Document::new(200.0, 200.0);
+        let shape = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let boundary = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let repeat = RepeatSpec::repeater(vec![shape], boundary);
+        let template = |areas: usize, angle: f64| {
+            let mut r = repeat.clone();
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            let area = |i: usize| TemplateArea { name: "Tile".into(), bounds: Rect::new(i as f64, 0.0, i as f64 + 1.0, 1.0) };
+            grid.template = RepeaterTemplate::new((0..areas).map(area).collect()).map(Box::new);
+            grid.angle = angle;
+            r
+        };
+        for (areas, kept) in [(KEPT_AREAS, 2), (KEPT_AREAS + 1, 1)] {
+            let boxes = d.symbol_boxes();
+            let last = Rect::new(0.0, 0.0, 2.0, 2.0);
+            for (angle, measured) in [(0.0, Rect::new(0.0, 0.0, 1.0, 1.0)), (30.0, last)] {
+                assert_eq!(boxes.repeat_measured_apart(&template(areas, angle), |_| Some(measured)), Some((Some(measured), false)));
+            }
+            assert_eq!(boxes.apart_repeats.borrow().values().map(|same| same.boxes.len()).sum::<usize>(), kept, "{areas} areas");
+            // The last one is not measured again.
+            assert_eq!(boxes.repeat_measured_apart(&template(areas, 30.0), |_| None), Some((Some(last), false)));
+        }
     }
 
     #[test]
