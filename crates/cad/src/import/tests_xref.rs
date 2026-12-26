@@ -149,6 +149,19 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
 }
 
 #[test]
+fn fitting_after_a_scale_refusal_reads_the_reference_once() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let read = |stored: &str, from: Option<&str>, max: u64| disk.read(stored, from, max);
+    let xrefs = Xrefs { path: Some("/x/host.dxf"), read: &read, ..Xrefs::none() };
+    let o = ImportOptions { scale: Some(1e-6), ..points() };
+    let (imported, refused) = import_or_fitted(&host("4"), &o, &xrefs).unwrap();
+
+    assert!(refused.is_some());
+    assert_eq!(names(&imported.document), ["Plan"]);
+    assert_eq!(disk.asked.borrow().len(), 1);
+}
+
+#[test]
 fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
     const REGION: &[(i32, &str)] = &[(0, "REGION"), (5, "2A"), (8, "0"), (100, "AcDbModelerGeometry"), (290, "0")];
     let with_region = |blocks: &[(i32, &str)], entities: &[(i32, &str)], size: f64| {

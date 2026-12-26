@@ -251,6 +251,15 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 /// Import a DXF or DWG drawing with `o`, reading the drawings its external references name
 /// through `x`.
 pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
+    import_impl(bytes, o, x, false).map(|(imported, _)| imported)
+}
+
+/// Import a drawing, fitting it if the requested scale fails and returning the reason.
+pub fn import_or_fitted(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
+    import_impl(bytes, o, x, true)
+}
+
+fn import_impl(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>, fit_on_refusal: bool) -> Result<(Imported, Option<String>), String> {
     let (w, h) = o.fit_to;
     if !(w > 0.0 && h > 0.0 && w.max(h) <= build::MAX_EXTENT) {
         return Err(format!("the artboard to fit must be a positive size up to {} pt", build::MAX_EXTENT));
@@ -287,11 +296,18 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
         (None, None) => natural,
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
-    let (mut document, mut warnings) = build::Build::new(&d, o).run(layout, natural, ratio)?;
-    document.units = if o.fit { unit } else { o.unit.unwrap_or(unit) };
+    let ((mut document, mut warnings), refused) = match build::Build::new(&d, o).run(layout, natural, ratio) {
+        Ok(built) => (built, None),
+        Err(why) if fit_on_refusal && !o.fit => {
+            let fitted = ImportOptions { fit: true, ..o.clone() };
+            (build::Build::new(&d, &fitted).run(layout, natural, ratio)?, Some(why))
+        }
+        Err(why) => return Err(why),
+    };
+    document.units = if o.fit || refused.is_some() { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
-    Ok(Imported { document, warnings, missing_xrefs: missing, read_xrefs })
+    Ok((Imported { document, warnings, missing_xrefs: missing, read_xrefs }, refused))
 }
 
 #[cfg(test)]
