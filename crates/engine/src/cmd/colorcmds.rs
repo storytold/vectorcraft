@@ -18,7 +18,7 @@ use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
-use vectorcraft_doc::cmyk::{TooLarge, extra_samples_tiff_inks, tiff_icc_profile};
+use vectorcraft_doc::cmyk::{TooLarge, extra_samples_tiff_inks};
 use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
@@ -323,9 +323,7 @@ impl InkImages<'_> {
         if inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
             return None;
         }
-        // `cmyk_icc_profile` reads none from a TIFF of 32-bit samples.
-        let icc = blob.cmyk_icc_profile().or_else(|| tiff_icc_profile(&blob.bytes));
-        ImageBlob::cmyk_tiff_with_icc_at(&inks, icc.as_deref(), vectorcraft_doc::ppi::resolution(&blob.bytes))
+        ImageBlob::cmyk_tiff_with_icc_at(&inks, blob.cmyk_icc_profile().as_deref(), vectorcraft_doc::ppi::resolution(&blob.bytes))
     }
 }
 
