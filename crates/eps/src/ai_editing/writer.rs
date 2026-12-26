@@ -1181,10 +1181,10 @@ impl<'a> Writer<'a> {
     /// effects ([`Self::shaped_effects`]), the images they left without room for their effects
     /// ([`Self::image_effects_short`]), the objects written without their effects
     /// ([`Self::effects_left_out`]) and the document's own meshes ([`Self::own_meshes`]) are given
-    /// back, except those of the definitions written since, and the images `lines` marks are emptied (the others keep their indices) and no longer count
-    /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
-    /// written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
-    /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// back, except those of the definitions written since, and the images `lines` marks are emptied
+    /// (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
+    /// whole copies are all among them is no longer written whole ([`Self::whole_images`]), nor one
+    /// whose previews are as a placed file ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
     /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
