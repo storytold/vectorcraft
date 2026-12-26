@@ -2411,22 +2411,30 @@ fn a_ring_on_a_revolved_side_is_solid_with_a_clear_hole() {
         ("threeD.classicRevolve", with(json!({"surface": "none", "mapArt": [{"surface": 1, "symbol": "Ring"}]}))),
         ("threeD.revolve", with(json!({"shade": false, "graphics": [{"symbol": "Ring"}]}))),
     ] {
-        n.appearance.effects = vec![fx(effect, params)];
-        let mut d = Document::new(100.0, 100.0);
-        d.symbols.push(Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(ring.clone()) });
-        let d = doc_with(d, n.clone());
+        let mut bare = params.clone();
+        bare.as_object_mut().unwrap().retain(|key, _| key != "mapArt" && key != "graphics");
+        let [d, bare] = [params, bare].map(|params| {
+            n.appearance.effects = vec![fx(effect, params)];
+            let mut d = Document::new(100.0, 100.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(ring.clone()) });
+            doc_with(d, n.clone())
+        });
         for scale in [1u32, 4] {
             let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-            let img = Renderer::new().render(&d, 100 * scale, 100 * scale, Affine::scale(f64::from(scale)), &options);
+            let draw = |d: &Document| Renderer::new().render(d, 100 * scale, 100 * scale, Affine::scale(f64::from(scale)), &options);
+            let (img, bare) = (draw(&d), draw(&bare));
             let over = |x: std::ops::Range<u32>| {
                 (44 * scale..56 * scale)
                     .flat_map(move |y| (x.start * scale..x.end * scale).map(move |x| (x, y)))
                     .map(|(x, y)| (x, y, img.pixel(x, y)))
                     .collect::<Vec<_>>()
             };
-            // The hole is 35 · sin(10 / 35), nearly 10, to each side of the middle.
+            // The hole is 35 · sin(10 / 35), nearly 10, to each side of the middle. It shows the side
+            // as it is without the ring, where the seams of the faces let at most a trace of the
+            // background through.
             for (x, y, p) in over(43..57) {
-                assert_eq!(p, [0, 0, 255, 255], "{effect} at {scale}x: the hole at {x}, {y}");
+                assert_eq!(p, bare.pixel(x, y), "{effect} at {scale}x: the hole at {x}, {y}");
+                assert!(p[0] <= 1 && p[1] <= 1 && p[2] == 255, "{effect} at {scale}x: the side at {x}, {y} is {p:?}");
             }
             // The left side of the ring is 10 to 19 from the middle.
             for (x, y, p) in over(33..38) {

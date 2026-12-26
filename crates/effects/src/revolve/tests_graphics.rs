@@ -139,7 +139,11 @@ fn a_graphic_follows_the_profile_and_keeps_its_size_where_it_comes_nearer_the_ax
     // to the right lies 1.75 to 2.25 radians around, past the silhouette, and is not drawn.
     let n = revolved(&NECK, json!({"graphics": [{"symbol": "Flat", "x": 25.0}]}));
     let side = reach(&parts(&revolve_art_in(Some(&d), &n).unwrap(), false));
-    assert!(near(side.x0, 20.0 * 1.0f64.sin(), 0.3) && near(side.x1, 20.0 * 1.5f64.sin(), 0.3), "{side:?}");
+    assert!(near(side.x0, 20.0 * 1.0f64.sin(), 0.3), "{side:?}");
+    // The part on each face is cut a little past its edges, over the narrow faces beside the
+    // silhouette, and ends there: 20 from the axis, and 0.3 more for each 1 above the neck.
+    let silhouette = 20.0 + 0.3 * (100.0 - side.y0);
+    assert!(side.x1 > 20.0 * 1.5f64.sin() && side.x1 <= silhouette + 0.005, "{side:?} {silhouette}");
     let n = revolved(&NECK, json!({"graphics": [{"symbol": "Flat", "x": 40.0}]}));
     assert!(parts(&revolve_art_in(Some(&d), &n).unwrap(), false).is_empty());
 }

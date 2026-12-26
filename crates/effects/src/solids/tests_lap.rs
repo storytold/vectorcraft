@@ -117,7 +117,7 @@ fn a_thin_outer_face_limits_the_seam_lap() {
             assert!(near(reach.past[shared].lap, 0.1));
         }
         for reach in edges.reach(face(0, page), 0.0) {
-            assert!(near(reach.past[shared].lap, thickness(page) / 2.0));
+            assert!(near(reach.past[shared].lap, 0.125 / 2.0));
         }
     }
 }
@@ -179,9 +179,77 @@ fn a_lap_stays_within_the_faces_on_either_side() {
     let across = 8.0 / 20.8;
     let edges = edges_of(&[face(0, &wide), face(0, &thin)]);
     let of = edges.reach(face(0, &thin), SEAM / 2.0)[0].most();
-    assert!(near(of, across / 2.0), "half of the thin face itself: {of}");
+    assert!(near(of, 0.2), "half of the thin face itself: {of}");
     let of = edges.reach(face(0, &wide), SEAM)[0].most();
     assert!(near(of, across), "all of the thin face beside it: {of}");
+}
+
+#[test]
+fn a_face_as_wide_as_it_is_tall_reaches_half_its_width() {
+    // Twice its area over its perimeter is 0.8, half its width.
+    let page = |x: f64| corners(Rect::new(x, 0.0, x + 1.6, 1.6));
+    let (left, right) = (page(0.0), page(1.6));
+    let edges = edges_of(&[face(0, &left), face(0, &right)]);
+    let of = edges.reach(face(0, &left), SEAM)[0].most();
+    assert!(near(of, 0.8), "{of}");
+}
+
+#[test]
+fn a_lap_stays_inside_the_narrow_end_of_the_outer_face() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    // 1 wide at the top and 0.4 at the bottom.
+    let outer = [(10.0, 0.0), (11.0, 0.0), (10.4, 10.0), (10.0, 10.0)].map(Point::from);
+    let mut edges = edges_of(&[face(0, &square), face(0, &outer)]);
+    let of = edges.reach(face(0, &square), SEAM)[0].most();
+    assert!(near(of, 0.4), "{of}");
+    // The same face as what is left of a wider one.
+    let wide = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    // A point along its side does not make it narrower.
+    let wedge = PathData::from_bezpath(&BezPath::from_svg("M10 0L10.01 0L11 0L10.4 10L10 10Z").unwrap());
+    let of = edges_of(&[face(0, &square), Face { outline: Some(&wedge), ..face(0, &wide) }]).reach(face(0, &square), SEAM)[0].most();
+    assert!(near(of, 0.4), "{of}");
+    // A face beyond it that is cut off above the narrow end does not make room there.
+    let beyond = [(11.0, 0.0), (13.0, 0.0), (12.4, 10.0), (10.4, 10.0)].map(Point::from);
+    let upper = PathData::from_bezpath(&BezPath::from_svg("M11 0L13 0L12.7 5L10.7 5Z").unwrap());
+    let mut cut = edges_of(&[face(0, &square), face(0, &outer)]);
+    cut.add(Face { outline: Some(&upper), ..face(0, &beyond) });
+    let of = cut.reach(face(0, &square), SEAM)[0].most();
+    assert!(near(of, 0.4), "{of}");
+    // Nor does one beyond an outer face whose own far side is cut off below its middle.
+    let notched = PathData::from_bezpath(&BezPath::from_svg("M10 0L11 0L10.7 5L10.5 5L10.4 10L10 10Z").unwrap());
+    let part = edges_of(&[face(0, &square), Face { outline: Some(&notched), ..face(0, &outer) }, Face { outline: Some(&upper), ..face(0, &beyond) }]);
+    let of = part.reach(face(0, &square), SEAM)[0].most();
+    assert!(near(of, 0.4), "{of}");
+    // With the lower part there as well, a rounding error away from the upper one, or with the face
+    // in one piece, the lap goes past the narrow end.
+    let lower = PathData::from_bezpath(&BezPath::from_svg("M10.6999999997 5.000000005L12.7 5L12.4 10L10.4 10Z").unwrap());
+    cut.add(Face { outline: Some(&lower), ..face(0, &beyond) });
+    edges.add(face(0, &beyond));
+    for edges in [cut, edges] {
+        let of = edges.reach(face(0, &square), SEAM)[0].most();
+        assert!(near(of, thickness(&outer)) && of > 0.6, "{of}");
+    }
+}
+
+#[test]
+fn a_lap_is_at_least_half_the_seam_beside_a_face_that_narrows_to_a_sliver() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let outer = [(10.0, 0.0), (10.95, 0.0), (10.05, 10.0), (10.0, 10.0)].map(Point::from);
+    let of = edges_of(&[face(0, &square), face(0, &outer)]).reach(face(0, &square), SEAM)[0].most();
+    assert!(near(of, SEAM / 2.0), "{of}");
+}
+
+#[test]
+fn the_width_of_a_face_past_a_long_arc_is_that_of_the_ring() {
+    // A third of a ring 5 wide. The chords of its two arcs are 2.5 apart.
+    let (x, s) = (8.660254037844386, 4.330127018922193);
+    let page = [(-x, 5.0), (x, 5.0), (s, 2.5), (-s, 2.5)].map(Point::from);
+    let outline = format!("M{} 5A10 10 0 0 1 {x} 5L{s} 2.5A5 5 0 0 0 {} 2.5Z", -x, -s);
+    let outline = PathData::from_bezpath(&BezPath::from_svg(&outline).unwrap());
+    let own = Edges::of(Face { outline: Some(&outline), ..face(0, &page) }, 0, 10.0, 1.0).unwrap().1;
+    assert!(own.curve.is_some());
+    // The curves follow the arc within 0.1.
+    assert!((own.depth - 5.0).abs() < 0.1 && (own.half - 2.5).abs() < 0.05, "{} {}", own.depth, own.half);
 }
 
 #[test]
@@ -338,9 +406,10 @@ fn a_curved_lap_goes_around_the_corners_that_faces_surround() {
         .collect();
     let faces: Vec<Face> = quarters.iter().map(|(page, outline)| Face { outline: Some(outline), ..face(0, page) }).collect();
     // Past each end of the curve, on the outer quarter beside the one that shares it.
-    let near_the_ends = [Point::new(10.25, -0.1), Point::new(-0.1, 10.25)];
-    // Farther than the seam stroke goes.
-    let far_from_the_ends = [Point::new(10.5, -0.1), Point::new(-0.1, 10.5)];
+    // The seam stroke ends 0.375 from the corner, and the straight edges' laps at 0.875.
+    let near_the_ends = [Point::new(10.25, -0.1), Point::new(-0.1, 10.25), Point::new(10.7, -0.1), Point::new(-0.1, 10.7)];
+    // Farther than the laps go.
+    let far_from_the_ends = [Point::new(11.0, -0.1), Point::new(-0.1, 11.0)];
     for (count, seam, covered) in [(faces.len(), SEAM, true), (faces.len(), 0.0, false), (2, SEAM, false)] {
         let [reach, _] = edges_of(&faces[..count]).reach(faces[0], seam);
         let area = with_strips(faces[0].outline, faces[0].page, &reach).unwrap().to_bezpath();
@@ -351,6 +420,15 @@ fn a_curved_lap_goes_around_the_corners_that_faces_surround() {
             assert_eq!(area.winding(p), 0, "{p:?} with {count} faces and seam {seam}");
         }
     }
+    // Past the end on the right, a face 0.5 wide lies across the corner: only its stroke is covered.
+    let thin = [(0.0, -10.0), (0.0, -10.5), (10.5, 0.0), (10.0, 0.0)].map(Point::from);
+    let outline = "M0 -10L0 -10.5C5.79899 -10.5 10.5 -5.79899 10.5 0L10 0C10 -5.52285 5.52285 -10 0 -10Z";
+    let outline = PathData::from_bezpath(&BezPath::from_svg(outline).unwrap());
+    let mut faces = faces;
+    faces[7] = Face { outline: Some(&outline), ..face(0, &thin) };
+    let [reach, _] = edges_of(&faces).reach(faces[0], SEAM);
+    let area = with_strips(faces[0].outline, faces[0].page, &reach).unwrap().to_bezpath();
+    assert_eq!(near_the_ends.map(|p| area.winding(p) != 0), [true, true, false, true]);
 }
 
 #[test]

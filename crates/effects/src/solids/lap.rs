@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use craft_geom::kurbo::{Cap, Circle, Join, ParamCurve, PathEl, Shape, Stroke, flatten};
+use craft_geom::kurbo::{Cap, Circle, Join, Line, ParamCurve, ParamCurveNearest, PathEl, Shape, Stroke, flatten};
 use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Vec2};
 
 use super::{MAX_SURFACE_CUTS, SURFACE_TOLERANCE};
@@ -66,6 +66,7 @@ const EDGE_TOLERANCE: f64 = 1e-6;
 /// The maximum number of faces stored on each side of a page edge.
 const MAX_FACES_PER_SIDE: usize = 16;
 const MAX_ROOM_FACES: usize = 8;
+const MAX_ROOM_STEPS: usize = 64;
 
 /// What lies along one side of an edge.
 struct Beside {
@@ -82,15 +83,27 @@ struct Beside {
     curve: Option<BezPath>,
     /// About how thick the face is on the page ([`thickness`]).
     across: f64,
+    /// How far the face goes on from the edge at the end where it is narrower, at most `across`.
+    depth: f64,
+    /// Half of how far the face goes on from the edge, at most `across`.
+    half: f64,
     /// The directions on the page in which the face goes on from the edge's lower and higher corner.
     ends: [Option<Vec2>; 2],
 }
 
-/// The faces along each page edge and the total angle at each page corner.
+/// The faces at a page corner.
+struct Around {
+    /// Their angles there, added up.
+    angle: f64,
+    /// The least distance to an edge of theirs that does not meet the corner.
+    clear: f64,
+}
+
+/// The faces along each page edge and at each page corner.
 #[derive(Default)]
 pub(super) struct Edges {
     edges: HashMap<Edge, Vec<Beside>>,
-    angles: HashMap<Corner, f64>,
+    corners: HashMap<Corner, Around>,
     boundary: Vec<Edge>,
 }
 
@@ -128,7 +141,28 @@ impl Edges {
             ends.reverse();
         }
         let side = (sign > 0.0) == forward;
-        Some((edge, Beside { surface: face.surface, boundary: 0..0, side, uv, spans, curve, across, ends }))
+        let along = (to - from) / from.distance(to);
+        // How far from the edge, or from its curve, the far corners are.
+        let far = [(k + 2) % n, (k + 3) % n].map(|i| {
+            let Some(p) = face.page.get(i) else { return 0.0 };
+            let Some(curve) = &curve else { return along.cross(*p - from).abs() };
+            curve.segments().map(|s| s.nearest(*p, 1e-6).distance_sq.sqrt()).fold(f64::INFINITY, f64::min)
+        });
+        // A cut face ends before a far corner of its cell, and goes on at least to the nearest
+        // corner of its outline off the edge. A triangle has no far edge.
+        let on = |o: &PathData, i: usize| {
+            face.page.get(i).is_some_and(|p| o.subpaths.iter().flat_map(|s| &s.anchors).any(|a| a.p.distance(*p) <= EDGE_TOLERANCE))
+        };
+        let cut = face.outline.filter(|o| n == 4 && !(on(o, (k + 2) % n) && on(o, (k + 3) % n)));
+        let (depth, half) = match cut {
+            Some(o) if curve.is_none() => {
+                let off = turns(o).into_iter().map(|p| along.cross(p - from).abs()).filter(|d| *d > EDGE_TOLERANCE);
+                (off.fold(across, f64::min), across / 2.0)
+            }
+            None if n == 4 => (across.min(far[0]).min(far[1]), across.min((far[0] + far[1]) / 4.0)),
+            _ => (across, across / 2.0),
+        };
+        Some((edge, Beside { surface: face.surface, boundary: 0..0, side, uv, spans, curve, across, depth, half, ends }))
     }
 
     /// Add the edges and corner angles of `face`.
@@ -155,49 +189,68 @@ impl Edges {
                 && face.outline.is_none_or(|o| o.subpaths.iter().any(|s| s.anchors.iter().any(|a| a.p.distance(p) <= EDGE_TOLERANCE)))
             {
                 let angle = (a.cross(b) * sign).atan2(a.dot(b)).rem_euclid(std::f64::consts::TAU);
-                *self.angles.entry(corner(p)).or_default() += angle;
+                let sides =
+                    face.page.iter().zip(face.page.iter().cycle().skip(1)).filter(|(a, b)| corner(**a) != corner(p) && corner(**b) != corner(p));
+                let clear = sides.map(|(a, b)| Line::new(*a, *b).nearest(p, 1e-6).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+                let around = self.corners.entry(corner(p)).or_insert(Around { angle: 0.0, clear });
+                around.angle += angle;
+                // The outline of a cut face may be much thinner than its cell.
+                around.clear = around.clear.min(clear).min(if face.outline.is_some() { across } else { clear });
             }
         }
     }
 
-    /// How much of `limit` fits through the faces beyond `edge`.
-    fn room(&self, (a, b): Edge, face: &Beside, limit: f64, seen: &mut [usize; MAX_ROOM_FACES]) -> f64 {
+    /// How much of `limit` fits through `face` and the faces beyond it, away from `edge`: with
+    /// `whole` along all of the edge, and otherwise by how thick the faces are.
+    fn room(&self, edge: Edge, face: &Beside, limit: f64, whole: bool) -> f64 {
+        let mut steps = MAX_ROOM_STEPS;
+        self.room_past(edge, face, limit, whole, &mut vec![], &mut steps)
+    }
+
+    /// [`Self::room`] past the faces in `path`, in at most `steps` more steps.
+    fn room_past(&self, (a, b): Edge, face: &Beside, limit: f64, whole: bool, path: &mut Vec<usize>, steps: &mut usize) -> f64 {
         let id = face.boundary.start;
-        if face.across >= limit || seen.contains(&id) {
+        let across = if whole { face.depth } else { face.across };
+        if across >= limit || path.contains(&id) || path.len() >= MAX_ROOM_FACES || *steps == 0 {
             return limit;
         }
-        let Some(slot) = seen.iter_mut().find(|id| **id == usize::MAX) else { return limit };
-        *slot = id;
+        *steps -= 1;
+        path.push(id);
         let mut room = limit;
         for &(c, d) in self.boundary.get(face.boundary.clone()).into_iter().flatten() {
             if c == a || c == b || d == a || d == b {
                 continue;
             }
             let faces = self.edges.get(&(c, d)).map_or(&[][..], Vec::as_slice);
-            let next = faces.iter().find(|own| own.boundary.start == id).and_then(|own| {
-                faces.iter().find(|next| {
-                    own.side != next.side
-                        && same_run(&own.curve, &next.curve)
-                        && own.spans.iter().any(|&[start, end]| {
-                            let first = next.spans.partition_point(|&[_, to]| to <= start);
-                            next.spans.get(first).is_some_and(|&[from, _]| from < end)
-                        })
-                })
+            let own = faces.iter().find(|own| own.boundary.start == id);
+            let beyond: Vec<&Beside> = own.map_or_else(Vec::new, |own| {
+                let shares = |next: &&Beside| own.side != next.side && same_run(&own.curve, &next.curve) && overlap(&own.spans, &next.spans);
+                faces.iter().filter(shares).collect()
             });
-            let Some(next) = next else { return face.across };
-            room = room.min(face.across + self.room((c, d), next, room - face.across, seen));
+            let covered = || {
+                own.is_some_and(|own| covers(own.spans.clone(), &[WHOLE]))
+                    && covers(beyond.iter().flat_map(|next| next.spans.iter().copied()).collect(), &[WHOLE])
+            };
+            if beyond.is_empty() || (whole && !covered()) {
+                room = room.min(across);
+                break;
+            }
+            for next in beyond {
+                room = room.min(across + self.room_past((c, d), next, room - across, whole, path, steps));
+            }
         }
+        path.pop();
         room
     }
 
     /// How far the opaque art on `face`, drawn with a seam stroke `seam` wide, reaches past the
     /// edges it shares with the faces added, on its own and under translucent art. The lap is half
-    /// the seam plus [`SURFACE_LAP`], limited to half the face's thickness and the neighbor's
-    /// thickness, with a floor of half the seam capped by the room beyond the shared edge. Where
-    /// the neighbor draws in, the lap leaves at least half the edge. Under translucent art and
-    /// across an unrolled cut, the lap is at most the greater of half the seam and [`UNDER_LAP`].
-    /// Between surfaces it is at most half the seam.
-    /// A partial shared span laps at most [`MAX_PARTIAL_LAP`].
+    /// the seam plus [`SURFACE_LAP`], limited to half of how far the face goes on from the edge, to
+    /// the neighbor's thickness and to the room along all of the edge, with a floor of half the
+    /// seam capped by how thick the faces beyond the edge are. Where the neighbor draws in, the lap
+    /// leaves at least half the edge. Under translucent art and across an unrolled cut, the lap is
+    /// at most the greater of half the seam and [`UNDER_LAP`]. Between surfaces it is at most half
+    /// the seam. A partial shared span laps at most [`MAX_PARTIAL_LAP`].
     pub(super) fn reach(&self, face: Face<'_>, seam: f64) -> [Reach; 2] {
         let winding = turn(face.page);
         let sign = winding.signum();
@@ -235,8 +288,9 @@ impl Edges {
                 }
                 let Some(other) = other else { return (Past::default(), vec![]) };
                 let (a, b) = edge;
+                let mut around = [a, b].map(|p| self.corners.get(&p).map_or(0.0, |c| c.clear));
                 let mut limits = [a, b].map(|p| {
-                    let angle = self.angles.get(&p).copied().unwrap_or_default();
+                    let angle = self.corners.get(&p).map_or(0.0, |c| c.angle);
                     (angle < std::f64::consts::TAU - 1e-3).then_some(seam / 2.0)
                 });
                 let mut ends = other.ends;
@@ -244,6 +298,7 @@ impl Edges {
                 if corner(*from) != a {
                     ends.reverse();
                     limits.reverse();
+                    around.reverse();
                     for [start, end] in &mut shared {
                         (*start, *end) = (1.0 - *end, 1.0 - *start);
                     }
@@ -253,13 +308,10 @@ impl Edges {
                 // How far the face beside draws in at the open ends, for each point across it.
                 let open = ends.into_iter().zip(limits).map(|(v, limit)| v.filter(|_| limit.is_some()));
                 let cutback: f64 = open.zip([-along, along]).filter_map(|(v, along)| v.map(|v| (-slope(v, along, out)).max(0.0))).sum();
-                let floor =
-                    if other.across < seam / 2.0 { self.room(edge, other, seam / 2.0, &mut [usize::MAX; MAX_ROOM_FACES]) } else { seam / 2.0 };
-                let lap = (seam / 2.0 + SURFACE_LAP).min(own.across / 2.0).min(other.across).max(floor).min(if cutback > 0.0 {
-                    length / 2.0 / cutback
-                } else {
-                    f64::INFINITY
-                });
+                let floor = self.room(edge, other, seam / 2.0, false);
+                let lap = (seam / 2.0 + SURFACE_LAP).min(own.half).min(other.across);
+                let lap = self.room(edge, other, lap, true).max(floor);
+                let lap = if cutback > 0.0 { lap.min(length / 2.0 / cutback) } else { lap };
                 let lap = if between_surfaces {
                     lap.min(seam / 2.0)
                 } else if cut {
@@ -267,7 +319,7 @@ impl Edges {
                 } else {
                     lap
                 };
-                let past = Past { lap, ends, limits, seam };
+                let past = Past { lap, ends, limits, around, seam };
                 if let Some(curve) = own.curve {
                     curves.push((curve, if corner(*from) == a { past } else { past.reversed() }));
                     return (Past::default(), vec![]);
@@ -294,6 +346,8 @@ pub(super) struct Past {
     ends: [Option<Vec2>; 2],
     /// The seam reach at each open end.
     limits: [Option<f64>; 2],
+    /// How far the faces at each end go on from it, at least ([`Around::clear`]).
+    around: [f64; 2],
     /// The width of the face's own seam stroke.
     seam: f64,
 }
@@ -303,6 +357,7 @@ impl Past {
     pub(super) fn reversed(mut self) -> Self {
         self.ends.reverse();
         self.limits.reverse();
+        self.around.reverse();
         self
     }
 }
@@ -332,6 +387,19 @@ impl Reach {
     /// The largest lap along a curved edge.
     fn curved_most(&self) -> f64 {
         self.curves.iter().map(|(_, past)| past.lap).fold(0.0, f64::max)
+    }
+
+    /// How far the art reaches past the other edges of the face `page` that meet the shared curve
+    /// `curve` at its end `p`: the least of them, or 0 when none is shared.
+    fn beside_curve(&self, curve: &BezPath, p: Point, page: &[Point]) -> f64 {
+        let near = |q: Point| p.distance(q) <= EDGE_TOLERANCE;
+        let straight = page.iter().zip(page.iter().cycle().skip(1)).zip(&self.past).filter(|((a, b), _)| near(**a) || near(**b));
+        // Without a grown polygon the straight edges are not moved.
+        let straight = straight.map(|(_, past)| if self.page.is_some() { past.lap } else { 0.0 }).filter(|lap| *lap > 0.0);
+        let curved = self.curves.iter().filter(|(other, _)| other != curve);
+        let curved =
+            curved.filter(|(other, _)| other.segments().next().zip(other.segments().last()).is_some_and(|(a, b)| near(a.start()) || near(b.end())));
+        straight.chain(curved.map(|(_, past)| past.lap)).reduce(f64::min).unwrap_or(0.0)
     }
 
     /// Clip a region to the open corners of its face.
@@ -377,6 +445,25 @@ pub(super) fn thickness(page: &[Point]) -> f64 {
 fn outline_thickness(outline: &BezPath) -> Option<f64> {
     let across = 2.0 * outline.area().abs() / outline.perimeter(SURFACE_TOLERANCE);
     (across.is_finite() && across > 0.0).then_some(across)
+}
+
+/// The anchors of `outline`, without those on the straight line between the ones beside them.
+fn turns(outline: &PathData) -> Vec<Point> {
+    let mut out = vec![];
+    for sp in &outline.subpaths {
+        let mut points: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+        points.dedup_by(|a, b| a.distance(*b) <= EDGE_TOLERANCE);
+        if points.len() > 1 && points.first().zip(points.last()).is_some_and(|(a, b)| a.distance(*b) <= EDGE_TOLERANCE) {
+            points.pop();
+        }
+        let before = points.last().into_iter().chain(&points);
+        for ((&p, &prev), &next) in points.iter().zip(before).zip(points.iter().cycle().skip(1)) {
+            if (p - prev).cross(next - p).abs() > EDGE_TOLERANCE * prev.distance(next) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 /// The spans of the edge from `a` to `b` that straight segments of `outline` follow.
@@ -460,6 +547,23 @@ fn same_run(a: &Option<BezPath>, b: &Option<BezPath>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Do two sorted lists of spans overlap?
+fn overlap(own: &[Span], other: &[Span]) -> bool {
+    own.iter().any(|&[start, end]| {
+        let first = other.partition_point(|&[_, to]| to <= start);
+        other.get(first).is_some_and(|&[from, _]| from < end)
+    })
+}
+
+/// Do `spans` together cover all of `own`?
+fn covers(mut spans: Vec<Span>, own: &[Span]) -> bool {
+    spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    own.iter().all(|&[start, end]| {
+        let reached = spans.iter().fold(start, |at, &[from, to]| if from <= at + EDGE_TOLERANCE { at.max(to) } else { at });
+        reached >= end - EDGE_TOLERANCE
+    })
 }
 
 /// Join spans that overlap or touch.
@@ -634,12 +738,13 @@ pub(super) fn with_strips(outline: Option<&PathData>, page: &[Point], reach: &Re
     }
     for (curve, past) in &reach.curves {
         // The face's own seam stroke goes around the ends of the curve, over the art of the faces
-        // drawn before it. At an end that faces surround, a disk covers the stroke and goes no
-        // farther than it.
+        // drawn before it. At an end that faces surround, a disk covers the stroke. It goes as far
+        // past it as both edges that meet there do and all of the faces there go on.
         let Some((first, last)) = curve.segments().next().zip(curve.segments().last()) else { continue };
-        let radius = past.lap.min(past.seam / 2.0);
-        for (p, limit) in [first.start(), last.end()].into_iter().zip(past.limits) {
-            if limit.is_none() && radius > 0.0 {
+        for ((p, limit), clear) in [first.start(), last.end()].into_iter().zip(past.limits).zip(past.around) {
+            let most = reach.beside_curve(curve, p, page).min(clear).max(past.seam / 2.0);
+            let radius = past.lap.min(most);
+            if limit.is_none() && past.seam > 0.0 && radius > 0.0 {
                 let disk = Circle::new(p, radius).to_path(SURFACE_TOLERANCE);
                 out.extend(if disk.area() * sign < 0.0 { disk.reverse_subpaths() } else { disk });
             }
