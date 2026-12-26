@@ -944,6 +944,34 @@ fn a_blurred_fills_multiply_shadow_expands_blended_with_the_fill_under_it() {
     assert!(diff < 150, "{diff} pixels differ");
 }
 
+/// The opacity of a fill does not fade the white that its Rasterize effect paints under it.
+#[test]
+fn a_translucent_fill_rasterized_on_white_expands_with_opaque_white() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 80, "height": 80}))["id"].as_u64().unwrap());
+    let raster = json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.opacity = 0.5;
+    fill.blend = BlendMode::Multiply;
+    fill.effects.push(vectorcraft_render::effects::new_effect("rasterize", &raster).unwrap());
+    s.edit("Appearance", |d, _| {
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(fill)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    // Half red on white is pink, and pink multiplies with blue to half blue.
+    let half_blue = |p: &[u8; 4]| p[0] < 16 && p[1] < 16 && (112..=144).contains(&p[2]);
+    let count = before.pixels.as_chunks::<4>().0.iter().filter(|p| half_blue(p)).count();
+    assert!(count > 1000, "the pink image multiplies with the blue on {count} pixels");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let diff = differing(&before, &render(&s), 24);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
 /// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
 /// shadow and a blur, on however many objects.
 #[test]

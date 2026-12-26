@@ -2315,10 +2315,11 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
 /// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
-/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
-/// transparency, opacity mask and remaining (raster) effects. A single piece
-/// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// outer glows, and the opacity on one with raster effects other than a blur or Feather), in paint
+/// order, as the members of a group that keeps `n`'s id, name, transparency, opacity mask and
+/// remaining (raster) effects. A single piece without transparency or effects of its own takes `n`'s
+/// place itself. Hidden fills, strokes and effects are dropped, and so are Pathfinder effects, which
+/// do nothing on a path.
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
@@ -2352,7 +2353,9 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object.
+/// its shadows and outer glows show through it, and would not through the object. The opacity also
+/// stays on one with a raster effect that paints more than the fill or stroke, such as the white of
+/// a Rasterize, which that opacity does not fade.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
@@ -2365,7 +2368,9 @@ fn hoist_transparency(mut p: Node) -> Node {
             AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
             AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
         };
-        p.opacity = std::mem::replace(opacity, 1.0);
+        if fx.iter().all(|fx| matches!(fx, crate::RasterFx::GaussianBlur { .. } | crate::RasterFx::Feather { .. })) {
+            p.opacity = std::mem::replace(opacity, 1.0);
+        }
         p.blend = std::mem::take(blend);
     }
     p

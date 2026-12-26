@@ -610,6 +610,37 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
     }
 }
 
+/// A blur makes the edges of an opaque fill translucent, and type without fills of its own shows
+/// what is behind translucent characters: a Multiply Inner Glow blends with the art behind there.
+#[test]
+fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    let inner = Effect {
+        id: "stylize.innerGlow".into(),
+        params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}),
+        visible: true,
+    };
+    let warns = |d: &Document| export_pdf_with_report(d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST);
+    for soft in [true, false] {
+        let (mut d, mut n) = over_blue_square(false);
+        let own = if soft { vec![blur(), inner.clone()] } else { vec![inner.clone()] };
+        n.appearance.fill_mut().unwrap().effects = own;
+        add(&mut d, n);
+        assert_eq!(warns(&d), soft, "blurred: {soft}");
+
+        let (mut d, mut n) = over_blue_square(true);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut gradient = Gradient::default();
+        gradient.stops[0].opacity = if soft { 0.5 } else { 1.0 };
+        t.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        n.appearance.effects = vec![inner.clone()];
+        add(&mut d, n);
+        assert_eq!(warns(&d), soft, "translucent characters: {soft}");
+    }
+}
+
 #[test]
 fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};

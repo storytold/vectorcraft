@@ -1042,10 +1042,12 @@ fn inner_glow_blends(n: &Node) -> bool {
         return (characters || rows.peek().is_some()) && rows.all(|i| !i.is_fill() || translucent(i));
     }
     draws_rows_directly(n)
-        && n.appearance
-            .items
-            .iter()
-            .any(|i| effects::paints(i) && effects::raster_effects(i.effects()).iter().any(blends) && translucent(i))
+        && n.appearance.items.iter().any(|i| {
+            let fx = effects::raster_effects(i.effects());
+            // A blur or Feather leaves the fill or stroke translucent along its edges.
+            let soft = || fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { .. } | RasterFx::Feather { .. }));
+            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft())
+        })
 }
 
 /// Do the fills and strokes of `n` blend with the art behind it on the canvas? Its own shadows and
