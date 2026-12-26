@@ -5,8 +5,8 @@
 
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
-use super::state::{Builder, GlyphText, HeldStroke, StrokeOver};
-use super::{Affine, BlendMode, HashMap, HashSet, Look, Paint, Placement, StrokeProps, TextLine, TypeStroke, Upright};
+use super::state::{Builder, GlyphText, HeldStroke, StrokeOver, stroke_layer};
+use super::{Affine, BlendMode, HashMap, HashSet, Look, Paint, Placement, StrokeLayer, StrokeProps, TextLine, TypeStroke, Upright};
 use crate::import_text::TextContent;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -62,9 +62,12 @@ pub(super) struct ActualText {
     /// stroke ([`Self::style`]): `None` when the strokes over their glyphs come in as outlines instead
     /// ([`Builder::take_filled_part`]).
     stroked: HashMap<usize, Option<usize>>,
-    /// The last stroke over a filled glyph, by what is drawn where: its style ([`Self::style`]) and its
-    /// text object, if that is one element of the page.
-    strokes: HashMap<Place, (usize, Option<usize>)>,
+    /// The last stroke at each filled glyph's place.
+    strokes: HashMap<Place, LastStroke>,
+    /// The number of runs of consecutive strokes in one style.
+    stroke_runs: usize,
+    /// The style of the current stroke run ([`Self::style`]), if one is active.
+    last_stroke_style: Option<usize>,
     /// The styles of the strokes so far, up to [`MAX_SPAN_STYLES`].
     styles: Vec<SpanStroke>,
     /// How many strokes were in none of [`Self::styles`] when it was full.
@@ -183,10 +186,29 @@ impl ActualText {
         MAX_SPAN_STYLES + self.unlisted
     }
 
-    /// Note a stroke in `style`, of text object `object`, over the glyph filled at `place`, if there is
-    /// one. Returns the last stroke there before it.
-    fn note_stroke(&mut self, place: &Place, style: usize, object: Option<usize>) -> Option<(usize, Option<usize>)> {
-        if self.unstroked.contains_key(place) { self.strokes.insert(*place, (style, object)) } else { None }
+    /// Start a new run if there is no active run or the style changes. Return the run number.
+    fn stroke_run(&mut self, style: usize) -> usize {
+        if self.last_stroke_style != Some(style) {
+            self.stroke_runs += 1;
+            self.last_stroke_style = Some(style);
+        }
+        self.stroke_runs
+    }
+
+    /// End the run of strokes: art drawn now may cover them, so a stroke after it repeats none.
+    pub(super) fn end_stroke_run(&mut self) {
+        self.last_stroke_style = None;
+    }
+
+    /// Record the stroke if a glyph is filled at `place`. Return the previous stroke there, if any.
+    fn note_stroke(&mut self, place: &Place, stroke: LastStroke) -> Option<LastStroke> {
+        if self.unstroked.contains_key(place) { self.strokes.insert(*place, stroke) } else { None }
+    }
+
+    /// Does the same stroke in this run and text object already draw over every fill at `place`?
+    /// A fill anywhere in the span after that stroke may cover it.
+    fn repeats_stroke(&self, place: &Place, stroke: LastStroke) -> bool {
+        stroke.object.is_some() && self.unstroked.get(place).is_some_and(VecDeque::is_empty) && self.strokes.get(place) == Some(&stroke)
     }
 
     /// What a stroke over the last glyph filled at `place`, whose line is open yet
@@ -194,13 +216,18 @@ impl ActualText {
     /// the first one over the glyph that took it, including where another glyph was filled there
     /// after it. That stroke consumes the group of fills for that part at `place`.
     /// A stroke over another glyph of the part in the same `style` is drawn by it too. So is one that
-    /// repeats the last one at `place` and changes nothing there: it is `opaque`, or in the same text
-    /// `object`, whose later glyphs replace the earlier ones. Every other stroke is an outline, and so
-    /// are all those of a part with an outline before the glyph that took it is stroked. A `blank` glyph
-    /// shows nothing.
-    fn stroked_on_line(&mut self, place: &Place, style: usize, object: Option<usize>, opaque: bool, blank: bool) -> StrokeOver {
-        let last = self.note_stroke(place, style, object);
-        let repeats = last.is_some_and(|(s, o)| s == style && (opaque || (object.is_some() && o == object)));
+    /// repeats the last one at the same exact placement in the same run and changes nothing there:
+    /// it is `opaque`, or in the same text object, whose later glyphs replace the earlier ones.
+    /// The type draws one fill and one stroke even if the glyph was filled again at `place`. Every other
+    /// stroke is an outline, and so are all those of a part with an outline before the glyph that took it is stroked.
+    /// A `blank` glyph shows nothing.
+    fn stroked_on_line(&mut self, place: &Place, style: usize, stroke: LastStroke, opaque: bool, blank: bool) -> StrokeOver {
+        let last = self.note_stroke(place, stroke);
+        let repeats = last.is_some_and(|previous| {
+            previous.run == stroke.run
+                && previous.matrix == stroke.matrix
+                && (opaque || (stroke.object.is_some() && previous.object == stroke.object))
+        });
         let Some(fills) = self.unstroked.get_mut(place) else { return StrokeOver::Fill };
         let shown = |drawn: bool| if drawn || blank { StrokeOver::Fill } else { StrokeOver::Apart };
         // Each fill there is stroked already.
@@ -304,14 +331,27 @@ impl ActualText {
 /// size, horizontal scale and slant, rounded. A stroke over a filled glyph has the same.
 type Place = (u128, Option<u32>, [u64; 2], [i64; 5]);
 
-/// How a stroke of a span is drawn: its line and paint, whether it overprints, its opacity and its blend
-/// mode.
+/// How a stroke of a span is drawn: as type and as an outline, whether it overprints, its opacity, its
+/// blend mode, and whether a soft mask is set.
 #[derive(PartialEq)]
 struct SpanStroke {
     stroke: TypeStroke,
+    /// The line as the file sets it, also past the ranges a document takes, and the linear part of the
+    /// matrix it is under: an outline is drawn from these.
+    pen: Option<(StrokeLayer, [f64; 4])>,
     overprint: bool,
     opacity: f32,
     blend: BlendMode,
+    masked: bool,
+}
+
+/// The last stroke's run, text object, exact outline placement and the span's fill count at that stroke.
+#[derive(Clone, Copy, PartialEq)]
+struct LastStroke {
+    run: usize,
+    object: Option<usize>,
+    matrix: [f64; 6],
+    fills: usize,
 }
 
 /// A filled glyph of a span, for a stroke drawn over it later.
@@ -634,6 +674,7 @@ impl Builder<'_> {
     /// Place glyph `g` of an outline font, which draws `spaces` ([`Self::place_span_glyph`]).
     /// Like any other glyph, it is kept as the outline its line may come in as (`stroke`, `ctm`
     /// and `overprint` as for [`Builder::keep_glyph`]).
+    /// Each stroke records its style and run before checking for repeats.
     fn place_span_outline(&mut self, g: &SpanGlyph, outline: SpanOutline, spaces: Option<usize>) {
         // A fill and stroke callback for the same glyph consumes its text only once: the stroke
         // goes over the glyph of the span filled, matched as the stroke pass ends as any other
@@ -641,14 +682,23 @@ impl Builder<'_> {
         // One given a part of the replacement is over no glyph of the span: it is type of its own.
         let stroking = g.strokes();
         let blank = spaces.is_some();
-        let (place, object) = (g.place(), outline.text.object);
-        let style = g.look.stroke.as_ref().filter(|_| stroking).map(|stroke| {
+        let place = g.place();
+        let stroke_style = g.look.stroke.as_ref().filter(|_| stroking).map(|stroke| {
             let (stroke, overprint) = (stroke.clone(), g.look.overprint_stroke);
-            self.actual.style(SpanStroke { stroke, overprint, opacity: g.opacity, blend: self.blend })
+            let pen = outline.stroke.as_ref().map(|p| {
+                let [a, b, c, d, ..] = outline.ctm.as_coeffs();
+                (stroke_layer(Paint::None, 1.0, p, (1.0, 1.0), false), [a, b, c, d])
+            });
+            let style = self.actual.style(SpanStroke { stroke, pen, overprint, opacity: g.opacity, blend: self.blend, masked: self.mask.is_some() });
+            let run = self.actual.stroke_run(style);
+            (style, LastStroke { run, object: outline.text.object, matrix: outline.m.as_coeffs(), fills: self.actual.fills })
         });
-        if let (Some(stroke), Some(style)) = (&g.look.stroke, style)
+        if let (Some(stroke), Some((style, recorded))) = (&g.look.stroke, stroke_style)
             && self.actual.pending.is_none()
         {
+            if self.mask.is_none() && self.actual.repeats_stroke(&place, recorded) {
+                return;
+            }
             let o = &outline;
             let drawn = g.paint().cloned().map(|paint| (paint, o.stroke.clone()));
             let h = HeldStroke {
@@ -665,9 +715,11 @@ impl Builder<'_> {
             };
             if self.hold_stroke(h) {
                 // On a line of outlines alone the stroke is one of them.
-                if !self.text.as_ref().is_some_and(|line| line.textless) {
+                if self.text.as_ref().is_some_and(|line| line.textless) {
+                    self.actual.note_stroke(&place, recorded);
+                } else {
                     let opaque = !self.composites(g.opacity);
-                    let over = self.actual.stroked_on_line(&place, style, object, opaque, blank);
+                    let over = self.actual.stroked_on_line(&place, style, recorded, opaque, blank);
                     if let Some(held) = self.held.last_mut() {
                         held.over = over;
                     }
@@ -675,15 +727,18 @@ impl Builder<'_> {
                 return;
             }
         }
-        let textless = match style {
-            Some(style) => self.take_filled_part(&place, style, blank),
+        let textless = match stroke_style {
+            Some((style, _)) => self.take_filled_part(&place, style, blank),
             None => !blank && self.fills_again(&place),
         };
-        if let Some(style) = style {
-            self.actual.note_stroke(&place, style, object);
+        if let Some((style, recorded)) = stroke_style {
+            self.actual.note_stroke(&place, recorded);
             if let Some(part) = &self.actual.pending {
                 self.actual.stroked.insert(part.start, Some(style));
             }
+        } else if textless {
+            // The fill may cover earlier strokes, so the next stroke starts a new run.
+            self.actual.end_stroke_run();
         }
         self.settle_strokes();
         self.glyphs.close();

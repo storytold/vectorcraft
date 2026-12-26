@@ -721,6 +721,7 @@ fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
         ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", first, second], apart.to_vec(), vec![red]),
         ("", vec!["2 Tr (i) Tj", "1 0 0 RG 2 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
         ("", vec!["2 Tr (i) Tj", "2 Tr (i) Tj"], vec![look((true, true))], vec![]),
+        ("", vec!["2 Tr (i) Tj", "1 Tr (i) Tj"], vec![look((true, true))], vec![]),
         ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj"], vec![look((true, true))], vec![]),
         ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj", "1 0 0 RG 1 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
         ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj", second], vec![look((true, true))], vec![red]),
@@ -736,6 +737,84 @@ fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
             }
         });
         assert_eq!(strokes, outlines, "{content}");
+    }
+}
+
+/// A second stroke at the same rounded place comes in as an outline when its horizontal scale differs.
+#[test]
+fn a_stroke_at_a_slightly_different_scale_in_an_actual_text_span_is_an_outline() {
+    const PLACE: &str = "1 0 0 1 100 80 Tm";
+    for (scale, expected) in [("100.04", 1), ("100", 0)] {
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (one) >> BDC {PLACE} 2 Tr (i) Tj {PLACE} {scale} Tz 1 Tr (i) Tj EMC 0 Tr ET");
+        let d = with_states("", &content);
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{content}");
+        let (mut seen_type, mut outlines) = (false, 0);
+        d.walk(|n| {
+            seen_type |= matches!(n.kind, NodeKind::Text(_));
+            if n.path_data().is_some() {
+                assert!(seen_type, "{content}");
+                outlines += 1;
+            }
+        });
+        assert_eq!(outlines, expected, "{content}");
+    }
+}
+
+/// Two strokes of a span's glyph whose weights are past the range of type are told apart by the weights
+/// of the file: the second one comes in as an outline where it is wider, and adds none where it is not.
+#[test]
+fn a_wider_stroke_past_the_weight_limit_of_type_is_an_outline() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    const PLACE: &str = "1 0 0 1 100 80 Tm";
+    for (weight, outlines) in [(6_000_000, vec![6_000_000.0]), (5_000_000, vec![])] {
+        let strokes = format!("5000000 w {PLACE} 2 Tr (i) Tj {weight} w {PLACE} 1 Tr (i) Tj");
+        let content = format!("0 0 0 RG 1 1 0 rg BT /F1 48 Tf /Span << /ActualText (one) >> BDC {strokes} EMC 0 Tr ET");
+        let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".to_string();
+        let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+        let opts = ImportOptions { strokes_in_range: false, ..Default::default() };
+        let d = import_with_report(&bytes, &opts).unwrap().document;
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{content}");
+        let mut widths = vec![];
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                widths.extend(n.appearance.items.iter().filter_map(|i| {
+                    let AppearanceItem::Stroke(s) = i else { return None };
+                    Some(s.width)
+                }));
+            }
+        });
+        assert_eq!(widths, outlines, "{content}");
+    }
+}
+
+/// A see-through stroke that knocks out an earlier stroke in its span brings the whole line in as
+/// outlines. An opaque stroke can cover the earlier stroke while keeping the line as type, even over
+/// a see-through fill.
+#[test]
+fn a_see_through_stroke_over_an_earlier_stroke_of_its_span_outlines_the_line() {
+    let place = "1 0 0 1 100 80 Tm";
+    let content = format!("/G gs BT /F1 48 Tf /Span << /ActualText (one) >> BDC {place} 2 Tr (i) Tj 1 0 0 RG {place} 2 Tr (i) Tj EMC ET");
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (fill, stroke) in [("1", "0.5"), ("1", "1"), ("0.5", "1")] {
+        let d = with_states(&format!("/G << /ca {fill} /CA {stroke} >>"), &content);
+        let mut outlines = vec![];
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                outlines.extend(n.appearance.items.iter().filter_map(|i| i.paint().color()));
+            }
+        });
+        if stroke == "0.5" {
+            assert!(type_looks(&d).is_empty());
+            assert!(outlines.contains(&red));
+        } else {
+            let types = type_looks(&d);
+            if fill == "1" {
+                assert_eq!(types, [("one".to_string(), 1.0, (true, true), vec![])]);
+            } else {
+                assert_eq!(types.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["one"]);
+            }
+            assert_eq!(outlines, [red]);
+        }
     }
 }
 
@@ -771,9 +850,11 @@ fn a_stroke_unlike_the_one_on_the_text_of_its_actual_text_span_is_an_outline() {
     let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
     let look = |characters| -> TypeLook { ("AB".to_string(), 1.0, characters, vec![]) };
     let red = |blend| (blend, Some(Color::rgb(1.0, 0.0, 0.0)));
+    let black = (BlendMode::Normal, Some(Color::rgb(0.0, 0.0, 0.0)));
     for (shown, types, outlines) in [
         (format!("2 Tr {a} {b}"), vec![look((true, true))], vec![]),
         (format!("2 Tr {a} 1 0 0 RG {b}"), vec![look((true, true))], vec![red(BlendMode::Normal)]),
+        (format!("2 Tr {a} 1 0 0 RG {b} 0 0 0 RG 1 Tr {a}"), vec![look((true, true))], vec![red(BlendMode::Normal), black]),
         (format!("0 Tr {a} 1 0 0 RG 2 Tr {b}"), vec![look((true, false))], vec![red(BlendMode::Normal)]),
         (format!("0 Tr {a} {b} /M gs 1 Tr {a} {b}"), vec![look((true, false)), look((false, true))], vec![]),
         (format!("0 Tr {a} {b} /M gs 1 Tr {a} 1 0 0 RG {b}"), vec![look((true, false)), look((false, true))], vec![red(BlendMode::Multiply)]),

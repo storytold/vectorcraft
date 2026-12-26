@@ -6,7 +6,7 @@ use super::entry::{
     TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
 use super::overlap::{
-    MAX_OVERLAP_WORK, outlined_strokes_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs,
+    MAX_OVERLAP_WORK, outlined_strokes_change_overlap, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs,
 };
 use super::reshaped;
 use super::state::{
@@ -1374,6 +1374,7 @@ impl<'p> Builder<'p> {
     pub(super) fn flush_text(&mut self) {
         self.end_text();
         self.write_glyphs();
+        self.actual.end_stroke_run();
         self.lost = None;
         self.fill_pass.clear();
     }
@@ -1722,10 +1723,13 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
+            // Keep the whole line as outlines when drawing its outlined strokes over the type changes
+            // which glyphs show where they overlap.
+            let blended = self.blend != BlendMode::Normal || self.mask_shows_below();
             let note = note.or_else(|| {
                 if !can_outline {
                     None
-                } else if outlined_strokes_cover_later_glyphs(&glyphs, &outlined, &mut self.overlap_work_left) != Some(false) {
+                } else if outlined_strokes_change_overlap(&glyphs, &outlined, blended, &mut self.overlap_work_left) != Some(false) {
                     Some(OUTLINED_TEXT_NOTE)
                 } else {
                     self.overlaps_note(&glyphs, over_fill, opacity, &strokes)

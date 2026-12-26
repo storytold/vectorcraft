@@ -105,19 +105,33 @@ pub(super) fn strokes_cover_later_glyphs(glyphs: &[GlyphRun], line: f32, opaciti
     any_overlap(inks.collect(), |a, b| if a.at < b.at { hidden(a, b) } else { hidden(b, a) }, work)
 }
 
-/// Does moving the strokes at `outlined` over the whole line put one over a later glyph that stays on it?
-/// Later in `glyphs`, whose order the outlines of the whole line would have: the strokes of one operator
-/// are after all its fills there. `work` and `None`: as for [`paint_over_each_other`].
-pub(super) fn outlined_strokes_cover_later_glyphs(glyphs: &[GlyphRun], outlined: &[usize], work: &mut usize) -> Option<bool> {
+/// Does drawing the strokes at `outlined` over the line cover a later glyph that stays on it or show an
+/// earlier stroke through one that knocks it out? The knockout check counts only earlier strokes
+/// that stay on the type, since outlined strokes still knock each other out. An outlined stroke is
+/// see-through when `blended` is true or its own opacity is below 0.999. Pass true for `blended` when
+/// a non-normal blend mode is active or a soft mask lets underlying artwork show.
+/// The outlines of the whole line follow the order of `glyphs`, with each operator's strokes after all
+/// its fills. `work` and `None`: as for [`paint_over_each_other`].
+pub(super) fn outlined_strokes_change_overlap(glyphs: &[GlyphRun], outlined: &[usize], blended: bool, work: &mut usize) -> Option<bool> {
     let Some(&first) = outlined.first() else { return Some(false) };
     let stays = |at| outlined.binary_search(&at).is_err();
-    if !(first..glyphs.len()).any(stays) {
+    let stroke_see_through = |opacity| blended || opacity < 0.999;
+    let see_through = outlined.iter().any(|&at| glyphs.get(at).is_some_and(|g| stroke_see_through(g.opacity)));
+    if !see_through && !(first..glyphs.len()).any(stays) {
         return Some(false);
     }
-    let painted = glyphs.iter().enumerate().skip(first).filter(|(_, g)| g.opacity != 0.0);
+    let start = if see_through { 0 } else { first };
+    let painted = glyphs.iter().enumerate().skip(start);
+    let painted = painted.filter(|&(at, g)| (at >= first && g.opacity != 0.0) || (see_through && g.stroke.is_some()));
     let inks = painted.map(|(at, g)| Ink { at, ..Ink::of(g) }).filter(|i| i.bounds.is_finite());
-    let covers = |earlier: &Ink<'_>, later: &Ink<'_>| !stays(earlier.at) && stays(later.at);
-    any_overlap(inks.collect(), |a, b| if a.at < b.at { covers(a, b) } else { covers(b, a) }, work)
+    let changes = |earlier: &Ink<'_>, later: &Ink<'_>| {
+        if earlier.opacity == 0.0 {
+            return false;
+        }
+        (!stays(earlier.at) && stays(later.at) && later.opacity != 0.0)
+            || (stays(earlier.at) && stroke_see_through(later.opacity) && !stays(later.at) && earlier.line.is_some() && !composite(earlier, later))
+    };
+    any_overlap(inks.collect(), |a, b| if a.at < b.at { changes(a, b) } else { changes(b, a) }, work)
 }
 
 /// The place of each of `glyphs` in the order the file paints them. The reader draws all the glyphs that
