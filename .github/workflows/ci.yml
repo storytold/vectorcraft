@@ -99,7 +99,7 @@ jobs:
       shard-members: |
         vectorcraft-ui-egui
         vectorcraft-ui-egui
-        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-session
+        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
         vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-eps-read vectorcraft-render vectorcraft-three-d vectorcraft-engine-tests-files
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
