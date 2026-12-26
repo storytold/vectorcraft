@@ -2581,9 +2581,11 @@ fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Ve
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
-/// linked to them ([`super::pdfimport::linked_pages`]), named after the file.
+/// linked to them ([`super::pdfimport::linked_pages`]), named after the file. The pages are read with
+/// the working color settings, whatever profiles the document in front is assigned.
 fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions) -> Result<Loaded> {
-    let (mut doc, warnings) = super::pdfimport::linked_pages(name, bytes, path, opts)?;
+    use vectorcraft_color::cms;
+    let (mut doc, warnings) = cms::with_active(cms::working(), || super::pdfimport::linked_pages(name, bytes, path, opts))?;
     doc.title = file_name(name);
     let format = detect(name, bytes).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
