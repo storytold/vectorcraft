@@ -505,7 +505,7 @@ fn an_area_past_the_pixel_limit_is_analyzed_smaller_and_its_letters_stay_in_plac
     let same = part_of(&source, Rect::new(90.0, 40.0, 150.0, 100.0), max).unwrap();
     assert_eq!((same.width, same.height, same.pixel(9, 10), same.pixel(10, 10)), (60, 60, [255; 4], [0, 0, 0, 255]), "a small part is copied");
     let mut truncated = false;
-    let (letters, _) = letters_around(&source, all, all, max, &mut truncated).unwrap();
+    let (letters, ..) = letters_around(&source, all, all, max, true, &mut truncated).unwrap();
     assert_eq!(letters.len(), 2);
     for (letter, bar) in letters.iter().zip([Rect::new(100.0, 50.0, 140.0, 250.0), Rect::new(240.0, 50.0, 280.0, 250.0)]) {
         let b = letter.bounding_box();

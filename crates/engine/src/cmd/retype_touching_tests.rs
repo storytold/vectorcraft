@@ -9,8 +9,8 @@ use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, RetypeIndex};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::{
-    COMPARED, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Part, PartReading, Piece, Reading, Run, Search, Step, Touching,
-    anchors, best_row, cut_parts, fitted, near_keys, on_one_line, read, read_batch, reading_from_fits, reading_of, runs, separated,
+    COMPARED, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Part, PartReading, Piece, Reading, Room, Run, Search, Step,
+    Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, read, read_batch, reading_from_fits, reading_of, runs, separated,
 };
 use crate::Session;
 
@@ -46,6 +46,7 @@ fn piece(n: u64, path: BezPath) -> Piece {
         blend: vectorcraft_color::BlendMode::Normal,
         keeps_outline: false,
         image: Some(NodeId(999)),
+        other: None,
     }
 }
 
@@ -58,7 +59,7 @@ fn glyph(ch: char, size: f64) -> BezPath {
 
 /// The ink of `text`'s letters at `size` points on one baseline, each one reaching a hundredth of
 /// the size into the one before it.
-fn touching(text: &str, size: f64) -> BezPath {
+pub(in crate::cmd::retype) fn touching(text: &str, size: f64) -> BezPath {
     let mut ink = PathData::default();
     for ch in text.chars() {
         let next = glyph(ch, size);
@@ -73,7 +74,7 @@ fn touching(text: &str, size: f64) -> BezPath {
 fn read_in_sans(pieces: &[Piece], fitted: &[Fitted]) -> Vec<Touching> {
     let d = document();
     let search = Search { db: bundled(), d: &d, pieces, fitted, script: None, tolerance: TOLERANCE };
-    let (read, truncated) = read(&search, || vec![sans()]).unwrap();
+    let (read, truncated) = read(&search, &mut Room::new(pieces.len()), || vec![sans()]).unwrap();
     assert!(!truncated);
     read
 }
@@ -238,7 +239,7 @@ fn a_whole_glyph_in_an_images_matched_face_takes_precedence_over_its_runs() {
         beside: vec![],
         limited: false,
     };
-    let (keys, complete) = near_keys(&search, std::slice::from_ref(&part), MAX_NEAR_KEYS);
+    let (keys, complete) = near_keys(&search, std::slice::from_ref(&part), MAX_NEAR_KEYS, None);
     assert_eq!(complete, 1);
     let index = RetypeIndex::build_near_in(bundled(), vec![face.clone()], &BTreeSet::new(), &keys, None);
     let before = COMPARED.get();
@@ -386,7 +387,7 @@ fn combining_mark_fits_supply_neither_beside_letters_nor_font_votes() {
     let pieces = [comb(0, 2), near(1, 15.0), near(2, 30.0)];
     let fitted = [vec![], fitted(&[vec![mark.clone()]]), fitted(&[vec![mark, n_match(regular.clone())]])];
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-    let (parts, _) = cut_parts(&search).unwrap();
+    let (parts, _) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
     let [part] = parts.as_slice() else { panic!("expected only the unmatched part") };
     assert_eq!(part.piece, 0);
     assert_eq!(part.beside, [2]);
@@ -415,7 +416,7 @@ fn the_faces_beside_each_part_come_before_the_images_faces() {
         distant,
     ];
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-    let (parts, truncated) = cut_parts(&search).unwrap();
+    let (parts, truncated) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
     assert!(!truncated);
     let [near, alone] = parts.as_slice() else { panic!("expected two parts") };
     let ids = |part: &Part| part.faces.iter().map(|f| f.id()).collect::<Vec<_>>();
@@ -487,7 +488,7 @@ fn a_batch_with_missing_near_keys_reports_incomplete_parts_and_keeps_whole_glyph
         limited: false,
     });
     parts[1].runs.push(Run { from: 0, to: 1, path: Rect::new(0.0, 0.0, 1.0, 20.0).to_path(0.1) });
-    let (keys, complete) = near_keys(&search, &parts, 1);
+    let (keys, complete) = near_keys(&search, &parts, 1, None);
     assert_eq!(complete, 1);
     let index = RetypeIndex::build_near_in(bundled(), vec![face], &BTreeSet::new(), &keys, None);
     let mut readings = [PartReading::default(), PartReading::default()];
@@ -581,7 +582,7 @@ fn a_part_too_complex_to_cut_is_reported() {
     }
     path.close_path();
     let search = Search { db: bundled(), d: &d, pieces: &[piece(0, path)], fitted: &[vec![]], script: None, tolerance: TOLERANCE };
-    let (read, truncated) = read(&search, || vec![sans()]).unwrap();
+    let (read, truncated) = read(&search, &mut Room::new(1), || vec![sans()]).unwrap();
     assert!(read.is_empty() && truncated);
 }
 
@@ -611,7 +612,7 @@ fn an_unread_part_over_the_valley_limit_is_reported() {
     for (valleys, limited) in [(MAX_VALLEYS, false), (MAX_VALLEYS + 1, true)] {
         let pieces = [comb(0, valleys as u32 + 1)];
         let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
-        let (read, truncated) = read(&search, Vec::new).unwrap();
+        let (read, truncated) = read(&search, &mut Room::new(1), Vec::new).unwrap();
         assert!(read.is_empty());
         assert_eq!(truncated, limited);
     }
@@ -623,12 +624,18 @@ fn a_page_of_parts_that_are_no_letters_is_compared_within_the_limits() {
     let parts_of = |pieces: &[Piece]| {
         let fitted = vec![vec![]; pieces.len()];
         let search = Search { db: bundled(), d: &d, pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
-        let (parts, _) = cut_parts(&search).unwrap();
+        let (parts, _) = cut_parts(&search, &mut Room::new(pieces.len())).unwrap();
         let runs: usize = parts.iter().map(|p| p.runs.len()).sum();
         let before = COMPARED.get();
-        let (_, truncated) = read(&search, || vec![sans()]).unwrap();
+        let mut room = Room::new(pieces.len());
+        let (_, truncated) = read(&search, &mut room, || vec![sans()]).unwrap();
         assert!(truncated, "the parts left out are reported");
-        (parts.len(), runs, parts.iter().map(|p| p.borders.len()).max().unwrap(), COMPARED.get() - before)
+        let compared = COMPARED.get() - before;
+        // A second search of the command gets only what the first one left.
+        let left = MAX_CUT_PARTS - parts.len();
+        let (more, limited) = cut_parts(&search, &mut room).unwrap();
+        assert!(more.len() <= left && limited, "{} parts are cut with room for {left}", more.len());
+        (parts.len(), runs, parts.iter().map(|p| p.borders.len()).max().unwrap(), compared)
     };
     // Eleven narrow places each: only the narrowest are cut, and only the first parts are.
     let wide: Vec<Piece> = (0..20).map(|n| comb(n, 12)).collect();

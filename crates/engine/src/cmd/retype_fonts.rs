@@ -13,7 +13,7 @@
 //! of the shapes it matches, then by how closely, on average, and then by name. The query does not
 //! change the document; the installed fonts that match are loaded.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{BezPath, Rect};
@@ -24,7 +24,7 @@ use vectorcraft_text::{FontDb, FontFace};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
 use super::installed::Installed;
-use super::{Piece, candidate_faces, selected_pieces};
+use super::{Piece, candidate_faces, inks, selected_pieces};
 
 pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -128,6 +128,13 @@ impl Ranked {
         self.character
     }
 
+    /// Counts the shapes again from the matches it has.
+    fn recount(&mut self) {
+        self.matched = self.hits.len();
+        self.residual = self.hits.iter().map(|hit| hit.residual).sum();
+        self.character = self.hits.iter().any(|hit| hit.character);
+    }
+
     fn mean(&self) -> f64 {
         self.residual / self.matched.max(1) as f64
     }
@@ -208,6 +215,20 @@ pub(super) fn rank_fonts(
     search_installed: bool,
     handed: Option<Installed>,
 ) -> Result<(Vec<Ranked>, Installed)> {
+    let (ranked, installed, _) = rank_fonts_within(db, faces, shapes, letters, script, search_installed, handed)?;
+    Ok((ranked, installed))
+}
+
+/// [`rank_fonts`], and what it left of the near matching of one command.
+fn rank_fonts_within(
+    db: &FontDb,
+    faces: Vec<Arc<FontFace>>,
+    shapes: &[&BezPath],
+    letters: &[&BezPath],
+    script: Option<Script>,
+    search_installed: bool,
+    handed: Option<Installed>,
+) -> Result<(Vec<Ranked>, Installed, inks::Near)> {
     // Whole outlined shapes keep exact matching. Traced letters use the same bounded near keys
     // and tolerance as Retype's image conversion.
     let wanted: BTreeSet<u64> = shapes.iter().chain(letters).filter_map(|s| shape_key(s)).collect();
@@ -225,6 +246,7 @@ pub(super) fn rank_fonts(
     let mut ranked: Vec<Ranked> = vec![];
     let mut exact = rank(shapes, &mut ranked, |shape| index.all_matches(shape));
     let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, super::image::DEFAULT_TOLERANCE));
+    let left = inks::Near::left(&near, std::slice::from_ref(&index));
     // The installed fonts not loaded yet: those whose glyphs match a shape, of the version their
     // family and style name gives, up to 96 fonts listed in all. A font that matches only as
     // combining marks is not listed, so it takes no place.
@@ -261,7 +283,7 @@ pub(super) fn rank_fonts(
         let unmatched: Vec<_> = shapes.iter().zip(exact).filter_map(|(shape, matched)| (!matched && !is_plain(shape)).then_some(*shape)).collect();
         rank_near_outlines(db, loaded, &unmatched, script, &mut ranked);
     }
-    Ok((ranked, found))
+    Ok((ranked, found, left))
 }
 
 /// Exact outline matches have priority. Only outline-only selections need another index,
@@ -319,10 +341,11 @@ fn rank(shapes: &[&BezPath], ranked: &mut Vec<Ranked>, matches: impl Fn(&BezPath
 }
 
 /// Partition the collected pieces for the two matches. Outlines whose paint prevents conversion
-/// still count for ranking because a shape's paint doesn't change its glyph.
+/// still count for ranking because a shape's paint doesn't change its glyph. The letters in an image's
+/// other ink are left out: [`inks::read`] matches them.
 pub(super) fn rank_paths(pieces: &[Piece]) -> (Vec<&BezPath>, Vec<&BezPath>) {
     let (mut shapes, mut letters) = (Vec::new(), Vec::new());
-    for pc in pieces {
+    for pc in pieces.iter().filter(|pc| pc.other.is_none()) {
         let target = if pc.image.is_some() { &mut letters } else { &mut shapes };
         target.push(&pc.path);
     }
@@ -353,8 +376,10 @@ pub(super) fn rank_pieces(
     area: Option<Rect>,
 ) -> Result<RankedPieces> {
     let faces = listed_faces(db, d, script);
+    let (pieces, others) = inks::split(pieces);
+    let count = pieces.len();
     let (shapes, letters) = rank_paths(&pieces);
-    let (mut ranked, installed) = rank_fonts(db, faces.clone(), &shapes, &letters, script, search_installed, handed)?;
+    let (mut ranked, installed, near) = rank_fonts_within(db, faces.clone(), &shapes, &letters, script, search_installed, handed)?;
     let mut fitted: Vec<super::touching::Fitted> = vec![vec![]; pieces.len()];
     let at: HashMap<usize, usize> = pieces.iter().enumerate().map(|(i, pc)| (Hit::address(&pc.path), i)).collect();
     for font in &ranked {
@@ -370,8 +395,37 @@ pub(super) fn rank_pieces(
         let found = installed.faces.iter().filter(|f| !faces.iter().any(|k| k.id() == f.id())).cloned();
         faces.iter().cloned().chain(found).collect()
     };
-    let (read, limited) = super::touching::read(&search, compared)?;
+    let mut cuts = super::touching::Room::new(count);
+    let (read, limited) = super::touching::read(&search, &mut cuts, compared)?;
     let super::touching::Separated { pieces, from, matches, .. } = super::touching::separated(pieces, read, area);
+    let other = {
+        let fits = |(from, ms): (&usize, &Option<Vec<GlyphMatch>>)| match ms {
+            Some(ms) => !ms.is_empty(),
+            None => fitted.get(*from).is_some_and(|fit| !fit.is_empty()),
+        };
+        let read: Vec<bool> = from.iter().zip(&matches).map(fits).collect();
+        let search = inks::Search { db, d, first: &pieces, read: &read, script, tolerance: super::image::DEFAULT_TOLERANCE, area };
+        inks::read(&search, others, near, cuts, compared)?
+    };
+    let limited = limited || other.limited;
+    let gone: HashSet<usize> = other.hidden.iter().filter_map(|i| from.get(*i)).copied().collect();
+    if !gone.is_empty() {
+        for font in &mut ranked {
+            font.hits.retain(|hit| at.get(&hit.shape).is_none_or(|i| !gone.contains(i)));
+            font.recount();
+        }
+        ranked.retain(|font| font.matched > 0);
+    }
+    // The inside of a letter in the other ink is part of that letter, which comes after the others.
+    let first = pieces.into_iter().zip(from).zip(matches).enumerate().filter(|(i, _)| !other.hidden.contains(i)).map(|(_, kept)| kept);
+    let after = other.pieces.into_iter().zip(other.from.into_iter().map(|i| count + i)).zip(other.matches);
+    let mut kept = (vec![], vec![], vec![]);
+    for ((pc, from), ms) in first.chain(after) {
+        kept.0.push(pc);
+        kept.1.push(from);
+        kept.2.push(ms);
+    }
+    let (pieces, from, matches) = kept;
     // The pieces lie elsewhere now. A letter read from a part matches the fonts its part is read in.
     let whole = from.iter().zip(&pieces).zip(&matches).filter(|(_, ms)| ms.is_none());
     let moved: HashMap<usize, usize> = whole.map(|((from, pc), _)| (*from, Hit::address(&pc.path))).collect();

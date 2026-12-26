@@ -23420,12 +23420,24 @@ least a tenth of the image is transparent and no opaque pixel is darker. The dar
 - The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
   not change this: light text that only Overprint Preview shows stays in the image.
 
-One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
-a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
-tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
-dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
-quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
-three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+The opaque pixels left over are the image's other ink, and the letters in them are read as well: light text on a dark
+banner in a light image or on a dark badge with a transparent margin, and dark text on a light label in a dark image
+with light text.
+
+- The other ink's parts inside one part of the first ink are a group, and so are those inside none. The parts inside none
+  are left out when one of them touches the edge of the image.
+- A part of the other ink with two or more shapes of the first ink directly inside it, each at least 6 pixels high and
+  more than a solid shape, is paper or a label and is left out.
+- A group becomes type when at least half of its letters match glyphs, one of them a letter or a digit that is more than
+  a solid shape. Otherwise it is left out whole and is not counted in the result.
+- One place is read in one ink. Inside a matched letter of the first ink nothing else is read. A solid shape inside a
+  matched letter of the other ink, such as the inside of an o, is part of that letter; a matched shape there that is not
+  solid is read instead of the letter around it. A solid shape is one outline that fills nine tenths of its convex hull.
+- The letters of each group are filled with the color of that group. They come after those of the first ink.
+
+These stay in the image: a word of solid shapes alone in the other ink, such as Ill in a sans serif font; lettering in the
+other ink that reaches the edge of the image; and all light lettering of a colorized image whose white pixels are clear on
+the canvas. When the background and the lettering are both darker than `threshold`, a lower `threshold`
 between the two tones reads the lettering. These rules are VectorCraft's own.
 
 The ink parts are then grouped into letters:
@@ -25125,7 +25137,8 @@ of the area, both measured in the image's pixels, and the part of the image that
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does
 around a small area in its middle, is left out: ink all around the area is taken for a frame or a background. On an
 opaque ground, the part of one tone that holds the most of the area's edge is the ground: an area inside a light label on
-a dark ground reads the dark letters on the label, and an area around the label takes the label for ink. When
+a dark ground reads the dark letters on the label, and an area around the label takes the label for ink and reads the
+letters on it as `type.retype` reads those in the other ink. When
 the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched only for the outlined shapes, unless `installed` is false: the

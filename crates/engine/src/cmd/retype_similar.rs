@@ -96,7 +96,8 @@ impl SimilarSearch {
     pub(super) fn pieces(&self) -> Result<(Vec<Piece>, bool)> {
         let (pieces, truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
         if self.members.is_empty() {
-            return Ok((pieces, truncated));
+            // Whether a shape in an image's other ink is a letter shows only by the fonts here.
+            return Ok((super::inks::split(pieces).0, truncated));
         }
         // The scan numbers the shapes in this order too.
         let members = pieces.into_iter().enumerate().filter(|(i, _)| self.members.contains(i)).map(|(_, pc)| pc).collect();

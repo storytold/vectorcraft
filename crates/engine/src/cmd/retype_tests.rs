@@ -3,6 +3,9 @@ use vectorcraft_doc::{NodeId, NodeKind, TextObject};
 
 use crate::Session;
 
+#[path = "retype_inks_tests.rs"]
+mod both_inks;
+
 include!("../tests/support/cmd/retype/tests.rs");
 
 #[test]
@@ -1108,6 +1111,7 @@ fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
         blend: vectorcraft_color::BlendMode::Normal,
         keeps_outline: false,
         image: None,
+        other: None,
     };
     let tolerance = super::image::DEFAULT_TOLERANCE;
     let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
@@ -1650,7 +1654,7 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
     let NodeKind::Image(img) = &n.kind else { panic!("image") };
     for room in [0, 1, 2, 3] {
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, room, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (room, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), room.min(2));
         assert_eq!(cut, room < 2);
         if let Some(first) = pieces.first() {
@@ -1699,7 +1703,7 @@ fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
         let n = d.node(NodeId(id)).unwrap();
         let NodeKind::Image(img) = &n.kind else { panic!("image") };
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (1, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), 1, "raw ink remains a single recognized contour");
         assert!(!cut);
         let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
@@ -1738,7 +1742,7 @@ fn image_letters_tagged_rgb(working: &str) {
         let NodeKind::Image(img) = &n.kind else { panic!("image") };
         let expected = tagged_working_display(&d.images[&img.key]);
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (1, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), 1);
         assert!(cut, "the second letter was omitted");
         let first = &pieces[0];

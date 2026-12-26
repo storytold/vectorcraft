@@ -76,7 +76,7 @@ const MAX_NEAR_GLYPHS: usize = 32_768;
 pub const MAX_NEAR_KEYS: usize = 1024;
 /// Point comparisons near matching makes in all, over every shape of one index: past them, shapes
 /// are not near matched.
-const NEAR_WORK: u64 = 2_000_000_000;
+pub const NEAR_WORK: u64 = 2_000_000_000;
 /// Point comparisons near matching makes for one shape, at most.
 const NEAR_SHAPE_WORK: u64 = 50_000_000;
 /// Outlines one shape is near matched against, at most: those closest to it in proportion, each
@@ -640,7 +640,17 @@ impl RetypeIndex {
 
     /// Whether the index has no comparison budget left for near matches.
     pub fn near_work_is_spent(&self) -> bool {
-        self.near_work.load(Ordering::Acquire) == 0
+        self.near_work_left() == 0
+    }
+
+    /// The point comparisons near matching may still make, [`NEAR_WORK`] for a new index with glyphs.
+    pub fn near_work_left(&self) -> u64 {
+        self.near_work.load(Ordering::Acquire)
+    }
+
+    /// The index with at most `work` point comparisons for near matching ([`NEAR_WORK`] at most).
+    pub fn with_near_work(self, work: u64) -> Self {
+        Self { near_work: AtomicU64::new(work.min(NEAR_WORK)), ..self }
     }
 
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
