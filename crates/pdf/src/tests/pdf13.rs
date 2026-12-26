@@ -78,6 +78,29 @@ fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
 }
 
 #[test]
+fn pdf13_contour_retries_with_the_whole_image_when_the_page_clip_is_too_complex() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut d = Document::new(96.0, 640.0);
+    d.raster_effects_ppi = 72.0;
+    // Five elements per span give 24 * 640 * 5 = 76,800 on the page and at most
+    // 25 * 320 * 5 = 40,000 in the whole image at half resolution.
+    let mut shape = shapes::rectangle(Rect::new(2046.0, 0.0, 2048.0, 640.0));
+    for i in 0..24 {
+        let x = 4.0 * f64::from(i);
+        shape.subpaths.extend(shapes::rectangle(Rect::new(x, 0.0, x + 2.0, 640.0)).subpaths);
+    }
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let node = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, node).unwrap();
+
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
+    assert!(String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"), "{:?}", result.warnings);
+    assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+}
+
+#[test]
 fn pdf13_contour_raster_refuses_stop_transparency() {
     let o = options(json!({"compatibility": "1.3"}));
     for (first, last) in [(0.25, 1.0), (1.0, 0.25), (1.0, 1.0)] {

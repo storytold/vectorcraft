@@ -2,7 +2,7 @@
 
 use craft_geom::kurbo::{BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_geom::{FillRule, PathData};
-use vectorcraft_doc::color::gradient::{Ramp, dither_noise};
+use vectorcraft_doc::color::gradient::{Ramp, dither_noise, shown_area};
 use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientPaint};
 
 const MAX_EDGES: usize = 4096;
@@ -52,6 +52,21 @@ impl ContourRaster {
         Self::sample(g, path, even_odd, pixels_per_point, fill, false, rgb)
     }
 
+    /// [`Self::new`] for a file that shows `page` of the path's space. When the sample budget would
+    /// make the image coarser, it covers only what `page` shows of the contour, and a sample
+    /// around it. `Ok(None)` when `page` shows none of a contour that large.
+    pub fn on_page(
+        g: &GradientPaint,
+        path: &BezPath,
+        even_odd: bool,
+        pixels_per_point: f64,
+        fill: bool,
+        page: Rect,
+        rgb: &dyn Fn(&Color) -> [f32; 3],
+    ) -> Result<Option<Self>, ContourRasterError> {
+        Self::sample_shown(g, path, even_odd, (pixels_per_point, Some(page)), fill, false, rgb)
+    }
+
     /// Sample with optional separate geometry for hard edges. Soft images bake coverage
     /// into their alpha channel.
     pub fn sample(
@@ -59,6 +74,19 @@ impl ContourRaster {
         path: &BezPath,
         even_odd: bool,
         pixels_per_point: f64,
+        fill: bool,
+        hard_edges: bool,
+        rgb: &dyn Fn(&Color) -> [f32; 3],
+    ) -> Result<Option<Self>, ContourRasterError> {
+        Self::sample_shown(g, path, even_odd, (pixels_per_point, None), fill, hard_edges, rgb)
+    }
+
+    /// [`Self::sample`], or [`Self::on_page`] with a page.
+    fn sample_shown(
+        g: &GradientPaint,
+        path: &BezPath,
+        even_odd: bool,
+        (pixels_per_point, page): (f64, Option<Rect>),
         fill: bool,
         hard_edges: bool,
         rgb: &dyn Fn(&Color) -> [f32; 3],
@@ -86,11 +114,12 @@ impl ContourRaster {
         if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return Err(ContourRasterError);
         }
-        let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let outline = edges(&path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
+        let whole = SampledArea::new(&path, contour, bounds, pixels_per_point).ok_or(ContourRasterError)?;
+        let shown = match page {
+            Some(page) => whole.on_page(&path, contour, pixels_per_point, page),
+            None => Some(whole),
+        };
+        let Some(SampledArea { bounds, scale, outline }) = shown else { return Ok(None) };
         let budget = MAX_EDGE_SAMPLES / outline.len();
         let (width, height) = raster_size(bounds, scale, pixels_per_point, contour, budget);
         let dx = bounds.width() / f64::from(width);
@@ -165,8 +194,81 @@ impl ContourRaster {
     }
 }
 
+/// The area an image covers and the outline its samples measure their distance to.
+struct SampledArea {
+    bounds: Rect,
+    /// Samples a unit of the path's space, before the edge budget.
+    scale: f64,
+    outline: Vec<Edge>,
+}
+
+impl SampledArea {
+    fn new(path: &BezPath, contour: ContourGradient, bounds: Rect, pixels_per_point: f64) -> Option<Self> {
+        let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let outline = edges(path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7))?;
+        Some(Self { bounds, scale, outline })
+    }
+
+    /// The area itself when its image has all of its samples, else what `page` shows of it and a
+    /// sample around that. `None` when `page` shows none of an area that large.
+    fn on_page(self, path: &BezPath, contour: ContourGradient, pixels_per_point: f64, page: Rect) -> Option<Self> {
+        let fits = |bounds: Rect, scale: f64, budget: usize| {
+            scale >= pixels_per_point && samples(bounds.width(), pixels_per_point) * samples(bounds.height(), pixels_per_point) <= budget
+        };
+        if fits(self.bounds, self.scale, MAX_EDGE_SAMPLES / self.outline.len()) {
+            return Some(self);
+        }
+        let page = page.abs();
+        let visible = page.intersect(self.bounds);
+        if page.is_finite() && (visible.width() <= 0.0 || visible.height() <= 0.0) {
+            return None;
+        }
+        let part = shown_area(self.bounds, page, [pixels_per_point; 2])?;
+        if part == self.bounds {
+            return Some(self);
+        }
+        // A finer outline has more edges and so fewer samples: it is used where the samples still lie
+        // at least as close together as in an image of the whole area.
+        let finer = Self::new(path, contour, part, pixels_per_point)
+            .filter(|fine| fine.outline.len() as f64 * part.area() <= self.outline.len() as f64 * self.bounds.area());
+        let outline = finer.map_or(self.outline, |fine| fine.outline);
+        let scale = |part: Rect| pixels_per_point.min(MAX_SIDE / part.width().max(part.height()));
+        let budget = MAX_EDGE_SAMPLES / outline.len();
+        if fits(part, scale(part), budget) {
+            return Some(Self { bounds: part, scale: scale(part), outline });
+        }
+
+        let spacing = |bounds: Rect| {
+            let (width, height) = raster_size(bounds, scale(bounds), pixels_per_point, contour, budget);
+            [bounds.width() / f64::from(width), bounds.height() / f64::from(height)]
+        };
+        let padded = |[dx, dy]: [f64; 2]| shown_area(self.bounds, page, [dx.recip(), dy.recip()]);
+        let mut bounds = part.union(padded(spacing(part))?);
+        loop {
+            let [dx, dy] = spacing(bounds);
+            // Check the centers again because padding changes the grid.
+            if (bounds.x0 == self.bounds.x0 || bounds.x0 + dx / 2.0 < page.x0)
+                && (bounds.x1 == self.bounds.x1 || bounds.x1 - dx / 2.0 > page.x1)
+                && (bounds.y0 == self.bounds.y0 || bounds.y0 + dy / 2.0 < page.y0)
+                && (bounds.y1 == self.bounds.y1 || bounds.y1 - dy / 2.0 > page.y1)
+            {
+                return Some(Self { bounds, scale: scale(bounds), outline });
+            }
+            let expanded = bounds.union(padded([dx, dy])?);
+            bounds = if expanded == bounds { self.bounds } else { expanded };
+        }
+    }
+}
+
+/// How many samples at `pitch` a unit lie along `length`.
+fn samples(length: f64, pitch: f64) -> usize {
+    (length * pitch).floor().clamp(1.0, MAX_SIDE) as usize
+}
+
 fn raster_size(bounds: Rect, scale: f64, pixels_per_point: f64, contour: ContourGradient, budget: usize) -> (u16, u16) {
-    let samples = |length: f64, pitch: f64| (length * pitch).floor().clamp(1.0, MAX_SIDE) as usize;
     let (long, short) = (bounds.width().max(bounds.height()), bounds.width().min(bounds.height()));
     let mut along = samples(long, scale);
     let mut across = samples(short, scale);
@@ -353,6 +455,85 @@ mod tests {
         let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
         assert!(alpha(0, h / 2) > 0 && alpha(w - 1, h / 2) > 0, "the left and right bands still carry visible ramp samples");
         assert!(alpha(w / 2, 0) > 0 && alpha(w / 2, h - 1) > 0, "the top and bottom bands carry visible ramp samples");
+    }
+
+    /// Past the limit on samples a side, or on samples and edges, the image covers what the page
+    /// shows at full resolution, with each sample at its distance from the whole outline. An image
+    /// within the limits is the same with a page, and one off the page is left out.
+    #[test]
+    fn an_image_past_the_sample_limits_covers_what_the_page_shows() {
+        let g = GradientPaint {
+            contour: Some(ContourGradient { distance: 100.0, ..ContourGradient::default() }),
+            ..GradientPaint::new(Gradient::new(
+                GradientKind::Contour,
+                vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))],
+            ))
+        };
+        let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let on_page = |path: &BezPath, page| ContourRaster::on_page(&g, path, true, 1.0, true, page, &Color::to_rgb).unwrap();
+        let whole = |path: &BezPath| ContourRaster::new(&g, path, true, 1.0, true, &Color::to_rgb).unwrap().unwrap();
+
+        let large = Rect::new(100.0, -1900.0, 4100.0, 2100.0).to_path(0.1);
+        assert!(f64::from(whole(&large).width) < 0.3 * 4000.0, "coarser than a sample a point");
+        let image = on_page(&large, page).unwrap();
+        assert_eq!((image.bounds, image.width, image.height), (Rect::new(100.0, -1.0, 201.0, 201.0), 101, 202));
+        for x in 0..101 {
+            let want = 255.0 * ((x as f64 + 0.5) / 100.0).min(1.0);
+            let got = image.rgba[4 * (100 * 101 + x)];
+            assert!((f64::from(got) - want).abs() <= 2.0, "sample {x}: {got}, not {want}");
+        }
+
+        // A page that has too many samples itself: the outermost ones are still centered off it.
+        let wide = Rect::new(0.0, 0.0, 3000.0, 200.0);
+        let image = on_page(&Rect::new(-20000.0, -900.0, 23000.0, 1100.0).to_path(0.1), wide).unwrap();
+        let half = image.bounds.width() / f64::from(image.width) / 2.0;
+        assert!(half > 1.0 && image.bounds.x0 + half < 0.0 && image.bounds.x1 - half > 3000.0, "{:?}, {} samples", image.bounds, image.width);
+
+        let mut holes = Rect::new(0.0, 0.0, 1000.0, 800.0).to_path(0.1);
+        for i in 0..600 {
+            let (x, y) = (100.0 + f64::from(i % 30) * 25.0, 100.0 + f64::from(i / 30) * 30.0);
+            holes.extend(Rect::new(x, y, x + 4.0, y + 4.0).to_path(0.1));
+        }
+        assert!(whole(&holes).width < 200, "coarser for its many edges");
+        let image = on_page(&holes, Rect::new(400.0, 300.0, 440.0, 340.0)).unwrap();
+        assert_eq!((image.bounds, image.width, image.height), (Rect::new(399.0, 299.0, 441.0, 341.0), 42, 42));
+
+        let within = Rect::new(-400.0, 20.0, 100.0, 520.0).to_path(0.1);
+        let (image, same) = (on_page(&within, page).unwrap(), whole(&within));
+        assert_eq!((image.bounds, image.width, image.height), (same.bounds, same.width, same.height));
+        assert!(image.rgba == same.rgba, "the same samples");
+        assert!(on_page(&Rect::new(300.0, 0.0, 4300.0, 4000.0).to_path(0.1), page).is_none(), "none of it shows");
+        assert!(on_page(&Rect::new(200.5, 0.0, 4300.0, 4000.0).to_path(0.1), page).is_none(), "only the margin reaches it");
+    }
+
+    /// The rows or columns kept for an outward contour's band leave the samples of the other axis
+    /// farther apart, and the image reaches that much farther past the page.
+    #[test]
+    fn an_outward_contour_keeps_the_outermost_samples_off_the_page() {
+        let mut path = Rect::new(-1000.0, -1000.0, 4000.0, 4000.0).to_path(0.1);
+        for i in 0..99 {
+            let x = 400.0 + 20.0 * f64::from(i);
+            path.extend(Rect::new(x, -100.0, x + 4.0, -96.0).to_path(0.1));
+        }
+        let pages = [
+            (Rect::new(0.0, 0.0, 3000.0, 200.0), 1.0),
+            (Rect::new(0.0, 0.0, 200.0, 3000.0), 1.0),
+            (Rect::new(0.0, 0.0, 3000.0, 0.125), 100.0),
+        ];
+        for (page, distance) in pages {
+            let g = GradientPaint {
+                contour: Some(ContourGradient { distance, direction: ContourDirection::Outward }),
+                ..GradientPaint::new(Gradient::new(
+                    GradientKind::Contour,
+                    vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+                ))
+            };
+            let image = ContourRaster::on_page(&g, &path, true, 1.0, true, page, &Color::to_rgb).unwrap().unwrap();
+            let dx = image.bounds.width() / f64::from(image.width);
+            let dy = image.bounds.height() / f64::from(image.height);
+            assert!(image.bounds.x0 + dx / 2.0 < page.x0 && image.bounds.x1 - dx / 2.0 > page.x1);
+            assert!(image.bounds.y0 + dy / 2.0 < page.y0 && image.bounds.y1 - dy / 2.0 > page.y1);
+        }
     }
 
     #[test]

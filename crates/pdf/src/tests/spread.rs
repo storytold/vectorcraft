@@ -5,7 +5,7 @@
 
 use craft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 use vectorcraft_testkit::raster::render_artboard;
 
 use crate::*;
@@ -265,4 +265,24 @@ fn far_repeats_are_capped_with_a_warning() {
     let geom = GradientGeom { start: Point::new(20.0, 20.0), end: Point::new(20.5, 20.0), aspect: 1.0, focal: None };
     let report = export_with_report(&doc(GradientKind::Linear, GradientSpread::Repeat, geom, false), &PdfOptions::uncompressed()).unwrap();
     assert!(report.warnings.iter().any(|w| w.contains("at most 256 runs")), "{:?}", report.warnings);
+}
+
+/// A fill with 500 runs or more, of which the page shows the 395th on, past the 256 a gradient is
+/// written with from its start: the runs the page shows are written, without a warning.
+#[test]
+fn a_fill_larger_than_the_page_repeats_the_stops_the_page_shows() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let geom = GradientGeom { start: Point::new(-3950.0, 100.0), end: Point::new(-3940.0, 100.0), aspect: 1.0, focal: None };
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Diamond] {
+        let mut d = doc_n(kind, GradientSpread::Repeat, geom, false, 1);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = shapes::rectangle(Rect::new(-3950.0, -1900.0, 1050.0, 2100.0));
+        let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("at most 256 runs")), "{kind:?}: {:?}", report.warnings);
+        if kind == GradientKind::Linear {
+            let (a, b) = (render_artboard(&import(&report.bytes).unwrap()), render_artboard(&d));
+            vectorcraft_testkit::raster::assert_similar(&a, &b, 12.0, 0.05);
+        }
+    }
 }

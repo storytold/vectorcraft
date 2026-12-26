@@ -1413,8 +1413,8 @@ impl Exporter<'_> {
     fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
-        let drawn = !pixels && self.padded(s, g, bounds, area);
-        if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area)) {
+        let drawn = !pixels && self.padded(s, g, bounds, area, page);
+        if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area, page)) {
             self.field_image(s, g, bounds, area, fill, page);
         }
     }

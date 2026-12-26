@@ -12,6 +12,13 @@ pub fn image_area(area: Rect, page: Rect, scale: [f64; 2], density: f64, max: f6
     if (area.width() * across).max(area.height() * down) * density <= max {
         return Some(area);
     }
+    shown_area(area, page, scale)
+}
+
+/// What `page` shows of `area`, with a point around the page: `scale` is how many points long a
+/// unit of their space is across and down. All of `area` for a page without finite edges, and
+/// `None` when `page` shows none of it.
+pub fn shown_area(area: Rect, page: Rect, [across, down]: [f64; 2]) -> Option<Rect> {
     let point = |scale: f64| if scale > 0.0 { 1.0 / scale } else { 0.0 };
     let part = page.abs().inflate(point(across), point(down)).intersect(area);
     if !part.is_finite() {

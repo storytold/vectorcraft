@@ -37,6 +37,17 @@ pub struct Padded {
     /// The area needed more runs than [`MAX_SPREAD_RUNS`] (or more than half the stops allowed,
     /// two to a run), or runs past [`MAX_SPREAD_LEVEL`]: the gradient pads past the runs written.
     pub capped: bool,
+    /// The runs written needed more stops than allowed: each run is without the stops that change
+    /// its colors least.
+    pub thinned: bool,
+}
+
+impl Padded {
+    /// The level, counted in runs from the center, where the runs of a radial or diamond end: a
+    /// whole number.
+    fn outermost_level(&self) -> f64 {
+        (self.runs as f64 / (1.0 - self.first)).round()
+    }
 }
 
 impl Gradient {
@@ -49,6 +60,43 @@ impl Gradient {
     /// finite.
     pub fn padded_over(&self, geom: &GradientGeom, area: Rect) -> Option<Padded> {
         self.padded_within(geom, area, MAX_SPREAD_STOPS)
+    }
+
+    /// [`Self::padded_over`] for a file that shows `page` of the space `area` is in, and the area
+    /// the runs cover: all of `area` when the limits on runs and stops leave none of them out, else
+    /// what `page` shows of it (all of it when that is nothing, or when its runs reach farther).
+    pub fn padded_on_page(&self, geom: &GradientGeom, area: Rect, page: Rect) -> Option<(Padded, Rect)> {
+        let whole = self.padded_over(geom, area)?;
+        let part = page.abs().intersect(area);
+        let complete = !whole.capped && !whole.thinned;
+        if complete || part == area || part.width() <= 0.0 || part.height() <= 0.0 {
+            return Some((whole, area));
+        }
+        // With room for stops that lie closer together, the runs of a radial or diamond over the part
+        // can end nearer to its center than those over the whole area.
+        let farther = |shown: &Padded| shown.capped && self.kind.is_centered() && whole.outermost_level() > shown.outermost_level();
+        match self.padded_over(geom, part).filter(|shown| !farther(shown)) {
+            Some(shown) => Some((shown, part)),
+            None => Some((whole, area)),
+        }
+    }
+
+    /// [`Self::padded_on_page`] of `mixed`, this gradient with stops added between its own, which count
+    /// toward the limit on stops. `None` when `mixed` covers the whole area but this gradient covers
+    /// only the page's part, or when its runs differ in placement from this gradient's over the area
+    /// `mixed` covers.
+    pub fn padded_as(&self, mixed: &Gradient, geom: &GradientGeom, area: Rect, page: Rect) -> Option<Padded> {
+        let (shown, covered) = mixed.padded_on_page(geom, area, page)?;
+        let own = if covered == area {
+            let (own, own_covered) = self.padded_on_page(geom, area, page)?;
+            if own_covered != area {
+                return None;
+            }
+            own
+        } else {
+            self.padded_over(geom, covered)?
+        };
+        (shown.geom == own.geom && shown.first == own.first && shown.runs == own.runs).then_some(shown)
     }
 
     /// [`Self::padded_over`] with at most `max_stops` stops (and at least one run). When the runs
@@ -85,7 +133,9 @@ impl Gradient {
             _ => lo,
         };
         let n = (hi - lo).min(most as f64).max(1.0);
-        let one = fit_run(whole_run(&self.stops), budget / n as usize, self.method);
+        let run = whole_run(&self.stops);
+        let thinned = run.len() > budget / n as usize;
+        let one = fit_run(run, budget / n as usize, self.method);
         // A radial or diamond writes its runs among the levels from 0, which its stops' offsets
         // (single-precision fractions of the outermost level) tell apart only so far out, the
         // nearer the closer its stops lie: past that, the runs end there and the gradient pads.
@@ -108,7 +158,7 @@ impl Gradient {
         };
         let gradient = Gradient { stops, spread: GradientSpread::Pad, repeats: 1, ..self.clone() };
         let first = if centered { lo / (lo + n) } else { 0.0 };
-        Some(Padded { gradient, geom, first, runs: n as usize, capped })
+        Some(Padded { gradient, geom, first, runs: n as usize, capped, thinned })
     }
 
     /// The gradient as it runs from the start of its vector (0) to its end (1), as one that
