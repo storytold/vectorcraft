@@ -13209,6 +13209,10 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
     assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
     let undrawn = read("", &format!("{red}{}", on_hidden_lines(&format!("0 Ae\nu\n{}U\n", graded(20.0)))));
     assert!(undrawn.is_empty(), "the gradient only on lines that aren't drawn: {undrawn:?}");
+    let clear = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", graded(20.0));
+    assert_eq!(one(read("", &clear), "a look at 0% opacity").1, place);
+    let clear = read("", &format!("{clear}{red}"));
+    assert!(clear.is_empty(), "the gradient only on a path at 0% opacity: {clear:?}");
     let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
     assert!(apart.is_empty(), "at two places: {apart:?}");
     let effect = read(&moved(1), &graded(20.0));
