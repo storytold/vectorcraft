@@ -324,6 +324,57 @@ fn past_the_effects_budget_the_members_take_part() {
     assert_eq!(lv.len(), 259, "Shaper group");
 }
 
+/// Move the members of group `g` into a clipping layer in it, with `effects`: the first member, a
+/// path, becomes the clipping path.
+fn clip_members_in_a_layer(s: &mut Session, g: NodeId, effects: Vec<Effect>) {
+    s.edit("test", |d, _| {
+        let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(0));
+        layer.appearance.effects = effects;
+        let members = d.node_mut(g).unwrap().children_mut().unwrap();
+        let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("a layer") };
+        (*children, *clip) = (std::mem::take(members), true);
+        let NodeKind::Path { clipping, .. } = &mut std::sync::Arc::make_mut(&mut children[0]).kind else { panic!("a path") };
+        *clipping = true;
+        members.push(std::sync::Arc::new(layer));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Clicks and Expand Appearance take every piece that Trim makes of a clipping layer's members, also
+/// those past its clipping path, with Trim alone and with a Transform effect.
+#[test]
+fn clicks_and_expand_appearance_take_every_pathfinder_piece_of_a_clipping_layer() {
+    let trim = || Effect { id: "pathfinder.trim".into(), params: json!({}), visible: true };
+    let down = Effect { id: "distort.transform".into(), params: json!({"moveV": 2}), visible: true };
+    for effects in [vec![trim()], vec![trim(), down]] {
+        let case = format!("{} effects", effects.len());
+        let mut s = session();
+        let mask = bar(&mut s, 0.0, 60.0, Paint::None);
+        let (near, far) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 200.0, 300.0, blue()));
+        select(&mut s, &[mask, near, far]);
+        s.execute("object.group", &json!({})).unwrap();
+        let g = s.doc().unwrap().selection.objects[0];
+        clip_members_in_a_layer(&mut s, g, effects);
+        for (x, want) in [(30.0, Some(near)), (80.0, Some(near)), (150.0, None), (250.0, Some(far))] {
+            let hit = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), Default::default());
+            assert_eq!(hit.map(|h| h.leaf), want, "{case}: a click at x {x}");
+        }
+
+        s.execute("effect.expandAppearance", &json!({"ids": [g.0]})).unwrap();
+        let expanded = node(&s, g);
+        let layer = &expanded.children().unwrap()[0];
+        assert!(!layer.clips() && layer.appearance.effects.is_empty(), "{case}: the expanded layer holds the pieces as plain art");
+        let mut pieces = vec![];
+        layer.walk(&mut |n| {
+            if n.path_data().is_some() {
+                pieces.push((n.appearance.fill_paint(), area(n).round()));
+            }
+        });
+        assert_eq!(pieces, [(red(), 10_000.0), (blue(), 10_000.0)], "{case}");
+    }
+}
+
 /// A clipping layer in a group takes part as its effect leaves it: the canvas combines the clipping
 /// path with the other members and does not clip the result. With the other members hidden it is the
 /// shape of the clipping path.
@@ -335,18 +386,7 @@ fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
     select(&mut s, &[mask, back, front]);
     s.execute("object.group", &json!({})).unwrap();
     let g = s.doc().unwrap().selection.objects[0];
-    s.edit("test", |d, _| {
-        let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(0));
-        layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
-        let members = d.node_mut(g).unwrap().children_mut().unwrap();
-        let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("a layer") };
-        (*children, *clip) = (std::mem::take(members), true);
-        let NodeKind::Path { clipping, .. } = &mut std::sync::Arc::make_mut(&mut children[0]).kind else { panic!("a path") };
-        *clipping = true;
-        members.push(std::sync::Arc::new(layer));
-        Ok(())
-    })
-    .unwrap();
+    clip_members_in_a_layer(&mut s, g, vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }]);
     // Trap finds the edge at 150, which lies outside the clipping path.
     let beside = bar(&mut s, 150.0, 200.0, yellow());
     select(&mut s, &[g, beside]);
