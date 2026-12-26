@@ -125,7 +125,7 @@ pub use ai::{
     parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style, read_style_list,
     symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
-pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
+pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{PAINTED_VISITS, use_test_look_comparisons};
 pub use ate::{
@@ -138,7 +138,7 @@ pub(crate) use native::scale_symbols;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
-    layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
