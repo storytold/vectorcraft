@@ -1096,6 +1096,32 @@ fn copy_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     }
 }
 
+/// Each Copy of art the SVG changes says so in the status bar once its formats are written, made at
+/// once or on the worker. The SVG and its markup as text give the note once. With Include SVG Code
+/// off, no SVG is made and nothing is said.
+#[test]
+fn copy_says_in_the_status_bar_what_the_svg_changes() {
+    for worker in [false, true] {
+        let (mut app, board) = if worker { app_with_worker() } else { app() };
+        conic_rect(&mut app);
+        let status = format!("Copied with 1 note: {WEDGES}");
+        for copy in ["first", "second"] {
+            app.status("Ready");
+            run(&mut app, "edit.copy", json!({}));
+            background::wait_all(&mut app);
+            assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, TEXT], "worker {worker}: {copy}");
+            assert_eq!(app.ui.status, status, "worker {worker}: {copy}");
+            assert_eq!(app.ui.status_notes, Some((status.clone(), vec![WEDGES.to_string()])), "worker {worker}: {copy}");
+        }
+        run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+        app.status("Ready");
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        assert_eq!(written(&board), [PRIVATE, OBJECTS, PNG], "worker {worker}: without the SVG");
+        assert_eq!(app.ui.status, "Ready", "worker {worker}: without the SVG");
+    }
+}
+
 /// The status bar names how many notes a Copy's or Cut's formats have and the first of them, and
 /// keeps them all, in order, for the message's hover. Without notes it keeps its message.
 #[test]

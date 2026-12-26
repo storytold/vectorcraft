@@ -126,7 +126,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         }
         let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
         parts.push(CopyPart::later(mime, move || {
-            let made = with_trim_inner_lobes(trim, || clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone()));
+            let made = with_trim_inner_lobes(trim, || clip.flavour_data(mime, || markup.get_or_init(|| clip.copy_svg()).clone()));
             let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             said.metafile_changes_look |= made.changes_look;
             for note in made.notes {
@@ -1507,8 +1507,8 @@ impl VectorcraftApp {
     /// while a text field or type has the keyboard the app waits for them
     /// ([`Self::write_formats_before_text_input`]). Once they are written, while the status bar
     /// still shows the message the Copy or Cut (`cut`) left ([`Publishing::ran_with_status`]), it
-    /// shows the first of the PNG's and PDF's notes and how many there are; hovering the message
-    /// lists them ([`crate::io::show_with_notes`]).
+    /// shows the first of the formats' notes and how many there are; hovering the message lists them
+    /// ([`crate::io::show_with_notes`]).
     pub(crate) fn publish_clipboard(&mut self, cut: bool) {
         // An SVG that would name a linked image's file outside the read roots of the automation
         // that asked for the Copy is left out (decided now: the formats are made later).
@@ -1536,13 +1536,7 @@ impl VectorcraftApp {
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
         if !self.clipboard.readable_any_time() {
-            if self.session.prefs.copy_as_svg
-                && !svg_refused
-                && let Some(svg) = snapshot.svg()
-            {
-                // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
-                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));
-            }
+            self.publish_svg_text(cut, svg_refused, snapshot);
             return;
         }
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
@@ -1581,7 +1575,7 @@ impl VectorcraftApp {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok(Written::Fenced) => {}
-                // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
+                // The SVG's, PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
                 // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
                 Ok(Written::Written) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
@@ -1597,6 +1591,24 @@ impl VectorcraftApp {
         // the status.
         if let Err(e) = background::run(self, free, String::new(), None, work, then) {
             self.ui.status = e;
+        }
+    }
+
+    /// [`Self::publish_clipboard_with`] where the host reads its clipboard only inside a paste event:
+    /// writes the SVG of `snapshot` as text, at once, and shows its notes. A failed or fenced write
+    /// leaves the clipboard and the status bar as they were.
+    fn publish_svg_text(&mut self, cut: bool, svg_refused: bool, snapshot: Arc<InternalClipboard>) {
+        let made = if self.session.prefs.copy_as_svg && !svg_refused { snapshot.copy_svg() } else { None };
+        let mut notes = vec![];
+        if let Some((svg, said)) = made {
+            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot)), Ok(Written::Written)) {
+                return;
+            }
+            notes = said;
+        }
+        self.clipboard_publishing.ran_with_status(&self.ui);
+        if self.clipboard_publishing.shows_status(&self.ui) {
+            show_copy_notes(self, cut, notes);
         }
     }
 
