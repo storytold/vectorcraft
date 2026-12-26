@@ -103,6 +103,7 @@ impl<'a> Exporter<'a> {
             tiles_overprint: false,
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
+            blending_stand_ins: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
