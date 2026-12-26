@@ -746,6 +746,8 @@ impl StackDialog for WidthPointDialog {
         })
     }
 
+    super::batch::sets_all_or_none!(form, choice);
+
     /// Sets a field as the user entering it would: a side width or Total Width applies by the edit
     /// rules, so a set equal to the value shown still sets that side, and with the link on a side width
     /// sets both sides. `choice` is `"ok"` or `"delete"`, the press the next confirm files.

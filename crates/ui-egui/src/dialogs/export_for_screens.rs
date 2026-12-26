@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
@@ -63,7 +63,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
-use vectorcraft_engine::cmd::params::drop_unread_row_options;
+use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_row_options};
 use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
@@ -161,6 +161,18 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
             if let Some(first) = c.iter().find(|id| shown.contains(id)) {
                 d.fields.insert("__scrollTo".into(), json!(first));
             }
+        }
+    });
+}
+
+/// Turns off the preset applied in the open dialog when it is `gone`, and keeps the dialog's settings.
+pub(crate) fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
+        let applied = text(&d.fields, "exportPreset");
+        if !applied.is_empty() && gone(applied) {
+            d.fields.insert("exportPreset".into(), json!(""));
         }
     });
 }
@@ -310,15 +322,15 @@ pub(crate) fn saved_options(app: &VectorcraftApp, saved: &Map<String, Value>, id
     }
     if let Some(o) = saved.get("settings").and_then(|v| v.get(id)).and_then(Value::as_object) {
         let mut o = o.clone();
-        drop_unread_row_options(&mut o);
+        drop_unread_format_settings(&mut o);
         options.extend(o);
     }
     options
 }
 
 /// Export settings `settings` (as `document.exportSettings` or a preset holds them) without the
-/// keys the export no longer reads in its rows and per-format settings, and without settings for a
-/// format it doesn't write.
+/// keys the export no longer reads in its rows, those it doesn't use in its per-format settings (a
+/// resolution or size, which the rows set), and settings for a format it doesn't write.
 pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(rows) = settings.get_mut("formats").and_then(Value::as_array_mut) {
         rows.iter_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
@@ -326,7 +338,7 @@ pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(all) = settings.get_mut("settings").and_then(Value::as_object_mut) {
         let formats = vectorcraft_engine::cmd::params::screen_formats();
         all.retain(|id, _| formats.contains(&id.as_str()));
-        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
+        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_format_settings);
     }
 }
 
@@ -908,19 +920,7 @@ impl ExportForScreensDialog {
                 self.items_focus == Some(id)
                     || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
             });
-        let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
-        let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
-        if interrupted {
-            strip = strip.request_focus(FocusRequest::Take);
-        }
-        let strip = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
-        let picked = strip.response.events.into_iter().find_map(|e| match e {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
-            _ => None,
-        });
-        if let Some(k) = picked.and_then(|k| TABS.get(k)) {
-            fields.insert("tab".into(), json!(k));
-        }
+        item_tabs(ui, fields, interrupted);
         self.tab_shown = TABS.iter().position(|k| *k == text(fields, "tab")).or(Some(0));
         self.items_view_rect = None;
         if text(fields, "tab") == "assets" {
@@ -1384,6 +1384,8 @@ impl StackDialog for ExportForScreensDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     /// For `ui.dialog.set`: `exportPreset` applies the preset it names as the ☰ menu does, and an
     /// unknown name leaves the dialog as it was; `subfolders` and `subfolderBy` end an applied
     /// preset's item folders.
@@ -1535,6 +1537,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
                 d.held.answer(answer);
             }
         });
+    }
+}
+
+/// The Artboards and Assets tabs; a pick writes `tab`. The strip takes the keyboard focus when `take_focus`.
+pub(super) fn item_tabs(ui: &mut Ui, fields: &mut Map<String, Value>, take_focus: bool) {
+    let shown = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
+    let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
+    let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(shown).natural_height(true);
+    if take_focus {
+        strip = strip.request_focus(FocusRequest::Take);
+    }
+    let out = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
+    if let Some(k) = crate::tab_picks::picked_tab(out, Some(&shown)).and_then(|k| TABS.get(k)) {
+        fields.insert("tab".into(), json!(k));
     }
 }
 

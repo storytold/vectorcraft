@@ -308,7 +308,27 @@ fn space_kind(text: &str) -> (&str, &str) {
 
 /// Whether `c` is in an `ICCBased` CMYK space, as [`Colors::space_of`] tells them.
 pub(crate) fn paints_icc_cmyk(c: &craft::pdf::interpret::color::Color) -> bool {
-    debug_text(c).is_some_and(|t| split_color(&t).is_some_and(|(space, comps)| comps.len() == 4 && space_kind(space).0 == "ICCBased"))
+    icc_cmyk(c).is_some()
+}
+
+/// The components of `c` in an `ICCBased` CMYK space.
+fn icc_cmyk(c: &craft::pdf::interpret::color::Color) -> Option<[f32; 4]> {
+    let text = debug_text(c)?;
+    let (_, comps) = split_color(&text).filter(|(space, _)| space_kind(space).0 == "ICCBased")?;
+    comps.try_into().ok()
+}
+
+/// The backdrop color `c` of a soft mask, its CMYK as that of the mask's art ([`Colors::native`]):
+/// full black ink is black. It isn't a color the page paints with ([`Colors::count`]).
+pub(crate) fn backdrop_color(c: &craft::pdf::interpret::color::Color) -> Color {
+    let [r, g, b, _] = c.to_rgba().components();
+    icc_cmyk(c).map_or_else(
+        || Color::rgb(round3(r), round3(g), round3(b)),
+        |ink| {
+            let [c, m, y, k] = ink.map(|v| round3(v.clamp(0.0, 1.0)));
+            Color::cmyk(c, m, y, k)
+        },
+    )
 }
 
 /// Whether `cs` is an `ICCBased` CMYK space.

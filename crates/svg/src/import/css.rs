@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::scan::find_any;
 use super::variables;
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
@@ -362,7 +363,7 @@ impl Selector {
 
 struct Rule {
     selector: Selector,
-    decls: Rc<Vec<(String, String, bool)>>,
+    decls: Decls,
 }
 
 /// The rules filed under the id of their selector's rightmost compound, else under its first
@@ -458,8 +459,12 @@ pub(super) fn strip_comments(css: &str) -> String {
     text
 }
 
-/// Rules from every `<style>` element, in source order.
-fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
+/// `name: value` declarations, as [`parse_decls`] gives them.
+type Decls = Rc<Vec<(String, String, bool)>>;
+
+/// Rules from every `<style>` element, in source order; the declarations of those with a selector
+/// this cascade doesn't support go in `unsupported`.
+fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
     let text = strip_comments(css);
     let mut s = text.as_str();
     loop {
@@ -467,14 +472,16 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
         if s.is_empty() {
             break;
         }
-        let Some(open) = s.find('{') else { break };
+        let at_rule = s.starts_with('@');
+        // Statement at-rules end at `;` before any block. One search finds whichever comes first.
+        let ends: &[char] = if at_rule { &['{', ';'] } else { &['{'] };
+        let Some(open) = find_any(s, ends) else { break };
+        if s[open..].starts_with(';') {
+            s = &s[open + 1..];
+            continue;
+        }
         let head = s[..open].trim();
-        if head.starts_with('@') {
-            // Statement at-rules end at `;` before any block.
-            if let Some(semi) = s.find(';').filter(|&semi| semi < open) {
-                s = &s[semi + 1..];
-                continue;
-            }
+        if at_rule {
             // Skip the (possibly nested) block.
             let mut depth = 0usize;
             let mut end = s.len();
@@ -494,21 +501,77 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
             s = &s[end..];
             continue;
         }
-        let close = s[open..].find('}').map_or(s.len(), |i| open + i);
+        let close = find_any(&s[open..], &['}']).map_or(s.len(), |i| open + i);
         let decls = Rc::new(parse_decls(&s[open + 1..close]));
         for sel in top_level_commas(head) {
-            if let Some(selector) = Selector::parse(sel) {
-                out.push(Rule { selector, decls: decls.clone() });
+            match Selector::parse(sel) {
+                Some(selector) => out.push(Rule { selector, decls: decls.clone() }),
+                None => unsupported.push(decls.clone()),
             }
         }
         s = s.get(close + 1..).unwrap_or("");
     }
 }
 
-/// The cascade over one parsed document.
+#[cfg(test)]
+thread_local! {
+    /// How many declarations [`counted`] has given on this thread.
+    static DECLARATIONS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DECLARATIONS_READ`] of this thread.
+#[cfg(test)]
+pub(super) fn declarations_read() -> u64 {
+    DECLARATIONS_READ.get()
+}
+
+/// `declarations`, each counted in [`DECLARATIONS_READ`] in tests.
+pub(super) fn counted<T>(declarations: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
+    #[cfg(test)]
+    let declarations = declarations.inspect(|_| DECLARATIONS_READ.set(DECLARATIONS_READ.get().saturating_add(1)));
+    declarations
+}
+
+/// What `of` makes of each of `blocks`. The selectors of a rule share one block and follow each other,
+/// so a block is read once for all of them.
+fn per_block<'a, T: Clone>(blocks: impl Iterator<Item = &'a Decls>, of: impl Fn(&[(String, String, bool)]) -> T) -> Vec<T> {
+    let mut last: Option<(&Decls, T)> = None;
+    let mut out = vec![];
+    for block in blocks {
+        let made = match last.take() {
+            Some((before, made)) if Rc::ptr_eq(before, block) => made,
+            _ => of(block),
+        };
+        out.push(made.clone());
+        last = Some((block, made));
+    }
+    out
+}
+
+/// What the declarations of a rule come to.
+#[derive(Clone, Copy)]
+struct Size {
+    declarations: u64,
+    /// The bytes of their names and values.
+    bytes: u64,
+}
+
+impl Size {
+    fn of(block: &[(String, String, bool)]) -> Self {
+        let bytes = counted(block.iter()).map(|(k, v, _)| (k.len() + v.len()) as u64).fold(0, u64::saturating_add);
+        Size { declarations: block.len() as u64, bytes }
+    }
+}
+
+/// The cascade over one parsed document. The default has no rules.
+#[derive(Default)]
 pub(super) struct Styles {
     rules: Vec<Rule>,
+    /// The [`Size`] of each of `rules`.
+    sizes: Vec<Size>,
     index: Index,
+    /// The declarations of the rules whose selectors aren't supported.
+    unsupported: Vec<Decls>,
     /// Does [`Self::declared`] give the longhands of a `font` with a `var()` ([`UNSPLIT_FONT`])? When not,
     /// it leaves that declaration out, as one that can't be read.
     unsplit_fonts: bool,
@@ -518,17 +581,18 @@ pub(super) struct Styles {
 
 impl Styles {
     pub(super) fn new(doc: &roxmltree::Document) -> Self {
-        let mut rules = vec![];
+        let (mut rules, mut unsupported) = (vec![], vec![]);
         for st in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style") {
             if st.attribute("type").is_some_and(|t| !t.trim().is_empty() && t.trim() != "text/css") {
                 continue;
             }
             // Not that of XML comments.
             let css: String = st.children().filter(XNode::is_text).filter_map(|c| c.text()).collect();
-            parse_sheet(&css, &mut rules);
+            parse_sheet(&css, &mut rules, &mut unsupported);
         }
         let index = Index::new(&rules);
-        Self { rules, index, unsplit_fonts: false, cache: RefCell::default() }
+        let sizes = per_block(rules.iter().map(|r| &r.decls), Size::of);
+        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default() }
     }
 
     /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
@@ -557,11 +621,19 @@ impl Styles {
                 best.insert(name.to_string(), (key, value.to_string()));
             }
         };
-        let mut order = 0;
+        // The selectors of a rule share one block, which counts with the most specific of those that match.
+        let mut blocks: Vec<(&Decls, (u32, u32, u32))> = vec![];
         for r in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)).filter(|r| r.selector.matches(n)) {
-            for (k, v, imp) in r.decls.iter() {
+            match blocks.last_mut() {
+                Some((block, specificity)) if Rc::ptr_eq(block, &r.decls) => *specificity = r.selector.specificity.max(*specificity),
+                _ => blocks.push((&r.decls, r.selector.specificity)),
+            }
+        }
+        let mut order = 0;
+        for (block, specificity) in blocks {
+            for (k, v, imp) in counted(block.iter()) {
                 order += 1;
-                put(k, v, (*imp, false, r.selector.specificity, order));
+                put(k, v, (*imp, false, specificity, order));
             }
         }
         if let Some(st) = style(n) {
@@ -575,16 +647,26 @@ impl Styles {
         m
     }
 
+    /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the
+    /// rules, and of those of each rule whose selector isn't supported, which may match any element.
+    pub(super) fn of_rules<T: Clone>(&self, of: impl Fn(&[(String, String, bool)]) -> T) -> (Vec<T>, Vec<T>) {
+        (per_block(self.rules.iter().map(|r| &r.decls), &of), per_block(self.unsupported.iter(), &of))
+    }
+
+    /// Does one of the rules that `picked` picks by number match `n`, whether or not another wins?
+    pub(super) fn matches_any(&self, n: XNode, picked: impl Fn(usize) -> bool) -> bool {
+        self.index.candidates(n).into_iter().filter(|i| picked(*i)).filter_map(|i| self.rules.get(i)).any(|r| r.selector.matches(n))
+    }
+
     /// The bytes the declarations of the rules that match `n` take, names and values, each with
     /// `per_declaration` more: at least what [`Styles::declared`] keeps of them for `n`. Nothing
     /// is kept. `steps` counts the rules and compounds tested; `None` once it passes `most`.
     pub(super) fn matched_bytes(&self, n: XNode, per_declaration: u64, steps: &mut u64, most: u64) -> Option<u64> {
         let mut bytes = 0u64;
-        for r in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)) {
+        for (r, size) in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i).zip(self.sizes.get(i))) {
             *steps = steps.saturating_add(1);
             if r.selector.matches_within(n, steps, most) {
-                let size = |(k, v, _): &(String, String, bool)| per_declaration.saturating_add((k.len() + v.len()) as u64);
-                bytes = r.decls.iter().map(size).fold(bytes, u64::saturating_add);
+                bytes = bytes.saturating_add(size.declarations.saturating_mul(per_declaration)).saturating_add(size.bytes);
             }
             if *steps > most {
                 return None;
@@ -603,10 +685,16 @@ impl Styles {
     pub(super) fn set_by_not_rules(&self, n: XNode) -> Vec<(String, String)> {
         let declared = self.declared(n);
         let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut last: Option<&Decls> = None;
         let rules = self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i));
         for r in rules.filter(|r| r.selector.has_not() && r.selector.matches(n)) {
-            for (k, ..) in r.decls.iter() {
-                if !out.iter().any(|(o, _)| o == k)
+            // The selectors of a rule share one block.
+            if last.replace(&r.decls).is_some_and(|last| Rc::ptr_eq(last, &r.decls)) {
+                continue;
+            }
+            for (k, ..) in counted(r.decls.iter()) {
+                if seen.insert(k)
                     && let Some(v) = declared.get(k)
                 {
                     out.push((k.clone(), v.clone()));

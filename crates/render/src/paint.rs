@@ -1199,6 +1199,7 @@ mod tests {
         striped(8).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let pm = decode_pixmap_fit(&png, 2, 1).unwrap();
         assert_eq!((pm.width(), pm.height()), (2, 1));
+        // test-lint: allow all-unguarded the pixmap has the width and height asserted above
         assert!(pm.data().iter().all(|p| p.a > 0));
         assert!(red_at_its_coverage(&pm), "{:?}", pm.data());
     }

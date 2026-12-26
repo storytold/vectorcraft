@@ -48,6 +48,7 @@ mod pen_click_after_smooth;
 mod pen_endpoint_picking;
 mod pen_rubber_band;
 mod pen_space_handle;
+mod pen_unequal_handles;
 mod preflight;
 mod print_queue_copies;
 mod repeater;

@@ -78,6 +78,14 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     });
 }
 
+/// Shows the text caret from `a` to `b` (document points), steady, where the text a drag holds over type goes.
+pub(super) fn show_drop_caret(ui: &mut egui::Ui, rect: ScreenRect, (a, b): (craft_geom::Point, craft_geom::Point), at: usize) {
+    let caret = [Overlay::TextCaret { a, b, dashed: false, at }];
+    ui.push_id("drop-caret", |ui| {
+        ToolMarks { common: Common::new(), overlays: &caret, options: PathOptionsSettings::default(), edit: None, typing: false }.show_at(ui, rect);
+    });
+}
+
 /// Filter cached feedback with the current preference before painting or announcing it.
 fn visible_grid_marks(overlays: &[Overlay], alignment_guides: bool) -> std::borrow::Cow<'_, [Overlay]> {
     if alignment_guides || !overlays.iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })) {
@@ -367,7 +375,7 @@ fn paint<'a>(
                 }
             }
             Overlay::Line { a, b, color, dashed: false } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+                thin_line(draw, view, *a, *b, data(*color));
             }
             Overlay::TextCaret { a, b, dashed, .. } => {
                 if *dashed {
@@ -385,7 +393,7 @@ fn paint<'a>(
                 }
             }
             Overlay::GridLine { a, b, color } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
+                thin_line(draw, view, *a, *b, data_rgba(*color));
             }
             Overlay::GridSnapGuide { a, b, color } => {
                 // One-pixel line dashes can disappear when a view puts them between physical pixels.
@@ -661,6 +669,18 @@ fn stroke_run(
         draw.dashed(&points, draw.dashes(), width, color);
     } else {
         draw.stroke(&PaintShape::Path(points), width, color);
+    }
+}
+
+/// Strokes the solid thin line from document point `a` to `b`. A line that leaves the canvas is clipped to it
+/// ([`visible_run`]): an end far off it, as the center of curvature of a nearly straight curve is, has no exact `f32`
+/// position.
+fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, color: DataColor) {
+    let clip = view.rect.expand(draw.width(StrokeWidth::Thin));
+    let ends = [view.to_screen(a), view.to_screen(b)];
+    let run = if ends.iter().all(|end| clip.contains(*end)) { Some(ends) } else { visible_run(view, a, b, clip).map(|(run, _)| run) };
+    if let Some(run) = run {
+        stroke_run(draw, run.to_vec(), false, false, StrokeWidth::Thin, color);
     }
 }
 

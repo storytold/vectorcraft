@@ -1664,6 +1664,7 @@ fn intervals_intersect_as_every_pair_of_them_does() {
         for b in &lists {
             let got = intersect_intervals(a, b);
             assert_eq!(got, intersect_every_pair(a, b), "{a:?} ∩ {b:?}");
+            // test-lint: allow all-unguarded two lists that share nothing have no intervals; the line above checks them
             assert!(got.iter().all(|(x, y)| y > x) && got.windows(2).all(|w| w[0].1 <= w[1].0), "{got:?}");
         }
     }
