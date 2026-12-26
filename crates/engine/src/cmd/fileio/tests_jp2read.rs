@@ -5,9 +5,8 @@ use serde_json::json;
 use super::jp2read::is_jpeg2000;
 use super::*;
 
-const JP2: &[u8] = include_bytes!("../../../tests/fixtures/jpeg2000/checker.jp2");
-const RAW: &[u8] = include_bytes!("../../../tests/fixtures/jpeg2000/checker-raw.j2k");
-const PPI300: &[u8] = include_bytes!("../../../tests/fixtures/jpeg2000/checker-300ppi.jp2");
+include!("../../tests/support/cmd/fileio/tests_jp2read.rs");
+
 const COLORS: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
 
 fn pixels(bytes: &[u8]) -> Vec<[u8; 4]> {
@@ -33,35 +32,6 @@ fn pixels(bytes: &[u8]) -> Vec<[u8; 4]> {
         .pixels()
         .map(|p| p.0)
         .collect()
-}
-
-fn boxed(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = ((data.len() + 8) as u32).to_be_bytes().to_vec();
-    out.extend(ty);
-    out.extend(data);
-    out
-}
-
-fn with_resolution(children: &[Vec<u8>]) -> Vec<u8> {
-    let mut file = JP2.to_vec();
-    let at = file.windows(4).position(|w| w == b"jp2h").unwrap() - 4;
-    let old_len = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-    let mut header = file[at + 8..at + old_len].to_vec();
-    if !children.is_empty() {
-        header.extend(boxed(b"res ", &children.concat()));
-    }
-    file.splice(at..at + old_len, boxed(b"jp2h", &header));
-    file
-}
-
-fn res(ty: &[u8; 4], vr: u16, hr: u16) -> Vec<u8> {
-    let mut data = Vec::new();
-    for n in [vr, hr] {
-        data.extend(n.to_be_bytes());
-        data.extend(254u16.to_be_bytes());
-    }
-    data.extend([2, 2]);
-    boxed(ty, &data)
 }
 
 #[test]
@@ -139,37 +109,6 @@ fn signatures_and_every_extension() {
     }
     assert_eq!(load::detect("unknown.bin", JP2).map(|f| f.id), Some("jpeg2000"));
     assert_eq!(load::detect("unknown.bin", RAW).map(|f| f.id), Some("jpeg2000"));
-}
-
-#[test]
-fn resolution_boxes_prefer_display_then_last_valid_axis_and_72_fallback() {
-    let check = |children: &[Vec<u8>], want: (f64, f64)| {
-        let file = with_resolution(children);
-        let got = ppi::resolution(&file).unwrap();
-        assert!((got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01, "{got:?} != {want:?}");
-        let mut s = Session::new();
-        s.execute("document.open", &json!({"name": "a.jp2", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
-        let size = s.doc().unwrap().doc.artboards[0].rect.size();
-        assert!((size.width - 144.0 / want.0).abs() < 0.01 && (size.height - 144.0 / want.1).abs() < 0.01);
-    };
-    check(&[], (72.0, 72.0));
-    check(&[res(b"resc", 30000, 30000)], (300.0, 300.0));
-    check(&[res(b"resd", 15000, 15000)], (150.0, 150.0));
-    check(&[res(b"resc", 30000, 30000), res(b"resd", 15000, 15000)], (150.0, 150.0));
-    check(&[res(b"resd", 15000, 15000), res(b"resc", 30000, 30000)], (150.0, 150.0));
-    check(&[res(b"resd", 30000, 15000), res(b"resc", 7500, 7500)], (150.0, 300.0));
-    check(&[res(b"resd", 0, 15000), res(b"resc", 30000, 30000)], (150.0, 300.0));
-    check(&[res(b"resc", 30000, 30000), res(b"resd", 0, 15000)], (150.0, 300.0));
-    check(&[res(b"resc", 30000, 15000)], (150.0, 300.0));
-    assert_eq!(ppi::resolution(RAW), Some((72.0, 72.0)));
-    assert!((ppi::resolution(PPI300).unwrap().0 - 300.0).abs() < 0.01);
-    let mut s = Session::new();
-    s.execute("document.open", &json!({"name": "a.jp2", "dataBase64": vectorcraft_format::base64_encode(PPI300)})).unwrap();
-    let size = s.doc().unwrap().doc.artboards[0].rect.size();
-    assert!((size.width - 0.48).abs() < 0.001 && (size.height - 0.48).abs() < 0.001);
-    let blob = s.doc().unwrap().doc.images.values().next().unwrap();
-    let stored = ppi::resolution(&blob.bytes).unwrap();
-    assert!((stored.0 - 300.0).abs() < 0.01 && (stored.1 - 300.0).abs() < 0.01);
 }
 
 #[test]

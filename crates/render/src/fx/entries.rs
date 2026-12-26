@@ -1,5 +1,8 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use vectorcraft_doc::SymbolBoxes;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::renderer::PlacedOutline;
@@ -497,7 +500,7 @@ pub(crate) struct Reads {
     /// Symbol instances, visible 3D effects with mapped art, type with inline graphics, pattern
     /// art and brush art: the symbols' art.
     /// Symbol art can hold anything, so content that shows a symbol reads everything else too.
-    pub(super) symbols: bool,
+    pub(crate) symbols: bool,
     /// Images, placed documents, symbol art, pattern art and brush art: their pixels and files,
     /// and the options and the layer's Dim Images they are drawn with.
     pub(super) images: bool,
@@ -709,6 +712,8 @@ pub(crate) struct DocInputs {
     /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
     /// whose art can have plug-in effects.
     pub(super) placed_documents: bool,
+    /// The answer of [`Self::has_unmeasured_symbols`], once asked for.
+    pub(super) unmeasured_symbols: OnceLock<bool>,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.
@@ -730,6 +735,12 @@ impl DocInputs {
     /// Whether `self` and `other` were made from the same symbols: their names and art.
     pub(crate) fn same_symbols(&self, other: &DocInputs) -> bool {
         self.symbols == other.symbols
+    }
+
+    /// Whether a symbol of the document holds itself or nests too deep ([`SymbolBoxes::depth`]), from
+    /// the boxes of its `symbols`.
+    pub(crate) fn has_unmeasured_symbols(&self, symbols: &SymbolBoxes) -> bool {
+        *self.unmeasured_symbols.get_or_init(|| symbols.document().symbols.iter().any(|s| symbols.depth(&s.name).is_none()))
     }
 }
 
@@ -755,9 +766,20 @@ pub(crate) struct FxGeom {
     /// The node with its gradients moved along with its effects, when they move.
     pub(super) carried: Option<Arc<Node>>,
     pub(super) items: Vec<Option<ItemGeom>>,
-    /// Painted bounds for the document raster resolution, measured when object filters need them.
-    pub(super) painted_bounds: Option<(u64, Option<Rect>)>,
+    /// Painted bounds, measured when object filters need them, and what they were measured with.
+    pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
     pub(crate) stamp: u64,
+}
+
+/// What the painted bounds of a path are measured with besides the path and its effects.
+#[derive(Clone, PartialEq)]
+pub(super) struct PaintedWith {
+    /// The document's raster resolution, as bits.
+    pub(super) ppi: u64,
+    /// For a path with a brushed stroke, what its brush art is made from and shows, as
+    /// [`Renderer::brush_area`] compares them: the inputs of its rasters, whether strokes are trimmed
+    /// of their lobes, and the revision of the placed files read.
+    pub(super) brush_art: Option<(Inputs, (u64, u64))>,
 }
 
 /// One appearance item's own effected geometry, how its gradient follows those effects, and

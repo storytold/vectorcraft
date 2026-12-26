@@ -2590,54 +2590,7 @@ mod trace_limit_tests {
 mod cmyk_tests {
     use super::*;
 
-    fn session(cmyk: bool) -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        if cmyk {
-            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
-        }
-        s
-    }
-
-    /// Places `blob` as a `w` × `h` pixel image at the origin, selected, and gives its id.
-    fn place(s: &mut Session, blob: ImageBlob, w: u32, h: u32) -> NodeId {
-        s.edit("img", |d, sel| {
-            d.images.insert("img1".into(), blob);
-            let id = d.alloc_id();
-            let l = d.default_layer();
-            let image = ImageObject {
-                key: "img1".into(),
-                width: w,
-                height: h,
-                xf: craft_geom::Affine::IDENTITY,
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            d.insert(l, 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
-            sel.set([id]);
-            Ok(id)
-        })
-        .unwrap()
-    }
-
-    /// The solid fill colors of the paths Make and Expand traces with `params`.
-    fn traced_fills(s: &mut Session, params: Value) -> Vec<Color> {
-        let r = s.execute("imageTrace.makeAndExpand", &json!({ "params": params })).unwrap();
-        let g = s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).cloned().unwrap();
-        let mut fills = vec![];
-        g.walk(&mut |n| {
-            if let (NodeKind::Path { .. }, Some(c)) = (&n.kind, n.appearance.fill_paint().color()) {
-                fills.push(c);
-            }
-        });
-        fills
-    }
-
-    /// How far apart two display colors are, the largest difference of a channel (0 to 1).
-    fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
-        (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)
-    }
+    include!("../../tests/support/cmd/buildcmds/trace/cmyk_tests.rs");
 
     /// The two halves of [`halves`].
     const HALVES: [[u8; 4]; 2] = [[200, 40, 90, 255], [40, 90, 200, 255]];
@@ -2894,17 +2847,6 @@ mod cmyk_tests {
         assert_ne!(raced.sample_shown([204, 51, 26, 0]), current.sample_shown([204, 51, 26, 0]), "the sampler also rejects the stale table");
         assert_ne!(stable, current, "a completed replacement also invalidates old inputs");
         assert!(cms::unregister_icc(name));
-    }
-
-    /// A coordinate that is not a number has no sample, though the pixel readers would take it as 0.
-    #[test]
-    fn ignore_samples_need_finite_coordinates() {
-        let mut s = session(true);
-        let id = place(&mut s, three_inks(), 40, 20);
-        assert!(s.trace_ignore_sample(id, Point::new(0.0, 0.0)).is_some());
-        for pixel in [Point::new(f64::NAN, 0.0), Point::new(0.0, f64::NAN), Point::new(f64::INFINITY, 0.0)] {
-            assert_eq!(s.trace_ignore_sample(id, pixel), None, "{pixel:?}");
-        }
     }
 
     #[test]
@@ -3329,43 +3271,6 @@ mod cmyk_tests {
     }
 
     #[test]
-    fn a_trace_in_a_cmyk_document_fills_with_cmyk_colors() {
-        let mut s = session(true);
-        // A brick red inside the CMYK gamut, so its inks can show as it.
-        let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [180, 90, 70, 255] } else { [255; 4] });
-        place(&mut s, ImageBlob::new("image/png", art.encode_png()), 40, 40);
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
-        assert_eq!(fills.len(), 2, "{fills:?}");
-        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
-        // The red's inks show as the red that was traced.
-        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let red = [180.0 / 255.0, 90.0 / 255.0, 70.0 / 255.0];
-        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), red) < 0.05), "{fills:?}");
-    }
-
-    #[test]
-    fn an_rgb_image_in_a_cmyk_document_with_wide_gamut_rgb_fills_with_the_colors_it_shows_as() {
-        use vectorcraft_color::cms;
-        if !crate::tests::in_own_process(
-            "cmd::buildcmds::trace::cmyk_tests::an_rgb_image_in_a_cmyk_document_with_wide_gamut_rgb_fills_with_the_colors_it_shows_as",
-        ) {
-            return;
-        }
-        let mut s = session(true);
-        s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
-        let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [80, 140, 80, 255] } else { [255; 4] });
-        place(&mut s, ImageBlob::new("image/png", art.encode_png()), 40, 40);
-        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let green = [80.0 / 255.0, 140.0 / 255.0, 80.0 / 255.0];
-        // The document's RGB interpretation visibly differs from the source's display sRGB.
-        assert!(apart(cms.display_rgb(&Color::rgb8(80, 140, 80)), green) > 0.1);
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
-        assert!(!fills.is_empty());
-        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
-        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), green) < 0.05), "{fills:?} {green:?}");
-    }
-
-    #[test]
     fn applying_a_trace_separates_each_distinct_color_once_including_gradient_stops() {
         let mut s = session(true);
         let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [180, 90, 70, 255] } else { [255; 4] });
@@ -3411,39 +3316,6 @@ mod cmyk_tests {
         let rgb = session(false);
         assert!(crate::cmd::paint::StoreIn::document(&rgb.doc().unwrap().doc).is_none());
         assert_eq!(traced_color(None, None, &inks, [255, 0, 0]), Color::rgb8(255, 0, 0));
-    }
-
-    #[test]
-    fn a_cmyk_image_in_a_wide_gamut_rgb_document_fills_with_the_colors_it_shows_as() {
-        use vectorcraft_color::cms;
-        if !crate::tests::in_own_process(
-            "cmd::buildcmds::trace::cmyk_tests::a_cmyk_image_in_a_wide_gamut_rgb_document_fills_with_the_colors_it_shows_as",
-        ) {
-            return;
-        }
-        let mut s = session(false);
-        s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
-        let data = (0..800).flat_map(|i| if i % 40 < 20 { [0, 255, 255, 0] } else { [0, 0, 0, 0] }).collect();
-        place(&mut s, ImageBlob::cmyk_tiff(&Inks::new(40, 20, data).unwrap()).unwrap(), 40, 20);
-        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let red = cms.display_rgb(&Color::cmyk(0.0, 1.0, 1.0, 0.0));
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
-        assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
-        // The document's RGB is not display sRGB: the fill is converted into it, so it shows as
-        // the red the inks show as.
-        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), red) < 0.02), "{fills:?} {red:?}");
-    }
-
-    /// A 40 × 20 CMYK image: black of K alone, then cyan ink, then no ink, each 13 or 14 pixels wide.
-    fn three_inks() -> ImageBlob {
-        let data = (0..800)
-            .flat_map(|i| match i % 40 {
-                0..13 => [0, 0, 0, 255],
-                13..26 => [255, 0, 0, 0],
-                _ => [0, 0, 0, 0],
-            })
-            .collect();
-        ImageBlob::cmyk_tiff(&Inks::new(40, 20, data).unwrap()).unwrap()
     }
 
     /// CMYK fitting bounds the traced raster, retains source inks and reports the reduction when
@@ -3581,17 +3453,6 @@ mod cmyk_tests {
         assert_eq!(CMYK_FITS.with(std::cell::Cell::get), fits, "no raster is fitted after cancellation");
     }
 
-    #[test]
-    fn a_cmyk_image_in_a_cmyk_document_fills_with_its_own_inks() {
-        let mut s = session(true);
-        place(&mut s, three_inks(), 40, 20);
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
-        let (black, cyan, paper) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
-        assert!(fills.len() >= 2, "{fills:?}");
-        assert!(fills.contains(&black) && fills.contains(&cyan), "{fills:?}");
-        assert!(fills.iter().all(|c| [black, cyan, paper].contains(c)), "{fills:?}");
-    }
-
     /// Fractional swatch inks can display differently even when they round to identical ink bytes.
     #[test]
     fn fractional_cmyk_swatches_keep_distinct_display_keys() {
@@ -3705,47 +3566,6 @@ mod cmyk_tests {
         let fills = traced_fills(&mut s, params);
         assert!(!fills.is_empty());
         assert!(fills.iter().all(|c| *c == blue), "{fills:?}");
-    }
-
-    #[test]
-    fn a_cmyk_image_traces_as_its_inks_show() {
-        let mut s = session(false);
-        place(&mut s, three_inks(), 40, 20);
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
-        assert!(!fills.is_empty());
-        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let cyan = cms.display_rgb(&Color::cmyk(1.0, 0.0, 0.0, 0.0));
-        // The file's samples read as RGB without a profile make cyan ink 0, 255, 255.
-        assert!(apart(cyan, [0.0, 1.0, 1.0]) > 0.1, "{cyan:?}");
-        let shown: Vec<[f32; 3]> = fills.iter().map(|c| cms.display_rgb(c)).collect();
-        assert!(shown.iter().any(|&c| apart(c, cyan) < 0.02), "{shown:?} {cyan:?}");
-        assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
-    }
-
-    #[test]
-    fn a_cmyk_image_shown_through_its_embedded_profile_traces_as_it_shows() {
-        use vectorcraft_color::cms;
-        let mut s = session(true);
-        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
-        let data = (0..800).flat_map(|i| if i % 40 < 20 { [255, 0, 0, 0] } else { [0, 0, 0, 0] }).collect();
-        let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&Inks::new(40, 20, data).unwrap(), Some(&icc)).unwrap(), 40, 20);
-        s.edit("embedded", |d, _| {
-            d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
-            Ok(())
-        })
-        .unwrap();
-        let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let own = doc_cms.with_cmyk_icc(&icc).unwrap();
-        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
-        let shown = own.display_rgb(&cyan);
-        // The two profiles show cyan ink differently, so the test tells them apart.
-        assert!(apart(shown, doc_cms.display_rgb(&cyan)) > 0.03, "{shown:?}");
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
-        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
-        // The image's ink amounts mean other colors in the document's profile: the fill is the
-        // document's CMYK for the color the cyan shows as, not the image's cyan ink.
-        assert!(!fills.contains(&cyan), "{fills:?}");
-        assert!(fills.iter().any(|c| apart(doc_cms.display_rgb(c), shown) < 0.05), "{fills:?} {shown:?}");
     }
 
     #[test]
