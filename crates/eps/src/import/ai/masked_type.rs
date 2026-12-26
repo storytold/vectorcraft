@@ -1,21 +1,22 @@
 //! Objects in the art of opacity masks, which [`vectorcraft_doc::Document::node`] doesn't find: where
 //! they are, putting other art in their place, and taking them out. [`super::WarpedType`] settles warped
-//! type in masks, and type with dashes aligned to corners there, with these. Mask art that several
-//! objects share stays shared.
+//! type in masks, type with dashes aligned to corners there, and the other objects there that are checked
+//! against their drawn looks, with these. Mask art that several objects share stays shared.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{MAX_DEPTH, Node, NodeId};
+use vectorcraft_doc::{MAX_DEPTH, Node, NodeId, NodeKind};
 
-use super::envelope::can_go;
+use super::envelope::{can_go, mask_for, take_place};
 use super::with_parts;
+use crate::import::native::compare::{non_printing_in, on_page};
 
 /// An object in the art of an opacity mask ([`objects_in_masks`]).
 pub(super) struct InMask {
     pub(super) node: Node,
     /// Whether the document shows it: the masked object shows, its mask isn't disabled, and nothing
-    /// around the object in the mask is hidden.
+    /// around the object in the mask is hidden or at 0% opacity ([`Around::draws`]).
     pub(super) shown: bool,
     /// How deep it is in the document, where art that several objects share is the deepest.
     pub(super) depth: usize,
@@ -28,15 +29,64 @@ pub(super) struct InMask {
     pub(super) can_go: bool,
 }
 
+/// What is around an object, as far as whether the page draws the object goes ([`Self::draws`]).
+#[derive(Clone, Copy)]
+pub(super) struct Around {
+    /// Whether the page draws the layers here that don't print ([`on_page`]).
+    non_printing: bool,
+    /// Whether an object here knocks out what is below it, at 0% opacity too unless its opacity defines the
+    /// shape it knocks out ([`Node::knockout_shape`]).
+    knockout: bool,
+    /// Whether an object at 0% opacity can also show here by its shape as it clips, or is somewhere in what
+    /// clips, in something other than a group or a layer, or in one with fills, strokes or effects of its own.
+    shapes: bool,
+}
+
+impl Around {
+    /// Around the root of a mask's art. The canvas draws it whether it is visible or not.
+    const MASK: Self = Self { non_printing: true, knockout: false, shapes: false };
+
+    /// Around the layers of a document whose page draws those that don't print where `non_printing`.
+    pub(super) fn layers(non_printing: bool) -> Self {
+        Self { non_printing, knockout: false, shapes: false }
+    }
+
+    /// Around the child `at` of `n`, itself with this around it.
+    pub(super) fn child(self, n: &Node, at: usize) -> Self {
+        let unpainted = n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+        let plain = unpainted && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !(at == 0 && n.clips());
+        Self { non_printing: non_printing_in(n, self.non_printing), knockout: n.knockout.resolve(self.knockout), shapes: self.shapes || !plain }
+    }
+
+    /// Does the page draw `n`, one of the layers or an object on them, as far as its visibility, its
+    /// opacity and its layer settings go?
+    pub(super) fn draws(self, n: &Node) -> bool {
+        n.visible && on_page(n, self.non_printing) && self.paints(n)
+    }
+
+    /// Does `n` leave paint at its opacity, or its shape without any?
+    fn paints(self, n: &Node) -> bool {
+        // With Opacity & Mask Define Knockout Shape, an object at 0% knocks out nothing either.
+        n.opacity > 0.0 || self.knockout && !n.knockout_shape || self.shapes
+    }
+}
+
 /// The objects of `wanted` in the art of the opacity masks on `layers` and on the art kept `aside` (each
-/// with how deep it would be), by id. Nothing kept aside shows.
-pub(super) fn objects_in_masks(layers: &[Arc<Node>], aside: &[(usize, &mut Node)], wanted: &HashSet<NodeId>) -> HashMap<NodeId, InMask> {
+/// with how deep it would be), by id. Nothing kept aside shows, nor does what the page doesn't draw
+/// ([`Around::draws`], `non_printing` as in [`Around::layers`]).
+pub(super) fn objects_in_masks(
+    layers: &[Arc<Node>],
+    aside: &[(usize, &mut Node)],
+    wanted: &HashSet<NodeId>,
+    non_printing: bool,
+) -> HashMap<NodeId, InMask> {
     let mut find = Find { wanted, passed: HashMap::new(), found: HashMap::new() };
+    let around = Around::layers(non_printing);
     for l in layers {
-        find.node(l, l.visible, 1, false);
+        find.node(l, around.draws(l), 1, false, around);
     }
     for (depth, n) in aside {
-        find.node(n, false, *depth, false);
+        find.node(n, false, *depth, false, around);
     }
     find.found
 }
@@ -57,8 +107,8 @@ struct Find<'a> {
 
 impl Find<'_> {
     /// Looks through `n`, which shows or not (`shown`), is `depth` deep and is part of a mask's art or
-    /// not (`in_mask`).
-    fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool) {
+    /// not (`in_mask`), with `around` it.
+    fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool, around: Around) {
         if in_mask && self.wanted.contains(&n.id) {
             let root = || InMask { node: n.clone(), shown, depth, place: None, clips: false, can_go: true };
             let found = self.found.entry(n.id).or_insert_with(root);
@@ -68,7 +118,8 @@ impl Find<'_> {
             self.art(&mask.art, shown && !mask.disabled, depth + 1);
         }
         for (at, c) in n.children().into_iter().flatten().enumerate() {
-            self.node(c, shown && c.visible, depth + 1, in_mask);
+            let around = around.child(n, at);
+            self.node(c, shown && around.draws(c), depth + 1, in_mask, around);
             if in_mask && let Some(found) = self.found.get_mut(&c.id) {
                 (found.place, found.clips, found.can_go) = (Some((n.id, at)), at == 0 && n.clips(), can_go(n, at));
             }
@@ -76,15 +127,106 @@ impl Find<'_> {
     }
 
     /// Looks through mask art `art` once, and again only when it is on an object that shows after ones
-    /// that don't, or deeper than before. The canvas draws the art's root whether the root is shown or not.
+    /// that don't, or deeper than before. The canvas draws the art's root whether the root is visible or not.
     fn art(&mut self, art: &Arc<Node>, shown: bool, depth: usize) {
+        let shown = shown && Around::MASK.paints(art);
         let before = self.passed.get(&Arc::as_ptr(art)).copied();
         if before.is_none_or(|(showed, deepest)| (shown && !showed) || depth > deepest) {
             let (showed, deepest) = before.unwrap_or_default();
             self.passed.insert(Arc::as_ptr(art), (shown || showed, depth.max(deepest)));
-            self.node(art, shown, depth, true);
+            self.node(art, shown, depth, true, Around::MASK);
         }
     }
+}
+
+/// The objects with a drawn look in `looks` that are compared with it on their own: those that show in the
+/// art of an opacity mask on `layers` outside the other such objects. What such an object holds, in it or in
+/// its opacity mask, is compared as part of it there, but for a mask that its look takes too ([`mask_for`]).
+/// The masks on the parts of a compound path don't show: it is drawn as one path. Nor do those on what the
+/// page doesn't draw ([`Around::draws`], `non_printing` as in [`Around::layers`]).
+pub(super) fn compared_in_masks(layers: &[Arc<Node>], looks: &BTreeMap<NodeId, Node>, non_printing: bool) -> HashSet<NodeId> {
+    let mut outermost = Outermost { looks, passed: HashSet::new(), found: HashSet::new() };
+    let around = Around::layers(non_printing);
+    for l in layers.iter().filter(|l| around.draws(l)) {
+        outermost.node(l, false, around);
+    }
+    outermost.found
+}
+
+/// The search of [`compared_in_masks`].
+struct Outermost<'a> {
+    looks: &'a BTreeMap<NodeId, Node>,
+    /// The mask art passed so far, by its address.
+    passed: HashSet<*const Node>,
+    found: HashSet<NodeId>,
+}
+
+impl Outermost<'_> {
+    /// Looks through `n`, which shows and is part of a mask's art or not (`in_mask`), with
+    /// `around` it. The canvas draws the art's root whether the root is visible or not.
+    fn node(&mut self, n: &Node, in_mask: bool, around: Around) {
+        let look = self.looks.get(&n.id).filter(|_| in_mask);
+        let apart = look.is_none_or(|look| mask_for(n, look).is_some());
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| apart && !m.disabled && Around::MASK.paints(&m.art))
+            && self.passed.insert(Arc::as_ptr(&mask.art))
+        {
+            self.node(&mask.art, true, Around::MASK);
+        }
+        if look.is_some() {
+            self.found.insert(n.id);
+        } else if !matches!(n.kind, NodeKind::Compound { .. }) {
+            for (at, c) in n.children().into_iter().flatten().enumerate() {
+                let around = around.child(n, at);
+                if around.draws(c) {
+                    self.node(c, in_mask, around);
+                }
+            }
+        }
+    }
+}
+
+/// `n`, an object in a mask's art, with `looks` in the place of the objects with their ids that it and its
+/// masks hold; `None` when they hold none.
+pub(super) fn with_looks_in(n: &Node, looks: &mut HashMap<NodeId, Node>) -> Option<Node> {
+    if looks.is_empty() {
+        return None;
+    }
+    let mut replace = Replace { looks: std::mem::take(looks), gone: HashSet::new(), done: HashMap::new() };
+    let placed = replace.parts(n, true);
+    *looks = replace.looks;
+    placed
+}
+
+/// Puts each of `looks` in the place of the object with its id in `n`, or of `n` itself where `whole`, with
+/// what the object keeps ([`take_place`]), and returns how many it put in. `n` is a copy with ids of its
+/// own, which shares no art and is `depth` deep in the document. An object whose place takes no other
+/// ([`can_go`]), or whose look would go past the depth limit there ([`fits`]), stays, and one that an object
+/// replaced here held is gone with it.
+pub(super) fn put_looks_in(n: &mut Node, whole: bool, looks: &mut HashMap<NodeId, Node>, depth: usize) -> usize {
+    if looks.is_empty() || depth > MAX_DEPTH {
+        return 0;
+    }
+    let mut put = 0;
+    if let Some(mut look) = looks.remove(&n.id).filter(|look| whole && fits(look, depth)) {
+        take_place(&mut look, n);
+        look.id = n.id;
+        // The mark is the mask's.
+        if n.extras().compact_unlinked_mask {
+            look.extras_mut().compact_unlinked_mask = true;
+        }
+        *n = look;
+        put = 1;
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        put += put_looks_in(Arc::make_mut(&mut mask.art), true, looks, depth + 1);
+    }
+    for at in 0..n.children().map_or(0, Vec::len) {
+        let goes = can_go(n, at);
+        if let Some(c) = n.children_mut().and_then(|c| c.get_mut(at)) {
+            put += put_looks_in(Arc::make_mut(c), goes, looks, depth + 1);
+        }
+    }
+    put
 }
 
 /// Puts `looks` in the place of the objects with their ids in the art of the opacity masks on
@@ -171,7 +313,7 @@ impl Replace {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::{NodeKind, OpacityMask, TextObject};
+    use vectorcraft_doc::{OpacityMask, TextObject};
 
     use super::*;
 
@@ -200,7 +342,7 @@ mod tests {
         let shown = masked(group(11, vec![]), &art, false);
         let wanted = HashSet::from([NodeId(2), NodeId(31)]);
         let find = |layers: &[Arc<Node>], aside: &[(usize, &mut Node)]| {
-            let mut found: Vec<(u64, bool)> = objects_in_masks(layers, aside, &wanted).into_iter().map(|(id, o)| (id.0, o.shown)).collect();
+            let mut found: Vec<(u64, bool)> = objects_in_masks(layers, aside, &wanted, false).into_iter().map(|(id, o)| (id.0, o.shown)).collect();
             found.sort_unstable();
             found
         };
@@ -222,7 +364,7 @@ mod tests {
         let object = |id| masked(group(id, vec![]), &art, false);
         let deep = || group(13, vec![group(12, vec![object(11)])]);
         let depth = |children: Vec<Node>, aside: &[(usize, &mut Node)]| {
-            objects_in_masks(&[Arc::new(group(20, children))], aside, &HashSet::from([NodeId(2)]))[&NodeId(2)].depth
+            objects_in_masks(&[Arc::new(group(20, children))], aside, &HashSet::from([NodeId(2)]), false)[&NodeId(2)].depth
         };
         assert_eq!(depth(vec![object(10)], &[]), 3);
         assert_eq!(depth(vec![object(10), deep()], &[]), 5);
