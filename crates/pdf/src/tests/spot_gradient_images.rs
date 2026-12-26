@@ -187,6 +187,28 @@ fn a_dithered_spot_gradient_named_for_a_process_plate_keeps_that_plate() {
     assert!(off <= 1.5 + 1e-3, "{off} levels from the gradient");
 }
 
+/// A dithered gradient of a spot ink, one named for a process plate and a process color is an image
+/// in the spot ink and the process inks, the tint of the ink named for a plate on that plate.
+#[test]
+fn a_dithered_gradient_with_an_ink_named_for_a_process_plate_keeps_the_other_plates() {
+    let swatch = Swatch { name: "Cyan".into(), paint: Paint::solid(GOLD), global: true, spot: true };
+    let stops = vec![
+        gold(0.0, 1.0),
+        GradientStop { swatch: Some(swatch.name.clone()), tint: 0.6, ..GradientStop::new(0.5, GOLD.tinted(0.6)) },
+        GradientStop::new(1.0, Color::cmyk(0.6, 0.4, 0.0, 0.0)),
+    ];
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(dithered(GradientKind::Linear, stops))));
+    let report = exported(Appearance::basic(fill, Paint::None, 0.0), json!({}), vec![swatch]);
+    let image = kept(&report, "Gold, Cyan spot and process");
+    assert_eq!(image.inks, ["Cyan", "Magenta", "Gold"]);
+    let cyan = off(&image.row(0, 50), |t| 0.6 * (2.0 * t).min(1.0));
+    let magenta = off(&image.row(1, 50), |t| 0.4 * (2.0 * t - 1.0).max(0.0));
+    let gold = off(&image.row(2, 50), |t| (1.0 - 2.0 * t).max(0.0));
+    for (ink, off) in [("Cyan", cyan), ("Magenta", magenta), ("Gold", gold)] {
+        assert!(off <= 1.5 + 1e-3, "{ink}: {off} levels from the gradient");
+    }
+}
+
 /// A dithered gradient from a spot ink to a process color is an image in the two inks, each with its
 /// own tints: at both ends and in the middle, neither ink takes from the other.
 #[test]

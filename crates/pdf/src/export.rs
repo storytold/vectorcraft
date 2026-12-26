@@ -124,8 +124,9 @@ pub(crate) struct Exporter<'a> {
     /// gradient of several inks has no DeviceN space ([`Self::spot_stops`]).
     calculators: bool,
     /// While opacity mask art, a gradient along or across a stroke, or a composite print job is
-    /// written: a gradient or mesh that mixes a spot ink with colors written in RGB or Lab keeps
-    /// those as they show, without the ink ([`Self::spot_stops`]).
+    /// written: a gradient or mesh that mixes a spot ink with colors written in RGB or Lab, or with a
+    /// spot ink named for a process plate, keeps those as they show, without the ink
+    /// ([`Self::spot_stops`]).
     pub(crate) shown_colors: bool,
     /// Images may have 16 bits a sample (PDF 1.5 and later); in earlier files they are written at
     /// 8 bits ([`embed`]).

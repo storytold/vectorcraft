@@ -172,6 +172,33 @@ fn registration_writes_the_image_in_every_ink() {
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
 }
 
+/// An image colorized with a spot swatch named for a process plate is in that process ink, and
+/// Registration writes such a swatch on that plate alone, beside the other spot inks. A composite
+/// print job keeps the swatch's own color.
+#[test]
+fn a_spot_swatch_named_for_a_process_plate_writes_the_image_in_that_ink() {
+    let orange = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+    let named = |colorize: Paint| {
+        let mut d = doc(ColorMode::Cmyk, Some(colorize));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(orange), global: true, spot: true });
+        d
+    };
+    let d = named(Paint::Solid { color: orange.tinted(0.5), swatch: Some("Cyan".into()), tint: 0.5 });
+    let cyan = ("DeviceN".to_string(), vec!["Cyan".to_string()], true);
+    let found = images(&pdf(&d));
+    assert!(found.contains(&cyan), "{found:?}");
+    let job = print(&d, &PrintOptions { colors: DocumentColors::Profile, uncompressed: true, ..Default::default() }).unwrap();
+    let found = images(&job.bytes);
+    assert!(found.iter().any(|(_, _, masked)| *masked), "composite print: {found:?}");
+    assert!(!found.iter().any(|(space, _, _)| space == "DeviceN"), "composite print: {found:?}");
+
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let found = images(&pdf(&named(all)));
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+    assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+}
+
 /// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an
 /// image in a spot color, in Registration or in an overprinting color is written in process colors,
 /// looks as on the canvas and comes with a warning when it loses an ink or its overprint.

@@ -27,6 +27,12 @@ fn clamp_tint(tint: f32) -> f32 {
     if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// The process ink that a spot swatch named `name` prints as: one named exactly like a process
+/// plate prints on that plate ([`vectorcraft_doc::inks::inks`]).
+pub(super) fn process_ink(name: &str) -> Option<Process> {
+    Process::ALL.into_iter().find(|p| p.name() == name)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Components allocated for DeviceN point/stop coverage on this thread.
@@ -392,11 +398,24 @@ impl Exporter<'_> {
     }
 
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
-    /// it) as tints of that ink ([`Self::one_ink_stops`]), a Separation shading. A gradient that
-    /// mixes a spot ink with other colors gets [`Self::device_n_stops`]. `None` for gradients
-    /// without a spot ink that prints ([`Self::printed_spot`]).
+    /// it) as tints of that ink ([`Self::one_ink_stops`]), a Separation shading. An ink named for a
+    /// process plate is written as that process ink, so it shows as [`Self::spot_image`] and
+    /// [`Self::device_n_inks`] write it, except in PDF/A and where the file keeps the colors shown
+    /// ([`Self::shown_colors`]). A gradient that mixes a spot ink with other colors gets
+    /// [`Self::device_n_stops`]. `None` for gradients without a spot ink that prints
+    /// ([`Self::printed_spot`]).
     fn spot_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops<krilla::color::Color>> {
         if let Some((ink, stops)) = self.one_ink_stops(g, MAX_INK_TINTS) {
+            if let Some(plate) = process_ink(ink)
+                && self.calculators
+                && !self.shown_colors
+            {
+                // Without a solid color, the swatch is no ink.
+                self.spot_ink(ink)?;
+                let space = DeviceNSpace::new([Colorant::Process(plate)])?;
+                let shade = |t| krilla::color::device_n::Color::new_f32(vec![t], space.clone()).map(krilla::color::Color::from);
+                return stops.into_iter().map(|(o, t, a)| Some((o, shade(t)?, a))).collect();
+            }
             let space = self.separation(ink)?;
             return Some(stops.into_iter().map(|(o, t, a)| (o, SepColor::new_f32(t, space.clone()).into(), a)).collect());
         }
@@ -451,9 +470,11 @@ impl Exporter<'_> {
     /// tint for each ink. Midpoints are explicit stops (the tints and opacity there are halfway);
     /// a Perceptual gradient gets the stops on its curve, of at most `most`
     /// ([`vectorcraft_color::Gradient::ink_mixes`]). Paper white adds no ink; a spot stop with
-    /// process plates ([`vectorcraft_color::GradientStop::plates`]) prints them too. An RGB or
-    /// Lab stop is separated into the process inks, with a warning unless the Output settings write
-    /// it in CMYK, and a CMYK stop keeps its inks where they convert it to RGB.
+    /// process plates ([`vectorcraft_color::GradientStop::plates`]) prints them too. A spot ink
+    /// named for a process plate ([`process_ink`]) is that process ink, its tint layered over the
+    /// stop's amount of it ([`vectorcraft_doc::inks::stop_inks`]). An RGB or Lab stop is separated
+    /// into the process inks, with a warning unless the Output settings write it in CMYK, and a CMYK
+    /// stop keeps its inks where they convert it to RGB.
     /// Only the stops that color something that draws
     /// ([`vectorcraft_color::Gradient::drawn_stops`]) name inks: the others are written with no
     /// ink. `None`, with a warning, in a PDF/A file, for a stop written in RGB or Lab where the
@@ -467,7 +488,7 @@ impl Exporter<'_> {
     ) -> Option<(DeviceNSpace, InkStops<C>)> {
         if !self.device_n_keeps(g) {
             self.warn(if self.calculators {
-                "gradients and gradient meshes mixing a spot color with colors written in RGB or Lab lose the spot ink in opacity masks, along or across strokes, and in composite print jobs"
+                "gradients and gradient meshes mixing a spot color with colors written in RGB or Lab, or with a spot color named for a process ink, lose the spot ink in opacity masks, along or across strokes, and in composite print jobs"
             } else {
                 "gradients and gradient meshes mixing a spot color with other colors are exported without the spot ink in PDF/A files"
             });
@@ -479,12 +500,19 @@ impl Exporter<'_> {
         }
         let drawn = g.drawn_stops();
         const INCOMPATIBLE_INKS: &str = "gradients whose spot inks can't share a DeviceN color space are exported without the spot inks";
-        // Each spot ink: its swatch's name, then its colorant name and CMYK equivalent.
+        // Each spot ink with a plate of its own: its swatch's name, then its colorant name and CMYK
+        // equivalent.
         let mut spots: Vec<(&str, (String, [f32; 4]))> = Vec::new();
         for (s, &d) in g.stops.iter().zip(&drawn) {
-            if let Some(n) = self.printed_spot(s, d)
-                && !spots.iter().any(|(m, _)| *m == n)
-            {
+            let Some(n) = self.printed_spot(s, d) else {
+                continue;
+            };
+            if process_ink(n).is_some() {
+                // Without a solid color, the swatch is no ink.
+                doc.swatch(n)?.paint.color()?;
+                continue;
+            }
+            if !spots.iter().any(|(m, _)| *m == n) {
                 if spots.len() == self.most_colorants {
                     self.warn(INCOMPATIBLE_INKS);
                     return None;
@@ -494,15 +522,19 @@ impl Exporter<'_> {
         }
         // Determine process inks with fixed-size storage. Validate the colorant set before
         // allocating coverage that grows with its size, especially for large meshes.
+        let cms = vectorcraft_color::cms::active();
         let mut separated = false;
         let mut inks: Vec<[f32; 4]> = Vec::with_capacity(g.stops.len());
         for (s, &d) in g.stops.iter().zip(&drawn) {
             let mut v = [0.0; 4];
             match spot_of(doc, s) {
                 _ if !d => {}
+                Some(n) if process_ink(n).is_some() => {
+                    v = vectorcraft_doc::inks::stop_inks(doc, &cms, &s.color, Some((n, s.tint)), s.plates, self.intent).cmyk;
+                }
                 Some(_) => {
                     if let Some(p) = s.plates {
-                        v[..4].copy_from_slice(&p.map(|t| t.clamp(0.0, 1.0)));
+                        v = p.map(|t| t.clamp(0.0, 1.0));
                     }
                 }
                 None if self.paper_stop(s) => {}
@@ -863,8 +895,12 @@ impl Exporter<'_> {
 
     /// Is stop `s` of a spot gradient written in inks where the file keeps the colors shown
     /// ([`Self::shown_colors`]): is it linked to a spot swatch, paper white
-    /// ([`Self::paper_stop`]) or written in CMYK or gray?
+    /// ([`Self::paper_stop`]) or written in CMYK or gray? One that prints a spot swatch named for a
+    /// process plate isn't, since that process ink can show another color than the swatch.
     fn ink_stop(&self, s: &vectorcraft_color::GradientStop) -> bool {
+        if self.printed_spot(s, true).is_some_and(|n| process_ink(n).is_some()) {
+            return false;
+        }
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         s.swatch.as_deref().is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot))
             || self.paper_stop(s)
@@ -928,8 +964,8 @@ impl Exporter<'_> {
         let (space, stops) = match self.one_ink_stops(gr, MAX_INK_IMAGE_STOPS) {
             Some((ink, stops)) => {
                 let (name, f) = self.spot_ink(ink)?;
-                let colorant = match vectorcraft_color::cms::PROCESS_PLATES.iter().position(|&plate| plate == name.as_str()) {
-                    Some(i) => Colorant::Process(Process::ALL[i]),
+                let colorant = match process_ink(&name) {
+                    Some(plate) => Colorant::Process(plate),
                     None => Colorant::Spot { name, alternate: cmyk::Color::new_f32(f[0], f[1], f[2], f[3]) },
                 };
                 let space = DeviceNSpace::new([colorant])?;
