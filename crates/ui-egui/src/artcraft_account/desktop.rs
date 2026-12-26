@@ -21,8 +21,9 @@ use craft::artcraft_account::{
     SessionCheck, SignInStore, StillOpen, SuiteStore, WaitState, WebPage as Address,
 };
 use craft::artcraft_ui::{
-    Account, AccountAction, AccountName, AccountNotices, AccountPage, Approval, Balance, IdentityDialog, Installation, LastBalance, PermissionRow,
-    SignInDialog, SignInProblem, SignInRequest, SignInStage, SignOutDialog, SignOutRequest, SignedIn, SignedOut, UserCode, WaitTrouble, WebPage,
+    Account, AccountAction, AccountName, AccountNotices, AccountPage, Approval, ArtCraftWords, Balance, IdentityDialog, Installation, LastBalance,
+    PermissionRow, SignInDialog, SignInProblem, SignInRequest, SignInStage, SignOutDialog, SignOutRequest, SignedIn, SignedOut, UserCode,
+    WaitTrouble, WebPage,
 };
 use craft::i18n::{DateTime, TimeZone};
 use craft::suite_account::{Keychain, Store, TokenStore};
@@ -31,6 +32,7 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::dialog::{DialogHost, DialogId, DialogResult, PromptChoice, StandardPrompt};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::runtime::env::Env;
 use egui::{Context, Ui};
 use sha2::{Digest as _, Sha256};
 
@@ -1598,19 +1600,30 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
     }
     match action {
         AccountAction::SignIn => begin_sign_in(app, nested, ctx, false),
-        AccountAction::UseAnother if crate::artcraft_generate::unfinished(app).0 => {
-            if app.artcraft_account.switching.is_none() {
-                let question = StandardPrompt::custom(tl!("Use another ArtCraft account?"))
-                    .paragraph(tl!(
+        AccountAction::UseAnother => {
+            let (making, not_private) = crate::artcraft_generate::unfinished(app);
+            if app.artcraft_account.switching.is_some() {
+                return None;
+            }
+            if !making && not_private == 0 {
+                begin_sign_in(app, nested, ctx, true);
+            } else {
+                let mut question = StandardPrompt::custom(tl!("Use another ArtCraft account?"));
+                if making {
+                    question = question.paragraph(tl!(
                         "A picture is still being made. If ArtCraft has the request, the picture will finish, and you can get it after you sign in to this account again. A request that has not gone out is stopped."
-                    ))
+                    ));
+                }
+                if not_private > 0 {
+                    question = question.paragraph(Env::of_root(ctx).words::<ArtCraftWords>().left_visible.clone());
+                }
+                let question = question
                     .button(PromptChoice::Proceed, tl!("Continue"))
                     .button(PromptChoice::Cancel, tl!("Cancel"))
                     .instance("artcraft-use-another");
                 app.artcraft_account.switching = Some(nested.open(question));
             }
         }
-        AccountAction::UseAnother => begin_sign_in(app, nested, ctx, true),
         AccountAction::SignOut => {
             if app.artcraft_account.sign_out.is_none() {
                 let running = crate::artcraft_generate::unfinished(app).0;
@@ -1683,6 +1696,9 @@ pub(crate) fn read_when_due(app: &mut VectorcraftApp, ctx: &Context, place: Plac
     let unknown = runtime.account.is_none() && !runtime.unread;
     if person && !saving && !locked && (unknown || (rested && (opened || back))) {
         start_reading(app, ctx, false);
+    }
+    if person && place == Place::Page && (opened || back) {
+        crate::artcraft_generate::read_again(app, ctx);
     }
 }
 
