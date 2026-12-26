@@ -278,7 +278,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     s.push_str(PS_HEADER);
     s.push('\n');
     let _ = writeln!(s, "%%Creator: VectorCraft {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", latin_string(&title));
+    ps::push_comment(&mut s, "%%Title: ", &latin_string(&title));
     if let Some(t) = o.created {
         let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({mo}/{d}/{y:04}) ({h:02}:{mi:02})");
@@ -290,17 +290,20 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     s.push('\n');
     s.push_str("%%DocumentProcessColors: Cyan Magenta Yellow Black\n");
     for (i, (name, _)) in w.spots.iter().enumerate() {
-        let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%DocumentCustomColors: " } else { ps::MORE }, &latin_string(name));
     }
+    let color = |values: &[f32], name: &str| {
+        let mut color = String::new();
+        for v in values {
+            ps::push_nums(&mut color, &[f64::from(*v)]);
+        }
+        color + &latin_string(name)
+    };
     for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
-        s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &full.cmyk.map(f64::from));
-        let _ = writeln!(s, "{}", latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%CMYKCustomColor: " } else { ps::MORE }, &color(&full.cmyk, name));
     }
     for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
-        s.push_str(if i == 0 { "%%RGBCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &rgb.map(f64::from));
-        let _ = writeln!(s, "{}", latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%RGBCustomColor: " } else { ps::MORE }, &color(&rgb, name));
     }
     for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
         let _ = writeln!(s, "{} {name}", if i == 0 { "%%DocumentFonts:" } else { "%%+" });

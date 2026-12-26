@@ -23,15 +23,100 @@ VCdict begin
 end
 ";
 
-/// The most characters of a comment line, without its line end (Document Structuring Conventions,
-/// version 3.0, section 3).
-pub(crate) const MAX_COMMENT: usize = 255;
+/// The most characters of a line, without its line end (Document Structuring Conventions, version
+/// 3.0, section 3).
+pub(crate) const MAX_LINE: usize = 255;
 
 /// The comment line `key` with `text` as its string, without the line end: `text` is cut between two
-/// characters to a line of [`MAX_COMMENT`].
+/// characters to a line of [`MAX_LINE`].
 pub(crate) fn comment(key: &str, text: &str) -> String {
-    let limit = NameLimit { bytes: usize::MAX, escaped: MAX_COMMENT.saturating_sub(key.len() + 2) };
+    let limit = NameLimit { bytes: usize::MAX, escaped: MAX_LINE.saturating_sub(key.len() + 2) };
     format!("{key}{}", string(limit.cut(text)))
+}
+
+/// The start of a line that continues the comment above it.
+pub(crate) const MORE: &str = "%%+ ";
+
+/// The most characters an escape in a PostScript string takes (`\351`).
+const MAX_ESCAPE: usize = 4;
+
+/// The fewest characters of a line that [`push_comment`] continues on the next one.
+pub(crate) const FULL_LINE: usize = MAX_LINE + 1 - MAX_ESCAPE;
+
+/// Append the comment `key` with `value`, whose characters are printable ASCII. A value past the end
+/// of the line goes on in [`MORE`] lines (DSC 3.0, section 5.2), broken anywhere but in the escapes
+/// of its strings, so that no line is past [`MAX_LINE`] and the lines together hold all of it.
+pub(crate) fn push_comment(s: &mut String, key: &str, value: &str) {
+    let (mut head, mut rest) = (key, value);
+    loop {
+        let room = MAX_LINE - head.len();
+        let mut end = 0;
+        while end < rest.len() {
+            let step = match rest.as_bytes().get(end..end + 2) {
+                Some([b'\\', b'0'..=b'7']) => MAX_ESCAPE,
+                Some([b'\\', _]) => 2,
+                _ => 1,
+            };
+            if end + step > room {
+                break;
+            }
+            end += step;
+        }
+        let (line, more) = rest.split_at(end);
+        s.push_str(head);
+        s.push_str(line);
+        s.push('\n');
+        if more.is_empty() {
+            return;
+        }
+        (head, rest) = (MORE, more);
+    }
+}
+
+/// `program` with each line past [`MAX_LINE`] broken at spaces between its tokens. Strings and
+/// comments are left whole, and so is a token past the limit. Every string of `program` ends on the
+/// line it starts on.
+pub(crate) fn fold_lines(program: String) -> String {
+    if program.lines().all(|l| l.len() <= MAX_LINE) {
+        return program;
+    }
+    let mut out = String::with_capacity(program.len());
+    for line in program.split_inclusive('\n') {
+        push_folded(&mut out, line);
+    }
+    out
+}
+
+/// Append `line`, with its line end, as [`fold_lines`] breaks it.
+fn push_folded(out: &mut String, line: &str) {
+    let text = line.strip_suffix('\n').unwrap_or(line);
+    // Where the line being filled starts, and the last space it can end at.
+    let (mut start, mut space) = (0, None);
+    let (mut depth, mut escaped) = (0usize, false);
+    if text.len() > MAX_LINE {
+        // The end of the text ends its last token.
+        for (at, b) in text.bytes().chain([b' ']).enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if depth > 0 => escaped = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'%' if depth == 0 => break,
+                b' ' if depth == 0 => {
+                    if at - start > MAX_LINE
+                        && let Some(end) = space
+                    {
+                        out.push_str(&line[start..end]);
+                        out.push('\n');
+                        start = end + 1;
+                    }
+                    space = Some(at);
+                }
+                _ => {}
+            }
+        }
+    }
+    out.push_str(&line[start..]);
 }
 
 /// Decimals numbers are written with where the art isn't enlarged, as [`num`] writes them.
@@ -211,7 +296,42 @@ pub(crate) use vectorcraft_render::encode::tiff::packbits;
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii85, ascii85_decode, num, push_num_places};
+    use super::{ascii85, ascii85_decode, fold_lines, num, push_comment, push_num_places};
+
+    #[test]
+    fn long_program_lines_break_between_tokens() {
+        // 251 characters, a space and 3 more fill a line.
+        let full = format!("{} def", "a".repeat(251));
+        assert_eq!(fold_lines(format!("q\n{full}\nQ\n")), format!("q\n{full}\nQ\n"));
+        assert_eq!(fold_lines(format!("{full} Q\nq")), format!("{full}\nQ\nq"));
+        assert_eq!(fold_lines(format!("b c {full} d")), format!("b c {}\ndef d", "a".repeat(251)));
+        // The spaces of a string, one with escaped and nested parentheses included, stay.
+        let string = format!(r"(\({}\\ (in a string) )", "b ".repeat(100));
+        assert_eq!(fold_lines(format!("{string} cvn {string} cvn {string}\n")), format!("{string} cvn\n{string} cvn\n{string}\n"));
+        // A token past the limit is alone on its line, and a comment is whole.
+        let long = "c".repeat(300);
+        assert_eq!(fold_lines(format!("1 {long} 2 3\n")), format!("1\n{long}\n2 3\n"));
+        let comment = format!("%%Title: ({})\n", "d ".repeat(200));
+        assert_eq!(fold_lines(comment.clone()), comment);
+    }
+
+    #[test]
+    fn long_comments_go_on_between_the_escapes_of_their_strings() {
+        let written = |value: &str| {
+            let mut s = String::new();
+            push_comment(&mut s, "%%For: ", value);
+            s
+        };
+        let fits = "e".repeat(248);
+        assert_eq!(written(&fits), format!("%%For: {fits}\n"));
+        assert_eq!(written(&format!("{fits}fg")), format!("%%For: {fits}\n%%+ fg\n"));
+        for (escape, before) in [(r"\351", 245), (r"\\", 247), (r"\(", 247)] {
+            let start = "e".repeat(before);
+            assert_eq!(written(&format!("{start}{escape}351")), format!("%%For: {start}\n%%+ {escape}351\n"), "{escape}");
+        }
+        // The lines after the first hold 251 characters each.
+        assert_eq!(written(&"h".repeat(248 + 251 + 1)), format!("%%For: {}\n%%+ {}\n%%+ h\n", "h".repeat(248), "h".repeat(251)));
+    }
 
     #[test]
     fn shared_writer_preserves_vcdict_path_and_operands() {

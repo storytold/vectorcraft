@@ -1332,6 +1332,54 @@ fn dotted_strokes_are_written_as_their_dots_with_a_warning() {
     assert!(text.matches("\nf\n").count() >= 5, "a filled dot for each dash: {text}");
 }
 
+/// A longer author, title or ink name goes on in `%%+` lines, and the reader joins them.
+#[test]
+fn long_authors_titles_and_ink_names_go_on_in_header_lines_of_255_characters() {
+    let long = |start: &str| format!("{start}{}end", " Zo\u{eb} (R&D) \\".repeat(40));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.metadata.author = long("Author");
+    let ink = |name: String| Swatch { name, paint: solid(Color::cmyk(0.25, 0.5, 0.75, 0.125)), global: true, spot: true };
+    doc.swatches.extend([ink(long("First")), ink(long("Second"))]);
+    let options = AiEditingOptions { title: long("Title"), ..opts() };
+    let program = String::from_utf8(export_ai_editing(&doc, &options).unwrap().program).unwrap().replace("\r\n", "\n");
+    let (header, _) = program.split_once("%%EndComments\n").unwrap();
+    let past: Vec<&str> = header.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(past, Vec::<&str>::new());
+    let whole = header.replace("\n%%+ ", "");
+    let written = |start: &str| format!("({start}{}end)", r" Zo\303\253 \(R&D\) \\".repeat(40));
+    let [first, second] = [written("First"), written("Second")];
+    for comment in [
+        format!("%%For: {} ()\n", written("Author")),
+        format!("%%Title: {}\n", written("Title")),
+        format!("%%DocumentCustomColors: {first}{second}\n"),
+        format!("%%CMYKCustomColor: 0.25 0.5 0.75 0.125 {first}0.25 0.5 0.75 0.125 {second}\n"),
+    ] {
+        assert!(whole.contains(&comment), "missing {comment:?} in\n{header}");
+    }
+    let read = read_back(&doc);
+    assert_eq!(read.metadata.author, doc.metadata.author);
+    for name in [long("First"), long("Second")] {
+        assert_eq!(read.swatch(&name).map(|s| s.spot), Some(true), "{name}");
+    }
+}
+
+/// `%AI5_OpenViewLayers` has a digit for each layer: a line holds those of 234.
+#[test]
+fn the_views_of_more_layers_than_a_line_holds_are_left_out() {
+    for (layers, written) in [(234, true), (235, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        while doc.layers.len() < layers {
+            let layer = Node::layer(doc.alloc_id(), "More", LayerColor::Preset(1));
+            doc.layers.push(Arc::new(layer));
+        }
+        let text = program(&doc);
+        assert!(text.contains(&format!("%AI5_NumLayers: {layers}\n")), "{text}");
+        let views = format!("%AI5_OpenViewLayers: {}\n", "7".repeat(layers));
+        assert_eq!(text.contains(&views), written, "{layers} layers");
+        assert_eq!(text.contains("%AI5_OpenViewLayers"), written, "{layers} layers");
+    }
+}
+
 #[test]
 fn hidden_layers_open_hidden() {
     let mut doc = sample();

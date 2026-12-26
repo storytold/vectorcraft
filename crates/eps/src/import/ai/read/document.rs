@@ -1212,6 +1212,7 @@ impl<'a> Reader<'a> {
         let mut outer = Reader::new(ps.get(..end).unwrap_or_default());
         outer.names = obj::Names::new(names);
         let _ = outer.run();
+        outer.end_open_comment();
         outer
     }
 }

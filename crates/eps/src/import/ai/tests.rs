@@ -3891,6 +3891,58 @@ fn the_header_gives_the_author_and_custom_colors() {
     assert!(plain.swatches.iter().all(|s| !s.name.starts_with("Ink")));
 }
 
+/// A string that a full header line doesn't end goes on in the `%%+` lines after it, wherever its
+/// line ends.
+#[test]
+fn header_strings_go_on_in_continuation_lines() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    for shift in 0..12 {
+        let long = |start: &str| format!("{start}{}{}end", "x".repeat(shift), " Zo\u{eb} (R&D) \\".repeat(40));
+        let (author, first, second, third) = (long("Author"), long("First"), long("Second"), long("Third"));
+        let string = |s: &str| crate::ps::bytes(s.as_bytes());
+        let mut header = String::new();
+        for (key, value) in [
+            ("%%For: ", format!("{} ()", string(&author))),
+            ("%%CMYKCustomColor: ", format!("0 1 0 0 {}", string(&first))),
+            ("%%+ ", format!("0 0 1 0 {}", string(&second))),
+            ("%%RGBCustomColor: ", format!("1 0.5 0 {}", string(&third))),
+            ("%%+ ", "0 0.5 1 (Short)".to_string()),
+        ] {
+            crate::ps::push_comment(&mut header, key, &value);
+        }
+        let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.metadata.author, author, "{shift}");
+        for (name, color) in [
+            (first.as_str(), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+            (second.as_str(), Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+            (third.as_str(), Color::rgb(1.0, 0.5, 0.0)),
+            ("Short", Color::rgb(0.0, 0.5, 1.0)),
+        ] {
+            assert_eq!(r.doc.swatch(name).map(|s| (s.paint.color(), s.spot)), Some((Some(color), true)), "{shift}: {name}");
+        }
+    }
+}
+
+/// A header string that no line ends is left out, without the comments after it.
+#[test]
+fn header_strings_without_an_end_are_left_out() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let open = format!("%%CMYKCustomColor: 0 1 0 0 (Open{}\n", "n".repeat(223));
+    assert_eq!(open.len(), 256, "a full line");
+    let more = format!("%%+ {}\n", "n".repeat(251)).repeat(100);
+    for header in [open.clone(), format!("{open}{more}"), format!("{open}%%+ ends early\n")] {
+        let r = read(stream_with_header(&format!("{header}%%RGBCustomColor: 1 0.5 0 (Ink C)\n%%+ 0 0.5 1 (Ink D)\n"), &square).as_bytes()).unwrap();
+        let read: Vec<&str> = r.doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(read, ["Ink C", "Ink D"], "{} bytes", header.len());
+    }
+    // The next color of a full line, whether the line's string ends or not.
+    let closed = format!("%%CMYKCustomColor: 0 1 0 0 ({})\n", "n".repeat(226));
+    for line in [closed, open] {
+        let r = read(stream_with_header(&format!("{line}%%+ 0 0 1 0 (Next)\n"), &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.swatch("Next").map(|s| s.paint.color()), Some(Some(Color::cmyk(0.0, 0.0, 1.0, 0.0))), "{line}");
+    }
+}
+
 /// A long name of a custom color in the header is shortened as a paint's is, so that the two share
 /// one swatch, with one warning.
 #[test]

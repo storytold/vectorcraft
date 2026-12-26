@@ -390,6 +390,7 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     let _ = writeln!(s, "[1 0 0 -1 {} {}] cm", ps::num(-o.origin.x), ps::num(o.origin.y));
     s.push_str(body);
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n%%Trailer\n");
+    let mut s = ps::fold_lines(s);
     if let Some(native) = o.native.as_deref() {
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }

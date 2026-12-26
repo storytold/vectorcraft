@@ -202,7 +202,7 @@ const PLATE_COLOR: &str = "%%PlateColor: ";
 /// as a string does. A string too long for the line is shortened, to a name of its own
 /// ([`NameLimit::shortened`]). Warnings cover the shortened labels of the inks printed by `order`.
 fn plate_colors<'a>(pages: &[PrintPage<'a>], order: &[usize]) -> (HashMap<&'a str, String>, Vec<String>) {
-    let room = ps::MAX_COMMENT - PLATE_COLOR.len();
+    let room = ps::MAX_LINE - PLATE_COLOR.len();
     let plain = |name: &str| name.len() <= room && !name.starts_with('(') && name.bytes().all(|b| (b' '..=b'~').contains(&b));
     let names = || pages.iter().filter_map(|p| p.ink).map(|(name, _, _)| name);
     let limit = NameLimit { bytes: usize::MAX, escaped: room - 2 };
@@ -332,7 +332,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, plates: &HashMap<&str, String>, fonts: O
         found.push(marks);
     }
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n");
-    Ok((s, found))
+    Ok((ps::fold_lines(s), found))
 }
 
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one

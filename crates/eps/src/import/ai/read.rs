@@ -901,6 +901,8 @@ struct Reader<'a> {
     custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
     custom_more: Option<bool>,
+    /// The last header comment, when its string goes on in a `%%+` line.
+    open_comment: Option<directives::OpenComment>,
     /// The header ended (`%%EndComments`).
     header_done: bool,
     /// The `/Document` dictionary's variable library.
@@ -1459,6 +1461,7 @@ impl<'a> Reader<'a> {
             custom_colors: Vec::new(),
             custom_colors_left_out: false,
             custom_more: None,
+            open_comment: None,
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),

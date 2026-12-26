@@ -1263,6 +1263,24 @@ fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
     assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
 }
 
+/// The screen of an ink whose name takes 200 characters goes on in a second line.
+#[test]
+fn an_in_rip_page_with_a_long_ink_name_is_in_lines_of_255_characters() {
+    let name = "é".repeat(25);
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let mut d = over(Some(Paint::Solid { color: black, swatch: Some(name.clone()), tint: 1.0 }), &[]);
+    d.swatches.clear();
+    d.swatches.push(Swatch { name, paint: Paint::solid(black), global: true, spot: true });
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    let long: Vec<&str> = ps.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(long, Vec::<&str>::new());
+    let escaped = r"\303\251".repeat(25);
+    let one_line = ps.replace('\n', " ");
+    for part in ["<< /HalftoneType 1 /Frequency ", "/DeviceCMYK {"] {
+        assert!(one_line.contains(&format!("({escaped}) cvn {part}")), "{part}: {ps}");
+    }
+}
+
 /// Spot inks whose names share their first 127 bytes have the same shortened names in an in-RIP
 /// page's request, halftone dictionary, art and header.
 #[test]
