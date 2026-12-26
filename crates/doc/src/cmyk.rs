@@ -2,8 +2,8 @@
 //!
 //! Two encodings hold them: a four-component JPEG, whose samples are stored inverted with Adobe's
 //! marker (the convention JPEG readers and PDF writers take a CMYK JPEG to follow), and a CMYK
-//! TIFF (8 or 16 bits, ink amounts as they are, each pixel's inks together or one plane per ink).
-//! [`ImageBlob::cmyk_tiff`] writes the latter, inks together, Deflate-compressed. Every other image
+//! TIFF (8 or 16 bits, ink amounts as they are, each pixel's inks together or one plane per ink;
+//! one of 32-bit or 64-bit unsigned integers is read at 16 bits). [`ImageBlob::cmyk_tiff`] writes the latter, inks together, Deflate-compressed. Every other image
 //! decodes to RGB(A) only.
 
 use std::io::Cursor;
@@ -430,6 +430,16 @@ pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, tiff::decoder::Deco
     Some((d.colortype().ok()?, d))
 }
 
+/// Whether TIFF `bytes` stores the colors of the page that is shown as RGB, as YCbCr or in a palette
+/// of RGB colors, by its PhotometricInterpretation (2, 6 or 3). That page is the one the decoder
+/// opens: the first that is not a reduced copy or a mask. Reads only the directories; no for other
+/// images.
+pub fn tiff_is_rgb(bytes: &[u8]) -> bool {
+    let Ok(info) = craft_image_codecs::tiff_info(bytes) else { return false };
+    let page = info.default_page().and_then(|page| info.pages.get(page));
+    matches!(page.and_then(|page| page.photometric), Some(2 | 3 | 6))
+}
+
 /// The Orientation tag of TIFF `bytes`' first image, of any unsigned type; `None` for other images
 /// and TIFFs without one. Reads only its header, for any color type.
 pub fn tiff_orientation(bytes: &[u8]) -> Option<u16> {
@@ -535,6 +545,45 @@ fn extra_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Vec<u16> {
 /// The first extra sample named as alpha: its offset after the colorants and whether it is associated.
 fn named_extra_alpha(extras: &[u16]) -> Option<(usize, bool)> {
     extras.iter().enumerate().find(|&(_, &sample)| matches!(sample, 1 | 2)).map(|(i, &sample)| (i, sample == 1))
+}
+
+/// Return the sample depth of a CMYK TIFF from its tags. For 32-bit and 64-bit files, require
+/// unsigned inks, no alpha among the available samples, and sample counts and metadata within
+/// the limits. [`tiff_source`] reads these deeper inks at 16 bits.
+fn cmyk_bits(bytes: &[u8], d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u8> {
+    use tiff::tags::{Tag, Type};
+    if let Ok(tiff::ColorType::CMYK(bits @ (8 | 16))) = d.colortype() {
+        return Some(bits);
+    }
+    if d.find_tag_unsigned::<u16>(Tag::PhotometricInterpretation).ok()? != Some(5) {
+        return None;
+    }
+    let all = usize::from(d.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok()??);
+    if !(4..=MAX_EXTRA_SAMPLES_PIXEL).contains(&all) {
+        return None;
+    }
+    let depths = d.find_tag_unsigned_vec::<u8>(Tag::BitsPerSample).ok()??;
+    let bits = *depths.first().filter(|bits| matches!(bits, 32 | 64))?;
+    let unsigned = d.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok()?.is_none_or(|format| format.iter().all(|&f| f == 1));
+    let extras = extra_samples(d);
+    let extra_count = all - 4;
+    let alpha = named_extra_alpha(&extras[..extras.len().min(extra_count)]).is_some();
+    let inks = if extra_count > 0 && !extras.is_empty() && !planar(d) {
+        // The codec reads all samples together and takes the first four as inks. It rewrites
+        // the photometric tag for that read and only supports a single SHORT or LONG value there.
+        let photometric = d.image_ifd().find_entry(Tag::PhotometricInterpretation)?;
+        photometric.count() == 1 && matches!(photometric.field_type(), Type::SHORT | Type::LONG)
+    } else {
+        // The codec uses the original color type here, which needs four samples left as inks.
+        extra_count == extras.len()
+    };
+    (inks && unsigned && !alpha && !oversized_tiff_metadata(bytes)).then_some(bits)
+}
+
+/// Open a TIFF with a known color type or with deep CMYK inks recognized from its tags.
+fn tiff_with_color(bytes: &[u8]) -> Option<tiff::decoder::Decoder<Cursor<&[u8]>>> {
+    let mut d = tiff_decoder(bytes)?;
+    (d.colortype().is_ok() || cmyk_bits(bytes, &mut d).is_some()).then_some(d)
 }
 
 /// Legacy files can have more samples than the decoder will recognize as a CMYK color type.
@@ -930,11 +979,11 @@ fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64
     Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
 }
 
-/// The ICC profile of TIFF `bytes`' first image (tag 34675), up to [`MAX_TIFF_ICC`] bytes whatever
-/// the size of the image; `None` for other images, TIFFs without one and a longer one.
+/// The ICC profile tag (34675) in the first image of a TIFF with a known color type or
+/// recognized deep CMYK inks.
+/// Returns `None` if the tag can't be read or exceeds [`MAX_TIFF_ICC`] bytes.
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (_, mut d) = tiff(bytes)?;
-    tiff_icc(&mut d)
+    tiff_icc(&mut tiff_with_color(bytes)?)
 }
 
 /// Whether the first TIFF image declares an ICC profile tag, even if its value cannot be read.
@@ -952,11 +1001,11 @@ fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
     (matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) && (1..=MAX_TIFF_ICC).contains(&entry.count())).then_some(entry.count())
 }
 
-/// The bytes in TIFF `bytes`' supported ICC profile, without materializing the tag. `None`
-/// for other images, absent or invalid tags, and profiles over the supported size limit.
+/// The length of the ICC profile tag in the TIFFs accepted by [`tiff_icc_profile`].
+/// Reads the tag's type and count without reading its value. Returns `None` for absent or
+/// unsupported tags and profiles over [`MAX_TIFF_ICC`] bytes.
 pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
-    let (_, mut d) = tiff(bytes)?;
-    tiff_icc_len(&mut d)
+    tiff_icc_len(&mut tiff_with_color(bytes)?)
 }
 
 /// [`tiff_icc_profile_len`] when the profile's bytes lie within the file: held in the entry
@@ -1148,9 +1197,9 @@ thread_local! {
     static CMYK_TIFF_PIXELS_STARTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The samples of CMYK TIFF `bytes` (8 or 16 bits), their inks together or one plane per ink, with
-/// the TIFF's CMYK ICC profile; `None` for other images, CMYK ones with alpha, ones larger than
-/// [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
+/// The samples of CMYK TIFF `bytes` (8 or 16 bits; 32-bit and 64-bit unsigned integers at 16 bits),
+/// their inks together or one plane per ink, with the TIFF's CMYK ICC profile; `None` for other
+/// images, CMYK ones with alpha or floating-point samples, ones larger than [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
 /// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
 fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
@@ -1163,8 +1212,8 @@ fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
         return None;
     }
     if let Some(mut header) = header
-        && let (Ok(tiff::ColorType::CMYK(bits @ (8 | 16))), Ok(size)) = (header.colortype(), header.dimensions())
-        && let Err(e) = room_for_inks(size, u64::from(bits / 8))
+        && let (Some(bits), Ok(size)) = (cmyk_bits(bytes, &mut header), header.dimensions())
+        && let Err(e) = room_for_inks(size, u64::from(bits.min(16) / 8))
     {
         return Some(Err(e));
     }
@@ -1284,25 +1333,31 @@ impl ImageBlob {
         inks.clone().into_cmyk_tiff(icc, ppi)
     }
 
-    /// Does the image hold CMYK samples (a four-component JPEG or a CMYK TIFF)? Reads only its
-    /// header.
+    /// Does the image hold CMYK samples (a four-component JPEG, or a CMYK TIFF of 8-bit or 16-bit
+    /// samples or of 32-bit or 64-bit unsigned integers)? Reads only its header.
     pub fn is_cmyk(&self) -> bool {
-        jpeg_components(&self.bytes) == Some(4) || tiff(&self.bytes).is_some_and(|(t, _)| matches!(t, tiff::ColorType::CMYK(8 | 16)))
+        jpeg_components(&self.bytes) == Some(4) || self.cmyk_tiff_bits().is_some()
     }
 
-    /// Does the image hold CMYK samples of 16 bits (a CMYK TIFF), which [`Self::cmyk`] gives at 8
-    /// bits? Reads only its header.
+    /// Does the image hold CMYK samples of 16 bits or more (a CMYK TIFF), which [`Self::cmyk`]
+    /// gives at 8 bits? Reads only its header.
     pub fn is_cmyk16(&self) -> bool {
-        tiff(&self.bytes).is_some_and(|(t, _)| matches!(t, tiff::ColorType::CMYK(16)))
+        self.cmyk_tiff_bits().is_some_and(|bits| bits >= 16)
     }
 
-    /// The width and height a JPEG or TIFF says it has, for any color type. Reads only its header.
+    /// The bits of each sample of a CMYK TIFF; `None` for other images.
+    fn cmyk_tiff_bits(&self) -> Option<u8> {
+        cmyk_bits(&self.bytes, &mut tiff_decoder(&self.bytes)?)
+    }
+
+    /// The width and height from the header of a JPEG or a TIFF with a known color type
+    /// or recognized deep CMYK inks.
     pub fn header_size(&self) -> Option<(u32, u32)> {
         let bytes = self.bytes.as_slice();
         if bytes.starts_with(&[0xFF, 0xD8]) {
             return craft_image_codecs::jpeg_inks::jpeg_dimensions(bytes);
         }
-        tiff(bytes).and_then(|(_, mut d)| d.dimensions().ok())
+        tiff_with_color(bytes)?.dimensions().ok()
     }
 
     /// The ink amounts of a CMYK image; `None` for other images, and ones that can't be decoded
@@ -1355,11 +1410,15 @@ impl ImageBlob {
             return jpeg_icc(bytes);
         }
         let mut d = tiff_decoder(bytes)?;
+        if cmyk_bits(bytes, &mut d).is_some() {
+            return tiff_icc(&mut d);
+        }
         match d.colortype() {
-            Ok(tiff::ColorType::CMYK(8 | 16) | tiff::ColorType::CMYKA(8 | 16)) => {}
+            Ok(tiff::ColorType::CMYKA(8 | 16)) => {}
             Err(_) if d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5) => {
                 let extras = extra_samples(&mut d);
-                if named_extra_alpha(&extras).is_none() || !has_legacy_cmyk_samples(&mut d, &extras) {
+                let depths = d.find_tag_unsigned_vec::<u8>(tiff::tags::Tag::BitsPerSample).ok().flatten()?;
+                if !matches!(depths.first(), Some(8 | 16)) || named_extra_alpha(&extras).is_none() || !has_legacy_cmyk_samples(&mut d, &extras) {
                     return None;
                 }
             }
@@ -1527,7 +1586,7 @@ fn jpeg_inks_from(
     Inks::new(w, h, image.into_data()).map(Ok)
 }
 
-/// The ink amounts of a CMYK TIFF (16-bit samples to 8 bits), its inks stored together or one plane
+/// The ink amounts of a CMYK TIFF (deeper samples to 8 bits), its inks stored together or one plane
 /// per ink. `None` for other images, ones larger than [`MAX_CMYK_PIXELS`], and the files
 /// [`read_samples_at_depth`] refuses: more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, samples
 /// that aren't unsigned integers, or samples that with the decoder's row take more than
@@ -1554,15 +1613,15 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     Some(samples.map(|samples| CmykSource { width: w, height: h, samples, icc: None }))
 }
 
-/// CMYK TIFF `bytes` that no orientation turns ([`turned_cmyk`] stores the others) as Open and
-/// Place store them: as they are, or, when they store one plane per ink, which the image decoder
-/// doesn't read, their inks together in a CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits
-/// the file has, carrying the file's CMYK ICC profile. `None` for other images, for CMYK TIFFs
-/// with an extra sample named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
-/// An error when there isn't enough memory for the inks or the stored bytes.
+/// Store an unturned CMYK TIFF for Open or Place. Use [`turned_cmyk`] for rotated or flipped images.
+/// Keep the original bytes when each pixel's inks are stored together. For planar files, write
+/// the inks together at resolution `ppi` and keep the CMYK ICC profile. Keep 8-bit and 16-bit ink
+/// depth and write deeper inks at 16 bits.
+/// The TIFF must have a known color type or recognized deep CMYK inks.
+/// Returns `None` if the inks can't be read. Returns an error if there isn't enough memory.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
-    let Some((_, mut d)) = tiff(bytes) else { return Ok(None) };
+    let Some(mut d) = tiff_with_color(bytes) else { return Ok(None) };
     if !planar(&mut d) {
         // Decoded only to check that they read: their memory is free for the copy.
         drop(source);
@@ -1576,7 +1635,7 @@ pub type TurnedTiff = (Vec<u8>, (u32, u32));
 
 /// CMYK JPEG or TIFF `bytes` that `orientation` turns or flips, as Open and Place store them: their
 /// inks turned and written again as a CMYK TIFF with the resolution `ppi` of the turned pixels,
-/// with the turned width and height. A TIFF keeps its 8 or 16 bits, a JPEG has 8, and both keep
+/// with the turned width and height. A TIFF keeps its 8 or 16 bits (16 for deeper samples), a JPEG has 8, and both keep
 /// their CMYK ICC profile (a JPEG's put together from all its APP2 segments). `None` for other
 /// images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
 /// [`ImageBlob::cmyk`] doesn't read. An error when there isn't enough memory to read, turn or write
@@ -1606,7 +1665,7 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
 
 /// CMYK JPEG or TIFF `bytes` written again as a CMYK TIFF without an ICC profile, each pixel's ink
 /// amounts (0..1) as `map` gives them, with the resolution `ppi` and the ImageDescription
-/// `description`. A TIFF keeps its 8 or 16 bits, a JPEG has 8. `None` when `map` gives `None`, for
+/// `description`. A TIFF keeps its 8 or 16 bits (16 for deeper samples), a JPEG has 8. `None` when `map` gives `None`, for
 /// other images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
 /// [`ImageBlob::cmyk`] doesn't read or that there isn't enough memory for.
 pub fn untagged_cmyk_tiff(
@@ -1688,7 +1747,8 @@ fn has_cmyk_alpha(bytes: &[u8]) -> bool {
     let extras = extra_samples(&mut d);
     let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
     let alpha = extras.iter().any(|e| matches!(e, 1 | 2)) || (extras.is_empty() && matches!(d.colortype(), Ok(tiff::ColorType::CMYKA(_))));
-    cmyk && alpha
+    // Deep TIFFs recognized as CMYK can have an alpha entry past the available samples.
+    cmyk && alpha && !matches!(cmyk_bits(bytes, &mut d), Some(32 | 64))
 }
 
 type ExtraPixels = (u32, u32, Vec<u8>, Vec<u8>);
@@ -2231,7 +2291,11 @@ mod tests {
     }
     samples!(Cmyk6x8, u8, CMYK, 8, 6);
     samples!(Cmyk6x16, u16, CMYK, 16, 6);
+    samples!(Cmyk5x32, u32, CMYK, 32, 5);
+    samples!(Cmyk6x32, u32, CMYK, 32, 6);
+    samples!(Cmyk7x32, u32, CMYK, 32, 7);
     samples!(Cmyk7x8, u8, CMYK, 8, 7);
+    samples!(Cmyk7x16, u16, CMYK, 16, 7);
     samples!(Cmyk8x8, u8, CMYK, 8, 8);
     samples!(Gray3x8, u8, BlackIsZero, 8, 3);
     samples!(WhiteGray2x8, u8, WhiteIsZero, 8, 2);
@@ -2252,7 +2316,9 @@ mod tests {
         let mut file = Cursor::new(Vec::new());
         let mut enc = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
         let mut img = enc.new_image::<C>(u32::try_from(data.len() / samples).unwrap(), 1).unwrap();
-        img.encoder().write_tag(tiff::tags::Tag::ExtraSamples, extra).unwrap();
+        if !extra.is_empty() {
+            img.encoder().write_tag(tiff::tags::Tag::ExtraSamples, extra).unwrap();
+        }
         if let Some(profile) = profile {
             img.encoder().write_tag(tiff::tags::Tag::IccProfile, profile).unwrap();
         }
@@ -3364,6 +3430,125 @@ mod tests {
         let grid = associated.grid_cmyk_samples(1, 1).unwrap().unwrap();
         assert!((grid[0].0[0] - 0.5).abs() < 1.0 / 65_535.0);
         assert_eq!(grid[0].1, 128.0 / 255.0);
+    }
+
+    #[test]
+    fn an_eight_or_sixteen_bit_tiff_without_a_known_color_type_is_not_stored_as_cmyk() {
+        let files = [extras_tiff::<Cmyk7x8>(&[0], &[255, 0, 0, 0, 9, 9, 9]), extras_tiff::<Cmyk7x16>(&[0], &[65_535, 0, 0, 0, 9, 9, 9])];
+        for file in files {
+            let b = ImageBlob::new("image/tiff", file);
+            assert!(tiff_source(&b.bytes).is_some());
+            assert!(!b.is_cmyk());
+            assert!(stored_cmyk_tiff(&b.bytes, None).is_none());
+        }
+    }
+
+    /// Open and Place keep these TIFFs byte for byte. Their unsigned inks read at 16 bits,
+    /// including when all available extra samples are opaque.
+    #[test]
+    fn a_cmyk_tiff_of_deep_integers_is_a_cmyk_image() {
+        use tiff::encoder::colortype::{CMYK32, CMYK64};
+        use vectorcraft_color::cms;
+
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        // Full cyan and a yellow too faint for 8 bits.
+        let px = [65_535u16, 0, 32, 0];
+        let files = [
+            ("32 bits", tagged_extras_tiff::<CMYK32>(&[], &px.map(|v| u32::from(v) << 16), Some(&icc))),
+            ("64 bits", tagged_extras_tiff::<CMYK64>(&[], &px.map(|v| u64::from(v) << 48), Some(&icc))),
+            ("extra samples", tagged_extras_tiff::<Cmyk6x32>(&[0, 0], &[u32::MAX, 0, 32 << 16, 0, 9, 9], Some(&icc))),
+            ("one of two extra samples counted", tagged_extras_tiff::<Cmyk6x32>(&[0], &[u32::MAX, 0, 32 << 16, 0, 9, 9], Some(&icc))),
+            ("one of three extra samples counted", tagged_extras_tiff::<Cmyk7x32>(&[0], &[u32::MAX, 0, 32 << 16, 0, 9, 9, 9], Some(&icc))),
+            ("alpha past the available samples", tagged_extras_tiff::<Cmyk6x32>(&[0, 0, 2], &[u32::MAX, 0, 32 << 16, 0, 9, 9], Some(&icc))),
+        ];
+        for (what, file) in files {
+            let b = ImageBlob::new("image/tiff", file);
+            assert!(b.is_cmyk() && b.is_cmyk16(), "{what}");
+            assert_eq!(b.header_size(), Some((1, 1)), "{what}");
+            assert_eq!(crate::header_size(&b.bytes), Some((1, 1)), "{what}: the size for Open and Place");
+            assert_eq!(stored_cmyk_tiff(&b.bytes, None).as_deref(), Some(b.bytes.as_slice()), "{what}: stored as it is");
+            assert!(b.cmyk_icc_profile().as_deref() == Some(&*icc), "{what}: the profile");
+            assert_eq!(tiff_icc_profile(&b.bytes).as_deref(), Some(&*icc), "{what}: the TIFF profile");
+            assert_eq!(tiff_icc_profile_stored_len(&b.bytes), Some(icc.len() as u64), "{what}: the TIFF profile length");
+            assert_eq!(b.cmyk().map(|i| i.data), Some(vec![255, 0, 0, 0]), "{what}");
+            let grid = b.grid_cmyk_samples(1, 1).unwrap().unwrap();
+            assert_eq!(grid[0].0, [1.0, 0.0, 32.0 / 65_535.0, 0.0], "{what}: the faint ink");
+            CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(0));
+            assert_eq!(with_image_room(7, || b.try_cmyk()), Err(TooLarge), "{what}: eight bytes of samples");
+            assert_eq!(CMYK_TIFF_PIXELS_STARTED.with(std::cell::Cell::get), 0, "{what}: refused before decoding pixels");
+        }
+    }
+
+    /// Reject deep CMYK TIFFs with floating-point inks, alpha, a fifth sample without ExtraSamples,
+    /// an uncounted plane, a photometric tag the codec can't rewrite, too many samples per pixel,
+    /// or oversized metadata.
+    #[test]
+    fn a_deep_cmyk_tiff_without_readable_inks_is_not_a_cmyk_image() {
+        use tiff::encoder::colortype::CMYK32Float;
+        use vectorcraft_color::cms;
+
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let entries = [
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![32; 4]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8]),
+            (277, 3, vec![4]),
+            (278, 4, vec![1]),
+            (279, 4, vec![16]),
+            (34675, 7, vec![0; 5]),
+        ];
+        let mut metadata = tiff_file(false, &entries, &[255; 16]);
+        assert!(ImageBlob::new("image/tiff", metadata.clone()).is_cmyk(), "no SampleFormat: unsigned integers");
+        let count_at = 8 + 16 + 2 + (entries.len() - 1) * 12 + 4;
+        metadata[count_at..count_at + 4].copy_from_slice(&((MAX_TIFF_ICC + 1) as u32).to_le_bytes());
+        let mut byte_photometric = entries.to_vec();
+        byte_photometric.retain(|(tag, _, _)| *tag != 34675);
+        for (tag, ty, values) in &mut byte_photometric {
+            match tag {
+                258 => *values = vec![32; 5],
+                262 => *ty = 1,
+                277 => *values = vec![5],
+                279 => *values = vec![20],
+                _ => {}
+            }
+        }
+        byte_photometric.push((338, 3, vec![0]));
+        // Six planes, of which ExtraSamples counts one past the inks.
+        let planes = [
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![32; 6]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, (0..6).map(|i| 8 + 4 * i).collect()),
+            (277, 3, vec![6]),
+            (278, 4, vec![1]),
+            (279, 4, vec![4; 6]),
+            (284, 3, vec![2]),
+            (338, 3, vec![0]),
+        ];
+        let samples = u16::try_from(MAX_EXTRA_SAMPLES_PIXEL).unwrap() + 1;
+        let extras = vec![0; usize::from(samples - 4)];
+        let files = [
+            ("float", tagged_extras_tiff::<CMYK32Float>(&[], &[1.0, 0.0, 0.0, 0.0], Some(&icc))),
+            ("alpha", tagged_extras_tiff::<Cmyk6x32>(&[0, 2], &[u32::MAX, 0, 0, 0, 9, u32::MAX], Some(&icc))),
+            ("alpha with an unknown color type", tagged_extras_tiff::<Cmyk7x32>(&[2], &[u32::MAX, 0, 0, 0, u32::MAX, 9, 9], Some(&icc))),
+            ("fifth sample", tagged_extras_tiff::<Cmyk5x32>(&[], &[u32::MAX, 0, 0, 0, u32::MAX], Some(&icc))),
+            ("planes", tiff_file(false, &planes, &[255; 24])),
+            ("byte photometric tag", tiff_file(false, &byte_photometric, &[255; 20])),
+            ("too many 32-bit samples", cmyk_header(1, samples, 32, &extras)),
+            ("too many 64-bit samples", cmyk_header(1, samples, 64, &extras)),
+            ("metadata", metadata),
+        ];
+        for (what, file) in files {
+            let b = ImageBlob::new("image/tiff", file);
+            assert_eq!(b.cmyk(), None, "{what}");
+            assert!(!b.is_cmyk() && !b.is_cmyk16(), "{what}");
+            assert!(b.cmyk_icc_profile().is_none(), "{what}: the profile");
+        }
     }
 
     #[test]
