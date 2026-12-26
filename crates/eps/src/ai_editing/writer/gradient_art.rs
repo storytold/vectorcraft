@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, Rect, Shape};
+use vectorcraft_color::cms::Model;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{Color, Freeform, Gradient, GradientKind, GradientPaint, Paint};
@@ -128,7 +129,15 @@ impl Writer<'_> {
                 .map(|(past, y)| past.then(|| (y - area.y0) / area.height())),
         );
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
+        // Past the edge the canvas of an RGB document mixes the outer cells' display colors, not their
+        // Lab colors. RGB, CMYK and gray points keep the mix of their own numbers there.
+        let lab_shown = self.doc.color_mode == ColorMode::Rgb && field.model() == Some(Model::Lab);
         Some(GradientMesh::from_grid(&us, &vs, &place, &|_, _, p| {
+            if lab_shown {
+                let (shown, opacity) = field.display_sample(p);
+                let [r, g, b] = cms.srgb_to_rgb(shown);
+                return (Color::rgb(r, g, b), opacity);
+            }
             let (color, opacity) = field.sample(p);
             let other = match color {
                 Color::Lab { .. } => true,

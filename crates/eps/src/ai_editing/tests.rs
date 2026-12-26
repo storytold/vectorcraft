@@ -704,10 +704,17 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
 }
 
 /// The color and opacity freeform gradient `g`, painted over box `at` in an RGB document, shows at
-/// `p`: past the box those at its edge.
+/// `p`: past the box those at its edge, mixed as display colors for Lab points.
 fn freeform_shows(g: &GradientPaint, at: Rect, p: craft_geom::Point) -> (Color, f32) {
+    use vectorcraft_color::cms;
     let f = g.freeform_on(at);
-    f.model_field(vectorcraft_color::freeform::spread_scale(at)).padded(at, f.page_grid(at, 1.0, false)).sample(p)
+    let field = f.model_field(vectorcraft_color::freeform::spread_scale(at)).padded(at, f.page_grid(at, 1.0, false));
+    if field.model() != Some(cms::Model::Lab) {
+        return field.sample(p);
+    }
+    let (shown, opacity) = field.display_sample(p);
+    let [r, g, b] = cms::active().srgb_to_rgb(shown);
+    (Color::rgb(r, g, b), opacity)
 }
 
 /// With a working RGB space other than sRGB, the average color written for a gradient along a
@@ -4850,6 +4857,30 @@ fn a_mesh_of_lab_points_takes_the_larger_cells_of_a_cmyk_document() {
     for p in past {
         let got = p.color.to_rgb();
         assert!((0..3).all(|i| (got[i] - want[i]).abs() < 0.1), "{p:?}: {got:?}, not {want:?}");
+    }
+}
+
+/// Past the box, the canvas of an RGB document mixes the display colors of the outer cells: halfway
+/// between a black and a white one of Lab points it shows an RGB gray of 0.5, and so does the mesh.
+/// A lightness of 50 is darker (0.466).
+#[test]
+fn a_mesh_of_lab_points_mixes_the_display_colors_past_the_box_of_an_rgb_document() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // The gradient's box is 512 points wide and high from 40 40, in cells of 2: the points are at the
+    // centers of the two outer cells on either side of the mesh's middle line.
+    let points =
+        [(295.0, 0.0), (297.0, 100.0)].map(|(y, l)| FreeformPoint { spread: 0.0, ..FreeformPoint::new((41.0, y).into(), Color::lab(l, 0.0, 0.0)) });
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g)), 40.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 40.0 && (p.p.y - 296.0).abs() < 0.01).collect();
+    assert!(!past.is_empty(), "the mesh has a point past the box between the gradient's points");
+    for p in past {
+        assert!(p.color.to_rgb().iter().all(|v| (v - 0.5).abs() < 0.01), "{p:?}");
     }
 }
 
