@@ -112,15 +112,17 @@ pub fn dropping_unused_copies<T>(make: impl FnOnce() -> Option<T>) -> Option<T> 
 }
 
 /// The room for copies at one time, to put back when what was made since is dropped.
-pub(super) struct CopyRoom(Option<Room>);
+pub struct CopyRoom(Option<Room>);
 
 impl CopyRoom {
-    pub(super) fn now() -> Self {
+    /// Saves the current copy allowance and whether copies were made or left out.
+    pub fn now() -> Self {
         Self(ROOM.get())
     }
 
-    /// What the copies of effects took stays taken: their room is for the work of making them.
-    pub(super) fn put_back(self) {
+    /// Restores the saved room and copy flags in the same evaluation. What the copies of effects took
+    /// stays taken: their room is for the work of making them.
+    pub fn put_back(self) {
         let effects_left = ROOM.get().map(|room| room.effects_left);
         ROOM.set(self.0.map(|room| Room { effects_left: effects_left.unwrap_or(room.effects_left), ..room }));
     }

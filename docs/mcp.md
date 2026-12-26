@@ -27357,8 +27357,23 @@ opacity mask. A nonclipping group blended to a path, compound path or live shape
 member with that shape, so each step is a group, and the shape's fills and strokes
 stay on the members. The original shapes of a Shaper group and the hidden source image of an Image Trace object take no part,
 and a group with no other members gives scaled copies of the nearer key against a shape. Steps draw what they make from hidden
-members, as they do from hidden keys. Paired paths and compound
+members, as they do from hidden keys (the steps of compound shapes, below, are the exception). Paired paths and compound
 paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+The steps between a compound shape and another compound shape, a path, a compound path or a live
+shape are compound shapes. Each member of a step has the shape mode of the member it comes from on the nearer key, the
+front one from halfway on. The first shown member that gives a shape is always added, whatever its own mode is; hidden members, guides,
+images and blank type below it do not count. A member hidden in the nearer key is hidden in the step and adds nothing to its area.
+The members only one key has grow out of the other key's center in their own shape mode, except that an Intersect member is
+hidden in the steps nearer the other key. A path, compound path or live shape counts as a compound shape of one member
+that has its fills, strokes, effects and opacity, except that a single point takes the fills and strokes of the compound shape, keeping
+its own painted ones where both paint. Smooth Color compares the fills and strokes of the compound shapes, and not
+those of their members. A compound shape blended to any other group, or to a path or compound path whose stroke draws an open
+contour, gives scaled copies of the nearer key with that key's own fills and strokes. A stroke that paints nothing, such as one of
+zero width, does not count, and neither does the stroke of a key that is a single point. An export writes the steps with
+the effects, the group fills and strokes and the symbol of the nearer key, as the canvas draws them. It warns when generating
+those steps would create too many objects or nest the artwork too deeply, with PDF and print warnings limited to jobs
+whose pages show the blend, a symbol that holds it or an object that does. A PDF with editing data
+for other apps also warns when that data, which holds all the art, lacks the steps. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the

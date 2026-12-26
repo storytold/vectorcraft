@@ -10,6 +10,7 @@
 //! [`crate::bake_document`] writes it for export, recoloured images as new embedded images.
 //! Pattern tiles, and the shadows and glows of raster effects, keep their colours.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -550,9 +551,14 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     let recolored = RECOLORED.get();
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
         let source = d.images.get(key)?;
-        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
         let from = source.bytes.clone();
-        let k = blob.content_key();
+        if let Some((_, copy)) = shared_copy(&from, map).filter(|(_, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
+            return copy;
+        }
+        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb));
+        let k = blob.as_ref().map(|b| b.content_key());
+        share_copy(&from, map, k.as_ref());
+        let (blob, k) = blob.zip(k)?;
         let to = &d
             .images
             .entry(k.clone())
@@ -567,6 +573,61 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         Some(k)
     };
     adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
+}
+
+/// Maximum number of recent copies cached per embedded image.
+const MAX_SHARED_COPIES_PER_IMAGE: usize = 64;
+
+/// The encoded bytes of an embedded image and its recent copies in insertion order. Each entry
+/// stores the adjustments and the copy's name, or `None` for the name if the image is unchanged.
+type SharedCopies = (Arc<Vec<u8>>, VecDeque<(ColorMap, Option<String>)>);
+
+thread_local! {
+    /// The cache for the outermost [`sharing_recolored_images`] call, keyed by the address of each
+    /// image's encoded bytes. Each entry holds those bytes.
+    static SHARED: std::cell::RefCell<Option<HashMap<*const Vec<u8>, SharedCopies>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with a cache of recent recolorings from [`adjust_in_document`]. Nearby steps of a blend
+/// can reuse copies with the same adjustments. An evicted copy can be recolored again.
+pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
+    struct End(bool);
+    impl Drop for End {
+        fn drop(&mut self) {
+            if self.0 {
+                SHARED.set(None);
+            }
+        }
+    }
+    let _end = End(SHARED.with_borrow_mut(|shared| shared.is_none() && shared.insert(HashMap::new()).is_empty()));
+    f()
+}
+
+/// Finds the newest cached copy of `bytes` with matching adjustments and returns its entry.
+fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap) -> Option<(ColorMap, Option<String>)> {
+    SHARED.with_borrow(|shared| shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, _)| with == map).cloned())
+}
+
+/// Drops the cached copies of the image in `bytes`, which releases its bytes.
+pub(crate) fn forget_shared_copies(bytes: &Arc<Vec<u8>>) {
+    SHARED.with_borrow_mut(|shared| {
+        if let Some(shared) = shared {
+            shared.remove(&Arc::as_ptr(bytes));
+        }
+    });
+}
+
+/// Caches the copy of `bytes` made with `map`, evicting the oldest entry when the cache is full for this image.
+fn share_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, copy: Option<&String>) {
+    SHARED.with_borrow_mut(|shared| {
+        if let Some(shared) = shared {
+            let (_, copies) = shared.entry(Arc::as_ptr(bytes)).or_insert_with(|| (bytes.clone(), VecDeque::new()));
+            if copies.len() == MAX_SHARED_COPIES_PER_IMAGE {
+                copies.pop_front();
+            }
+            copies.push_back((map.clone(), copy.cloned()));
+        }
+    });
 }
 
 /// What [`with_recolored_images`] calls with the encoded bytes of an embedded image and of its
@@ -603,6 +664,21 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
+    }
+
+    #[test]
+    fn shared_copies_evict_the_oldest_copy_at_the_limit() {
+        let bytes = Arc::new(Vec::new());
+        let adjustment = |brightness| map("adjust.brightnessContrast", json!({"brightness": brightness}));
+        sharing_recolored_images(|| {
+            for brightness in 0..=MAX_SHARED_COPIES_PER_IMAGE {
+                share_copy(&bytes, &adjustment(brightness), None);
+            }
+            assert!(shared_copy(&bytes, &adjustment(0)).is_none());
+            for brightness in 1..=MAX_SHARED_COPIES_PER_IMAGE {
+                assert!(shared_copy(&bytes, &adjustment(brightness)).is_some());
+            }
+        });
     }
 
     #[test]

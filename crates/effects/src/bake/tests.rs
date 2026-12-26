@@ -3030,14 +3030,744 @@ fn blend(key: Node) -> Node {
     Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(square)], spec: Box::new(spec) })
 }
 
+/// What [`crowded_blend`] needs beside the objects of the Repeaters in its key.
+const CROWD_ROOM: usize = 8;
+
+/// A blend from `key` to a group of so many squares that its keys do not fit in an allowance of `cost`
+/// and [`CROWD_ROOM`] objects, so that the export bakes each key by itself.
+fn crowded_blend(key: Node, cost: usize) -> Node {
+    let square = Arc::new(Node::path(NodeId(815), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let crowd = Node::group(NodeId(816), vec![square; cost + CROWD_ROOM]);
+    let NodeKind::Blend { spec, .. } = blend(key.clone()).kind else { panic!("a blend") };
+    Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(crowd)], spec })
+}
+
 /// A blend with the one key `key`, which has no steps.
 fn lone_blend(key: Node) -> Node {
     Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() })
 }
 
+/// A compound shape filled with `fill`: a red 40 pt square at `x`, and a red 20 pt square in its middle in
+/// shape mode `mode`.
+fn ring(id: u64, x: f64, mode: vectorcraft_doc::ShapeMode, fill: Color) -> Node {
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let outer = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), red());
+    let mut inner = Node::path(NodeId(id + 2), shapes::rectangle(Rect::new(x + 10.0, 10.0, x + 30.0, 30.0)), red());
+    inner.extras_mut().shape_mode = mode;
+    let mut n = compound_shape(Node::group(NodeId(id), vec![Arc::new(outer), Arc::new(inner)]));
+    n.appearance = Appearance::basic(Paint::solid(fill), Paint::None, 0.0).into();
+    n
+}
+
+/// A blend of three steps from `a` to `b`, with id 810.
+fn three_steps(a: &Node, b: &Node) -> Node {
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+    Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(a.clone()), Arc::new(b.clone())], spec: Box::new(spec) })
+}
+
+/// The filled shapes that a writer draws for the object with id 810, back to front: the color and the
+/// number of contours of each.
+fn drawn_shapes(d: &Document) -> Vec<(Color, usize)> {
+    let mut out = vec![];
+    crate::expand_live_deep(Some(d), d.node(NodeId(810)).unwrap()).walk(&mut |n| {
+        if let (Some(color), Some((path, _))) = (n.appearance.fill_paint().color(), geometry(n)) {
+            out.push((color, path.subpaths.len()));
+        }
+    });
+    out
+}
+
+/// A blend between a compound shape and a plain group bakes to the steps the canvas draws: copies of
+/// the nearer key in its own paint, the hole of the compound shape among them.
+#[test]
+fn baking_keeps_the_steps_between_a_compound_shape_and_a_group() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let square = |id: u64, x: f64| {
+        let fill = Appearance::basic(Paint::solid(red), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), fill))
+    };
+    let shape = ring(820, 0.0, vectorcraft_doc::ShapeMode::Subtract, blue);
+    let group = Node::group(NodeId(830), vec![square(831, 200.0), square(832, 260.0)]);
+    let (shapes, groups) = (|n: usize| vec![(blue, 2); n], |n: usize| vec![(red, 1); 2 * n]);
+    // The step halfway is nearer the front key.
+    let cases = [(three_steps(&shape, &group), [shapes(2), groups(3)].concat()), (three_steps(&group, &shape), [groups(2), shapes(3)].concat())];
+    for (n, want) in cases {
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let out = bake(&doc_with(n.clone()), placing).unwrap();
+            assert_eq!(drawn_shapes(&out), want, "symbols placed: {}", placing.is_some());
+        }
+    }
+}
+
+/// A blend between compound shapes in different shape modes bakes to the areas of its steps, which have
+/// the modes of the nearer key: with a hole nearer the shape that subtracts, and without one nearer the
+/// shape that adds. In a group that is a key of another blend too.
+#[test]
+fn baking_keeps_the_shape_modes_of_the_steps_between_compound_shapes() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let (cut, whole) = (ring(820, 0.0, vectorcraft_doc::ShapeMode::Subtract, blue), ring(830, 200.0, vectorcraft_doc::ShapeMode::Add, blue));
+    let grouped = |id: u64, n: &Node| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
+    for (n, want) in [
+        (three_steps(&cut, &whole), [2, 2, 1, 1, 1]),
+        (three_steps(&whole, &cut), [1, 1, 2, 2, 2]),
+        (three_steps(&grouped(840, &cut), &grouped(850, &whole)), [2, 2, 1, 1, 1]),
+    ] {
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let out = bake(&doc_with(n.clone()), placing).unwrap();
+            assert_eq!(drawn_shapes(&out), want.map(|contours| (blue, contours)), "symbols placed: {}", placing.is_some());
+        }
+    }
+}
+
+/// When the steps between compound shapes do not fit in what the export may generate, the blend keeps
+/// its two keys, baked, and an evaluation that requires whole effects fails. A shown blend is counted
+/// once, and a hidden one is not.
+#[test]
+fn a_blend_of_compound_shapes_that_does_not_fit_keeps_its_baked_keys() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let shape = |id: u64, x: f64| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue);
+    for visible in [true, false] {
+        let d = doc_with(Node { visible, ..three_steps(&shape(820, 0.0), &shape(830, 200.0)) });
+        for (allowance, keys, whole) in [(0, 2, false), (vectorcraft_doc::live::MAX_GENERATED, 1, true)] {
+            let baked = || with_repeater_allowance(allowance, || bake(&d, None)).unwrap();
+            let before = blend_steps_left_out();
+            let out = baked();
+            let case = format!("room for {allowance}, visible: {visible}");
+            assert_eq!(blend_steps_left_out() - before, u64::from(visible && !whole), "{case}");
+            let blend = out.node(NodeId(810)).unwrap();
+            assert!(matches!(blend.kind, NodeKind::Blend { .. }) && !holds_compound_shape(blend), "{case}: {blend:?}");
+            assert_eq!(blend.children().unwrap().len(), keys, "{case}");
+            assert_eq!(crate::try_whole_effects(baked).is_ok(), whole, "{case}");
+        }
+    }
+}
+
+/// With a limit on copies, a blend whose key makes copies is baked with and without them. When its
+/// steps do not fit, it is counted once.
+#[test]
+fn a_blend_of_compound_shapes_whose_key_makes_copies_is_counted_once() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let [mut front, back] = [(820, 0.0), (830, 200.0)].map(|(id, x)| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue));
+    front.appearance.effects.push(fx("distort.transform", json!({"moveV": 60, "copies": 1})));
+    let d = doc_with(three_steps(&front, &back));
+    for limit in [usize::MAX, 0] {
+        let before = blend_steps_left_out();
+        let (_, copies) = with_copied_anchor_limit(limit, || with_repeater_allowance(0, || bake(&d, None)));
+        assert_eq!(blend_steps_left_out() - before, 1, "room for {limit} anchors of copies");
+        assert_eq!(blends_left_out_since(before), Some(HashSet::from([NodeId(810)])), "room for {limit} anchors of copies");
+        assert_eq!((copies.anchors > 0, copies.left_out), (limit > 0, limit == 0), "room for {limit} anchors of copies");
+    }
+}
+
+/// A blend whose steps exhaust the copy room still bakes the Transform copy of its key.
+#[test]
+fn discarded_blend_steps_leave_copy_room_for_the_keys() {
+    let copied = with_effects(blue_square(820, 10.0), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
+    let marked = with_effects(blue_square(830, 250.0), &[("cropMarks", json!({}))]);
+    let room = vectorcraft_doc::live::own_anchors(&copied);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+    let n = Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(copied), Arc::new(marked)], spec: Box::new(spec) });
+    let d = doc_with(n);
+    // The copy room holds four of the five steps, so all of them are dropped.
+    let (out, copies) = with_copied_anchor_limit(room, || with_repeater_allowance(8, || bake(&d, None).unwrap()));
+    let [first, _] = out.node(NodeId(810)).unwrap().children().unwrap().as_slice() else { panic!("two baked keys") };
+    assert!(first.geometric_bounds().unwrap().height() > 60.0, "{first:?}");
+    assert!(copies.anchors > 0 && !copies.left_out, "{copies:?}");
+}
+
+#[test]
+fn blend_steps_that_exceed_the_copy_limit_leave_baked_keys() {
+    let children = vec![Arc::new(wide(blue_square(820, 10.0))), Arc::new(wide(blue_square(830, 250.0)))];
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+    let d = doc_with(Node::new(NodeId(810), NodeKind::Blend { children, spec: Box::new(spec) }));
+
+    let before = blend_steps_left_out();
+    let (out, _) = with_copied_anchor_limit(0, || bake(&d, None).unwrap());
+    let NodeKind::Blend { children: keys, .. } = &out.node(NodeId(810)).unwrap().kind else { panic!("a live blend") };
+    assert_eq!(keys.len(), 2);
+    for key in keys {
+        assert!(key.appearance.effects.is_empty());
+        assert!(key.geometric_bounds().unwrap().width() > 20.0);
+    }
+    assert_eq!(blend_steps_left_out() - before, 1);
+
+    let before = blend_steps_left_out();
+    let (out, _) = with_copied_anchor_limit(usize::MAX, || bake(&d, None).unwrap());
+    let NodeKind::Blend { children: keys, .. } = &out.node(NodeId(810)).unwrap().kind else { panic!("a baked blend") };
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].children().unwrap().len(), 7);
+    assert_eq!(blend_steps_left_out(), before);
+}
+
+/// The ids of the blends baked key by key are held up to a limit, and their count goes on past it.
+#[test]
+fn the_ids_of_lost_blends_are_held_up_to_a_limit() {
+    let mut lost = LostBlends { count: 7, latest: VecDeque::new() };
+    let most = MAX_LOST_BLENDS as u64;
+    (0..=most).for_each(|id| lost.add(NodeId(id)));
+    assert_eq!((lost.count, lost.latest.len()), (8 + most, MAX_LOST_BLENDS));
+    assert_eq!((lost.first_since(7), lost.first_since(8)), (None, Some(0)));
+    assert_eq!(lost.since(6 + most), [NodeId(most - 1), NodeId(most)]);
+    lost.forget_since(7 + most);
+    assert_eq!((lost.count, lost.latest.back()), (7 + most, Some(&NodeId(most - 1))));
+    lost.forget_since(7);
+    assert_eq!((lost.count, lost.latest.len()), (7, 0));
+}
+
+/// A blue 20 pt square with its left side at `x`.
+fn blue_square(id: u64, x: f64) -> Node {
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), blue)
+}
+
+/// `n` with an Offset Path effect that adds 8 pt on each side.
+fn wide(n: Node) -> Node {
+    with_effects(n, &[("path.offsetPath", json!({"offset": 8.0}))])
+}
+
+/// The keys and steps that a writer draws for the blend with id 810, back to front.
+fn drawn_steps(d: &Document) -> Vec<Arc<Node>> {
+    let art = crate::expand_live_deep(Some(d), d.node(NodeId(810)).unwrap());
+    let steps = art.children().unwrap();
+    // A blend that is baked with its steps has one key, the group of them.
+    if let [group] = steps.as_slice() { group.children().unwrap().clone() } else { steps.clone() }
+}
+
+/// Asserts that the keys and steps a writer draws for blend 810 are centered at 20, 80, 140, 200 and
+/// 260 across, the first key and the step after it 36 pt wide and the others 20 pt.
+fn assert_wide_then_narrow(d: &Document, what: &str) {
+    let steps = drawn_steps(d);
+    assert_eq!(steps.len(), 5, "{what}");
+    for (i, (step, half)) in steps.iter().zip([18.0, 18.0, 10.0, 10.0, 10.0]).enumerate() {
+        let (b, center) = (step.geometric_bounds().unwrap(), 20.0 + 60.0 * i as f64);
+        assert!((b.x0 - center + half).abs() < 0.01 && (b.x1 - center - half).abs() < 0.01, "{what}, step {i}: {b:?}");
+    }
+}
+
+/// The canvas gives each step the effects of the nearer key, so a step between a key with an Offset
+/// Path effect and one without it is offset or is not, and none is offset in part.
+#[test]
+fn baking_gives_the_steps_of_a_blend_the_effects_of_the_nearer_key() {
+    let group = |id: u64, n: Node| Node::group(NodeId(id), vec![Arc::new(n)]);
+    let filled = |id: u64, x: f64| {
+        let mut n = group(id, blue_square(id + 1, x));
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        n
+    };
+    let mut wide_fill = filled(820, 10.0);
+    wide_fill.appearance.fill_mut().unwrap().effects.push(fx("path.offsetPath", json!({"offset": 8.0})));
+    let inner = Node { id: NodeId(860), ..three_steps(&wide(blue_square(861, 10.0)), &wide(blue_square(862, 10.0))) };
+    for (what, a, b) in [
+        ("a path", wide(blue_square(820, 10.0)), blue_square(830, 250.0)),
+        ("a group", wide(group(820, blue_square(821, 10.0))), group(830, blue_square(831, 250.0))),
+        ("a member of a group", group(820, wide(blue_square(821, 10.0))), group(830, blue_square(831, 250.0))),
+        ("the fill of a group", wide_fill, filled(830, 250.0)),
+        ("a blend", inner, blue_square(830, 250.0)),
+    ] {
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let out = bake(&doc_with(three_steps(&a, &b)), placing).unwrap();
+            assert_wide_then_narrow(&out, &format!("{what}, symbols placed: {}", placing.is_some()));
+        }
+    }
+}
+
+/// A blend's own adjustment applies after the steps take the hue shift from the nearer key.
+#[test]
+fn baking_applies_a_blend_adjustment_after_step_adjustments() {
+    let first = with_effects(blue_square(820, 10.0), &[("adjust.hueSaturation", json!({"hue": 120}))]);
+    // Increasing contrast leaves pure red and blue at the channel limits.
+    let blend = with_effects(three_steps(&first, &blue_square(830, 250.0)), &[("adjust.brightnessContrast", json!({"contrast": 10}))]);
+    let out = bake(&doc_with(blend), None).unwrap();
+    let steps = drawn_steps(&out);
+    assert_eq!(steps.len(), 5);
+    let fill = |n: &Node| n.appearance.fill_paint().color().unwrap().to_hex();
+    assert_eq!([1, 2, 3].map(|i| fill(&steps[i])), ["#ff0000", "#0000ff", "#0000ff"]);
+}
+
+/// When the steps of an adjusted blend do not fit, its keys take their own adjustments and then those of
+/// the blend.
+#[test]
+fn an_adjusted_blend_that_does_not_fit_keeps_its_adjusted_keys() {
+    let shift = [("adjust.hueSaturation", json!({"hue": 120}))];
+    let blend = with_effects(three_steps(&with_effects(blue_square(820, 10.0), &shift), &blue_square(830, 250.0)), &shift);
+    let before = blend_steps_left_out();
+    let out = with_repeater_allowance(0, || bake(&doc_with(blend), None)).unwrap();
+    assert_eq!(blend_steps_left_out() - before, 1);
+    let keys = out.node(NodeId(810)).unwrap().children().unwrap();
+    let fills: Vec<String> = keys.iter().map(|k| k.appearance.fill_paint().color().unwrap().to_hex()).collect();
+    assert_eq!(fills, ["#00ff00", "#ff0000"]);
+}
+
+/// The steps between instances of two symbols show the symbol of the nearer key, with the effects in its
+/// art applied, also when that key is hidden.
+#[test]
+fn baking_places_the_symbol_of_the_nearer_key_in_the_steps() {
+    let mut narrow = with_effects(blue_square(702, 10.0), &[("path.offsetPath", json!({"offset": -2.0}))]);
+    let NodeKind::Path { path, .. } = &mut narrow.kind else { panic!("a path") };
+    *path = shapes::rectangle(Rect::new(8.0, 8.0, 32.0, 32.0));
+    for visible in [true, false] {
+        let key = Node { visible, ..instance(900, "Wide", Affine::IDENTITY) };
+        let mut d = doc_with(three_steps(&key, &instance(910, "Narrow", Affine::translate((240.0, 0.0)))));
+        d.symbols.push(symbol("Wide", wide(blue_square(701, 10.0))));
+        d.symbols.push(symbol("Narrow", narrow.clone()));
+        let out = bake(&d, Some((true, u64::MAX, WrittenLayers::default()))).unwrap();
+        if visible {
+            assert_wide_then_narrow(&out, "shown keys");
+        } else {
+            let steps = drawn_steps(&out);
+            assert_eq!((steps.len(), steps[0].visible, steps[1].visible), (5, false, true));
+            let b = steps[1].geometric_bounds().unwrap();
+            assert!((b.x0 - 62.0).abs() < 0.01 && (b.x1 - 98.0).abs() < 0.01, "{b:?}");
+        }
+    }
+}
+
+/// The steps between a distorted Repeater and a square are copies of the nearer key: the copies of the
+/// Repeater, or one square.
+#[test]
+fn baking_keeps_the_steps_between_a_distorted_repeater_and_a_path() {
+    let paths = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| count += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        count
+    };
+    let out = bake(&doc_with(three_steps(&distorted_repeater(900), &blue_square(830, 250.0))), None).unwrap();
+    let counts: Vec<usize> = drawn_steps(&out).iter().map(|n| paths(n)).collect();
+    assert_eq!(counts.len(), 5);
+    assert!(counts[0] > 1 && counts[1] > 1, "{counts:?}");
+    assert_eq!(counts[2..], [1, 1, 1]);
+}
+
+/// When the steps do not fit, the blend can still bake its Repeater key with room for that key alone.
+#[test]
+fn a_blend_whose_steps_do_not_fit_bakes_its_repeater_key() {
+    let repeater = distorted_repeater(900);
+    let d = doc_with(three_steps(&repeater, &blue_square(830, 250.0)));
+    let cost = repeater_cost(&d, &repeater);
+    assert!(cost > 0);
+    let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+    let [first, _] = out.node(NodeId(810)).unwrap().children().unwrap().as_slice() else { panic!("two baked keys") };
+    assert!(matches!(first.kind, NodeKind::Group { .. }) && !holds_live(first), "{first:?}");
+}
+
+/// A blend whose keys have nothing to bake stays as it is and takes nothing from the allowance, with a
+/// drop shadow on a key too.
+#[test]
+fn a_blend_of_keys_with_nothing_to_bake_stays_live() {
+    let shadowed = with_effects(blue_square(820, 10.0), &[("stylize.dropShadow", json!({}))]);
+    let mut d = doc_with(three_steps(&shadowed, &blue_square(830, 250.0)));
+    let layer = d.layers[0].id;
+    // The effect of the object after it makes the export bake the document.
+    d.insert(Some(layer), 1, wide(blue_square(870, 10.0))).unwrap();
+    for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+        let before = blend_steps_left_out();
+        let out = with_repeater_allowance(0, || bake(&d, placing)).unwrap();
+        assert_eq!(out.node(NodeId(810)), d.node(NodeId(810)), "symbols placed: {}", placing.is_some());
+        assert_eq!(blend_steps_left_out(), before);
+    }
+}
+
+/// When the steps between instances do not fit in what the export may generate, the blend is counted,
+/// and the symbol art made for the steps leaves the limit on placed art to the keys.
+#[test]
+fn a_blend_of_instances_that_does_not_fit_places_its_keys() {
+    let placed = |x: f64, id: u64| instance(id, "Wide", Affine::translate((x, 0.0)));
+    let with_symbol = |n: Node| {
+        let mut d = doc_with(n);
+        let squares = [wide(blue_square(701, 10.0)), blue_square(702, 10.0), blue_square(703, 10.0), blue_square(704, 10.0)];
+        d.symbols.push(symbol("Wide", Node::group(NodeId(700), squares.map(Arc::new).to_vec())));
+        d
+    };
+    let export = |most| Some((true, most, WrittenLayers::default()));
+    let one = bake(&with_symbol(placed(0.0, 900)), export(u64::MAX)).unwrap();
+    let size = one.node(NodeId(900)).unwrap().count_with_masks() as u64;
+    let d = with_symbol(three_steps(&placed(0.0, 900), &placed(240.0, 910)));
+    // Room for the instances in the steps and not for their art, and room for all of it but for the limit
+    // on placed art.
+    for limit in [8, vectorcraft_doc::live::MAX_GENERATED] {
+        let before = blend_steps_left_out();
+        let out = with_repeater_allowance(limit, || bake(&d, export(2 * size))).unwrap();
+        assert_eq!(blend_steps_left_out() - before, 1, "room for {limit}");
+        let keys = out.node(NodeId(810)).unwrap().children().unwrap().iter().map(|k| matches!(k.kind, NodeKind::Group { .. }));
+        assert_eq!(keys.collect::<Vec<_>>(), [true, true], "both keys are placed with room for {limit}");
+    }
+}
+
+/// A blend at 0% opacity bakes its keys and leaves the generation room to a shown blend.
+#[test]
+fn an_undrawn_blend_leaves_room_for_a_shown_blend() {
+    let shown = three_steps(&wide(blue_square(820, 10.0)), &wide(blue_square(830, 250.0)));
+    let alone = bake(&doc_with(shown.clone()), None).unwrap();
+    let room = alone.node(NodeId(810)).unwrap().count_with_masks();
+    let mut clear = three_steps(&wide(blue_square(850, 10.0)), &wide(blue_square(860, 250.0)));
+    (clear.id, clear.opacity) = (NodeId(840), 0.0);
+    let mut d = doc_with(clear);
+    d.insert(Some(d.layers[0].id), 1, shown).unwrap();
+    for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+        let lost = blend_steps_left_out();
+        let out = with_repeater_allowance(room, || bake(&d, placing)).unwrap();
+        let clear = out.node(NodeId(840)).unwrap().children().unwrap();
+        assert_eq!(clear.len(), 2);
+        assert!(clear.iter().all(|k| k.geometric_bounds().unwrap().width() > 20.0));
+        assert_eq!(out.node(NodeId(810)).unwrap().children().unwrap().len(), 1);
+        assert_eq!(blend_steps_left_out(), lost);
+    }
+}
+
+/// A live symbol at the drawn depth limit leaves room to bake the other key, one key at a time.
+#[test]
+fn a_blend_with_a_live_symbol_at_the_depth_limit_keeps_its_baked_keys() {
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+
+    let first = wide(blue_square(820, 10.0));
+    let second = instance(830, "A", Affine::translate((240.0, 0.0)));
+    let mut d = doc_with(three_steps(&first, &second));
+    // The key is 3 deep, followed by four symbol definitions 31 levels deep and a square.
+    for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
+        let base = 1000 * (i as u64 + 1);
+        add_symbol(&mut d, name, in_groups(base, 30, instance(base + 100, next, Affine::IDENTITY)));
+    }
+    add_symbol(&mut d, "E", blue_square(5000, 10.0));
+    assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH);
+    for place_symbols in [false, true] {
+        let before = blend_steps_left_out();
+        let out = if place_symbols { bake_document_placing_symbols(&d, true, WrittenLayers::default()) } else { bake_document(&d) }.unwrap();
+        assert_eq!(blend_steps_left_out() - before, 1, "place_symbols: {place_symbols}");
+        let [first, second] = out.node(NodeId(810)).unwrap().children().unwrap().as_slice() else { panic!("two baked keys") };
+        assert!(first.geometric_bounds().unwrap().width() > 20.0);
+        assert!(matches!(second.kind, NodeKind::SymbolInstance { .. }));
+        assert_eq!(DrawnHeights::of(&out).deepest(&out.layers[0], 1), MAX_DRAWN_DEPTH);
+    }
+}
+
+/// A blend inside a distorted Repeater keeps its baked keys when the group of steps draws too deep.
+#[test]
+fn a_blend_inside_a_repeater_bakes_its_keys_at_the_depth_limit() {
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+
+    let n = three_steps(&wide(blue_square(820, 10.0)), &blue_square(830, 250.0));
+    let mut d = doc_with(n.clone());
+    let heights = DrawnHeights::default();
+    let placing = Placing {
+        symbols: HashSet::new(),
+        repeaters: HashSet::new(),
+        symbol_ids: HashSet::new(),
+        clip_slices: true,
+        most_nodes: u64::MAX,
+        layers: WrittenLayers::default(),
+    };
+    let depth = MAX_DRAWN_DEPTH - 1;
+    let before = blend_steps_left_out();
+    let baked = {
+        let _inside = InRepeater::enter(NodeId(0));
+        let _restore = Restore(
+            PLACING.with(|p| p.replace(Some(Rc::new(placing)))),
+            PLACED_NODES.get(),
+            DROPPED_NODES.get(),
+            LEVEL.replace(depth),
+            UNWRITTEN.get(),
+            COUNTING.get(),
+            CLIPPING_PATH.get(),
+            DRAWN_HEIGHTS.take(),
+        );
+        bake_object(&mut d, &n).unwrap()
+    };
+    assert_eq!(blend_steps_left_out() - before, 1);
+    assert_eq!(heights.deepest(&baked, depth), MAX_DRAWN_DEPTH);
+    let [first, _] = baked.children().unwrap().as_slice() else { panic!("two baked keys") };
+    assert!(first.geometric_bounds().unwrap().width() > 20.0);
+}
+
+/// An omitted step in a Repeater copy is reported under the Repeater's id when the blend has no id.
+#[test]
+fn a_blend_without_an_id_reports_its_enclosing_repeater() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+
+    let repeater = NodeId(900);
+    let mut blend = three_steps(&wide(blue_square(820, 10.0)), &blue_square(830, 250.0));
+    let mut d = doc_with(blend.clone());
+    let level = LEVEL.replace(MAX_DRAWN_DEPTH - 1);
+    for (id, source, reported) in [(0, repeater, repeater), (810, repeater, NodeId(810)), (0, NodeId(0), NodeId(0))] {
+        blend.id = NodeId(id);
+        let before = blend_steps_left_out();
+        let baked = charged_to_repeaters(source, |_| Ok(bake_object(&mut d, &blend))).ok().flatten().unwrap();
+        assert_eq!(baked.children().unwrap().len(), 2);
+        assert_eq!(blends_left_out_since(before), Some(HashSet::from([reported])));
+    }
+    LEVEL.set(level);
+}
+
+/// Only the outer blend is reported when its discarded steps contain nested blends that draw too
+/// deep. The inner blend in the retained key has room to bake its steps.
+#[test]
+fn discarded_blend_steps_do_not_report_nested_losses() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+
+    let inner = Node { id: NodeId(840), ..three_steps(&wide(blue_square(820, 10.0)), &blue_square(830, 250.0)) };
+    let n = three_steps(&inner, &blue_square(850, 450.0));
+    let mut d = doc_with(n.clone());
+    let placing = Placing {
+        symbols: HashSet::new(),
+        repeaters: HashSet::new(),
+        symbol_ids: HashSet::new(),
+        clip_slices: true,
+        most_nodes: u64::MAX,
+        layers: WrittenLayers::default(),
+    };
+    let before = blend_steps_left_out();
+    let groups_before = group_effects_left_out();
+    let _restore = Restore(
+        PLACING.with(|p| p.replace(Some(Rc::new(placing)))),
+        PLACED_NODES.get(),
+        DROPPED_NODES.get(),
+        LEVEL.replace(MAX_DRAWN_DEPTH - 3),
+        UNWRITTEN.get(),
+        COUNTING.get(),
+        CLIPPING_PATH.get(),
+        DRAWN_HEIGHTS.take(),
+    );
+    let baked = bake_object(&mut d, &n).unwrap();
+    let [first, _] = baked.children().unwrap().as_slice() else { panic!("two baked keys") };
+    assert_eq!(first.children().unwrap().len(), 1);
+    assert_eq!(blend_steps_left_out() - before, 1);
+    assert_eq!(blends_left_out_since(before), Some(HashSet::from([n.id])));
+    assert_eq!(group_effects_left_out(), groups_before);
+}
+
+/// Steps that fit the generation limit but cannot place their symbols leave the allowance to the keys.
+#[test]
+fn a_blend_with_refused_symbol_art_leaves_generation_room_for_its_keys() {
+    let repeater = distorted_repeater(900);
+    let key = instance(910, "Wide", Affine::translate((240.0, 0.0)));
+    let mut d = doc_with(three_steps(&repeater, &key));
+    d.symbols.push(symbol("Wide", wide(blue_square(701, 10.0))));
+    let cost = repeater_cost(&d, &repeater);
+    let _budget = RepeaterBudget::enter();
+    let before = blend_steps_left_out();
+    let room = REPEATER_LEFT.get().unwrap();
+    let out = bake(&d, Some((true, 0, WrittenLayers::default()))).unwrap();
+    assert_eq!(blend_steps_left_out() - before, 1);
+    let [first, _] = out.node(NodeId(810)).unwrap().children().unwrap().as_slice() else { panic!("two baked keys") };
+    assert!(matches!(first.kind, NodeKind::Group { .. }));
+    assert_eq!(REPEATER_LEFT.get(), Some(room - cost));
+}
+
+/// Symbol art that is baked and refused takes generation room once the refund runs out.
+#[test]
+fn discarded_blend_steps_charge_refused_symbol_art() {
+    let left = instance(900, "Wide", Affine::IDENTITY);
+    let right = instance(910, "Wide", Affine::translate((240.0, 0.0)));
+    let mut d = doc_with(three_steps(&left, &right));
+    let mut squares = vec![Arc::new(wide(blue_square(701, 10.0)))];
+    squares.extend((702..734).map(|id| Arc::new(blue_square(id, 10.0))));
+    let art = Node::group(NodeId(700), squares);
+    // The source fits, but the group around the baked instance puts it over the placement limit.
+    let limit = art.count_with_masks() as u64;
+    add_symbol(&mut d, "Wide", art);
+
+    let room = vectorcraft_doc::live::MAX_GENERATED;
+    let remaining = |refund| {
+        with_repeater_allowance(room, || {
+            DISCARDED_STEPS_LEFT.set(refund);
+            let out = bake(&d, Some((true, limit, ALL))).unwrap();
+            assert_eq!(out.node(NodeId(810)).unwrap().children().unwrap().len(), 2);
+            assert!(is_instance(&out, 900) && is_instance(&out, 910));
+            REPEATER_LEFT.get().unwrap()
+        })
+    };
+    let refund = 16;
+    let without_refund = remaining(0);
+    let with_refund = remaining(refund);
+    assert!(with_refund < room, "refused symbol art exceeds the refund");
+    assert_eq!(with_refund, without_refund + refund);
+}
+
+/// Discarded nested symbol art consumes part of the refund outside an enclosing attempt and takes
+/// placement room inside one.
+#[test]
+fn discarded_blend_steps_charge_nested_symbol_art() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+
+    let left = wide(instance(900, "Square", Affine::IDENTITY));
+    let right = wide(instance(910, "Square", Affine::translate((240.0, 0.0))));
+    let blend = three_steps(&left, &right);
+    let mut d = doc_with(blend.clone());
+    add_symbol(&mut d, "Square", blue_square(701, 10.0));
+    let discard_steps = |depth| {
+        let mut d = d.clone();
+        let before = nested_counts();
+        let level = LEVEL.replace(MAX_DRAWN_DEPTH - 1);
+        let instance_depth = INSTANCE_DEPTH.replace(depth);
+        let attempt = bake_blend_steps(&mut d, &blend, Place::Outside, false, false);
+        INSTANCE_DEPTH.set(instance_depth);
+        LEVEL.set(level);
+        assert!(attempt.is_err());
+        assert_eq!(nested_counts(), before);
+    };
+    let room = vectorcraft_doc::live::MAX_GENERATED;
+    let remaining_refund = |depth| {
+        with_repeater_allowance(room, || {
+            discard_steps(depth);
+            DISCARDED_STEPS_LEFT.get()
+        })
+    };
+    assert!(remaining_refund(1) < remaining_refund(0));
+
+    let placement = |depth, mut left| {
+        let _inside = InRepeater::enter(NodeId(0));
+        let result = vectorcraft_doc::live::with_placement_work(&mut left, || {
+            discard_steps(depth);
+            ((), 0)
+        });
+        (result.is_some(), left)
+    };
+    let (fits, without_nested) = placement(0, room);
+    assert!(fits);
+    let (fits, with_nested) = placement(1, room);
+    assert!(fits);
+    assert!(with_nested < without_nested);
+    assert!(!placement(1, room - without_nested).0);
+}
+
+/// A blend of two copies of an embedded image with the same color adjustment.
+fn adjusted_image_blend() -> Document {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+    let raw = Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, vec![255, 0, 0, 255]).unwrap();
+    let bytes = encode(&raw, Format::Png, &EncodeOptions::default()).unwrap();
+    let photo = |id: u64, x: f64| {
+        let image = vectorcraft_doc::ImageObject {
+            key: "photo".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::translate((x, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        with_effects(Node::new(NodeId(id), NodeKind::Image(Box::new(image))), &[("adjust.hueSaturation", json!({"hue": 120}))])
+    };
+    let mut d = doc_with(three_steps(&photo(820, 0.0), &photo(830, 100.0)));
+    d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", bytes));
+    d
+}
+
+/// The steps between two copies of an image with the same color adjustment share one recolored
+/// image, which the export makes once.
+#[test]
+fn the_steps_between_adjusted_images_recolor_the_image_once() {
+    thread_local! {
+        static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let d = adjusted_image_blend();
+    let out = crate::with_recolored_images(|_, _| MADE.set(MADE.get() + 1), || bake(&d, None)).unwrap();
+    assert_eq!(MADE.get(), 1);
+    let keys: HashSet<String> = drawn_steps(&out)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(im.key.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((drawn_steps(&out).len(), keys.len()), (5, 1));
+    assert!(keys.iter().all(|k| k != "photo" && out.images.contains_key(k)), "{keys:?}");
+}
+
+/// Crop marks can exhaust the generation room before a later step recolors an image.
+#[test]
+fn blend_steps_stop_at_the_generation_limit() {
+    thread_local! {
+        static RECOLORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let d = adjusted_image_blend();
+    let marked = with_effects(blue_square(820, 10.0), &[("cropMarks", json!({"style": "japanese"}))]);
+    let blend = three_steps(&marked, d.node(NodeId(830)).unwrap());
+    let attempt = |room| {
+        let mut d = d.clone();
+        RECOLORED.set(false);
+        with_repeater_allowance(room, || {
+            DISCARDED_STEPS_LEFT.set(0);
+            let art = crate::with_recolored_images(|_, _| RECOLORED.set(true), || bake_blend_steps(&mut d, &blend, Place::Outside, false, false));
+            (art, REPEATER_LEFT.get())
+        })
+    };
+    // The five unbaked members and their group fit, and the first member's crop marks exceed the room.
+    let (art, left) = attempt(16);
+    assert!(art.is_err());
+    assert!(!RECOLORED.get());
+    assert_eq!(left, Some(0));
+
+    let full = attempt(vectorcraft_doc::live::MAX_GENERATED).0.ok().flatten().unwrap();
+    let (art, left) = attempt(full.count_with_masks());
+    assert!(RECOLORED.get());
+    let art = art.ok().flatten().unwrap();
+    let [group] = art.children().unwrap().as_slice() else { panic!("one group of baked steps") };
+    assert_eq!(group.children().unwrap().len(), 5);
+    assert_eq!(left, Some(0));
+}
+
+/// Nested steps use the remaining room and leave the enclosing member to pay for the objects.
+#[test]
+fn nested_blend_steps_use_the_enclosing_steps_room() {
+    let blend = three_steps(&wide(blue_square(820, 10.0)), &blue_square(830, 250.0));
+    let mut d = doc_with(blend.clone());
+    let _inside = InRepeater::enter(NodeId(0));
+    let parent = NodeId(840);
+    let unbounded = bake_blend_steps(&mut d, &blend, Place::Outside, false, false).ok().flatten().unwrap();
+    let group = &unbounded.children().unwrap()[0];
+    let room = group.children().unwrap().iter().map(|n| n.count_with_masks()).sum::<usize>();
+    STEP_ROOM.set(Some((parent, room)));
+    assert!(matches!(bake_blend_steps(&mut d, &blend, Place::Outside, false, false), Ok(Some(_))));
+    assert_eq!(STEP_ROOM.get(), Some((parent, room)));
+
+    STEP_ROOM.set(Some((parent, room - 1)));
+    assert!(bake_blend_steps(&mut d, &blend, Place::Outside, false, false).is_err());
+    assert_eq!(STEP_ROOM.get(), None);
+
+    STEP_ROOM.set(Some((parent, room - 1)));
+    let outer = Node::group(parent, vec![Arc::new(blend)]);
+    assert!(bake_members(&mut d, &outer, false).is_none());
+}
+
+/// A refused blend attempt removes the recolored image it made for the steps.
+#[test]
+fn discarded_blend_steps_remove_their_recolored_image() {
+    thread_local! {
+        static RECOLORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let mut d = adjusted_image_blend();
+    let n = d.node(NodeId(810)).unwrap().clone();
+    // The group and its five images fit during expansion, but the blend wrapper adds one node.
+    let attempt = with_repeater_allowance(6, || {
+        crate::with_recolored_images(|_, _| RECOLORED.set(true), || bake_blend_steps(&mut d, &n, Place::Outside, false, false))
+    });
+    assert!(attempt.is_err());
+    assert!(RECOLORED.get());
+    assert_eq!(d.images.len(), 1);
+    assert!(d.images.contains_key("photo"));
+}
+
+/// A discarded image releases its bytes even after it serves as a source for another recoloring.
+#[test]
+fn discarded_image_bytes_leave_the_recoloring_cache() {
+    let mut d = adjusted_image_blend();
+    let photo = d.node(NodeId(820)).unwrap().clone();
+    crate::adjust::sharing_recolored_images(|| {
+        let images = copies::ImageAdditions::start(&d);
+        let copy = copies::adjusted(&mut d, &photo).unwrap();
+        let NodeKind::Image(im) = &copy.kind else { panic!("recolored image") };
+        let bytes = Arc::downgrade(&d.images[im.key.as_str()].bytes);
+        let copy = with_effects(copy, &[("adjust.hueSaturation", json!({"hue": 120}))]);
+        assert!(copies::adjusted(&mut d, &copy).is_some());
+        images.discard(&mut d);
+        assert!(bytes.upgrade().is_none());
+    });
+}
+
 /// The steps of a blend can show a key that is hidden or at 0% opacity, so the distorted Repeater in
 /// an object with an effect of its own that is such a key, or is in a group that is one, leaves no
-/// room for the object after the blend. Where the steps do not show it, it takes nothing.
+/// room for the object after the blend. Where the steps do not show it, it takes nothing. The keys of
+/// the blends of two are baked by themselves here ([`crowded_blend`]).
 #[test]
 fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
     let group = |n: Node| Node::group(NodeId(820), vec![Arc::new(n)]);
@@ -3046,6 +3776,9 @@ fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
     // A layer cannot be a key.
     for (what, wrap) in holders().into_iter().filter(|(what, _)| *what != "a layer") {
         let key = wrap(900);
+        let cost = repeater_cost(&Document::new(400.0, 400.0), &wrap(910));
+        assert!(cost > CROWD_ROOM, "{what}");
+        let blend = |key: Node| crowded_blend(key, cost);
         let mut cases = vec![
             ("a hidden key", blend(hidden(key.clone())), true),
             ("a key at 0% opacity", blend(clear(key.clone())), true),
@@ -3078,10 +3811,8 @@ fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
             d.insert(Some(layer), 1, wrap(910)).unwrap();
             // The copies in the first object get new ids, which must not include 910.
             d.fix_next_id();
-            let cost = repeater_cost(&d, &wrap(910));
-            assert!(cost > 0, "{what}");
             for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
-                let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+                let out = with_repeater_allowance(cost + CROWD_ROOM, || bake(&d, placing)).unwrap();
                 let live = holds_live(out.node(NodeId(910)).unwrap());
                 assert_eq!(live, charged, "{what} {place}, symbols placed: {}", placing.is_some());
             }
@@ -3204,7 +3935,8 @@ fn the_repeater_in_an_instance_that_draws_nothing_costs_nothing() {
 
 /// The steps of a blend can show a key that is hidden or at 0% opacity, so an instance that is such a
 /// key, or is in a group that is one, leaves no room for the instance after the blend. In a blend that
-/// draws nothing, or in the opacity mask of a key, it takes nothing.
+/// draws nothing, or in the opacity mask of a key, it takes nothing. The keys of the blends of two are
+/// baked by themselves here ([`crowded_blend`]).
 #[test]
 fn the_repeater_in_an_instance_that_a_blend_can_show_is_charged() {
     let (_, holder) = holders()[0];
@@ -3216,6 +3948,13 @@ fn the_repeater_in_an_instance_that_a_blend_can_show_is_charged() {
     let mask = Node::group(NodeId(830), vec![Arc::new(shows("Moved")), Arc::new(hidden.clone())]);
     masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
     let shown = offset_instance(910, "Copies");
+    let square = Node::path(NodeId(760), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut plain = Document::new(400.0, 400.0);
+    plain.symbols.push(symbol("Copies", holder(700)));
+    plain.symbols.push(symbol("Moved", with_effects(square, &[("path.offsetPath", json!({"offset": 1.0}))])));
+    let cost = repeater_cost(&plain, &shown);
+    assert!(cost > CROWD_ROOM);
+    let blend = |key: Node| crowded_blend(key, cost);
     for (what, n, charged) in [
         ("a hidden key", blend(hidden.clone()), true),
         ("a key at 0% opacity", blend(clear.clone()), true),
@@ -3233,17 +3972,13 @@ fn the_repeater_in_an_instance_that_a_blend_can_show_is_charged() {
         ("in the mask of a key", blend(masked.clone()), false),
     ] {
         let mut d = doc_with(n);
-        d.symbols.push(symbol("Copies", holder(700)));
-        let square = Node::path(NodeId(760), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        d.symbols.push(symbol("Moved", with_effects(square, &[("path.offsetPath", json!({"offset": 1.0}))])));
+        d.symbols = plain.symbols.clone();
         let layer = d.layers[0].id;
         d.insert(Some(layer), 1, shown.clone()).unwrap();
         // The copies in the first instance get new ids, which must not include 910.
         d.fix_next_id();
-        let cost = repeater_cost(&d, &shown);
-        assert!(cost > 0);
         for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
-            let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+            let out = with_repeater_allowance(cost + CROWD_ROOM, || bake(&d, placing)).unwrap();
             assert_eq!(holds_live(out.node(NodeId(910)).unwrap()), charged, "{what}, symbols placed: {}", placing.is_some());
         }
     }
@@ -3404,19 +4139,24 @@ fn a_clear_key_that_shows_an_instance_is_charged() {
             assert_eq!(holds_live(blend), limit == 0, "{what}, room for {limit}");
             assert_eq!(found(&out, blend), limit == 0, "{what}, room for {limit}");
             if what == "an instance" {
-                assert_eq!(blend.children().unwrap()[0].opacity, 0.0, "room for {limit}");
+                let first = &blend.children().unwrap()[0];
+                // With room for them, the keys and steps are in one group.
+                let key = if limit == 0 { first } else { &first.children().unwrap()[0] };
+                assert_eq!(key.opacity, 0.0, "room for {limit}");
             }
         }
     }
 }
 
 /// The steps of a blend show the art of an instance as the instance does, so a hidden object in the
-/// art of an instance that is a key takes nothing from the allowance.
+/// art of an instance that is a key, baked by itself, takes nothing from the allowance.
 #[test]
 fn a_hidden_object_in_the_art_of_a_key_is_not_charged() {
     let (_, holder) = holders()[0];
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &holder(910));
+    assert!(cost > CROWD_ROOM);
     for opacity in [1.0, 0.0] {
-        let mut d = doc_with(blend(Node { opacity, ..shows("Moved") }));
+        let mut d = doc_with(crowded_blend(Node { opacity, ..shows("Moved") }, cost));
         // The effect of the shown square makes the export place the symbol's art.
         let square = Node::path(NodeId(760), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         let square = with_effects(square, &[("path.offsetPath", json!({"offset": 1.0}))]);
@@ -3426,9 +4166,7 @@ fn a_hidden_object_in_the_art_of_a_key_is_not_charged() {
         d.insert(Some(layer), 1, holder(910)).unwrap();
         // The placed art gets new ids, which must not include 910.
         d.fix_next_id();
-        let cost = repeater_cost(&d, &holder(910));
-        assert!(cost > 0);
-        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+        let out = with_repeater_allowance(cost + CROWD_ROOM, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
         assert!(!holds_live(out.node(NodeId(910)).unwrap()), "an instance at opacity {opacity}");
     }
 }
@@ -3782,9 +4520,10 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
 /// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
 #[test]
 fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {
-    let caught = std::panic::catch_unwind(|| charged_to_repeaters(|| panic!("a panic in the bake")));
+    let caught = std::panic::catch_unwind(|| charged_to_repeaters(NodeId(900), |_| panic!("a panic in the bake")));
     assert!(caught.is_err());
     assert!(!IN_REPEATER.with(std::cell::Cell::get));
+    assert_eq!(REPEATER_SOURCE.get(), NodeId(0));
     assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None);
 }
 

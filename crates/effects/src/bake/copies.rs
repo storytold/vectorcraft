@@ -14,10 +14,10 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
-    needs_own_bake,
+    BLEND_STEPS_LOST, DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
+    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
-use crate::adjust::adjust_noting_images;
+use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{has_plain_group_paint, paints};
 use crate::reshape::{geometry_makes_copies, is_drawn_image};
 
@@ -176,12 +176,15 @@ fn holds_members(n: &Node) -> bool {
         && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
 }
 
-/// What the bakes of one document have spent of their limits so far, and how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]).
+/// What the bakes of one document have spent of their limits so far, how many groups lost their
+/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
+/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
 struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    steps_lost: u64,
+    lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
@@ -194,6 +197,8 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            steps_lost: blend_steps_left_out(),
+            lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
@@ -201,10 +206,23 @@ impl Spent {
         }
     }
 
+    /// What they have spent now, with the blends baked key by key since `before`, which
+    /// [`Self::put_back`] of `before` drops.
+    fn since(before: &Self) -> Self {
+        let kept = before.steps_lost;
+        Self { lost_since: (kept, BLEND_STEPS_LOST.with_borrow(|lost| lost.since(kept))), ..Self::now() }
+    }
+
     fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        BLEND_STEPS_LOST.with_borrow_mut(|lost| {
+            lost.forget_since(self.lost_since.0);
+            self.lost_since.1.iter().for_each(|id| lost.add(*id));
+            // Some of them may no longer have been held.
+            lost.count = self.steps_lost;
+        });
         NESTED_NODES.set(self.nested);
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
@@ -259,7 +277,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
     total
 }
 
-/// The images that a bake has added to a document ([`noting_images`]).
+/// The images that a bake has added to a document ([`ImageAdditions`]).
 struct AddedImages {
     /// Where the document is, to tell it from others that are baked meanwhile. Only compared.
     doc: *const Document,
@@ -267,30 +285,62 @@ struct AddedImages {
 }
 
 thread_local! {
-    static ADDED_IMAGES: RefCell<Option<AddedImages>> = const { RefCell::new(None) };
+    /// Those of the bakes that run now, the innermost last.
+    static ADDED_IMAGES: RefCell<Vec<AddedImages>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
+/// images are then noted for the bake of that document around it.
+pub(super) struct ImageAdditions;
+
+impl ImageAdditions {
+    pub(super) fn start(d: &Document) -> Self {
+        let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
+        Self
+    }
+
+    /// The keys of the images noted so far, which the bake around does not get.
+    fn take(self) -> HashSet<String> {
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
+    }
+
+    /// Takes the images noted so far out of `d`.
+    pub(super) fn discard(self, d: &mut Document) {
+        for key in self.take() {
+            if let Some(blob) = d.images.remove(&key) {
+                forget_shared_copies(&blob.bytes);
+            }
+        }
+    }
+}
+
+impl Drop for ImageAdditions {
+    fn drop(&mut self) {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.pop()
+                && let Some(around) = bakes.iter_mut().rfind(|around| std::ptr::eq(around.doc, added.doc))
+            {
+                around.keys.extend(added.keys);
+            }
+        });
+    }
 }
 
 /// `bake` run on `d`, and the keys of the recolored images it added to it ([`adjusted`]).
 fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> (T, HashSet<String>) {
-    struct Outer(Option<AddedImages>);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            ADDED_IMAGES.set(self.0.take());
-        }
-    }
-    let added = AddedImages { doc: std::ptr::from_ref::<Document>(d), keys: HashSet::new() };
-    let _outer = Outer(ADDED_IMAGES.replace(Some(added)));
+    let images = ImageAdditions::start(d);
     let out = bake(d);
-    (out, ADDED_IMAGES.take().map(|added| added.keys).unwrap_or_default())
+    (out, images.take())
 }
 
 /// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
-/// are noted for the bake of `d` around it ([`noting_images`]).
+/// are noted for the bake of `d` around it ([`ImageAdditions`]).
 pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
     let doc = std::ptr::from_ref::<Document>(d);
     adjust_noting_images(d, n, None, &mut |key| {
-        ADDED_IMAGES.with_borrow_mut(|added| {
-            if let Some(added) = added.as_mut().filter(|added| std::ptr::eq(added.doc, doc)) {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.iter_mut().rfind(|added| std::ptr::eq(added.doc, doc)) {
                 added.keys.insert(key.to_owned());
             }
         });
@@ -322,7 +372,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     }
     // The form without copies is baked in the document as it was, which is put back rather than copied
     // before: a bake only takes ids of it and adds recolored images to it.
-    let (next_id, whole) = (d.peek_next_id(), Spent::now());
+    let (next_id, whole) = (d.peek_next_id(), Spent::since(&spent));
     let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
     d.take_back_ids(first_id);
     spent.put_back();

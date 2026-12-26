@@ -477,6 +477,83 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     written.then_some(warning)
 }
 
+/// Whether the artwork of `doc` that reaches any of `regions`, with only the symbols and patterns that
+/// artwork uses, holds a source of omitted blend steps in `lost`
+/// ([`vectorcraft_render::effects::blends_left_out_since`]). A distorted Repeater can be the source
+/// when its copies contain a blend. An id with no source in `doc` counts wherever it is. A placed
+/// document on those regions counts when `lost` has a blend without an id. A brush counts when its
+/// art, or that of a brush in it, holds a source with an id in `lost`. An omission also counts when
+/// another instance of a symbol on those regions lost steps, when the source is off those regions in
+/// an object that reaches them, or when a symbol named by the artwork holds the source
+/// ([`without_unused_resources`]).
+/// `hidden` says which hidden objects count. An empty region list checks the whole document.
+pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, lost: &HashSet<NodeId>) -> bool {
+    use vectorcraft_doc::swatches::walk_with_masks;
+
+    let is_source = |n: &Node| {
+        matches!(n.kind, NodeKind::Blend { .. }) || matches!(&n.kind, NodeKind::Repeat(r) if n.id != NodeId(0) && r.distorted())
+    };
+    let no_id = lost.contains(&NodeId(0));
+    let mut unknown = lost.clone();
+    unknown.remove(&NodeId(0));
+    let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    for part in parts {
+        walk_with_masks(part, &mut |n| {
+            if is_source(n) {
+                unknown.remove(&n.id);
+            }
+        });
+    }
+    if !unknown.is_empty() {
+        return true;
+    }
+    let mut artwork = raster_art_over_any(doc, regions);
+    // A symbol or pattern that only disabled masks name is not drawn.
+    if let Some(drawn) = without_disabled_masks(&artwork) {
+        artwork = Cow::Owned(drawn);
+    }
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    // Each brush is checked once: one that holds a source in `lost` ends the search. `brushes` keeps them
+    // all, so their addresses stay their own.
+    let seen = RefCell::new(HashSet::new());
+    let unseen_brush = |item: &AppearanceItem| {
+        let AppearanceItem::Stroke(stroke) = item else { return None };
+        let brush = brushes.stroke(doc, stroke).filter(|_| stroke.visible)?;
+        seen.borrow_mut().insert(Arc::as_ptr(&brush)).then_some(brush)
+    };
+    // Whether the brush of the stroke `item`, or one that a shown stroke in its art has, holds one.
+    let brushed = |item: &AppearanceItem| {
+        let mut held = false;
+        let mut left: Vec<_> = unseen_brush(item).into_iter().collect();
+        while let Some(brush) = left.pop().filter(|_| !held) {
+            for part in brush.art() {
+                walk_with_masks(part, &mut |n| {
+                    held |= is_source(n) && lost.contains(&n.id);
+                    left.extend(n.appearance.items.iter().filter_map(unseen_brush));
+                });
+            }
+        }
+        held
+    };
+    let holds_one = |art: &Node| {
+        let mut held = false;
+        walk_with_masks(art, &mut |n| {
+            let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
+            held |= match n.kind {
+                NodeKind::PlacedDocument(_) => no_id,
+                _ => is_source(n) && lost.contains(&n.id),
+            };
+            held = held || n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).any(brushed);
+        });
+        held
+    };
+    artwork.layers.iter().filter_map(|n| resource_reference_art(n, hidden)).any(|n| holds_one(&n))
+        || artwork.symbols.iter().any(|s| holds_one(&s.art))
+        || artwork.patterns.iter().flat_map(|p| &p.art).any(|n| holds_one(n))
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
