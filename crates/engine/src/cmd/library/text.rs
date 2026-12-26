@@ -47,24 +47,45 @@ fn paint_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     appearances(n).flat_map(|a| a.items.iter())
 }
 
+/// Whether removing resolved wrap shapes moves the lines of area type.
+fn has_wrapped_lines(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if !matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) || t.wrap.is_empty() {
+        return false;
+    }
+    let lines = |t: &TextObject| {
+        vectorcraft_text::layout(FontDb::global(), t)
+            .lines
+            .iter()
+            .map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region))
+            .collect::<Vec<_>>()
+    };
+    let wrapped = lines(t);
+    let mut plain = (**t).clone();
+    plain.wrap.clear();
+    wrapped != lines(&plain)
+}
+
 /// Something a text item does not keep, in the words of a message, and whether a type object, or a
 /// group or layer around one, has it.
 type Loss = (&'static str, fn(&Node) -> bool);
 
 /// All that a text item does not keep. Attributes are a URL, a note, an image map, SVG events and the like.
-const LOSSES: [Loss; 8] = [
+const LOSSES: [Loss; 9] = [
     ("effects", |n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))),
     ("transparency", has_transparency),
     ("fills", |n| paint_rows(n).any(AppearanceItem::is_fill)),
     ("strokes", |n| paint_rows(n).any(|i| !i.is_fill())),
     ("perspective", |n| n.extras().perspective.is_some()),
+    ("flow around wrap objects", has_wrapped_lines),
     ("text wrap", |n| n.extras().wrap.is_some()),
     ("slice options", |n| n.extras().slice.is_some()),
     ("attributes (such as a URL or note)", |n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default())),
 ];
 
 /// Which of the [`LOSSES`] `nodes` have, the type objects of a text or the groups and layers around them too.
-fn left_behind(nodes: &[&Node]) -> Vec<&'static str> {
+fn left_behind(doc: &Document, nodes: &[&Node]) -> Vec<&'static str> {
+    let _fonts = (!doc.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
     LOSSES.iter().filter(|(_, has)| nodes.iter().any(|n| has(n))).map(|(name, _)| *name).collect()
 }
 
@@ -79,13 +100,19 @@ fn listed(parts: &[&str]) -> String {
 
 /// What `library.add` answers when the text item leaves something of its type objects `nodes` behind
 /// ([`left_behind`]). For text in several frames, the warning advises adding all of them as a graphic.
-fn loss_warning(nodes: &[&Node]) -> Option<String> {
-    let parts = left_behind(nodes);
+fn loss_warning(doc: &Document, nodes: &[&Node]) -> Option<String> {
+    let parts = left_behind(doc, nodes);
     if parts.is_empty() {
         return None;
     }
     let lost = listed(&parts);
-    Some(if nodes.len() == 1 {
+    Some(if parts.contains(&"flow around wrap objects") {
+        if nodes.len() == 1 {
+            format!("The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.")
+        } else {
+            format!("The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.")
+        }
+    } else if nodes.len() == 1 {
         format!("The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.")
     } else {
         format!("The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.")
@@ -97,7 +124,7 @@ fn loss_warning(nodes: &[&Node]) -> Option<String> {
 /// selection names (the one being edited at a caret, or with all its characters selected). Several
 /// frames of one threaded text add the whole text in the shape of its first frame. Effects, the
 /// object's own appearance and the paint of a type path stay behind, and so do its perspective, text
-/// wrap, slice options and attributes.
+/// wrap, flow around wrap objects, slice options and attributes.
 pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryText, Option<String>)> {
     let given = ids_param(p, "ids", cmd)?;
     let editing = if given.is_none() { editing_range(s)? } else { None };
@@ -124,7 +151,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
     if !ids.iter().all(|id| frames.contains(id)) {
         return Err(one());
     }
-    let warning = loss_warning(&frames.iter().filter_map(|id| doc.node(*id)).collect::<Vec<_>>());
+    let warning = loss_warning(doc, &frames.iter().filter_map(|id| doc.node(*id)).collect::<Vec<_>>());
     let source = text_in(doc, first)?.ok_or_else(one)?;
     let empty = || bad(cmd, "the type has no characters");
     let picked = editing.filter(|_| story.is_empty()).map(|(_, a, b)| {
@@ -214,7 +241,7 @@ pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<Strin
     }
     // The frames of the text with the groups and layers they are in.
     let around: Vec<&Node> = frames.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter_map(|id| doc.node(id)).collect();
-    let lost = left_behind(&around);
+    let lost = left_behind(doc, &around);
     let shown = |n: &Node| n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Layer { printable: false, .. });
     let hidden = !around.iter().all(|n| shown(n));
     let head = frames.first().copied().unwrap_or(first);

@@ -110,3 +110,39 @@ fn a_library_file_that_cannot_be_read_is_not_overwritten() {
         assert_eq!(s.libraries.all(), other.libraries.all(), "{how} {kind}");
     }
 }
+
+/// A text item names flow lost around another object only when that object moves its lines.
+#[test]
+fn a_text_item_names_flow_around_wrap_objects_only_when_lines_move() {
+    for (x, moved) in [(150, true), (600, false)] {
+        let mut s = session();
+        let id = run(
+            &mut s,
+            "text.create",
+            json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let art = run(&mut s, "shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100}))["id"].clone();
+        run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+        let t = obj(&s, NodeId(id));
+        assert!(!t.wrap.is_empty(), "both objects have resolved wrap shapes");
+        assert!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().wrap.is_none());
+        let layout = |t: &TextObject| {
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+                .lines
+                .iter()
+                .map(|l| (l.start, l.end, l.baseline, l.x0))
+                .collect::<Vec<_>>()
+        };
+        let before = layout(&t);
+        let mut plain = t;
+        plain.wrap.clear();
+        assert_eq!(before != layout(&plain), moved);
+        run(&mut s, "library.create", json!({"name": "Wrap"}));
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id]}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("flow around wrap objects"), moved, "{r}");
+        assert_eq!(warning.contains("together with the wrap objects as a graphic"), moved, "{r}");
+    }
+}

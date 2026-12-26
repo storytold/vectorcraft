@@ -802,9 +802,11 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
 
 /// The warnings that list settings a library text item does not keep, built in
 /// `crates/engine/src/cmd/library/text.rs`.
-const TEXT_ITEM_LOSS_WARNINGS: [&str; 3] = [
+const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
     "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.",
     "The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.",
     "the text item does not keep the {lost} of its object, groups and layers",
 ];
 
@@ -812,8 +814,17 @@ const TEXT_ITEM_LOSS_WARNINGS: [&str; 3] = [
 const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
 
 /// The setting names in `LOSSES` in `crates/engine/src/cmd/library/text.rs`.
-const TEXT_ITEM_LOSSES: [&str; 8] =
-    ["effects", "transparency", "fills", "strokes", "perspective", "text wrap", "slice options", "attributes (such as a URL or note)"];
+const TEXT_ITEM_LOSSES: [&str; 9] = [
+    "effects",
+    "transparency",
+    "fills",
+    "strokes",
+    "perspective",
+    "flow around wrap objects",
+    "text wrap",
+    "slice options",
+    "attributes (such as a URL or note)",
+];
 
 /// Translates a list of text item settings with the engine's commas and final "and".
 fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
