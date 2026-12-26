@@ -427,7 +427,8 @@ fn may_be_band(n: &Node) -> bool {
         return false;
     }
     let [subpath] = path.subpaths.as_slice() else { return true };
-    let [a, b, c, d] = subpath.anchors.as_slice() else { return true };
+    let anchors = subpath.anchors.contiguous();
+    let [a, b, c, d] = &*anchors else { return true };
     let side = a.p.distance(b.p);
     ![(b, c), (c, d), (d, a)].iter().all(|(from, to)| (from.p.distance(to.p) - side).abs() < 1e-6)
 }
