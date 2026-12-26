@@ -195,7 +195,7 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
-        let type_shape = self.compound_type_shape(&kind, &kids, &mut clips);
+        let type_shape = self.compound_type_shape(&kind, &kids, &mut clips, opened_hidden || hidden);
         // A legacy text slot used as the clipping text must be a direct child.
         if matches!(kind, Kind::Clip)
             && clips.is_empty()
@@ -472,12 +472,12 @@ impl<'a> Reader<'a> {
     }
 
     /// [`Self::type_shape`] of `kids`, the objects of a container of `kind`, when it is a compound path that type is among
-    /// the clipping paths of (at `clips`). Type that can't clip is taken out of `clips`, with a warning.
-    fn compound_type_shape(&mut self, kind: &Kind, kids: &[Node], clips: &mut Vec<usize>) -> Option<TypeShape> {
+    /// the clipping paths of (at `clips`), `hidden` or not. Type that can't clip is taken out of `clips`, with a warning.
+    fn compound_type_shape(&mut self, kind: &Kind, kids: &[Node], clips: &mut Vec<usize>, hidden: bool) -> Option<TypeShape> {
         if !matches!(kind, Kind::Compound) || !clips.iter().any(|&i| kids.get(i).is_some_and(is_type)) {
             return None;
         }
-        let shape = self.type_shape(kids, clips);
+        let shape = self.type_shape(kids, clips, hidden);
         if shape.is_none() {
             self.warn(MASK_NOT_CLIPPED);
             clips.retain(|&i| !kids.get(i).is_some_and(is_type));
@@ -717,11 +717,8 @@ impl<'a> Reader<'a> {
         let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
         let (mut painted, mut painted_rule) = (None, None);
         if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-            // The last path that paints says the fill rule, also once its fill is no longer its own. As for the paint
-            // ([`Self::compound`]), one that isn't a copy on `%_` lines comes first.
-            let drawn: Vec<&Node> = kids.iter().filter(|k| hidden || !self.hidden_ids.contains(&k.id)).collect();
-            painted_rule =
-                last_painted_rule(&drawn, &self.clip_fills).or_else(|| last_painted_rule(&kids.iter().collect::<Vec<_>>(), &self.clip_fills));
+            // The last path that paints says the fill rule, also once its fill is no longer its own.
+            painted_rule = self.painted_rule(&kids, hidden);
             let fills = kids
                 .iter_mut()
                 .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
@@ -743,6 +740,13 @@ impl<'a> Reader<'a> {
             children.append(&mut slots);
         }
         Ok((Some(n), painted))
+    }
+
+    /// The fill rule of the last path that paints in `kids`, the members of a compound path that ends, `hidden` or not. As
+    /// for the paint ([`Self::compound`]), one that isn't a copy on `%_` lines comes first. `None` when no path paints.
+    fn painted_rule(&self, kids: &[Node], hidden: bool) -> Option<FillRule> {
+        let (drawn, any) = last_painted_rules(&kids.iter().collect::<Vec<_>>(), &self.clip_fills, &self.hidden_ids);
+        drawn.filter(|_| !hidden).or(any)
     }
 
     /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
@@ -951,7 +955,8 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// How the members `kids` of a compound path that ends clip as one, some of the clipping ones (at `clips`) being type.
+    /// How the members `kids` of a compound path that ends, `hidden` or not, clip as one, some of the clipping ones (at
+    /// `clips`) being type.
     /// A compound path of the document holds paths alone, so type and paths are a group in one of these forms, where the
     /// type stays type. `None` when they can't: the compound path is a drawn look, whose parts paint apart, it holds a
     /// clipping group with more than one path, a compound path or a group of parts with an opacity mask, or art that a
@@ -963,7 +968,7 @@ impl<'a> Reader<'a> {
     /// winding number rule the letters together wind once, in the direction of PostScript outlines as the first text object
     /// is placed, and each subpath winds once in the direction of its area, or with the letters where that is 0. These
     /// windings are VectorCraft's own rule: the file has no outlines of the type.
-    fn type_shape(&mut self, kids: &[Node], clips: &[usize]) -> Option<TypeShape> {
+    fn type_shape(&mut self, kids: &[Node], clips: &[usize], hidden: bool) -> Option<TypeShape> {
         if kids.iter().any(|k| self.masked_parts.contains_key(&k.id) || (self.looks.contains(&k.id) && paints_apart(k)))
             || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Compound))
             || self.right_in_definition()
@@ -990,8 +995,7 @@ impl<'a> Reader<'a> {
                 return None;
             }
         }
-        let painted = last_painted_rule(&kids.iter().collect::<Vec<_>>(), &self.clip_fills);
-        let rule = painted.or(paths.last().map(|p| path_rule(p))).unwrap_or(self.gs.rule);
+        let rule = self.painted_rule(kids, hidden).or(paths.last().map(|p| path_rule(p))).unwrap_or(self.gs.rule);
         let subpaths: Vec<&SubPath> = paths.iter().filter_map(|p| p.path_data()).flat_map(|p| &p.subpaths).collect();
         // The paths are one compound path in the live shape.
         let whole = || PathData::new(subpaths.iter().map(|s| (*s).clone()).collect());
@@ -3373,24 +3377,42 @@ fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over
     }
 }
 
-/// The fill rule of the last path that paints in `kids`, members of a compound path. The fills read apart from a compound
-/// path (`clip_fills`) come after it, and it has the rule of its own last path that paints ([`Reader::end_compound`]).
-/// `None` when no path paints.
-fn last_painted_rule(kids: &[&Node], clip_fills: &HashSet<NodeId>) -> Option<FillRule> {
-    kids.iter().enumerate().rev().find_map(|(i, n)| {
-        if clip_fills.contains(&n.id) {
-            return i.checked_sub(1).and_then(|before| kids.get(before)).map(|n| path_rule(n));
-        }
-        match &n.kind {
-            NodeKind::Path { rule, .. } => (!n.appearance.items.is_empty()).then_some(*rule),
-            // What a clipping group clips isn't a path of the compound path.
-            NodeKind::Group { clip: true, .. } if !holds_parts(n) => None,
-            NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
-                last_painted_rule(&children.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), clip_fills)
+/// The fill rules of the last path that paints in `kids`, members of a compound path: of those that aren't among `copies`,
+/// and of all. The fills read apart from a compound path (`clip_fills`) come after it, and it has the rule of its own last
+/// path that paints ([`Reader::end_compound`]). A compound path in which only copies paint has their paint, so it isn't one
+/// itself. `None` when no path paints.
+fn last_painted_rules(kids: &[&Node], clip_fills: &HashSet<NodeId>, copies: &HashSet<NodeId>) -> (Option<FillRule>, Option<FillRule>) {
+    let rules_in = |children: &[Arc<Node>]| last_painted_rules(&children.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), clip_fills, copies);
+    let (mut drawn, mut any) = (None, None);
+    for (i, n) in kids.iter().enumerate().rev() {
+        let (of_drawn, of_any) = match &n.kind {
+            _ if clip_fills.contains(&n.id) => {
+                let rule = i.checked_sub(1).and_then(|before| kids.get(before)).map(|n| path_rule(n));
+                (rule, rule)
             }
-            _ => None,
+            NodeKind::Path { rule, .. } => {
+                let rule = (!n.appearance.items.is_empty()).then_some(*rule);
+                (rule, rule)
+            }
+            // What a clipping group clips isn't a path of the compound path.
+            NodeKind::Group { clip: true, .. } if !holds_parts(n) => (None, None),
+            NodeKind::Group { children, .. } => rules_in(children),
+            NodeKind::Compound { children, .. } => {
+                let (of_drawn, of_any) = rules_in(children);
+                (of_drawn.or(of_any), of_any)
+            }
+            _ => (None, None),
+        };
+        any = any.or(of_any);
+        // A plain group is left out ([`ungrouped`]): whether its paths are copies counts, not whether it is.
+        if matches!(n.kind, NodeKind::Group { clip: false, .. }) || !copies.contains(&n.id) {
+            drawn = of_drawn;
         }
-    })
+        if drawn.is_some() {
+            break;
+        }
+    }
+    (drawn, any)
 }
 
 /// Take off `n`, a member of a clipping path made of type and paths, what it paints: its fills and strokes, and those of
@@ -4574,7 +4596,7 @@ mod tests {
         let shape_with = |left: usize| {
             let mut reader = Reader::new(&[]);
             reader.type_cut_work = left;
-            let shape = reader.type_shape(&kids, &[0]);
+            let shape = reader.type_shape(&kids, &[0], false);
             (shape.is_some(), reader.type_cut_work)
         };
         let (found, left) = shape_with(MAX_TYPE_CUT_WORK);
@@ -4584,9 +4606,9 @@ mod tests {
         assert!(!shape_with(work - 1).0 && !shape_with(0).0);
         let mut reader = Reader::new(&[]);
         reader.open(Kind::Group, false).unwrap();
-        assert!(reader.type_shape(&kids, &[0]).is_some(), "in a group of a layer");
+        assert!(reader.type_shape(&kids, &[0], false).is_some(), "in a group of a layer");
         reader.pattern = Some(super::super::types::PatternHead::default());
-        assert!(reader.type_shape(&kids, &[0]).is_none(), "directly in a pattern's art");
+        assert!(reader.type_shape(&kids, &[0], false).is_none(), "directly in a pattern's art");
     }
 
     /// Letters that paths cut are outlined without what the type paints: the dashes of its strokes, which are areas of their
@@ -4652,7 +4674,7 @@ mod tests {
                 .collect();
             let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
             let kids = [text, band(2, -20.0, 20.0, false), band(3, -40.0, -30.0, true), band(4, 30.0, 40.0, true)];
-            Reader::new(&[]).type_shape(&kids, &[0]).map(|shape| matches!(shape, TypeShape::Wound { .. }))
+            Reader::new(&[]).type_shape(&kids, &[0], false).map(|shape| matches!(shape, TypeShape::Wound { .. }))
         };
         assert_eq!((fits(4_000), fits(9_000)), (Some(true), None));
     }

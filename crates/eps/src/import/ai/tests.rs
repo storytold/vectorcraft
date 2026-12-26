@@ -9462,6 +9462,32 @@ fn the_painted_path_of_a_compound_clipping_path_with_type_sets_its_fill_rule() {
     }
 }
 
+/// A painted path on `%_` lines doesn't set the fill rule of a compound clipping path with type where another path paints,
+/// also where both are in a compound path in it. It does where no other path paints.
+#[test]
+fn a_painted_copy_sets_the_fill_rule_of_a_compound_clipping_path_with_type_only_alone() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    // Both wind with the letters: under the nonzero winding number rule neither cuts them.
+    let over = clip_rect([5.0, 45.0, 25.0, 60.0], true);
+    let copied = clip_rect([50.0, 32.0, 62.0, 44.0], true).replace("W\nn\n", "W\nf\n");
+    let copy = |rule: u8| format!("{rule} XR\n0 1 0 Xa\n{copied}").lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let painted = format!("1 XR\n0 1 0 Xa\n{}{}", over.replace("W\nn\n", "W\nf\n"), copy(0));
+    let unpainted = format!("0 XR\n{over}{}", copy(1));
+    for paths in [&painted, &unpainted] {
+        for paths in [paths.clone(), format!("*u\n{paths}*U\n")] {
+            let r = legacy_read(&format!("q\n*u\n{paths}{text}*U\n{square}Q\n"));
+            assert_eq!(r.warnings, Vec::<String>::new(), "{paths}");
+            let a = art(&r.doc);
+            let (clip, _) = clip_and_art(&a[0]);
+            let in_over = |p: Point| (5.0..25.0).contains(&p.x) && (40.0..55.0).contains(&p.y);
+            let in_copy = |p: Point| (50.0..62.0).contains(&p.x) && (56.0..68.0).contains(&p.y);
+            let counts = check_clip_area(clip, |lettered, p| lettered ^ in_over(p) ^ in_copy(p));
+            assert_eq!(counts.map(|n| n > 0), [true; 4], "{paths}: {counts:?}");
+        }
+    }
+}
+
 /// What the type and the paths of a compound clipping path paint stays: fills under the clipped art, inside the clipping
 /// group, and strokes over it, outside the group. The clipping path itself paints nothing.
 #[test]
