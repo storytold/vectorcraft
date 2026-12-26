@@ -1370,6 +1370,8 @@ impl Session {
             return f(self);
         }
         let Some(mut interaction) = st.interaction.take() else { return f(self) };
+        interaction.note_not_kept();
+        let rollbacks = st.rollbacks;
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
@@ -1428,11 +1430,12 @@ impl Session {
         } else {
             None
         };
-        self.held_interaction = Some(crate::HeldInteraction {
+        self.held_interaction = Some(Box::new(crate::HeldInteraction {
             uid,
             interaction,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
             new_type_shown,
@@ -1442,7 +1445,7 @@ impl Session {
             journal_start,
             undo_grouped,
             refused: false,
-        });
+        }));
         if previewed {
             self.sync_front_profiles();
             if let Some(held) = self.held_interaction.as_mut() {
@@ -1509,11 +1512,15 @@ impl Session {
     /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
     /// the story the Type tool is editing, or the stories of selected text if there is no active Type edit.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction {
+        let Some(held) = self.held_interaction.take() else {
+            return;
+        };
+        let crate::HeldInteraction {
             uid,
             interaction: mut it,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
             new_type_shown,
@@ -1523,10 +1530,7 @@ impl Session {
             journal_start,
             undo_grouped,
             refused,
-        }) = self.held_interaction.take()
-        else {
-            return;
-        };
+        } = *held;
         // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
         let gesture_ends = self.plugin_tool_gesture_outdated();
         if !gesture_ends {
@@ -1594,6 +1598,7 @@ impl Session {
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
+                it.resumed_rollbacks += st.rollbacks.saturating_sub(rollbacks);
                 st.svg_source_targets.extend(svg_source_targets);
                 st.selection = selection;
                 st.revision += 1;
@@ -1936,6 +1941,8 @@ impl Session {
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
+            resumed_rollbacks: 0,
+            kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
             preview_warn_on_snap: false,
@@ -2336,6 +2343,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());

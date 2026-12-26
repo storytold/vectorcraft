@@ -239,9 +239,9 @@ impl PointSnap {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         snap.size_reference = true;
         if (snap.targets.is_some() || snap.pixels.is_some()) && cx.smart_guides && cx.preview_bounds {
-            let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, cx.edges_measure());
-            snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, g.angle));
+            let (shown, ids) = (crate::drawn::shown_selection(cx.doc, cx.selection), crate::select::measurement_ids(cx));
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &ids, cx.edges_measure());
+            snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, &ids, g.angle));
         }
         snap
     }
@@ -545,13 +545,13 @@ impl PointSnap {
     }
 }
 
-/// The visual box of the selection in `doc`, turned by `angle`, without the strokes in symbols'
+/// The visual box of the objects `ids` in `doc`, turned by `angle`, without the strokes in symbols'
 /// art: `object.setBounds` scales its margins with the strokes and keeps the rest of the margins.
 /// None when nothing keeps a stroke, or for type measured by its glyphs.
-fn scaling_box(cx: &ToolContext, doc: &vectorcraft_doc::Document, angle: f64) -> Option<Rect> {
+fn scaling_box(cx: &ToolContext, doc: &vectorcraft_doc::Document, ids: &[NodeId], angle: f64) -> Option<Rect> {
     let (all, symbols) = (doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes().with_exact_geometry().without_art_strokes());
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-    let nodes = || cx.selection.objects.iter().filter_map(|id| doc.node(*id));
+    let nodes = || ids.iter().filter_map(|id| doc.node(*id));
     if nodes().any(|n| vectorcraft_effects::preview::by_glyphs(&all, n, cx.bounds_measure())) {
         return None;
     }

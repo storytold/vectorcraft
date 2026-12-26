@@ -63,6 +63,8 @@
 //!   error that says it is not available yet, with nothing changed.
 //! - `symbols.add(art)` keeps the art where it is and does not make it an instance.
 //!   `Symbol.remove()` and `symbols.removeAll()` turn the instances into plain art.
+//! - `symbolItems.add(symbol)` puts the instance at the center of the first artboard, also in a
+//!   layer's or group's `symbolItems`, where it goes on top of the layer's or group's contents.
 //! - `applyTo` and `mergeTo` take one page item of the same document that can be edited;
 //!   `Brush.applyTo` takes a path that is not a guide, a clipping path or a path in a compound path
 //!   or compound shape, and runs no command when the path already draws the brush with no brush
@@ -1283,8 +1285,13 @@ fn instances(h: &Host, st: &DocState) -> std::result::Result<(Vec<NodeId>, usize
     Ok((ids, items.len()))
 }
 
-/// The document of `SymbolItems` and its symbol instances; the page items scanned for them are
-/// charged to the run.
+/// The `SymbolItems` of a layer or group, whose members are in `layers.rs`.
+fn scoped(a: &[Data]) -> Option<super::layers::ScopedArt> {
+    super::layers::scoped_art(a, "SymbolItems")
+}
+
+/// The document of a document's `SymbolItems` and its symbol instances; the page items scanned for
+/// them are charged to the run.
 fn instances_of(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Vec<NodeId>), HostError> {
     let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
     let (ids, scanned) = with_doc(h, doc, |_, st| instances(h, st))?;
@@ -1292,16 +1299,29 @@ fn instances_of(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Vec<NodeId>),
     Ok((doc, ids))
 }
 
+fn sitems_typename(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    scoped(a).map_or_else(|| Ok(text("SymbolItems")), |s| s.typename(h, a))
+}
+
 fn sitems_length(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.length(h, a);
+    }
     Ok(num(float(instances_of(h, a)?.1.len() as u64)))
 }
 
 fn sitems_parent(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.parent(h, a);
+    }
     let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
     Ok(doc_ref(h, doc.uid))
 }
 
 fn sitems_at(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.at(h, a);
+    }
     let (doc, ids) = instances_of(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
@@ -1309,6 +1329,9 @@ fn sitems_at(h: &Host, _: Kind, a: &[Data]) -> Answer {
 }
 
 fn sitems_by_name(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.by_name(h, a);
+    }
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     let (doc, ids) = instances_of(h, a)?;
     with_doc(h, doc, |_, st| {
@@ -1318,6 +1341,9 @@ fn sitems_by_name(h: &Host, _: Kind, a: &[Data]) -> Answer {
 }
 
 fn sitems_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => sitems_by_name(h, kind, a),
         Data::Number(_) => match sitems_at(h, kind, a)? {
@@ -1328,15 +1354,23 @@ fn sitems_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     }
 }
 
-/// `symbolItems.add(symbol)`: an instance of `symbol` at the center of the first artboard.
+/// `symbolItems.add(symbol)`: an instance of `symbol` at the center of the first artboard, on top of
+/// the layer's or group's contents (the document's: the current layer's).
 fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
-    let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
+    let (doc, container) = super::layers::art_scope(h, arg(a, 0), "SymbolItems")?;
     let sym = resource_of(h, arg(a, 1), Kind::Symbol)?;
     if sym.doc.uid != doc.uid {
         return Err(HostError::Error(CROSS_DOCUMENT.into()));
     }
+    if let Some(c) = container {
+        super::layers::check_container(h, doc, c)?;
+    }
     // The id is read from the command's own result, which holds every id exactly.
-    let (_, out) = on_doc(h, doc.uid, true, |h| command_value(h, "symbol.place", &json!({"name": sym.name})))?;
+    let mut params = json!({"name": sym.name});
+    if let (Some(c), Some(o)) = (container, params.as_object_mut()) {
+        o.insert("parent".into(), json!(c.0));
+    }
+    let (_, out) = on_doc(h, doc.uid, true, |h| command_value(h, "symbol.place", &params))?;
     let id = out["id"].as_u64().ok_or_else(|| HostError::Error("the instance was not made".into()))?;
     Ok(with_doc(h, doc, |_, st| item_ref(h, st, NodeId(id))))
 }
@@ -1346,6 +1380,9 @@ fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
 /// deleted, and so does an image that would be left first in an ordinary group named as a tracing.
 /// The symbols stay.
 fn sitems_remove_all(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.remove_all(h, a);
+    }
     let (doc, ids) = instances_of(h, a)?;
     let (refused, on_locked) = with_doc(h, doc, |_, st| {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
@@ -1598,9 +1635,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         "SymbolItems",
         None,
         named(vec![
-            ("typename", typename_of("SymbolItems"), typed("string")),
+            ("typename", kget(l, k, sitems_typename), typed("string")),
             ("length", kget(l, k, sitems_length), typed("number")),
-            ("parent", kget(l, k, sitems_parent), typed("Document")),
+            ("parent", kget(l, k, sitems_parent), typed("*")),
             ("index", kmethod(l, k, sitems_index), returns("SymbolItem", &[("itemKey", "*")])),
             ("getByName", kmethod(l, k, sitems_by_name), returns("SymbolItem", &[("name", "string")])),
             ("add", kmethod(l, k, sitems_add), returns("SymbolItem", &[("symbol", "Symbol")])),

@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use vectorcraft_doc::NodeId;
 
-use super::layers_locate::all_named;
+use super::layers_locate::one_named;
 use super::*;
 
 /// The art of the drawing: A and B on the layer Base, C on the layer Upper above it. The rows are, top down, Upper, C,
@@ -51,14 +51,16 @@ fn click_at(h: &mut Harness, at: Pos2, mods: Modifiers) {
 }
 
 /// Clicks the row named `name` on its name, with `mods` held.
+#[track_caller]
 fn click_name(h: &mut Harness, name: &str, mods: Modifiers) {
-    let row = all_named(h, name, Role::TreeItem).pop().unwrap_or_else(|| panic!("the panel lists {name}"));
+    let row = one_named(h, name, Role::TreeItem);
     click_at(h, row.center(), mods);
 }
 
 /// Clicks the target circle or the selection square named `name`, with `mods` held.
+#[track_caller]
 fn click_cell(h: &mut Harness, name: &str, mods: Modifiers) {
-    let cell = all_named(h, name, Role::Button).pop().unwrap_or_else(|| panic!("the panel shows {name}"));
+    let cell = one_named(h, name, Role::Button);
     click_at(h, cell.center(), mods);
 }
 
@@ -360,8 +362,7 @@ fn a_press_on_a_panel_over_the_layers_panel_ends_the_rows_delete() {
     };
     float_at(&mut h, 300.0, 300.0);
     click_name(&mut h, "B", Modifiers::NONE);
-    let row = |h: &Harness, name: &str| all_named(h, name, Role::TreeItem).pop().unwrap_or_else(|| panic!("the panel lists {name}"));
-    let rows = row(&h, "Upper").union(row(&h, "A"));
+    let rows = one_named(&h, "Upper", Role::TreeItem).union(one_named(&h, "A", Role::TreeItem));
     float_at(&mut h, rows.left(), rows.top());
     assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
     let tab = h.tab("color").expect("the floating Color panel shows its tab");
@@ -478,7 +479,8 @@ fn tab_into_the_rows(h: &mut Harness) {
 }
 
 /// After a click on a selection square, Delete and Backspace delete the selected art until Tab gives the rows the
-/// keys: then they delete the highlighted row and leave the art selected elsewhere.
+/// keys: then they delete the highlighted row and leave the art selected elsewhere. The art is on the highlighted row's
+/// layer, as selecting art on another layer makes that layer current and ends the highlight.
 #[test]
 fn tab_into_the_rows_gives_them_delete_after_a_click_that_selected_art() {
     for on in [false, true] {
@@ -487,16 +489,16 @@ fn tab_into_the_rows_gives_them_delete_after_a_click_that_selected_art() {
                 let (mut h, art) = scene(on);
                 click_name(&mut h, "B", Modifiers::NONE);
                 click_cell(&mut h, "Select art of B", Modifiers::NONE);
-                select(&mut h, &[art.c]);
+                select(&mut h, &[art.a]);
                 assert_eq!(h.app.ui.layers_ui.handed(), Some(false), "on: {on}, the click leaves {key:?} to the selected art");
                 if tab {
                     tab_into_the_rows(&mut h);
                     assert_eq!(h.app.ui.layers_ui.handed(), None, "on: {on}, Tab ends what the click decided");
                 }
-                assert_eq!((highlighted(&h), selected(&h)), (vec![art.b], vec![art.c]), "on: {on}, tab: {tab}, the highlight and the art stay");
+                assert_eq!((highlighted(&h), selected(&h)), (vec![art.b], vec![art.a]), "on: {on}, tab: {tab}, the highlight and the art stay");
                 h.press(key, Modifiers::NONE);
                 h.frames(2);
-                assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, !tab, tab], "on: {on}, tab: {tab}, {key:?}");
+                assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [tab, !tab, true], "on: {on}, tab: {tab}, {key:?}");
             }
         }
     }

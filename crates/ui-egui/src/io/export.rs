@@ -7,8 +7,8 @@ use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, notes_of,
-    remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
+    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, made_file_path,
+    notes_of, remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
     with_path, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
@@ -92,6 +92,7 @@ fn export_with_crop(
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
+    app.session.finish_fonts().map_err(|e| e.to_string())?;
     let f = fileio::writable_format(format, path.as_deref())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
@@ -101,37 +102,39 @@ fn export_with_crop(
     crate::canvas::apply_requests(app, r);
     // A `.ai` file names the view's active artboard.
     remember_active_artboard(app);
-    let st = app.session.active().ok_or("no document")?;
-    if f.id == "eps" {
-        fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
-    }
-    let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
-    fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = app.session.prefs.warn_type_over_artboard_edge;
-    let (doc, crop_lobe_fallback) = if selection {
-        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
-        let doc = crop.map_err(|e| e.to_string())?.0;
-        (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
-    } else {
-        let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
-            std::borrow::Cow::Borrowed(_) => st.doc.clone(),
-            std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
+    // A tool that waits for its next click keeps the open document from being laid out in the fonts now.
+    let (expanded, doc, crop_lobe_fallback, own_title, uid, document_fonts) = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
+        if f.id == "eps" {
+            fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
+        }
+        let checked = fileio::expand_export_presets(session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
+        fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
+        let (doc, crop_lobe_fallback) = if selection {
+            let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
+            let doc = crop.map_err(|e| e.to_string())?.0;
+            (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
+        } else {
+            let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
+                std::borrow::Cow::Borrowed(_) => st.doc.clone(),
+                std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
+            };
+            (doc, false)
         };
-        (doc, false)
-    };
-    fileio::check_linked_images("file.exportAs", f.id, st, &doc, &checked).map_err(|e| e.to_string())?;
-    // A PDF shows its title in the viewer's title bar only when it is the document's own, not the
-    // file name it was titled after, as `document.export` writes it.
-    let own_title = fileio::has_own_title(&doc);
-    let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
-    let uid = st.uid;
-    let document_fonts = st.document_fonts();
+        fileio::check_linked_images("file.exportAs", f.id, st, &doc, &checked).map_err(|e| e.to_string())?;
+        // A PDF shows its title in the viewer's title bar only when it is the document's own, not the
+        // file name it was titled after, as `document.export` writes it.
+        let own_title = fileio::has_own_title(&doc);
+        let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
+        let expanded = match checked {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(options) => Some(options),
+        };
+        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, st.document_fonts()))
+    })?;
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
-    let expanded = match checked {
-        std::borrow::Cow::Borrowed(_) => None,
-        std::borrow::Cow::Owned(options) => Some(options),
-    };
     let export =
         Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
     export_path(app, path, f, None, move |app, path| write_export(app, export, path))
@@ -463,7 +466,7 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+    save_command_output_named_for(app, WriteContext { owner: Owner::MadeFile, over: None }, id, name, params, then)
 }
 
 /// [`save_command_output_named`] with an explicit picker lifetime and error parent.
@@ -610,8 +613,8 @@ pub(crate) fn write_output(
     } else {
         params
     };
-    // The document the bytes are made from: the save panel can answer after another one is active.
-    let uid = app.session.active().map(|st| st.uid);
+    // Of the document the bytes are made from: the replace question can answer after that one has closed.
+    let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
     let mut v = match preview {
         Some(preview) => app.session.execute_print_preview(&params, preview),
@@ -653,9 +656,8 @@ pub(crate) fn write_output(
         Some(p) => write(app, p),
         // A picked file that is the one the document was read from, when reading it left things
         // out, is refused as a given path is: writing over it would lose them for good.
-        None => target_path(app, None, ext, move |app, picked| {
-            let source = app.session.documents().iter().find(|st| Some(st.uid) == uid);
-            if let Some(losses) = source.and_then(|st| fileio::overwrite_losses(st, &picked, &params)) {
+        None => made_file_path(app, ext, move |app, picked| {
+            if let Some(losses) = source.as_ref().and_then(|source| fileio::source_overwrite_losses(source, &picked)) {
                 let what = fileio::losses_summary(losses);
                 return Err(format!(
                     "{picked} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"

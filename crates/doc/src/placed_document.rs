@@ -348,30 +348,37 @@ pub fn mounted_source_xf(n: &Node, xf: Affine, origin: craft_geom::Vec2) -> Opti
 /// coordinate space. Its document-anchored patterns and the masks that did not move with it
 /// ([`crate::pattern::MaskScope`]) still use the source space.
 pub fn rebase_materialized_art(art: &mut Node, origin: craft_geom::Vec2) {
-    if origin == craft_geom::Vec2::ZERO {
+    place_materialized_art(art, Affine::translate(-origin));
+}
+
+/// Move the document-anchored patterns of `art`, and the masks that did not move with it
+/// ([`crate::pattern::MaskScope`]), by `frame`. `art` was materialized from a definition for an
+/// object that `frame` had already placed, as it places an object in a pattern's tile.
+pub fn place_materialized_art(art: &mut Node, frame: Affine) {
+    if frame == Affine::IDENTITY {
         return;
     }
-    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
+    fn place(n: &mut Node, frame: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
         let scope = outer.at(n);
-        crate::pattern::transform_pattern_paints(n, translate);
+        crate::pattern::transform_pattern_paints(n, frame);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
-            g.pattern_transform = translate * g.pattern_transform;
+            g.pattern_transform = frame * g.pattern_transform;
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
             if moved {
-                rebase(art, translate, scaling, scope.mask_art());
+                place(art, frame, scaling, scope.mask_art());
             } else {
-                crate::pattern::place_art(art, translate, scaling);
+                crate::pattern::place_art(art, frame, scaling);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            rebase(Arc::make_mut(child), translate, scaling, scope);
+            place(Arc::make_mut(child), frame, scaling, scope);
         }
     }
     let scaling = crate::Scaling { patterns: true, ..Default::default() };
-    rebase(art, Affine::translate(-origin), scaling, crate::pattern::MaskScope::default());
+    place(art, frame, scaling, crate::pattern::MaskScope::default());
 }
 
 /// The names the resources of the art stored under `key` take in a prepared document.
@@ -1183,6 +1190,15 @@ pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What, besides the objects themselves, the art of the placed documents in `doc` depends on on this
+/// thread: the reads kept ([`reads_revision`]), and whether [`BrushOwners`] or [`Crossed`] is on.
+/// Art evaluated from the same objects at an equal state is the same. `None` where the art comes from
+/// reads of an output document ([`Document::use_prepared_placed_reads`]) instead.
+pub(crate) fn art_state(doc: &Document) -> Option<(u64, bool, bool)> {
+    let prepared = PREPARED.with_borrow(Option::is_some) || !doc.placed_reads.files.is_empty() || !doc.placed_reads.named.is_empty();
+    (!prepared).then(|| (reads_revision(), names_brush_owners(), crossed()))
+}
+
 fn cache() -> MutexGuard<'static, Cache> {
     // A panic while the cache was held leaves it whole (entries are only inserted and removed).
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1433,6 +1449,32 @@ pub fn uses_resources(n: &Node) -> bool {
     let mut renamed = n.clone();
     rename(&mut renamed, RESOURCE_PREFIX);
     renamed != *n
+}
+
+/// Does art `n` name an image, a symbol, a pattern, a font or a placed file of a file that is placed in
+/// its document, as the art made of a placed document does ([`RESOURCE_PREFIX`])? Opacity masks are not
+/// looked into. [`crate::SymbolBoxes::placed_resources`] then holds what is named.
+pub fn names_file_resources(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+
+    let of_file = |name: &str| name.starts_with(RESOURCE_PREFIX);
+    n.try_walk(&mut |c| {
+        let named = match &c.kind {
+            NodeKind::Image(im) => of_file(&im.key),
+            NodeKind::PlacedDocument(p) => of_file(&p.key),
+            NodeKind::SymbolInstance { symbol, .. } => of_file(symbol),
+            NodeKind::Text(t) => {
+                t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| of_file(&i.symbol)) || t.file_fonts_in_use().iter().any(|f| of_file(&f.key))
+            }
+            _ => false,
+        };
+        let mut paints = crate::swatches::node_paints(c).chain(crate::swatches::override_paints(c));
+        if named || paints.any(|p| matches!(p, Paint::Pattern { pattern, .. } if of_file(pattern))) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
 }
 
 fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
@@ -2028,10 +2070,12 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
     d.image_preview_read_limit.extend(src.image_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
-    for w in src.swatches_iter() {
-        if d.swatch(&w.name).is_none() {
-            d.swatches.push(w.clone());
-        }
+    // The names there are, looked up rather than searched for each swatch of the file. The built-in
+    // Registration swatch counts as one of them.
+    let mut names: HashSet<&str> = d.swatches_iter().map(|w| w.name.as_str()).chain([REGISTRATION]).collect();
+    let new: Vec<Swatch> = src.swatches_iter().filter(|w| names.insert(w.name.as_str())).cloned().collect();
+    if !new.is_empty() {
+        d.swatches.extend(new);
     }
 }
 
@@ -2051,6 +2095,30 @@ mod tests {
             xf: Affine::translate((10.0, 10.0)),
             placement: Default::default(),
         }
+    }
+
+    /// The swatches of a file go into the document when it has none of that name, the first of each
+    /// name, without searching the document for each one.
+    #[test]
+    fn a_files_swatches_are_added_by_name_without_a_search_for_each() {
+        const NEW: usize = 200;
+        let swatch = |name: &str, k: f32| Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let mut d = Document::new(40.0, 20.0);
+        d.swatches = vec![swatch("Own", 0.1)].into();
+        d.swatch_groups = vec![vectorcraft_color::SwatchGroup { name: "Inks".into(), swatches: vec![swatch("Grouped", 0.2)] }].into();
+        let mut src = Document::new(40.0, 20.0);
+        let mut theirs = vec![swatch("Own", 0.9), swatch("Grouped", 0.9), swatch(REGISTRATION, 0.9), swatch("Twice", 0.3), swatch("Twice", 0.9)];
+        theirs.extend((0..NEW).map(|i| swatch(&format!("Ink {i}"), 0.5)));
+        src.swatches = theirs.into();
+        src.swatch_groups = Default::default();
+
+        let before = crate::swatches::swatch_scans();
+        add_resources(&mut d, &src, "key", "");
+        assert_eq!(crate::swatches::swatch_scans() - before, 0);
+        let mut want = vec![swatch("Own", 0.1), swatch("Twice", 0.3)];
+        want.extend((0..NEW).map(|i| swatch(&format!("Ink {i}"), 0.5)));
+        assert_eq!(d.swatches.to_vec(), want);
+        assert_eq!(d.swatch_groups[0].swatches, [swatch("Grouped", 0.2)]);
     }
 
     /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the

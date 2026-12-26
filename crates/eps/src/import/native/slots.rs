@@ -34,6 +34,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(TYPE_LEFT_OUT)
         || note.ends_with("they came in as the page's art")
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
+        || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
         || note == ai::TYPE_STYLE_UNREAD
         || note == PAGE_TYPE_LEFT_OUT

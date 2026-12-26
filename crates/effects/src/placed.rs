@@ -84,8 +84,10 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
         follow_placement(&mut art, Affine::IDENTITY, around.placed_in(file.xf));
     }
     crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(&host), &mut art));
-    members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
-    masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
+    crate::group::limiting_dropped_work(|| {
+        members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
+        masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
+    });
     file.show_unsliced(&mut art);
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
     art.children_mut()?.pop().map(Arc::unwrap_or_clone)
@@ -208,6 +210,9 @@ struct LiveInstances<'a> {
     leave_reshaped: bool,
     /// The art is a placed tile of a pattern: its instances are cut before the tile is placed.
     tile: Option<Tile>,
+    /// The transform that the patterns and unlinked masks of the art given in a tile move by
+    /// ([`vectorcraft_doc::placed_document::place_materialized_art`]).
+    frame: Cell<Affine>,
     /// Instances whose art did not fit in a tile, as [`moved_to_origin`] gives them, with what
     /// `nodes` had left. Every tile holds the same ones, and the next does not measure them again.
     refused: RefCell<Vec<(Node, u64)>>,
@@ -236,7 +241,16 @@ fn moved_to_origin(n: &Node) -> Node {
 impl<'a> LiveInstances<'a> {
     /// For the instances of `symbols` in art that isn't a pattern's tile.
     fn new(doc: &'a Document, symbols: HashSet<String>) -> Self {
-        Self { doc, symbols, nodes: SymbolNodes::default(), given: Cell::new(0), leave_reshaped: false, tile: None, refused: RefCell::default() }
+        Self {
+            doc,
+            symbols,
+            nodes: SymbolNodes::default(),
+            given: Cell::new(0),
+            leave_reshaped: false,
+            tile: None,
+            frame: Cell::new(Affine::IDENTITY),
+            refused: RefCell::default(),
+        }
     }
 
     /// The art of instance `n`, once `nodes` counts it: `None` when it refuses the art, and from then
@@ -302,9 +316,10 @@ impl<'a> LiveInstances<'a> {
             self.outline_in(&mut art, shown, depth + 1);
             shown.pop();
             if let Some(tile) = tile {
-                // Unlinked masks stay in the symbol's coordinates, as those of other instances do.
+                // Patterns and unlinked masks stay in the symbol's coordinates, and move by the frame
+                // from there, as those of other instances do.
                 art.transform(tile.xf, false);
-                vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, tile.origin);
+                vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame.get());
             }
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
@@ -331,9 +346,6 @@ impl<'a> LiveInstances<'a> {
 struct Tile {
     xf: Affine,
     inverse: Affine,
-    /// The origin that a mounted placement is rebased to
-    /// ([`vectorcraft_doc::placed_document::rebase_materialized_art`]).
-    origin: Vec2,
 }
 
 /// Cuts the symbol instances in a pattern's tiles that are written or reshaped as objects
@@ -342,27 +354,30 @@ struct Tile {
 pub struct TileSlices<'d>(Option<LiveInstances<'d>>);
 
 impl<'d> TileSlices<'d> {
-    /// For the tiles of pattern `def` of `doc` placed by `xf`, drawn by a writer that rebases
-    /// mounted placements to `origin`.
-    pub fn new(doc: &'d Document, def: &PatternDef, xf: Affine, origin: Vec2) -> Self {
+    /// For the tiles of pattern `def` of `doc` placed by `xf`.
+    pub fn new(doc: &'d Document, def: &PatternDef, xf: Affine) -> Self {
         let inverse = xf.inverse();
         let placed_alike = vectorcraft_doc::keeps_slices(xf) || !inverse.as_coeffs().iter().all(|c| c.is_finite());
         if placed_alike || !def.art.iter().any(|a| holds_instance(a)) {
             return Self(None);
         }
         let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
-        let tile = Some(Tile { xf, inverse, origin });
+        let tile = Some(Tile { xf, inverse });
         Self((!symbols.is_empty()).then(|| LiveInstances { tile, ..LiveInstances::new(doc, symbols) }))
     }
 
-    /// Placed tile art `n` with the instances that 9-slice guides cut given as their art. The
+    /// Placed tile art `n` with the instances that 9-slice guides cut given as their art, whose
+    /// patterns and unlinked masks move by `frame` as the writer moves those of the art of other
+    /// instances ([`vectorcraft_doc::placed_document::place_materialized_art`]): the transform that
+    /// placed the tile ([`PatternDef::instance_xf`]) where its patterns moved with it. The
     /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
     /// are. So does an instance whose art would take the art given past
     /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects, with those after it. `None` when
     /// all of them do.
-    pub fn cut(&self, n: &Node) -> Option<Node> {
+    pub fn cut(&self, n: &Node, frame: Affine) -> Option<Node> {
         let live = self.0.as_ref()?;
         live.given.set(0);
+        live.frame.set(frame);
         if !holds_instance(n) {
             return None;
         }
@@ -729,15 +744,110 @@ fn resized(file: &FileArt<'_>) -> bool {
 /// opacity in a knockout group keeps its own mask as it is, but not the masks in it. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
 /// do the masks of the objects that `shown` turns down. It gets the object's place in `n`, as the
-/// index of a member at each level: copies in a repeat share their ids.
+/// index of a member at each level: copies in a repeat share their ids. The 3D effects in Render
+/// Settings › Rendered on the members of the groups that effects reshape give their image inside
+/// [`crate::drawing_three_d_members`], and their shaded faces outside it.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool) -> bool {
+    draw_masks(doc, n, left, parent_knockout, shown, None)
+}
+
+/// [`draw_mask_art`] where the 3D effects in Render Settings › Rendered in a mask give their image, as
+/// on the canvas ([`crate::drawing_three_d_members`]). They give their shaded faces where the effects around
+/// the masked object need them ([`Around`]): those of `after`, applied to `n` later, and those of `n` and of
+/// the objects in it around the masked one. `n` stands for a placed document, a live object or a symbol
+/// instance.
+pub fn draw_rendered_mask_art(
+    doc: &Document,
+    n: &mut Node,
+    left: &mut u64,
+    parent_knockout: bool,
+    after: &[Effect],
+    shown: &dyn Fn(&[usize]) -> bool,
+) -> bool {
+    draw_masks(doc, n, left, parent_knockout, shown, Some(Around { paths: reshapes_masks(after), ..Default::default() }))
+}
+
+/// What the effects around an object ask of the rendered 3D effects in its opacity mask.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// A group or layer around the object has geometry effects, a Transform included. They reshape the 3D art
+    /// of its members, and that in their linked masks is then the shaded faces
+    /// ([`crate::group::with_three_d_members_drawn`]).
+    reshaped: bool,
+    /// The members around the object keep their 3D effects past those effects, and so do those in its mask
+    /// ([`crate::group::reshapes_three_d_members`]).
+    kept: bool,
+    /// An effect other than Transform reshapes the art around the object. It leaves a mask with an image as
+    /// it is.
+    paths: bool,
+    /// The members of a group or layer around the object draw their shaded faces for its effects
+    /// ([`crate::rendered::reshapes_paths_only`]).
+    paths_only: bool,
+}
+
+impl Around {
+    /// What is around the members of `n`, an object that this is around. The effects of `n` itself leave its
+    /// own mask as it is. With `root`, `n` stands for a live object or symbol instance, whose Transform
+    /// effects move the images of its members.
+    fn inside(self, n: &Node, root: bool) -> Self {
+        let effects = &n.appearance.effects;
+        let reshapes = crate::group::reshapes_three_d_members(n);
+        let has_effects = || crate::group::has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty();
+        let reshaped = self.reshaped || !root && has_effects();
+        let kept = self.kept || reshaped && !reshapes;
+        Self {
+            reshaped,
+            kept,
+            paths: self.paths || reshapes_masks(effects),
+            paths_only: !kept && (self.paths_only || reshapes && crate::rendered::reshapes_paths_only(effects)),
+        }
+    }
+
+    /// What is around the members of the art given in place of an object that this is around, a live one or,
+    /// with `placed`, an image or symbol instance. The effects around it do not draw the 3D art in it, and
+    /// leave the masks in a placed one as they are.
+    fn inside_apart(self, placed: bool) -> Self {
+        Self { reshaped: false, paths: self.paths && !placed, ..self }
+    }
+
+    /// Do the rendered 3D effects in the mask of `n` give their shaded faces? An unlinked mask stays as it is
+    /// under the effects around `n`. With `placed`, `n` is the art of an object that [`is_placed`].
+    fn faces(self, doc: &Document, n: &Node, placed: bool) -> bool {
+        if placed || is_placed(n) {
+            return self.paths_only && n.extras().mask.as_ref().is_some_and(|m| m.linked);
+        }
+        // An object whose 3D effect makes no art keeps its mask as it is.
+        let reshaped = || self.reshaped && !self.kept && !crate::group::stays(n) && crate::group::draws_as_member(doc, n);
+        crate::group::drawn_mask_follows(n) && (self.paths || reshaped())
+    }
+}
+
+/// Is `n` an image or a symbol instance without a 3D effect of its own? Its linked mask is not reshaped with
+/// the paths around it.
+fn is_placed(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::SymbolInstance { .. } => !(crate::has_solid(n) || crate::has_revolve(n)),
+        _ => false,
+    }
+}
+
+/// Does a visible effect of `effects` reshape the paths in an opacity mask and leave a mask with an
+/// image as it is?
+fn reshapes_masks(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id != "distort.transform" && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id)))
+}
+
+/// [`draw_mask_art`] with the [`MaskOwner::around`] of `n`.
+fn draw_masks(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool, around: Option<Around>) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
     }
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
-    masks_as_art(doc, n, &drawn, &SymbolNodes::default(), &mut owner, (0, Some(parent_knockout)));
+    let nodes = SymbolNodes::default();
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true, around, apart: vec![] };
+    crate::group::limiting_dropped_work(|| masks_as_art(doc, n, &drawn, &nodes, &mut owner, (0, Some(parent_knockout))));
     owner.fits
 }
 
@@ -751,12 +861,33 @@ struct MaskOwner<'a> {
     left: Option<&'a mut u64>,
     /// No mask has passed `left`, the symbol art limit or the limit of live evaluation yet.
     fits: bool,
+    /// Whether the effects around the object have rendered 3D effects in its mask give their shaded faces
+    /// ([`draw_rendered_mask_art`]). With `None` they give what they give around the call.
+    around: Option<Around>,
+    /// The objects in the art of an opacity mask that [`is_placed`] holds for, with `true`, and the live
+    /// objects in it. Their art, which has their ids, can be in their place. Art without ids of its own, such
+    /// as a copy in a repeat, has none here.
+    apart: Vec<(NodeId, bool)>,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true, left: None, fits: true }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true, around: None, apart: vec![] }
+    }
+
+    /// [`Self::any`] for `art`, that of an opacity mask before it is drawn, with `around` around it.
+    fn in_mask(art: &Node, around: Option<Around>) -> Self {
+        let mut apart = vec![];
+        if around.is_some() {
+            art.walk(&mut |c| {
+                let placed = is_placed(c);
+                if c.id != NodeId(0) && (placed || vectorcraft_doc::live::is_live(c)) {
+                    apart.push((c.id, placed));
+                }
+            });
+        }
+        Self { around, apart, ..Self::any() }
     }
 }
 
@@ -824,6 +955,9 @@ fn masks_as_art(
     }
     let inside = mask_knockout(n, knockout);
     let shows = shows_through_mask(n, knockout);
+    let around = owner.around;
+    let apart = owner.apart.iter().find(|(id, _)| *id == n.id).map(|(_, placed)| *placed);
+    let faces = around.map(|around| around.faces(doc, n, apart == Some(true)));
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
@@ -831,13 +965,23 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
-        // The mask is painted art, also that of an object in a clipping path.
-        crate::group::as_painted(|| {
-            if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
-                members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-                masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
-            }
-        });
+        // What reshapes this mask reshapes the linked masks in its art too.
+        let around_art = around.zip(faces).map(|(around, faces)| Around { reshaped: faces, kept: false, paths: faces && around.paths, ..around });
+        let mut masked = MaskOwner::in_mask(&art, around_art);
+        let mut draw = || {
+            // The mask is painted art, also that of an object in a clipping path.
+            crate::group::as_painted(|| {
+                if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
+                    members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+                    masks_as_art(doc, &mut art, outline, nodes, &mut masked, (depth + 1, IN_MASK));
+                }
+            });
+        };
+        if faces == Some(false) {
+            crate::drawing_three_d_members(false, draw)
+        } else {
+            draw()
+        }
         let art = art.children_mut().and_then(Vec::pop);
         if let Some(left) = owner.left.as_deref_mut() {
             // The objects the mask gains, where that is more than `nodes` took for them.
@@ -858,13 +1002,19 @@ fn masks_as_art(
         }
     }
     let clips = knockout.is_some() && n.clips();
+    let root = depth == 0 && owner.place.is_empty();
+    let around_members = around.map(|around| apart.map_or_else(|| around.inside(n, root), |placed| around.inside_apart(placed)));
+    let first = crate::group::first_member(n);
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
+            // A clipping path, or the source art of a Shaper group, keeps its 3D effects.
+            owner.around = around_members.map(|around| Around { kept: around.kept || around.reshaped && i < first, ..around });
             owner.place.push(i);
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, owner, (depth, inside(i)));
             owner.place.pop();
         }
     }
+    owner.around = around;
 }
 
 /// The art `make` gives, with what `nodes` has left as its placement limit
@@ -1000,8 +1150,7 @@ fn members_as_art(
         let art = within(nodes, || {
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
-                // A distorted Repeater's boundary effects run before its own effects.
-                expanded.appearance.effects.extend(n.effects_as_group());
+                crate::take_live_effects(doc, &mut expanded, n, false);
                 expanded
             });
             let made = art.count_with_masks();
@@ -1128,8 +1277,8 @@ mod mask_tests {
     }
 
     /// An instance in a tile that a pattern scales is cut at its size in the pattern, so its corner
-    /// scales with the tile, and the pattern paints of its art follow the origin of a mounted
-    /// placement as those of other symbol art do.
+    /// scales with the tile, and the pattern paints of its art move by the frame, the origin of a
+    /// mounted placement or the placement of the tile, as those of other symbol art do.
     #[test]
     fn a_tile_cuts_its_symbols_at_the_size_in_the_pattern() {
         let mut doc = Document::new(100.0, 100.0);
@@ -1148,8 +1297,8 @@ mod mask_tests {
         let mut placed = instance;
         vectorcraft_doc::pattern::place_art(&mut placed, xf, false);
         // The width and the pattern transform of the corner.
-        let corner = |origin: Vec2| {
-            let cut = TileSlices::new(&doc, &def, xf, origin).cut(&placed).unwrap();
+        let corner = |frame: Affine| {
+            let cut = TileSlices::new(&doc, &def, xf).cut(&placed, frame).unwrap();
             let mut found = vec![];
             cut.walk(&mut |n| {
                 if let (Some(path), Some(Paint::Pattern { xf, .. })) = (n.path_data(), n.appearance.fill().map(|f| &f.paint)) {
@@ -1160,10 +1309,12 @@ mod mask_tests {
             found[0]
         };
 
-        let (width, at) = corner(Vec2::ZERO);
+        let (width, at) = corner(Affine::IDENTITY);
         assert!((width - 20.0).abs() < 1e-9, "{width}");
-        assert_eq!(corner(Vec2::new(5.0, 0.0)), (width, Affine::translate((-5.0, 0.0)) * at));
-        assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0)), Vec2::ZERO).cut(&placed).is_none(), "a tile that only moves");
+        for frame in [Affine::translate((-5.0, 0.0)), xf] {
+            assert_eq!(corner(frame), (width, frame * at));
+        }
+        assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0))).cut(&placed, Affine::IDENTITY).is_none(), "a tile that only moves");
     }
 
     /// An instance in a tile whose art is past the symbol art limit stays, and its art does not count
@@ -1184,16 +1335,16 @@ mod mask_tests {
         }
         let (few, many) = (instance(20, "Few"), instance(21, "Many"));
         let def = PatternDef::new("Tiles", vec![Arc::new(few.clone()), Arc::new(many.clone())]);
-        let slices = TileSlices::new(&doc, &def, Affine::scale(2.0), Vec2::ZERO);
+        let slices = TileSlices::new(&doc, &def, Affine::scale(2.0));
 
-        assert!(slices.cut(&many).is_none(), "its instance stays");
+        assert!(slices.cut(&many, Affine::IDENTITY).is_none(), "its instance stays");
         assert_eq!(slices.objects(), 0, "nothing was given");
-        assert!(slices.cut(&few).is_some());
+        assert!(slices.cut(&few, Affine::IDENTITY).is_some());
         let given = slices.objects();
         assert!((1..100).contains(&given), "{given}");
 
         let tile = Node::group(NodeId(22), vec![Arc::new(few.clone()), Arc::new(many), Arc::new(few)]);
-        let cut = slices.cut(&tile).unwrap();
+        let cut = slices.cut(&tile, Affine::IDENTITY).unwrap();
         let left: Vec<bool> = cut.children().unwrap().iter().map(|c| holds_instance(c)).collect();
         assert_eq!((left, slices.objects()), (vec![false, true, true], given), "only the first is cut, and only its art counts");
     }
@@ -1217,12 +1368,14 @@ mod mask_tests {
             // Twice its natural size in the pattern, so the guides cut it.
             let instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::scale(4.0) });
             let def = PatternDef::new("Tiles", vec![Arc::new(instance.clone())]);
-            let slices = TileSlices::new(&doc, &def, Affine::scale(2.0), Vec2::ZERO);
+            let slices = TileSlices::new(&doc, &def, Affine::scale(2.0));
             let mut left = MAX_SYMBOL_NODES as usize;
 
             let mut next = instance.clone();
             next.transform(Affine::translate((200.0, 0.0)), false);
-            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || ([&instance, &next].map(|n| slices.cut(n).is_none()), 0));
+            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+                ([&instance, &next].map(|n| slices.cut(n, Affine::IDENTITY).is_none()), 0)
+            });
 
             assert_eq!((made, left), (Some(([true; 2], 0)), MAX_SYMBOL_NODES as usize), "{name}");
             let measured = slices.0.as_ref().unwrap().refused.borrow().len();
@@ -1278,6 +1431,43 @@ mod mask_tests {
         assert!(!nodes.spent());
         assert!(used(all - 1).0, "the instance past the limit stays");
         assert!(nodes.spent());
+    }
+
+    /// An image with a geometry effect of its own in a mask becomes a clip group of its frame and the
+    /// image. The objects that this adds count, and the mask that passes the limit stays as it is.
+    #[test]
+    fn the_objects_that_effects_make_of_images_in_masks_count() {
+        let doc = Document::new(100.0, 100.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut cut = Node::new(NodeId(11), NodeKind::Image(Box::new(image)));
+        cut.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": -2}), visible: true });
+        let source = masked(&Node::group(NodeId(10), vec![Arc::new(cut)]));
+        let objects = |n: &Node| n.count_with_masks() as u64;
+        let mut art = source.clone();
+        let mut left = MAX_SYMBOL_NODES;
+
+        assert!(draw_mask_art(&doc, &mut art, &mut left, false, &|_| true));
+
+        let made = objects(&art) - objects(&source);
+        let used = MAX_SYMBOL_NODES - left;
+        assert!(made >= 6, "{made} objects");
+        assert!(used >= made, "{used} of {made} objects count");
+
+        let (mut exact, mut left) = (source.clone(), used);
+        assert!(draw_mask_art(&doc, &mut exact, &mut left, false, &|_| true));
+        assert_eq!((objects(&exact), left), (objects(&art), 0));
+
+        let (mut short, mut left) = (source.clone(), used - 1);
+        assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
+        assert_eq!(objects(&short), objects(&source) + made / 3 * 2, "the last mask stays as it is");
     }
 
     /// A geometry effect on a path gives a group that holds the reshaped path. The objects that

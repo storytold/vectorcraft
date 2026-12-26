@@ -235,6 +235,8 @@ pub struct CanvasCache {
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// Where a library text held over the canvas goes into the type under it (`canvas::drops`).
+    pub(crate) type_places: vectorcraft_tools::text::TypePlaces,
     /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
     /// over it in, and the cursor that says what a release there does (`canvas::drops`).
     pub carry_cursor: Option<(egui::ViewportId, u64, craft::behavior::CursorIcon)>,
@@ -274,6 +276,9 @@ pub struct CanvasCache {
     /// The Type tool's editor the last canvas pass showed ([`crate::type_editing::show`]), `None` while no type is
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
+    /// Text was typed in the first pass of an edit a script's run left ([`crate::type_editing::show`]): until the next
+    /// frame's input, a key that can type (no Cmd or Ctrl held, or Alt held too) runs no command.
+    pub(crate) typed_first_text: bool,
     /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
     pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
@@ -403,9 +408,9 @@ pub(crate) struct PatchCache {
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
-/// (and so the paths' area asked for), the Artboard tool's options) and the `document.info` result
-/// fetched for them.
-pub type DocInfoCache = ((u64, u64, bool, bool, Value), Arc<Value>);
+/// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are
+/// still being read) and the `document.info` result fetched for them.
+pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
 /// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
 pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);

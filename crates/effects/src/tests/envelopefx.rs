@@ -641,13 +641,18 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
-/// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
-/// group of its bent art, whose faces it combines: type and a symbol instance. It stays off that art
-/// when the 3D effect is hidden or comes after it. Distort Appearance bends a path with a pattern fill
-/// as the faces themselves, which the effect combines in either order, as it does outside an envelope,
-/// and with the 3D effect on the fill too.
+/// With a visible 3D effect before or after it, the Pathfinder effect of type in an envelope stays on
+/// the group of its bent art and combines its faces, not its flat pieces. A symbol instance's stays
+/// off its art, since it does nothing on the faces either. A path with a pattern fill that Distort
+/// Appearance bends is bent as those faces, with a 3D effect on its fill too. The effect stays off that
+/// art when the 3D effect is hidden, which leaves flat pieces and tiles.
 #[test]
-fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
+fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
+    let carrying = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += usize::from(n.appearance.effects.iter().any(|e| e.visible && crate::is_pathfinder(&e.id))));
+        count
+    };
     let (mut doc, instance) = with_instance();
     let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
     let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -656,26 +661,24 @@ fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
     doc.patterns.push(dots);
     let mut patterned = stroked();
     patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
-    let (extrude, add) = (fx("threeD.extrude", json!({})), fx("pathfinder.add", json!({})));
+    let (extrude, add) = (extrude(), fx("pathfinder.add", json!({})));
     let hidden = Effect { visible: false, ..extrude.clone() };
-    for (order, effects, kept, on_faces) in [
-        ("after it", [extrude.clone(), add.clone()], 1, 1),
-        ("before it", [add.clone(), extrude.clone()], 0, 1),
-        ("after a hidden one", [hidden, add.clone()], 0, 0),
+    for (order, effects, kept) in [
+        ("after it", [extrude.clone(), add.clone()], 1),
+        ("before it", [add.clone(), extrude.clone()], 1),
+        ("after a hidden one", [hidden, add.clone()], 0),
     ] {
-        for (what, object, options, kept) in [
-            ("type", two_run_type(102), EnvelopeOptions::default(), kept),
-            ("a symbol instance", instance.clone(), EnvelopeOptions::default(), kept),
-            ("a path with a pattern fill", patterned.clone(), bending(), on_faces),
-        ] {
-            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
-            assert_eq!(combining(&art), kept, "{what}, {order}");
+        for (what, object, kept) in [("type", two_run_type(102), kept), ("a symbol instance", instance.clone(), 0)] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), EnvelopeOptions::default()));
+            assert_eq!((carrying(&art), combining(&art)), (kept, 0), "{what}, {order}");
         }
+        let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&patterned, &effects), bending()));
+        assert_eq!((carrying(&art), combining(&art)), (kept, kept), "a path with a pattern fill, {order}");
     }
     let mut on_fill = with_effects(&patterned, &[add]);
     on_fill.appearance.items[0].effects_mut().push(extrude);
     let art = expand_live_deep(Some(&doc), &squeezed(on_fill, bending()));
-    assert_eq!(combining(&art), 1, "the 3D effect on the pattern fill");
+    assert_eq!((carrying(&art), combining(&art)), (1, 1), "the 3D effect on the pattern fill");
 }
 
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.
@@ -723,6 +726,284 @@ fn a_pathfinder_effect_on_one_object_with_a_geometry_effect_combines_nothing() {
     assert_eq!(art.appearance.effects, [hidden]);
 }
 
+fn extrude() -> Effect {
+    fx("threeD.extrude", json!({ "depth": 20, "position": "isometricTop" }))
+}
+
+/// `n` with Extrude & Bevel on the object itself, or `on_fill` on a red fill of its own.
+fn extruded(n: &Node, on_fill: bool) -> Node {
+    let mut n = n.clone();
+    if on_fill {
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        n.appearance.items[0].effects_mut().push(extrude());
+    } else {
+        n.appearance.effects.push(extrude());
+    }
+    n
+}
+
+/// What the 3D effects in `art` paint, as the canvas draws it: the faces of each object with one,
+/// combined by the Pathfinder effects that object has.
+fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
+    let mut rows = vec![];
+    art.walk(&mut |n| {
+        if crate::has_solid(n) {
+            let faces = crate::solid_art_drawn_in(Some(doc), n).expect("the solids build");
+            rows.extend(painted(&evaluate_container(Some(doc), &faces).unwrap_or(faces)));
+        }
+    });
+    rows
+}
+
+/// A Pathfinder effect combines the faces that a 3D effect builds from an object in an envelope,
+/// as from the object outside one: on the object itself, and on a fill of type.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object, on_fill) in [("type", two_run_type(102), false), ("type, on its fill", two_run_type(102), true)] {
+        let without = extruded(&object, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+        let (art, plain) = (drawn(with), drawn(without));
+        assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
+        let (combined, apart) = (painted_faces(&doc, &art), painted_faces(&doc, &plain));
+        assert!(!combined.is_empty() && combined.len() < apart.len(), "{what}: {} and {}", combined.len(), apart.len());
+
+        // Expanded into a document, it draws the same faces.
+        let mut settled = art;
+        crate::settle_object_pieces(&doc, &mut settled, false);
+        assert_eq!(painted_faces(&doc, &settled), combined, "{what}");
+
+        // So does the Pathfinder effect listed before the 3D effect, and a second 3D effect after the
+        // one that is drawn leaves the faces combined.
+        if !on_fill {
+            let before = extruded(&with_effects(&object, &[fx("pathfinder.add", json!({}))]), false);
+            assert_eq!(painted_faces(&doc, &drawn(before)), combined, "{what}, the Pathfinder effect first");
+            let later = [fx("pathfinder.add", json!({})), fx("threeD.rotate", json!({}))];
+            let twice = painted_faces(&doc, &drawn(with_effects(&extruded(&object, false), &later)));
+            assert_eq!(twice, combined, "{what}, with a second 3D effect");
+        }
+    }
+}
+
+/// The Pathfinder effect of a symbol instance does nothing on its 3D faces, in an envelope as outside
+/// one: the bent instance draws the faces it has without that effect, which its art does not carry.
+#[test]
+fn a_pathfinder_effect_leaves_the_faces_of_a_bent_symbol_instance_apart() {
+    let (doc, instance) = with_instance();
+    let add = || fx("pathfinder.add", json!({}));
+    let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+    let plain = painted_faces(&doc, &drawn(extruded(&instance, false)));
+    assert!(plain.len() > 1);
+    for (order, n) in [
+        ("after the 3D effect", with_effects(&extruded(&instance, false), &[add()])),
+        ("before it", extruded(&with_effects(&instance, &[add()]), false)),
+    ] {
+        let art = drawn(n);
+        art.walk(&mut |n| assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)), "{order}"));
+        assert_eq!(painted_faces(&doc, &art), plain, "{order}");
+    }
+}
+
+/// When the 3D effect of bent type builds nothing (Revolve of more points than it takes), the type's
+/// Pathfinder effect leaves its flat characters apart, as outside an envelope.
+#[test]
+fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
+    let doc = Document::new(400.0, 400.0);
+    let mut large = two_run_type(102);
+    let NodeKind::Text(t) = &mut large.kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.size = 800.0;
+    }
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let bent = with_effects(&large, &[roughen, revolve, fx("pathfinder.add", json!({}))]);
+    let art = expand_live_deep(Some(&doc), &squeezed(bent, EnvelopeOptions::default()));
+
+    let mut drawn = vec![];
+    art.walk(&mut |n| {
+        if crate::has_revolve(n) {
+            assert!(crate::revolve_art_drawn_in(Some(&doc), n).is_none(), "too many points for faces");
+            drawn.push(painted(&evaluate_container(Some(&doc), n).unwrap_or_else(|| n.clone())).len());
+        }
+    });
+    assert_eq!(drawn, [2], "the blue and the green characters are left");
+
+    // Expanded into a document, which saves no mark of the pieces, the group has no Pathfinder effect.
+    let mut settled = art;
+    crate::settle_object_pieces(&doc, &mut settled, false);
+    let mut revolved = 0;
+    settled.walk(&mut |n| {
+        assert!(!n.extras().object_pieces);
+        assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)));
+        revolved += usize::from(crate::has_revolve(n));
+    });
+    assert_eq!(revolved, 1);
+}
+
+/// Settling the group of an expanded blend builds its solids once more to learn whether there are
+/// faces to combine. The evaluation around it is not charged for them: it can still make all the
+/// objects it was allowed, and nothing was refused.
+#[test]
+fn settling_an_expanded_blend_takes_nothing_from_the_budget() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, charge_generated, generation_refusals, with_generation_budget};
+    let doc = Document::new(400.0, 400.0);
+    let bar = |id: u64, x: f64, color: Color| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Arc::new(Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+    };
+    let blend = |id: u64, children: Vec<Arc<Node>>| {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec) })
+    };
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let inner = Arc::new(blend(110, vec![bar(111, 0.0, red), bar(112, 200.0, blue)]));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((300.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    // A 3D effect builds nothing from art that holds an image.
+    for (member, faces) in [(bar(113, 300.0, blue), true), (Arc::new(Node::new(NodeId(113), NodeKind::Image(Box::new(picture)))), false)] {
+        let outer = with_effects(&blend(120, vec![inner.clone(), member]), &[extrude(), fx("pathfinder.add", json!({}))]);
+        let NodeKind::Blend { children, .. } = &outer.kind else { panic!("a blend") };
+        let mut group = Node::group(NodeId(121), children.clone());
+        group.take_effects_as_group(&outer);
+        assert!(group.awaits_faces());
+        with_generation_budget(10, || {
+            let refusals = generation_refusals();
+            crate::settle_object_pieces(&doc, &mut group, false);
+            assert_eq!(generation_refusals(), refusals, "faces: {faces}");
+            assert!(charge_generated(10), "faces: {faces}: the budget is whole");
+        });
+        assert!(!group.extras().object_pieces);
+        let combines = group.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
+        assert_eq!(combines, faces, "a blend of more objects than the budget has left is built whole");
+    }
+}
+
+/// Learning whether a 3D effect builds faces does not fail an edit that requires complete stroke
+/// outlines: one too complex, which Outline Stroke before the 3D effect makes, is only measured.
+#[test]
+fn settling_a_group_does_not_report_a_stroke_outline_it_only_measures() {
+    let doc = Document::new(400.0, 400.0);
+    let mut path = craft_geom::BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 20.0);
+    for item in &mut look.items {
+        match item {
+            AppearanceItem::Stroke(stroke) => {
+                stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            }
+            AppearanceItem::Fill(_) => item.effects_mut().extend([fx("path.outlineStroke", json!({})), extrude()]),
+        }
+    }
+    look.effects.push(fx("pathfinder.add", json!({})));
+    let from = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look);
+    let measured = crate::try_live_outlines(|| crate::three_d_bounds_art_in(Some(&doc), &from));
+    assert!(measured.is_err(), "the outline is too complex");
+
+    let mut group = Node::group(NodeId(103), vec![Arc::new(stroked())]);
+    let settled = crate::try_live_outlines(|| crate::take_group_effects(&doc, &mut group, &from, || false));
+    assert!(settled.is_ok());
+}
+
+/// Bent type that clips a group clips by its flat characters, which have no 3D faces: expanded into a
+/// document, it has no Pathfinder effect, which would intersect them.
+#[test]
+fn a_pathfinder_effect_leaves_the_region_of_bent_clipping_type() {
+    let doc = Document::new(400.0, 400.0);
+    let rotate = fx("threeD.rotate", json!({}));
+    let clip = with_effects(&two_run_type(102), &[rotate.clone(), fx("pathfinder.intersect", json!({}))]);
+    let shown = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0));
+    let shown = Node::path(NodeId(103), shown, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(NodeId(104), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+    let clips = |art: &Node| {
+        let mut found = vec![];
+        art.walk(&mut |n| found.extend(n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned()));
+        found
+    };
+    let art = expand_live_deep(Some(&doc), &squeezed(group, EnvelopeOptions::default()));
+    let settled = |art: &Node| {
+        let mut art = art.clone();
+        crate::settle_object_pieces(&doc, &mut art, false);
+        art
+    };
+    let (bent, stored) = (clips(&art), clips(&settled(&art)));
+    assert_eq!((bent.len(), stored.len()), (1, 1));
+    assert!(bent[0].awaits_faces());
+    assert_eq!(stored[0].appearance.effects, [rotate]);
+    assert_eq!(crate::clip_outline(&stored[0]), crate::clip_outline(&bent[0]));
+
+    // The art that a clip group clips keeps its effects, also when that clip group is a clipping path.
+    let bent_type = with_effects(&two_run_type(105), &[extrude(), fx("pathfinder.intersect", json!({}))]);
+    let bent_type = expand_live_deep(Some(&doc), &squeezed(bent_type, EnvelopeOptions::default()));
+    let square = Node::path(NodeId(106), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
+    let clip_group =
+        |id: u64, children: Vec<Node>| Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
+    let nested = settled(&clip_group(107, vec![clip_group(108, vec![square.clone(), bent_type]), square]));
+    let mut kept = 0;
+    nested.walk(&mut |n| kept += usize::from(n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id))));
+    assert_eq!(kept, 1);
+}
+
+/// Area type with a painted frame that has an effect of its own is exported with the faces the
+/// canvas draws, built from the frame and the characters together and combined by the type's
+/// Pathfinder effect. Without a 3D effect that builds faces, its frame and characters are separate.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
+    let mut area = two_run_type(102);
+    let NodeKind::Text(t) = &mut area.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    frame.effects.push(fx("path.offsetPath", json!({ "offset": 10 })));
+    t.type_path_paint = Some(Box::new(frame));
+    let mut doc = Document::new(400.0, 400.0);
+    doc.raise_next_id(10_000);
+    let layer = doc.layers[0].id;
+
+    assert!(crate::separate_type_path(&doc, &area).is_some());
+    let mut hidden = extruded(&area, false);
+    hidden.appearance.effects[0].visible = false;
+    assert!(crate::separate_type_path(&doc, &hidden).is_some());
+
+    // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
+    // characters stay flat, and no Pathfinder effect joins them.
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let mut tall = area.clone();
+    let NodeKind::Text(t) = &mut tall.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
+    let flat = with_effects(&tall, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
+    let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
+    assert_eq!(group.appearance.effects, [roughen, revolve]);
+    assert!(!group.extras().object_pieces);
+
+    for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
+        let without = extruded(&area, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        assert!(crate::separate_type_path(&doc, &with).is_none(), "{what}");
+        let (canvas, apart) = (painted_faces(&doc, &with), painted_faces(&doc, &without));
+        assert!(!canvas.is_empty() && canvas.len() < apart.len(), "{what}: {} and {}", canvas.len(), apart.len());
+
+        let mut exported = doc.clone();
+        exported.insert(Some(layer), 0, with).unwrap();
+        let exported = painted(&bake_document(&exported).unwrap().layers[0]);
+        assert_eq!(exported.len(), canvas.len(), "{what}: {exported:?} and {canvas:?}");
+        for ((b, stroke), (want, want_stroke)) in exported.iter().zip(&canvas) {
+            let edges = [b.x0 - want.x0, b.x1 - want.x1, b.y0 - want.y0, b.y1 - want.y1];
+            assert!(edges.iter().all(|e| e.abs() < 1e-6), "{what}: {b:?} and {want:?}");
+            assert_eq!(stroke, want_stroke, "{what}");
+        }
+    }
+}
+
 /// An envelope in a linked opacity mask is projected with its strokes bent, in print artwork, which
 /// charges what it makes, as on the canvas.
 #[test]
@@ -740,4 +1021,338 @@ fn projecting_a_linked_mask_bends_the_strokes_of_an_envelope_in_it() {
     let strokes: Vec<bool> = painted(&canvas).into_iter().map(|(_, stroke)| stroke).collect();
     assert_eq!(strokes, [false, false], "the fill, then the outlined stroke");
     assert_moved(&print, &canvas, 0.0, "print");
+}
+
+fn red() -> Paint {
+    Paint::solid(Color::rgb(1.0, 0.0, 0.0))
+}
+
+/// [`two_run_type`] with a red fill of its own (`fill`), a red stroke, or neither.
+fn type_painted(id: u64, fill: bool, stroke: bool) -> Node {
+    let mut n = two_run_type(id);
+    if fill || stroke {
+        let paint = |on: bool| if on { red() } else { Paint::None };
+        n.appearance = Appearance::basic(paint(fill), paint(stroke), 2.0).into();
+    }
+    n
+}
+
+/// [`two_run_type`] in a frame with a yellow fill, or with a yellow stroke alone (`stroked`). The type
+/// starts at (5, 60), so the frame goes from (5, 20) to (305, 110), on the page of [`on_a_page`].
+fn framed_type(id: u64, stroked: bool) -> Node {
+    let mut n = two_run_type(id);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, -40.0, 300.0, 50.0)) };
+    let yellow = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let (fill, stroke) = if stroked { (Paint::None, yellow) } else { (yellow, Paint::None) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(fill, stroke, 2.0)));
+    n
+}
+
+/// [`type_painted`] whose first characters have a bitmap glyph among them.
+fn type_with_a_bitmap_glyph(id: u64, fill: bool) -> Node {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(true).expect("the test font builds"));
+    });
+    let mut n = type_painted(id, fill, false);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].text = format!("{COLOUR_CHAR}I");
+    t.runs[0].style.font_family = colour_bitmap_family(true).into();
+    let mut images = 0;
+    crate::outline_text(&n).expect("outlines").walk(&mut |c| images += usize::from(matches!(c.kind, NodeKind::Image(_))));
+    assert_eq!(images, 1, "the bitmap of the glyph");
+    n
+}
+
+/// The one shape and the paint that a 3D effect takes from type `n` outside an envelope: a path when
+/// the type has fills or strokes of its own, otherwise that path in a group. The path lies on the page
+/// of [`on_a_page`]. An envelope measures type by its characters, without its frame, so a frame past
+/// the page would give the path a larger box to bend than the type.
+fn as_one_object(n: &Node) -> Node {
+    let (path, rule) = crate::solids::profile(n).expect("outlines");
+    let bounds = path.bounds().expect("outlines");
+    assert!(PAGE.contains_rect(bounds), "{bounds:?} is past the page");
+    let look = Appearance { items: crate::solids::solid_paints(n), ..Default::default() };
+    let shape = crate::group::shape_node(n.id, path, rule, look);
+    if n.appearance.items.is_empty() { Node::group(n.id, vec![Arc::new(shape)]) } else { shape }
+}
+
+/// The rectangle of [`on_a_page`].
+const PAGE: Rect = Rect::new(-20.0, -20.0, 320.0, 120.0);
+
+/// `art` over a black rectangle that is larger than it ([`PAGE`]), as one group: an envelope takes the
+/// box it bends from the rectangle.
+fn on_a_page(art: Node) -> Node {
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let page = Node::path(NodeId(140), shapes::rectangle(PAGE), look);
+    Node::group(NodeId(141), vec![Arc::new(page), Arc::new(art)])
+}
+
+/// The painted fills and strokes in `art`, each with the bounds of its shape and its paint.
+fn colors(art: &Node) -> Vec<(Rect, Paint)> {
+    let mut rows = vec![];
+    art.walk(&mut |n| {
+        let items = n.appearance.items.iter().filter(|item| crate::paints(item));
+        rows.extend(items.map(|item| (n.geometric_bounds().expect("a shape"), item.paint().clone())));
+    });
+    rows
+}
+
+/// The faces that the 3D effects in `art` draw, as the canvas draws them.
+fn face_colors(doc: &Document, art: &Node) -> Vec<(Rect, Paint)> {
+    let mut rows = vec![];
+    art.walk(&mut |n| {
+        let faces = if crate::has_revolve(n) {
+            crate::revolve_art_drawn_in(Some(doc), n)
+        } else if crate::has_solid(n) {
+            crate::solid_art_drawn_in(Some(doc), n)
+        } else {
+            return;
+        };
+        let faces = faces.expect("the faces build");
+        rows.extend(colors(&evaluate_container(Some(doc), &faces).unwrap_or(faces)));
+    });
+    rows
+}
+
+/// `rows` are those of `expected`, and there are some.
+fn assert_same_faces(rows: &[(Rect, Paint)], expected: &[(Rect, Paint)], what: &str) {
+    assert!(!expected.is_empty(), "{what}");
+    assert_eq!(rows.len(), expected.len(), "{what}");
+    for ((b, paint), (want, want_paint)) in rows.iter().zip(expected) {
+        let edges = [b.x0 - want.x0, b.x1 - want.x1, b.y0 - want.y0, b.y1 - want.y1];
+        assert!(edges.iter().all(|e| e.abs() < 1e-6), "{what}: {b:?} and {want:?}");
+        assert_eq!(paint, want_paint, "{what}");
+    }
+}
+
+/// `art` with its bent type settled for `doc`, without a mark of it left.
+fn settled(doc: &Document, art: &Node) -> Node {
+    let mut art = art.clone();
+    crate::settle_object_pieces(doc, &mut art, false);
+    art.walk(&mut |n| assert_eq!(n.extras().bent_type, None));
+    art
+}
+
+/// The rows that `bake_document` gives of `n` in `doc`.
+fn exported_colors(doc: &Document, n: Node) -> Vec<(Rect, Paint)> {
+    let mut doc = doc.clone();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    colors(&bake_document(&doc).unwrap().layers[0])
+}
+
+/// A 3D effect on bent type builds the faces of one bent object from it, in the paint that it gives
+/// type outside an envelope: its own fill or stroke, or that of its first characters or its frame.
+/// The bitmap of a glyph is left out, as it is there. Expanded into a document, the type draws the same
+/// faces.
+#[test]
+fn a_3d_effect_builds_the_faces_of_bent_type_once() {
+    let doc = Document::new(400.0, 400.0);
+    let revolve = || fx(crate::REVOLVE, json!({ "segments": 8 }));
+    for (what, object) in [
+        ("its own fill", type_painted(102, true, false)),
+        ("its own stroke", type_painted(102, false, true)),
+        ("its own fill and stroke", type_painted(102, true, true)),
+        ("the fills of its characters", two_run_type(102)),
+        ("a painted frame", framed_type(102, false)),
+        ("a frame with a stroke alone", framed_type(102, true)),
+        ("the fills of its characters, with a bitmap glyph", type_with_a_bitmap_glyph(102, false)),
+        ("its own fill, with a bitmap glyph", type_with_a_bitmap_glyph(102, true)),
+    ] {
+        for effect in [extrude(), revolve()] {
+            let what = format!("{what}, {}", effect.id);
+            let bent = |n: &Node| squeezed(on_a_page(with_effects(n, std::slice::from_ref(&effect))), EnvelopeOptions::default());
+            let (envelope, one) = (bent(&object), bent(&as_one_object(&object)));
+            let art = expand_live_deep(Some(&doc), &envelope);
+            let expected = face_colors(&doc, &expand_live_deep(Some(&doc), &one));
+            assert_same_faces(&face_colors(&doc, &art), &expected, &what);
+            assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, &format!("{what}, expanded"));
+        }
+    }
+}
+
+/// So does a 3D effect on a group or a symbol instance that holds the type in the envelope.
+#[test]
+fn a_3d_effect_around_type_in_an_envelope_builds_its_faces_once() {
+    let object = type_painted(102, true, false);
+    let doc = Document::new(400.0, 400.0);
+    let drawn = |n: Node| {
+        let group = extruded(&Node::group(NodeId(150), vec![Arc::new(n)]), false);
+        expand_live_deep(Some(&doc), &squeezed(on_a_page(group), EnvelopeOptions::default()))
+    };
+    let (art, expected) = (drawn(object.clone()), face_colors(&doc, &drawn(as_one_object(&object))));
+    assert_same_faces(&face_colors(&doc, &art), &expected, "a group");
+    assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, "a group, expanded");
+
+    let in_symbol = |art: Node| {
+        let (mut doc, instance) = with_instance();
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(120), vec![Arc::new(art)]));
+        let envelope = squeezed(on_a_page(extruded(&instance, false)), EnvelopeOptions::default());
+        let art = expand_live_deep(Some(&doc), &envelope);
+        face_colors(&doc, &art)
+    };
+    assert_same_faces(&in_symbol(object.clone()), &in_symbol(as_one_object(&object)), "a symbol instance");
+}
+
+/// `n` over a page ([`on_a_page`]) in an envelope.
+fn bent_page(n: Node) -> Node {
+    squeezed(on_a_page(n), EnvelopeOptions::default())
+}
+
+/// The faces of the 3D effect on a live envelope, and on an object that holds one, are those of the
+/// type as one bent object, on the canvas and exported: the envelope, with Distort Appearance too, a
+/// group, a repeat, a blend and a symbol instance.
+#[test]
+fn a_3d_effect_on_or_around_a_live_envelope_builds_the_faces_of_its_type_once() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    type Holder = fn(Node) -> Node;
+    let holders: [(&str, Holder); 5] = [
+        ("the envelope", bent_page),
+        ("with Distort Appearance", |n| squeezed(on_a_page(n), bending())),
+        ("a group", |n| Node::group(NodeId(150), vec![Arc::new(bent_page(n))])),
+        ("a repeat", |n| Node::new(NodeId(150), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent_page(n))], 10.0, 10.0)))),
+        ("a blend", |n| {
+            let key = Arc::new(bent_page(n));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(150), NodeKind::Blend { children: vec![key.clone(), key], spec: Box::new(spec) })
+        }),
+    ];
+    let object = type_painted(102, true, false);
+    let one = as_one_object(&object);
+    let doc = Document::new(400.0, 400.0);
+    for (what, holder) in holders {
+        let (live, expected) = (extruded(&holder(object.clone()), false), extruded(&holder(one.clone()), false));
+        assert_same_faces(&face_colors(&doc, &live), &face_colors(&doc, &expected), what);
+        assert_same_faces(&exported_colors(&doc, live), &exported_colors(&doc, expected), &format!("{what}, exported"));
+    }
+
+    let (mut doc, instance) = with_instance();
+    let instance = extruded(&instance, false);
+    let mut drawn = |n: &Node| {
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(120), vec![Arc::new(bent_page(n.clone()))]));
+        (face_colors(&doc, &instance), exported_colors(&doc, instance.clone()))
+    };
+    let ((canvas, exported), (one_canvas, one_exported)) = (drawn(&object), drawn(&one));
+    assert_same_faces(&canvas, &one_canvas, "a symbol instance");
+    assert_same_faces(&exported, &one_exported, "a symbol instance, exported");
+}
+
+/// An envelope expanded with its own 3D effect draws the faces that it draws live.
+#[test]
+fn an_expanded_envelope_keeps_the_faces_of_its_3d_effect() {
+    let doc = Document::new(400.0, 400.0);
+    let envelope = extruded(&bent_page(type_painted(102, true, false)), false);
+    let mut art = expand_live_deep(Some(&doc), &envelope);
+    art.appearance.effects.extend(envelope.effects_as_group());
+    assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &face_colors(&doc, &envelope), "expanded");
+}
+
+/// A 3D effect on an envelope paints the faces of type in the type's own stroke alone, also in a
+/// blend, in a repeat and on a path in the envelope: none has the blue or the green of its
+/// characters.
+#[test]
+fn a_3d_effect_on_an_envelope_takes_the_own_stroke_of_type_at_any_depth() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    let object = |id| type_painted(id, false, true);
+    let mut on_path = object(102);
+    let NodeKind::Text(t) = &mut on_path.kind else { panic!("type") };
+    let line = PathData::single(SubPath::polyline(&[Point::new(5.0, 60.0), Point::new(305.0, 60.0)], false));
+    t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: None };
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let blend = NodeKind::Blend { children: vec![Arc::new(object(102)), Arc::new(object(103))], spec: Box::new(spec) };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(object(102))], 10.0, 10.0));
+    let doc = Document::new(400.0, 400.0);
+    for (what, content) in
+        [("type", object(102)), ("type on a path", on_path), ("a blend", Node::new(NodeId(150), blend)), ("a repeat", Node::new(NodeId(150), repeat))]
+    {
+        let faces = face_colors(&doc, &extruded(&squeezed(content, EnvelopeOptions::default()), false));
+        assert!(!faces.is_empty(), "{what}");
+        for (_, paint) in &faces {
+            let Paint::Solid { color, .. } = paint else { panic!("{what}: {paint:?}") };
+            let [r, g, b] = color.to_rgb();
+            assert!(r >= g && r >= b, "{what}: {r} {g} {b}");
+        }
+    }
+}
+
+/// An envelope expanded in a group with a 3D effect leaves the faces of the group as they are.
+#[test]
+fn expanding_an_envelope_in_a_3d_group_keeps_the_faces_of_its_type() {
+    let mut doc = Document::new(400.0, 400.0);
+    let layer = doc.layers[0].id;
+    let envelope = squeezed(on_a_page(type_painted(102, true, false)), EnvelopeOptions::default());
+    let group = extruded(&Node::group(NodeId(150), vec![Arc::new(envelope.clone())]), false);
+    doc.insert(Some(layer), 0, group.clone()).unwrap();
+    let canvas = face_colors(&doc, &group);
+
+    let art = settled(&doc, &expand_live_deep(Some(&doc), &envelope));
+    assert_eq!(art.id, envelope.id);
+    let mut expanded = group;
+    *expanded.children_mut().unwrap() = vec![Arc::new(art)];
+    assert_same_faces(&face_colors(&doc, &expanded), &canvas, "expanded in the group");
+}
+
+/// A flat envelope draws the faces that its type has without one: they cover the same area in shades
+/// of the same color, the red of its own fill or the blue of its first characters.
+#[test]
+fn a_flat_envelope_keeps_the_faces_of_its_type() {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object, hue) in [("its own fill", type_painted(102, true, false), 0), ("the fills of its characters", two_run_type(102), 2)] {
+        let object = extruded(&object, false);
+        let mut envelope = squeezed(on_a_page(object.clone()), EnvelopeOptions::default());
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        **kind = EnvelopeKind::Warp { style: "squeeze".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let (flat, plain) = (face_colors(&doc, &expand_live_deep(Some(&doc), &envelope)), face_colors(&doc, &object));
+        let area = |rows: &[(Rect, Paint)]| rows.iter().map(|(b, _)| *b).reduce(|a, b| a.union(b)).expect("faces");
+        let (a, b) = (area(&flat), area(&plain));
+        let edges = [a.x0 - b.x0, a.x1 - b.x1, a.y0 - b.y0, a.y1 - b.y1];
+        assert!(edges.iter().all(|e| e.abs() < 1e-3), "{what}: {a:?} and {b:?}");
+        // The envelope adds anchors to straight edges, which adds faces but no other hue.
+        for (_, paint) in flat.iter().chain(&plain) {
+            let Paint::Solid { color, .. } = paint else { panic!("{what}: {paint:?}") };
+            let [r, g, b] = color.to_rgb();
+            let most = [r, g, b][hue];
+            assert!(r <= most && g <= most && b <= most, "{what}: {r} {g} {b}");
+        }
+    }
+}
+
+/// The type's own fill is told from its frame when both have the same paint, and from characters
+/// that have it too.
+#[test]
+fn bent_type_marks_its_frame_and_its_own_fill() {
+    use vectorcraft_doc::BentType;
+    let doc = Document::new(400.0, 400.0);
+    let mut n = framed_type(102, false);
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    for (below, own) in [(2, 1), (0, 3)] {
+        n.appearance.set_contents_at(below);
+        let art = expand_live_deep(Some(&doc), &squeezed(n.clone(), EnvelopeOptions::default()));
+        let mut marks = vec![];
+        art.walk(&mut |g| {
+            if matches!(g.extras().bent_type, Some(BentType::Outlines { own_paint: 1 })) {
+                marks.extend(g.children().into_iter().flatten().map(|c| c.extras().bent_type));
+            }
+        });
+        let mut expected = vec![Some(BentType::Frame), None, None, None];
+        expected[own] = Some(BentType::OwnPaint);
+        assert_eq!(marks, expected, "{below} below the characters");
+    }
+}
+
+/// Without a 3D effect, the outlines of expanded type stay apart: the blue and green ones of its
+/// characters, then the red one of the type's own fill over them.
+#[test]
+fn bent_type_without_a_3d_effect_keeps_its_outlines_apart() {
+    let doc = Document::new(400.0, 400.0);
+    let art = expand_live_deep(Some(&doc), &squeezed(type_painted(102, true, false), EnvelopeOptions::default()));
+    let mut marks = 0;
+    art.walk(&mut |n| marks += usize::from(n.extras().bent_type.is_some()));
+    assert_eq!(marks, 2, "the group of the outlines and the one of its own fill");
+    let paints: Vec<Paint> = colors(&settled(&doc, &art)).into_iter().map(|(_, paint)| paint).collect();
+    assert_eq!(paints, [Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::solid(Color::rgb(0.0, 1.0, 0.0)), red()]);
 }

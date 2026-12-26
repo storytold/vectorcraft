@@ -354,7 +354,8 @@ pub(super) struct ImportPdfDialog {
     password_error: Option<String>,
     /// The OK the pump has not answered.
     held: HeldAnswer<State>,
-    /// The waiting picker batch can be canceled without confirming this file.
+    /// The files that wait their turn ([`crate::opening::files_wait`]) can be canceled without
+    /// confirming this one.
     cancel_batch_available: bool,
     cancel_batch: bool,
 }
@@ -518,6 +519,8 @@ impl StackDialog for ImportPdfDialog {
         Some(self.s.to_json())
     }
 
+    super::batch::sets_all_or_none!(s, password_input);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.s.set_field(field, value)?;
         if field == "password" {
@@ -610,6 +613,42 @@ fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool)
     opened.map_or_else(CropTo::default, |opened| fileio::LoadOptions::default().page_crop(opened, editor_document))
 }
 
+/// What the dialog asks about a file: its pages, or its password when it is locked.
+struct Question {
+    /// The format id: `pdf`, `ai` or `ait`.
+    format: &'static str,
+    opened: Result<vectorcraft_pdf::Opened, PdfError>,
+    /// The number of pages; 0 while the file is locked.
+    pages: usize,
+    locked: bool,
+}
+
+/// The question [`offer`] asks about `bytes`, to place the file (`placing`) or to open it; `None`
+/// when there is none.
+fn question(name: &str, bytes: &[u8], placing: bool) -> Option<Question> {
+    let format = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
+    // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
+    // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
+    // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
+    // asks, as its pages are what it is. Placing still asks, since a place takes one page.
+    // The file is read once for both checks.
+    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    if !placing && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
+        return None;
+    }
+    let (pages, locked) = match opened.as_ref().map(vectorcraft_pdf::Opened::page_count) {
+        Ok(count) if count > 1 => (count, false),
+        Err(PdfError::NeedsPassword) => (0, true),
+        _ => return None,
+    };
+    Some(Question { format, opened, pages, locked })
+}
+
+/// Whether [`offer`] asks about `bytes` to open the file.
+pub(super) fn asks_to_open(name: &str, bytes: &[u8]) -> bool {
+    question(name, bytes, false).is_some()
+}
+
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
 /// file is a PDF (or `.ai`/`.ait`) with several pages or a password; false when there's nothing to
 /// ask (the caller goes on), including, when opening, a file that carries its VectorCraft document
@@ -620,18 +659,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 
 /// [`offer`]; `password_only` asks only for the password (Place with Show Import Options off).
 fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
-    let Some(format) = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait")) else {
-        return false;
-    };
-    // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
-    // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
-    // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
-    // asks, as its pages are what it is. Placing still asks, since a place takes one page.
-    // The file is read once for both checks.
-    let opened = vectorcraft_pdf::open_pdf(bytes, None);
-    if place.is_none() && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
-        return false;
-    }
+    let Some(Question { format, opened, pages, locked }) = question(name, bytes, place.is_some()) else { return false };
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
     // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
@@ -641,11 +669,6 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     let ai_preference = format == "ai"
         && place.and_then(|p| p.get("textAsDefaultForAi")).map_or(app.session.prefs.pdf_text_as_for_ai, |value| value.as_bool().unwrap_or(false));
     let ai_default = ai_preference && (place.is_some() || !opened.as_ref().is_ok_and(fileio::carries_copy));
-    let (pages, locked) = match opened.map(|o| o.page_count()) {
-        Ok(count) if count > 1 => (count, false),
-        Err(PdfError::NeedsPassword) => (0, true),
-        _ => return false,
-    };
     let Some(dialogs) = app.dialogs() else { return false };
     let mut state = State {
         place: None,
@@ -701,7 +724,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         }
         state.place = Some(rest);
     }
-    let cancel_batch_available = state.place.is_none() && !app.opening.queued.is_empty();
+    let cancel_batch_available = state.place.is_none() && crate::opening::files_wait(app);
     dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
     true
 }
@@ -913,11 +936,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let cancel_batch = dialogs.with(|host| {
         let Some(dialog) = host.get_mut::<ImportPdfDialog>() else { return false };
-        dialog.cancel_batch_available = dialog.s.place.is_none() && !app.opening.queued.is_empty();
+        dialog.cancel_batch_available = dialog.s.place.is_none() && crate::opening::files_wait(app);
         std::mem::take(&mut dialog.cancel_batch)
     });
     if cancel_batch {
-        let _ = app.run("file.cancelOpen", json!({}));
+        // A file confirmed earlier may still be read: it opens.
+        crate::opening::cancel_unanswered(app);
         dialogs.with(|host| {
             host.cancel_by_id(ctx, dialog_id(KIND));
         });
@@ -991,6 +1015,14 @@ mod tests {
         dialog.s.text_as_picked = true;
         assert_ne!(dialog.wanted_preview(), Some(implicit));
         assert!(dialog.wanted_preview().is_some());
+    }
+
+    /// A refused batch does not count as picking what the text becomes.
+    #[test]
+    fn a_refused_batch_picks_no_text_choice() {
+        let mut dialog = ImportPdfDialog::new(State { page_count: 1, ..Default::default() }, false);
+        super::super::batch::refused(&mut dialog, &[("textAs", json!("outlines")), ("page", json!("two"))]);
+        assert_eq!((dialog.s.text_as, dialog.s.text_as_picked), (TextAs::Text, false));
     }
 
     #[test]

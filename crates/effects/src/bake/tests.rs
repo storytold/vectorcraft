@@ -837,6 +837,52 @@ fn type_moved_or_copied_by_a_groups_transform_effect_stays_type() {
     assert_eq!(type_origins(&d), [(20.0, 60.0), (120.0, 60.0), (20.0, 160.0), (120.0, 160.0)]);
 }
 
+/// The check before a group's 3D art is made finds the type that can stay type where it may be: in plain
+/// groups, in live objects (a 3D effect draws only a blend as a solid) and in placed documents.
+#[test]
+fn type_that_can_stay_type_is_found_before_the_group_is_evaluated() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let extruded = |mut n: Node| {
+        n.appearance.effects.push(fx(crate::solids::EXTRUDE, json!({"depth": 30})));
+        n
+    };
+    let plain = |n: Node| Node::group(NodeId(60), vec![Arc::new(n)]);
+    let blend = |n: Node| Node::new(NodeId(61), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let clip = Node::new(NodeId(62), NodeKind::Group { children: vec![Arc::new(type_node(50))], clip: true });
+    let mut moved = plain(type_node(50));
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+    let square = Node::path(NodeId(51), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/type.vectorcraft"),
+        key: "type".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let moves = [merged_params("distort.transform", &json!({"moveH": 200}))];
+    for (what, member, found) in [
+        ("type", type_node(50), true),
+        ("type with a 3D effect", extruded(type_node(50)), false),
+        ("a plain group", plain(type_node(50)), true),
+        ("a group with a 3D effect", extruded(plain(type_node(50))), false),
+        ("a group with a geometry effect", moved, false),
+        ("a clipping path", clip, false),
+        ("a blend", blend(type_node(50)), true),
+        ("a blend with a 3D effect", extruded(blend(type_node(50))), false),
+        ("a blend of paths", blend(square), false),
+        ("a Grid Repeat", grid(type_node(50)), true),
+        ("a Grid Repeat with a 3D effect", extruded(grid(type_node(50))), true),
+        ("a placed document", Node::new(NodeId(63), NodeKind::PlacedDocument(Box::new(placed))), true),
+    ] {
+        assert_eq!(may_keep_type(&plain(member), &moves), found, "{what}");
+    }
+}
+
 #[test]
 fn hidden_type_in_a_group_that_keeps_its_type_stays_hidden() {
     if skip_without_craft_fonts() {
@@ -2499,6 +2545,41 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// The copies of a distorted Repeater whose 3D effect builds nothing, as each copy holds an image,
+/// stay apart under its Pathfinder effect too.
+#[test]
+fn a_distorted_repeater_without_3d_faces_is_not_combined_by_its_pathfinder_effect() {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 5,
+        height: 5,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Arc::new(Node::new(NodeId(904), NodeKind::Image(Box::new(picture))));
+    let drawn = |effects: Vec<Effect>| {
+        let mut n = distorted_repeater(900);
+        let source = n.children_mut().expect("a source");
+        source[0] = Arc::new(Node::group(NodeId(903), vec![source[0].clone(), picture.clone()]));
+        n.appearance.effects = effects;
+        let out = bake(&doc_with(n), None).unwrap();
+        let (mut paths, mut listed) = (0, vec![]);
+        out.node(NodeId(900)).expect("the baked Repeater").walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            listed.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+            assert!(!n.extras().object_pieces);
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the Repeater is baked");
+        });
+        (paths, listed)
+    };
+    let extrude = || fx("threeD.extrude", json!({}));
+    let plain = drawn(vec![extrude()]);
+    assert!(plain.0 > 1, "{plain:?}");
+    assert_eq!(drawn(vec![extrude(), fx("pathfinder.intersect", json!({}))]), plain);
+}
+
 /// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
 /// them generate too: with room for one of them, the second stays live.
 #[test]
@@ -2655,6 +2736,11 @@ fn baking_counts_the_groups_that_lose_their_effects() {
             assert_eq!(lost(&|| drop(bake(&d, None))), 0, "{what}, filled {filled}: the Repeater fits");
             let refused = |d: &Document| lost(&|| with_repeater_allowance(0, || drop(bake(d, None))));
             assert_eq!(refused(&d), u64::from(filled), "{what}, filled {filled}: the Repeater does not fit");
+            // With a limit on copies it is baked with and without them, and counted once.
+            for limit in [usize::MAX, 0] {
+                let limited = || drop(with_copied_anchor_limit(limit, || with_repeater_allowance(0, || bake(&d, None))));
+                assert_eq!(lost(&limited), u64::from(filled), "{what}, filled {filled}: room for {limit} anchors of copies");
+            }
             assert_eq!(refused(&hidden), 0, "{what}, filled {filled}: hidden");
             assert_eq!(refused(&key), u64::from(filled), "{what}, filled {filled}: a hidden key of a blend");
             assert_eq!(refused(&lone), 0, "{what}, filled {filled}: the hidden one key of a blend");
@@ -3732,6 +3818,192 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert_ne!(instance_id, NodeId(9040), "the repeated sampled symbol in a mask gets a new ID");
     assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
+}
+
+/// The copies that the effect of a symbol instance, or of a group it is in, makes of the symbol's art
+/// are baked while all of them together fit in the limit. Those of the instance's own effect aren't
+/// among the anchors given back, as a writer counts that art as it writes it.
+#[test]
+fn copies_of_symbol_instances_stay_within_the_anchor_limit() {
+    // GUARDS: each instance baked with as many copies as an effect makes, however many there were.
+    for grouped in [false, true] {
+        let doc_of = |instances: u64| {
+            let mut d = Document::new(400.0, 400.0);
+            d.raise_next_id(10_000);
+            let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            add_symbol(&mut d, "Mark", art);
+            let layer = d.layers[0].id;
+            for i in 0..instances {
+                let mut n = instance(100 + i, "Mark", craft_geom::Affine::IDENTITY);
+                if grouped {
+                    n.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+                    n = Node::group(NodeId(200 + i), vec![Arc::new(n)]);
+                }
+                n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            d
+        };
+        let baked = |instances: u64, limit: usize| {
+            let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&doc_of(instances)).unwrap());
+            let none = HashSet::new();
+            let anchors: usize = baked.layers.iter().map(|l| vectorcraft_doc::live::drawn_anchors(l, &none)).sum();
+            if !grouped {
+                assert_eq!(copies.anchors, 0, "{instances} instances with room for {limit}");
+            }
+            (anchors, copies.left_out)
+        };
+        let (whole, left_out) = baked(1, usize::MAX);
+        assert!(!left_out, "in groups {grouped}");
+        let (plain, left_out) = baked(1, 0);
+        assert!(left_out && plain > 0 && whole > plain, "in groups {grouped}: {whole} anchors, {plain} without copies");
+        let room = whole - plain;
+        assert_eq!(baked(3, 3 * room), (3 * whole, false), "in groups {grouped}");
+        assert_eq!(baked(3, room), (whole + 2 * plain, true), "in groups {grouped}");
+    }
+}
+
+/// The copies in the opacity mask of a path that needs no baking itself stay within the limit.
+#[test]
+fn copies_in_the_mask_of_a_plain_path_stay_within_the_anchor_limit() {
+    let mut masking = instance(901, "Mark", craft_geom::Affine::IDENTITY);
+    masking.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+    let mut d = doc_with(masked_square(900, masking, false));
+    let mut art = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+    add_symbol(&mut d, "Mark", art);
+    let baked = |limit: usize| {
+        let (baked, copies) = with_copied_anchor_limit(limit, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        (vectorcraft_doc::live::drawn_anchors(baked.node(NodeId(900)).unwrap(), &HashSet::new()), copies.left_out)
+    };
+    // The path has 4 anchors, and so does each of the 4 squares in its mask.
+    assert_eq!(baked(usize::MAX), (20, false));
+    assert_eq!(baked(12), (20, false));
+    // GUARDS: these copies were made without being counted.
+    assert_eq!(baked(11), (8, true));
+}
+
+/// A group whose copies don't fit is baked without those of its type too, and with them when they do.
+#[test]
+fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let d = doc_with(type_group(vec![fx("distort.transform", json!({"moveH": 200.0, "copies": 2}))]));
+    let baked = |limit: usize| {
+        let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+        (type_origins(&baked).len(), copies)
+    };
+    let (labels, copies) = baked(usize::MAX);
+    assert!(labels == 3 && copies.anchors > 0 && !copies.left_out, "{labels} labels, {copies:?}");
+    // GUARDS: a group baked without the copies of its paths kept those of its type.
+    assert_eq!(baked(copies.anchors), (3, copies));
+    assert_eq!(baked(copies.anchors - 1), (1, BakedCopies { anchors: 0, left_out: true }));
+}
+
+/// Each fill and stroke of a group's own that paints counts the anchors of the group's members again,
+/// as a writer makes art of it; a hidden one doesn't.
+#[test]
+fn a_groups_own_paint_counts_towards_the_anchors_written() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let mut group = Node::group(NodeId(70), vec![square(71), square(72)]);
+    let written = |n: &Node| crate::written_anchors(&doc_with(n.clone()), n, &HashSet::new(), usize::MAX);
+    assert_eq!(written(&group), 8);
+    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    assert_eq!(written(&group), 24);
+    for item in &mut group.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.visible = false;
+        }
+    }
+    assert_eq!(written(&group), 16);
+}
+
+/// A group's own fill paints the shapes of its members alone. A mask on a member, the fill of a group
+/// among the members, the art that a clip group cuts and a hidden member count once.
+#[test]
+fn a_groups_own_paint_counts_only_the_shapes_it_paints() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let filled = |id, members: Vec<Node>| {
+        let mut group = Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group
+    };
+    let clip = Node::new(NodeId(80), NodeKind::Group { children: vec![Arc::new(square(81)), Arc::new(square(82))], clip: true });
+    let hidden = Node { visible: false, ..square(83) };
+    // GUARDS: each fill counted everything among the members again.
+    for (what, member, want) in [
+        ("a mask", masked_square(71, square(72), false), 4 + 4 + 4),
+        ("a filled group", filled(73, vec![square(74)]), 4 + 4 + 4),
+        ("a clip group", clip, 4 + 4 + 4),
+        ("a hidden square", hidden, 4),
+    ] {
+        let group = filled(70, vec![member]);
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), want, "{what}");
+    }
+}
+
+/// An object baked both with and without its copies takes the room for the symbols placed in its mask
+/// once, for the form that is kept.
+#[test]
+fn symbols_placed_in_a_discarded_form_take_no_room() {
+    let copied = |id: u64| {
+        let mut n = masked_square(id, instance(id + 1, "Mark", craft_geom::Affine::IDENTITY), false);
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+        n
+    };
+    let mut d = doc_with(copied(900));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, copied(910)).unwrap();
+    let mut art = Node::path(NodeId(920), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+    add_symbol(&mut d, "Mark", art);
+    // Whether every instance is placed when the placed art may hold `most` objects.
+    let all_placed = |most: u64| {
+        let out = bake(&d, Some((true, most, ALL))).unwrap();
+        let mut left = 0;
+        for l in &out.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| left += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        }
+        left == 0
+    };
+    let least = |placed: &dyn Fn(u64) -> bool| (0..200).find(|most| placed(*most)).unwrap_or_else(|| panic!("all instances fit in 200 objects"));
+    let whole = least(&all_placed);
+    assert!(whole > 0);
+    // GUARDS: the form that was baked only to count the copies took room as well.
+    assert!(with_copied_anchor_limit(usize::MAX, || all_placed(whole)).0, "with copies");
+    let plain = least(&|most| vectorcraft_doc::live::without_copies(|| all_placed(most)));
+    let (placed, copies) = with_copied_anchor_limit(0, || all_placed(plain));
+    assert!(copies.left_out);
+    assert!(placed, "without copies");
+}
+
+/// The copies that an effect of the frame of type makes stay within the limit.
+#[test]
+fn copies_of_the_frame_of_type_stay_within_the_anchor_limit() {
+    for on_stroke in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        let mut paint = Appearance::default_art();
+        let copying = fx("distort.transform", json!({"moveH": 100.0, "copies": 3}));
+        if on_stroke {
+            for item in &mut paint.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    s.effects.push(copying.clone());
+                }
+            }
+        } else {
+            paint.effects.push(copying);
+        }
+        t.type_path_paint = Some(Box::new(paint));
+        let d = doc_with(Node::new(NodeId(70), NodeKind::Text(Box::new(t))));
+        let baked = |limit: usize| with_copied_anchor_limit(limit, || bake_document(&d).unwrap()).1;
+        // GUARDS: these copies were made without being counted.
+        let copies = baked(usize::MAX);
+        assert!(copies.anchors > 0 && !copies.left_out, "on its stroke {on_stroke}: {copies:?}");
+        assert_eq!(baked(copies.anchors), copies, "on its stroke {on_stroke}");
+        assert_eq!(baked(copies.anchors - 1), BakedCopies { anchors: 0, left_out: true }, "on its stroke {on_stroke}");
+    }
 }
 
 /// Each new ID that the pieces of drawn objects in mask art get is reported: those of a path's art, of a

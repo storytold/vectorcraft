@@ -2092,18 +2092,19 @@ fn solo_plate_marks_in_a_blended_pattern_paint_keep_their_color() {
     }
 }
 
-/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too,
-/// also in the fill of an area type frame in the pattern's tile.
+/// The gray that stands for a missing pattern, or for one nested past the most tiles whose art gives
+/// no color, is a mark too, also in the fill of an area type frame in the pattern's tile.
 #[test]
 fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
-    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, PatternDef, pattern_paint};
     use vectorcraft_doc::text::{CharStyle, TextObject};
     let square = Rect::new(0.0, 0.0, 20.0, 20.0);
     for name in ["Missing", "Nested 0", "Framed"] {
         let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
-        // Each pattern's tile is filled with the next pattern, and the last with white.
-        for depth in 0..=crate::pattern::MAX_TILE_DEPTH {
-            let last = depth == crate::pattern::MAX_TILE_DEPTH;
+        // Each pattern's tile is filled with the next pattern, and the last with white. The one
+        // inside the most tiles is filled with another pattern, which gives no color.
+        for depth in 0..=MAX_TILE_DEPTH + 1 {
+            let last = depth == MAX_TILE_DEPTH + 1;
             let paint = if last { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)) } else { pattern_paint(&format!("Nested {}", depth + 1)) };
             let art = Node::path(doc.alloc_id(), shapes::rectangle(square), Appearance::basic(paint, Paint::None, 0.0));
             let mut pattern = PatternDef::new(&format!("Nested {depth}"), vec![Arc::new(art)]);
