@@ -460,12 +460,55 @@ fn edit_colors_change_what_a_color_shows_under_a_wide_working_space() {
             shows(rgb, shown, "Convert to RGB");
             let warmer = [r + 0.1, g, b - 0.1];
             shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10, "convert": true})), warmer, "Adjust Colors, converting to RGB");
-            // The profile-free CMYK and Gray the other two keep show through their own profiles.
+            // Adjust Colors keeps a profile-free CMYK or Gray, which shows through its own profile, and
+            // `a_cmyk_color_saturates_and_inverts_through_the_document_profile` checks Saturate's inks.
             if matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
                 shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10})), warmer, "Adjust Colors");
                 shows(run("edit.colors.saturate", json!({"intensity": -50})), vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]), "Saturate");
             }
         }
+    });
+}
+
+/// Saturate and Invert Colors separate a changed CMYK color through the CMYK profile, also a spot
+/// swatch's, which a changed color no longer links to. Black ink alone has no saturation to change
+/// and inverts to black ink alone.
+#[test]
+fn a_cmyk_color_saturates_and_inverts_through_the_document_profile() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let profiles = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(profiles.clone(), || {
+        let mut s = session();
+        let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
+        let numbers = json!({"c": 20, "m": 50, "y": 30, "k": 10});
+        s.execute("swatch.new", &json!({"name": "Spot Ink", "color": numbers, "spot": true})).unwrap();
+        let plain = rect(&mut s, numbers);
+        let spot = rect(&mut s, json!("#000000"));
+        s.execute("paint.setFill", &json!({"ids": [spot.0], "swatch": "Spot Ink"})).unwrap();
+        let black = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 75}));
+        s.execute("select.set", &json!({"ids": [plain.0, spot.0, black.0]})).unwrap();
+        let paint = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().clone();
+        let separated = |shown: [f32; 3]| {
+            let [c, m, y, k] = profiles.srgb_to_cmyk(shown, cms::Intent::RelativeColorimetric);
+            Paint::solid(Color::cmyk(c, m, y, k))
+        };
+        let [h, sat, v] = ink.to_hsb();
+        let faded = separated(vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]));
+        let own = paint(&s, black);
+        s.execute("edit.colors.saturate", &json!({"intensity": -50})).unwrap();
+        assert_eq!([paint(&s, plain), paint(&s, spot)], [faded.clone(), faded], "Saturate");
+        assert_eq!(paint(&s, black), own, "Saturate leaves black ink alone as it is");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let inverse = separated(ink.to_rgb().map(|v| 1.0 - v));
+        s.execute("edit.colors.invert", &json!({})).unwrap();
+        assert_eq!([paint(&s, plain), paint(&s, spot)], [inverse.clone(), inverse], "Invert Colors");
+        assert_eq!(fill_of(&s, black), Color::cmyk(0.0, 0.0, 0.0, 0.25), "black ink alone inverts as a gray's ink does");
+        // A trace of cyan beside full black, as in scanned text, stays about black ink alone.
+        let text = rect(&mut s, json!({"c": 1, "m": 0, "y": 0, "k": 100}));
+        s.execute("edit.colors.saturate", &json!({"intensity": 50})).unwrap();
+        let [c, m, y, k] = fill_of(&s, text).to_cmyk();
+        assert!(c.max(m).max(y) < 0.15 && k > 0.85, "{c} {m} {y} {k}");
     });
 }
 
@@ -1231,6 +1274,67 @@ fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
     assert_ne!(first_inks[0], first_inks[1], "the profiles use different inks for the same color");
 }
 
+/// Convert to Grayscale and Convert to Indexed Color take a CMYK image by the colors it shows. Two
+/// objects showing one image, one through the profile it embeds and one through the document's, become
+/// two images.
+#[test]
+fn gray_and_indexed_conversions_take_a_cmyk_image_as_each_object_shows_it() {
+    use tiff::encoder::colortype::CMYK8;
+    use vectorcraft_color::cms::{self, Model};
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    // Magenta, then no ink.
+    let file = tagged::<CMYK8>(&[0, 255, 0, 0, 0, 0, 0, 0], &icc);
+    for (command, mut params) in
+        [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({"reduction": "adaptive", "dither": "none"}))]
+    {
+        let mut s = session();
+        let own = place_blob(&mut s, file.clone());
+        s.edit("Use Embedded Profile", |d, _| {
+            d.node_mut(own).unwrap().extras_mut().embedded_profile = true;
+            Ok(())
+        })
+        .unwrap();
+        let documents = place_blob(&mut s, file.clone());
+        let shown = |embedded: bool| -> [u8; 3] {
+            let d = &s.doc().unwrap().doc;
+            let (_, _, px) =
+                cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(&file, embedded)).expect("a CMYK image");
+            [px[0], px[1], px[2]]
+        };
+        let shown = [shown(true), shown(false)];
+        assert!(shown[0].iter().zip(shown[1]).any(|(a, b)| a.abs_diff(b) > 10), "the profiles differ: {shown:?}");
+        params["ids"] = json!([own.0, documents.0]);
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(r["changed"], 2, "{command}: {r}");
+        assert_ne!(image_key(&s, own), image_key(&s, documents), "{command}");
+        for (id, shown) in [own, documents].into_iter().zip(shown) {
+            let want = if command == "edit.colors.toGrayscale" {
+                let gray = Color::from_display_rgb_in(shown.map(|v| f32::from(v) / 255.0), Model::Gray).to_rgba8(1.0);
+                [gray[0], gray[1], gray[2]]
+            } else {
+                shown
+            };
+            let [r, g, b, a] = pixels(&s, id)[0];
+            let near = [r, g, b].iter().zip(want).all(|(got, want)| got.abs_diff(want) <= 1);
+            assert!(near && a == 255, "{command}: {:?}, not {want:?}", [r, g, b]);
+        }
+    }
+}
+
+/// The two commands refuse a CMYK image there isn't enough memory to read.
+#[test]
+fn gray_and_indexed_conversions_without_the_memory_for_the_inks_are_errors() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    let key = image_key(&s, id);
+    for command in ["edit.colors.toGrayscale", "edit.colors.toIndexed"] {
+        let r = vectorcraft_doc::cmyk::with_image_room(15, || s.execute(command, &json!({})));
+        assert_eq!(r.unwrap_err().to_string(), "the image is too large to read", "{command}");
+        assert_eq!(image_key(&s, id), key, "{command}: the image stays");
+    }
+}
+
 /// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too
 /// faint for 8-bit inks. The image keeps its ICC profile and the resolution its file declares, and
 /// one without black stays as it is.
@@ -1259,6 +1363,32 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         if black <= 100 {
             assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
         }
+    }
+}
+
+/// A CMYK image shown through the profile it embeds is recolored through that profile in an RGB
+/// document. A CMYK document shows it through its own profile, so there it is recolored as an image
+/// without the choice.
+#[test]
+fn recoloring_reads_an_image_through_the_profile_the_document_shows_it_through() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0, 200, 50, 0].repeat(4)).unwrap();
+    for cmyk in [false, true] {
+        let recolored = |embedded: bool| {
+            let mut s = session();
+            if cmyk {
+                s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            }
+            let id = place_blob(&mut s, vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+            s.edit("profile", |d, _| {
+                d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.execute("edit.colors.saturate", &json!({"intensity": -50})).unwrap()["changed"], 1);
+            inks_of(&s, id).unwrap()
+        };
+        assert_eq!(recolored(true) == recolored(false), cmyk, "CMYK document: {cmyk}");
     }
 }
 
@@ -1372,7 +1502,9 @@ fn edit_colors_keep_a_cmyk_image_cmyk() {
     let mut s = session();
     let id = cmyk_image_of(&mut s, CMYK_PX);
     s.execute("edit.colors.invert", &json!({})).unwrap();
-    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| ink_bytes(ink_color(*p).invert_keep_model())).collect();
+    // An image's pixels take their inks from the table.
+    let invert = |p: &[u8; 4]| vectorcraft_color::cms::with_ink_table(|| ink_bytes(ink_color(*p).invert_keep_model()));
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(invert).collect();
     assert_eq!(inks_of(&s, id), Some(want), "inverted inks");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.colors.adjustBalance", &json!({"c": 10})).unwrap();
