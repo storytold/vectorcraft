@@ -1432,7 +1432,7 @@ impl Session {
         } else {
             None
         };
-        self.held_interaction = Some(crate::HeldInteraction {
+        self.held_interaction = Some(Box::new(crate::HeldInteraction {
             uid,
             interaction,
             field_editing,
@@ -1447,7 +1447,7 @@ impl Session {
             journal_start,
             undo_grouped,
             refused: false,
-        });
+        }));
         if previewed {
             self.sync_front_profiles();
             if let Some(held) = self.held_interaction.as_mut() {
@@ -1514,7 +1514,10 @@ impl Session {
     /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
     /// the story the Type tool is editing, or the stories of selected text if there is no active Type edit.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction {
+        let Some(held) = self.held_interaction.take() else {
+            return;
+        };
+        let crate::HeldInteraction {
             uid,
             interaction: mut it,
             field_editing,
@@ -1529,10 +1532,7 @@ impl Session {
             journal_start,
             undo_grouped,
             refused,
-        }) = self.held_interaction.take()
-        else {
-            return;
-        };
+        } = *held;
         // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
         let gesture_ends = self.plugin_tool_gesture_outdated();
         if !gesture_ends {
