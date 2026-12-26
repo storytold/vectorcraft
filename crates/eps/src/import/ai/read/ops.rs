@@ -1643,7 +1643,8 @@ fn placed_paints(
     out: &mut HashMap<String, Paint>,
     moved: &mut HashMap<String, Paint>,
     fill_patterns: bool,
-    (drawn, painted): (&dyn Fn(&Node) -> bool, &dyn Fn(&AppearanceItem) -> bool),
+    drawn: &dyn Fn(&Node) -> bool,
+    painted: &dyn Fn(&AppearanceItem) -> bool,
     depth: usize,
 ) {
     if depth > MAX_DEPTH || !drawn(look) {
@@ -1676,7 +1677,7 @@ fn placed_paints(
         return;
     }
     for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, (drawn, painted), depth + 1);
+        placed_paints(c, out, moved, fill_patterns, drawn, painted, depth + 1);
     }
 }
 
@@ -2193,11 +2194,11 @@ fn look_placements(
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
     let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, (&|n: &Node| paints.drawn_in(look, n), &|_| true), 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), &|_| true, 0);
     // Nothing at 0% opacity in the look draws. The look's own opacity is the object's.
     let mut shown = HashMap::new();
     let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
-    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, (&shows, &item_shows), 0);
+    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, &shows, &item_shows, 0);
     let drawn = shown.into_keys().collect();
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
@@ -2217,7 +2218,7 @@ fn look_placements(
         .collect();
     if !only_off || !turned_off.is_empty() {
         let (mut every, mut every_moved) = (HashMap::new(), HashMap::new());
-        placed_paints(look, &mut every, &mut every_moved, stacked, (&|_| true, &|_| true), 0);
+        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, &|_| true, 0);
         for (key, paint) in every {
             if only_off && !turned_off.contains(&key) {
                 continue;
@@ -3069,11 +3070,15 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     }
 }
 
-/// [`draws_with`], without the objects at 0% opacity in the groups of `n`.
+/// [`draws_with`], without the objects at 0% opacity in the groups of `n` and the fills and strokes at
+/// 0% opacity of paths and compound paths.
 fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) if !hidden.contains(&n.id) => {
             children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque(c, hidden, all))
+        }
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {
+            draws_with(n, hidden, all) && n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none())
         }
         _ => draws_with(n, hidden, all),
     }
@@ -3801,10 +3806,11 @@ mod tests {
             }
             let look = Node::group(NodeId(1), vec![Arc::new(n)]);
             let (mut placed, mut shown) = (HashMap::new(), HashMap::new());
-            placed_paints(&look, &mut placed, &mut HashMap::new(), false, (&|_| true, &|_| true), 0);
-            placed_paints(&look, &mut shown, &mut HashMap::new(), false, (&|_| true, &item_shows), 0);
+            placed_paints(&look, &mut placed, &mut HashMap::new(), false, &|_| true, &|_| true, 0);
+            placed_paints(&look, &mut shown, &mut HashMap::new(), false, &|_| true, &item_shows, 0);
             assert!(placed.contains_key("Sky"), "{visible} {opacity}");
             assert_eq!(shown.contains_key("Sky"), draws, "{visible} {opacity}");
+            assert_eq!(draws_opaque(&look, &HashSet::new(), false), draws, "{visible} {opacity}");
         }
     }
 
