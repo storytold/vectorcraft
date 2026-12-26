@@ -1581,7 +1581,7 @@ pub(crate) fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
 
 /// The graph and kind of graph line `id`: a path directly in a graph's Axes group. Looked up through its parents, with no
 /// pass over the document.
-fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
+pub(crate) fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
     let line = doc.node(id)?;
     if !matches!(line.kind, NodeKind::Path { .. }) {
         return None;
@@ -1815,9 +1815,14 @@ impl RowWrites {
 /// place of what its kind keeps from another line.
 pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, usize)], fill: RowWrites, stroke: RowWrites) -> bool {
     let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let lines = lines_of(doc, &ids);
+    if lines.is_empty() {
+        return false;
+    }
+    let written: HashSet<(NodeId, usize)> = written.iter().copied().collect();
     let mut changed = false;
     let mode = doc.color_mode;
-    for (id, graph, line) in lines_of(doc, &ids) {
+    for (id, graph, line) in lines {
         let Some(n) = doc.node(id) else { continue };
         let items = &n.appearance.items;
         let wrote = |kind: bool| items.iter().rposition(|it| it.is_fill() == kind && it.visible()).is_some_and(|at| written.contains(&(id, at)));
@@ -2120,6 +2125,39 @@ pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, b
         kept.is_none_or(|kept| is_kept_paint(doc, &kept, &shown_paint(n, *fill).0))
     });
     rows
+}
+
+/// `marks` without those of series that draw Filled Lines bands: such a series stores no stroke paint, as its bands keep
+/// their own outline ([`capture_series_top_paints`]).
+pub(crate) fn without_banded_series(doc: &Document, mut marks: Vec<NodeId>) -> Vec<NodeId> {
+    if marks.is_empty() {
+        return marks;
+    }
+    let members = series_members(doc);
+    // Each series is checked once: the check reads the graph's whole grid.
+    let mut bands: HashMap<(NodeId, usize), bool> = HashMap::new();
+    marks.retain(|id| {
+        let Some(r) = members.get(id) else { return false };
+        let drawn = || doc.node(r.graph).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| series_draws_bands(g, r.index));
+        !*bands.entry((r.graph, r.index)).or_insert_with(drawn)
+    });
+    marks
+}
+
+/// The stroke paint stored for a graph mark's series or a graph line's kind.
+pub(crate) fn kept_graph_stroke<'a>(doc: &'a Document, id: NodeId, bands: &mut HashMap<(NodeId, usize), bool>) -> Option<&'a Paint> {
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        return kept_line_rows(&spec.label_styles, line)?.paint.stroke.as_ref();
+    }
+    let group = doc.parent_of(id)?;
+    let index = usize::try_from(doc.node(group)?.extras().series_index?).ok()?;
+    let graph = doc.parent_of(group)?;
+    let spec = doc.node(graph)?.extras().graph.as_deref()?;
+    if *bands.entry((graph, index)).or_insert_with(|| series_draws_bands(spec, index)) {
+        return None;
+    }
+    spec.series_paints.get(index)?.stroke.as_ref()
 }
 
 /// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the
