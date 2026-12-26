@@ -118,6 +118,9 @@ pub fn open_on_missing(app: &mut VectorcraftApp) {
 /// Before the window has a context there is no host, and nothing opens.
 fn open_at(app: &mut VectorcraftApp, selected: usize) {
     let Some(dialogs) = app.dialogs() else { return };
+    // Its lists tell the fonts that are installed from the missing ones.
+    vectorcraft_text::FontDb::global().wait_for_installed();
+    app.session.poll_fonts();
     let find_in = FIND_IN.iter().find(|f| **f == app.ui.find_font_in).copied().unwrap_or("document");
     let (used, offer_folder) = current_fonts(app);
     let source = "system";
