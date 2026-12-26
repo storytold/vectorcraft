@@ -18371,6 +18371,72 @@ fn an_objects_on_path_record_that_doesnt_fit_leaves_a_plain_group() {
     }
 }
 
+/// A group that stands for a layer's art, or for a sublayer in it, whose objects another app put on a
+/// path stays a group and opens as an Objects on Path group, with the record before or after the
+/// layer. When no record makes it one (none in the file, one with options an Objects on Path group
+/// doesn't hold, or a path without its key), it is the layer's art or the sublayer.
+#[test]
+fn a_group_that_stands_for_a_layer_opens_as_an_objects_on_path_group() {
+    use vectorcraft_testkit::ai::{on_path_options, on_path_record};
+    let record = on_path_record(ALIGN_ON_PATH, &ON_PATH_IDS, &on_path_options(4, 0, 0.0, ""));
+    let spaced = on_path_record(ALIGN_ON_PATH, &ON_PATH_IDS, &on_path_options(4, 0, 0.0, "%_56.5 /Real (Spacing) ,\n"));
+    let group = |entries: &str| format!("{}%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n", on_path_group(OPEN_PATH, &ON_PATH_IDS, 0.0));
+    let art_group = group(&format!("{LAYER_ART}{GRAY_MASK}"));
+    let sublayer = group_with(LAYER_ART, &group("%_([{\"Preset\":1},false,true,true,null]) /String (VectorCraftSublayer) ,\n"));
+    let orders = |art: &str| [format!("{record}{}", layer(art)), format!("{}{record}", layer(art))];
+    for (what, body, masked) in [("the layer's art", &art_group, true), ("a sublayer", &sublayer, false)] {
+        for file in orders(body) {
+            let (g, rec) = on_path(&file);
+            assert_eq!(rec.map(|r| r.members.len()), Some(4), "{what}: {:?}", g.kind);
+            assert_eq!(g.extras().mask.is_some(), masked, "{what}: the group's mask");
+            assert!(read_ok(&file).doc.layers[0].extras().mask.is_none(), "{what}: the layer has no mask");
+        }
+        // The commented copy of a text object of another layer goes, so it isn't one of the group's.
+        let words = "/AI11Text :\n0 /StoryIndex ,\n;\n";
+        let copy: String = words.lines().map(|l| format!("%_{l}\n")).collect();
+        let with_copy = body.replacen("U\n", &format!("{copy}U\n"), 1);
+        assert_ne!(&with_copy, body);
+        let (g, rec) = on_path(&format!("{record}{}{}", layer(&with_copy), layer(words)));
+        assert_eq!((rec.map(|r| r.members.len()), g.children().unwrap().len()), (Some(4), 5), "{what}, with a commented copy: {:?}", g.kind);
+    }
+    for (why, before, key) in [("no record", "", true), ("a spacing", spaced.as_str(), true), ("a path without its key", record.as_str(), false)] {
+        let read = |group: &str| {
+            let group = if key { group.to_string() } else { group.replace("%_1 /Bool (KeyPath) ,\n", "") };
+            read_ok(&format!("{before}{}", layer(&group))).doc
+        };
+        let doc = read(&art_group);
+        assert_eq!((doc.layers[0].extras().mask.is_some(), art(&doc).len()), (true, 5), "{why}: the layer's art");
+        let kind = art(&read(&sublayer))[0].kind.clone();
+        assert!(matches!(&kind, NodeKind::Layer { color: LayerColor::Preset(1), children, .. } if children.len() == 5), "{why}: {kind:?}");
+    }
+}
+
+/// A group that stands for a sublayer and that another app put on a path stays a group as an object of
+/// the Objects on Path group. Without a record for the path, it is the sublayer.
+#[test]
+fn a_group_that_stands_for_a_sublayer_stays_a_group_on_a_path() {
+    use vectorcraft_testkit::ai::{on_path_member, on_path_options, on_path_record};
+    let record = on_path_record(ALIGN_ON_PATH, &ON_PATH_IDS, &on_path_options(4, 0, 0.0, ""));
+    let member = on_path_member(ON_PATH_IDS[1], Some(0), 0.0);
+    let object = format!("{RED}{}f\n", rect_path(20.0, 40.0, 30.0, 46.0));
+    let mark = "%_([{\"Preset\":1},true,true,true,null]) /String (VectorCraftSublayer) ,\n%_;\n";
+    let marked = format!("u\n{object}U\n{}", member.replacen("%_;\n", mark, 1));
+    let group = on_path_group(OPEN_PATH, &ON_PATH_IDS, 0.0);
+    let on_a_path = group.replacen(&format!("{object}{member}"), &marked, 1);
+    assert_ne!(on_a_path, group);
+    for file in [format!("{record}{}", layer(&on_a_path)), format!("{}{record}", layer(&on_a_path))] {
+        let (g, rec) = on_path(&file);
+        let rec = rec.expect("an Objects on Path group");
+        let first = g.children().unwrap().iter().find(|c| c.id == rec.members[0].id).unwrap();
+        assert_eq!(rec.members.len(), 4);
+        assert!(matches!(first.kind, NodeKind::Group { .. }), "{:?}", first.kind);
+    }
+    let (g, rec) = on_path(&layer(&on_a_path));
+    assert!(rec.is_none());
+    let sublayers = g.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Layer { template: true, .. })).count();
+    assert_eq!(sublayers, 1, "{:?}", g.kind);
+}
+
 /// The path and objects of a group are measured once however many records name it: a thousand
 /// copies of a record measure as many paths and objects as one copy followed by 999 records whose
 /// path id is missing, when the group opens live, when its long path has no length, and when its

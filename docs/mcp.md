@@ -3357,9 +3357,12 @@ points, 14,400 pt at most.
 The editing data of a saved `.ai` file writes a layer's opacity mask on one group that holds the layer's art. VectorCraft
 opens that group as the layer's mask and art again; other apps open the masked group. The sublayers in that group are
 written as groups, with a warning. VectorCraft opens them as sublayers, and other apps open them as groups without their
-color and their Template, Print, Preview and Dim Images settings. A layer with Crop Marks loses its opacity mask in the
-editing data, with a warning. So does a layer that is itself 8 or more levels deep in opacity masks, symbols, live objects
-and pattern tiles: opacity masks on objects and on layers are kept 8 deep.
+color and their Template, Print, Preview and Dim Images settings. When another app puts the objects of one of these
+groups on a path (Objects on Path), VectorCraft opens it as an Objects on Path group, and a masked group keeps its mask
+there. A sublayer's group that is itself an object on a path stays a group. A layer with Crop Marks keeps its opacity,
+blend mode, isolation, knockout and opacity mask, and its marks open as lines in the layer. A layer that is itself 8 or
+more levels deep in opacity masks, symbols, live objects and pattern tiles loses its opacity mask in the editing data,
+with a warning: opacity masks on objects and on layers are kept 8 deep.
 
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,

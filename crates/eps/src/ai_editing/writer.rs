@@ -111,8 +111,6 @@ pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or out
 pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
-const GROUPED_LAYER: &str =
-    "the transparency and opacity masks of layers that an effect made into a group are left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
@@ -1229,41 +1227,42 @@ impl<'a> Writer<'a> {
     // ---------- layers and objects ----------
 
     /// A top-level layer. A layer that baking its effects made a group of the layer and the art an
-    /// effect adds (Crop Marks) is written as that layer holding the added art too, and any other
-    /// object at the top level in a layer of its own. The layer written has the variables that `n`,
-    /// which has the document layer's id, is bound to.
+    /// effect adds (Crop Marks) is written as that layer holding the added art too, with the group's
+    /// transparency and opacity mask, and any other object at the top level in a layer of its own. The
+    /// layer written has the variables that `n`, which has the document layer's id, is bound to.
     pub(super) fn layer(&mut self, n: &Node) {
         if n.is_layer() {
             return self.write_layer(n, n, &[]);
         }
         let members = n.children().map(Vec::as_slice).unwrap_or_default();
         self.effects(n);
-        match members.iter().find(|c| c.is_layer()) {
-            Some(l) => {
-                if Xy::of(n) != Xy::PLAIN || n.extras().mask.is_some() {
-                    self.warn(GROUPED_LAYER);
-                }
-                // The group took the layer's name and hidden state. The added art is outside the
-                // layer's clipping.
-                let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), visible: n.visible && l.visible, ..(**l).clone() };
-                let added: Vec<Arc<Node>> = members.iter().filter(|c| !c.is_layer()).cloned().collect();
-                self.write_layer(&layer, n, &added);
-            }
-            None => {
-                let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
-                (layer.visible, layer.locked) = (n.visible, n.locked);
-                // The layer hides and locks the object, so showing or unlocking the layer again is
-                // enough, also when the object is written with an art style.
-                let object = Node { visible: true, locked: false, ..n.clone() };
-                if let Some(orig) = self.styled.get_mut(&n.id) {
-                    let orig = Arc::make_mut(orig);
-                    (orig.visible, orig.locked) = (true, false);
-                }
-                self.layered = Some(n.id);
-                self.write_layer(&layer, n, &[Arc::new(object)]);
-                self.layered = None;
-            }
+        if let [l, added @ ..] = members
+            && takes_group_look(n, l, added)
+        {
+            // The group took the layer's name, hidden state, transparency and opacity mask, and left it
+            // its knockout settings. The added art is outside the layer's clipping.
+            let layer = Node {
+                name: l.name.clone().or_else(|| n.name.clone()),
+                visible: n.visible,
+                opacity: n.opacity,
+                blend: n.blend,
+                isolate: n.isolate,
+                ..(**l).clone()
+            };
+            return self.write_layer(&layer.with_mask(n.extras().mask.clone()), n, added);
         }
+        let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
+        (layer.visible, layer.locked) = (n.visible, n.locked);
+        // The layer hides and locks the object, so showing or unlocking the layer again is
+        // enough, also when the object is written with an art style.
+        let object = Node { visible: true, locked: false, ..n.clone() };
+        if let Some(orig) = self.styled.get_mut(&n.id) {
+            let orig = Arc::make_mut(orig);
+            (orig.visible, orig.locked) = (true, false);
+        }
+        self.layered = Some(n.id);
+        self.write_layer(&layer, n, &[Arc::new(object)]);
+        self.layered = None;
     }
 
     /// A layer or sublayer: `%AI5_BeginLayer`, its options `Lb`, its name `Ln` and as an XML id, its art (its
@@ -1312,8 +1311,10 @@ impl<'a> Writer<'a> {
             self.bound.push((whole.id, id, bound));
         }
         self.state = None;
+        // A layer's opacity mask covers the added art too.
+        let beside: &[Arc<Node>] = if mask.is_some() { &[] } else { after };
         if mask.is_some() {
-            self.masked_layer_art(mask, children, *clip, after.is_empty());
+            self.masked_layer_art(mask, children, *clip, after);
         } else if clips {
             self.clipped(children);
         } else if *clip && !children.is_empty() {
@@ -1325,7 +1326,7 @@ impl<'a> Writer<'a> {
                 self.node(c);
             }
         }
-        for c in after {
+        for c in beside {
             self.node(c);
         }
         let xy = Xy::of(n);
@@ -1340,14 +1341,23 @@ impl<'a> Writer<'a> {
     }
 
     /// The art `children` of a layer with opacity mask `mask`, as one group that has the mask, clipped
-    /// by its first object when the layer clips (`clip`). When the group is all of the layer's art
-    /// (`whole`), its dictionary has [`super::LAYER_MASK_KEY`]: the reader gives the layer the mask and
-    /// the art back.
-    fn masked_layer_art(&mut self, mask: Option<Box<OpacityMask>>, children: &[Arc<Node>], clip: bool, whole: bool) {
+    /// by its first object when the layer clips (`clip`). With art `after` it, which lies outside the
+    /// clipping, the clipped art is a clipping group in that group. The group's dictionary has
+    /// [`super::LAYER_MASK_KEY`]: the reader gives the layer the mask and the art back.
+    fn masked_layer_art(&mut self, mask: Option<Box<OpacityMask>>, children: &[Arc<Node>], clip: bool, after: &[Arc<Node>]) {
         let held = Node::group(NodeId(0), vec![]).with_mask(mask);
-        let entry = whole.then(|| format!("%_1 /Bool ({}) ,\n", super::LAYER_MASK_KEY));
+        let entry = format!("%_1 /Bool ({}) ,\n", super::LAYER_MASK_KEY);
         let grouped = self.sublayers_grouped.replace(self.nest);
-        self.layer_group(&held, children, clip, entry, vec![]);
+        if after.is_empty() {
+            self.layer_group(&held, children, clip, entry, vec![]);
+        } else {
+            let mut art = children.to_vec();
+            if clip && !art.is_empty() {
+                art = vec![Arc::new(Node::new(NodeId(0), NodeKind::Group { children: art, clip: true }))];
+            }
+            art.extend_from_slice(after);
+            self.layer_group(&held, &art, false, entry, vec![]);
+        }
         self.sublayers_grouped = grouped;
     }
 
@@ -1364,13 +1374,13 @@ impl<'a> Writer<'a> {
         let settings = serde_json::to_string(&(color, template, printable, preview, dim_images)).unwrap_or_default();
         let entry = format!("%_{} /String ({}) ,\n", ps::bytes(settings.as_bytes()), super::SUBLAYER_KEY);
         let bound = self.bound_variables(n, false, false, false);
-        self.layer_group(&copies::emptied(n), &children, *clip, Some(entry), bound);
+        self.layer_group(&copies::emptied(n), &children, *clip, entry, bound);
     }
 
     /// `children`, a layer's or sublayer's art, as a group with the lock, visibility, transparency and
     /// dictionary of the empty group `held`: a clipping group when it clips (`clip`,
     /// [`Self::clip_group`]). Its dictionary has `entry` first and is bound to the variables `bound`.
-    fn layer_group(&mut self, held: &Node, children: &[Arc<Node>], clip: bool, entry: Option<String>, bound: Vec<String>) {
+    fn layer_group(&mut self, held: &Node, children: &[Arc<Node>], clip: bool, entry: String, bound: Vec<String>) {
         self.state(held.locked, !held.visible);
         let start = self.body.len();
         let xy = Xy::of(held);
@@ -1388,7 +1398,7 @@ impl<'a> Writer<'a> {
         // Between the group's end and its state block, as an object's own dictionary.
         let block = (self.block_end == self.body.len() && self.block_start >= start).then(|| self.body.split_off(self.block_start));
         self.block_end = usize::MAX;
-        self.instance_entries = entry.map(|e| (held.id, e));
+        self.instance_entries = Some((held.id, entry));
         self.lent_bound = Some((held.id, bound));
         self.dictionary(held);
         if let Some(block) = block {
@@ -3300,6 +3310,22 @@ impl<'a> Writer<'a> {
             })
             .collect()
     }
+}
+
+/// Can `l`, the first member of the top-level group `n`, be written as a layer with the transparency
+/// and the opacity mask of `n` that holds the group's other members, `added`, too? It is the layer in
+/// the group its Crop Marks make ([`vectorcraft_effects::crop_marks_art`]): the group has no clipping
+/// or knockout settings, and the layer is shown and has no other transparency and no opacity mask.
+fn takes_group_look(n: &Node, l: &Node, added: &[Arc<Node>]) -> bool {
+    let group = Xy::of(n);
+    let own = Xy { knockout: Knockout::Neutral, shape: false, ..Xy::of(l) };
+    l.is_layer()
+        && l.visible
+        && !added.iter().any(|c| c.is_layer())
+        && !n.clips()
+        && (group.knockout, group.shape) == (Knockout::Neutral, false)
+        && own == Xy::PLAIN
+        && l.extras().mask.is_none()
 }
 
 /// Is `art`, an object in it or one in its opacity masks type, or a placed document, whose art may hold
