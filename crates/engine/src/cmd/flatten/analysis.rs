@@ -595,7 +595,6 @@ impl Scratch {
             if generation_refusals() != before {
                 return None;
             }
-            effects::settle_raised_copies(&mut art);
             if sc.in_placed {
                 let place = |art: &mut Node| {
                     if moved {
@@ -1098,6 +1097,8 @@ impl Scratch {
                     carried.appearance.effects = distortion;
                     effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
                 }
+                // As in [`instance_group`].
+                effects::settle_raised_copies(&mut carried);
                 Some(carried)
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
@@ -1548,9 +1549,11 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| {
+        let mut g = carry(d, n, g, false);
+        // The effects of `n` count: under a hidden Pathfinder effect the copies stay marked.
         effects::settle_raised_copies(&mut g);
-        carry(d, n, g, false)
+        g
     })
 }
 
@@ -3851,6 +3854,42 @@ mod tests {
         let made = instance_group(&d, &n).unwrap();
         assert_eq!(made.appearance.effects, [hidden]);
         assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
+    }
+
+    /// The art of a symbol keeps the marks on the copies of raised members. The group that stands for an
+    /// instance of it, or for a repeat of such art, keeps them under a hidden Pathfinder effect, which can
+    /// be shown again, and loses them without one.
+    #[test]
+    fn the_art_under_a_hidden_pathfinder_effect_keeps_the_marks_of_raised_copies() {
+        use serde_json::json;
+        use vectorcraft_doc::{RepeatSpec, Symbol};
+
+        let mut d = Document::new(200.0, 200.0);
+        let member = black_square(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0));
+        let area = black_square(&mut d, Rect::new(60.0, 50.0, 80.0, 70.0));
+        let mut copy = Node::group(d.alloc_id(), vec![Arc::new(area), Arc::new(member.clone())]);
+        copy.set_clips(true);
+        copy.extras_mut().raised_copy = true;
+        let art = vec![Arc::new(member), Arc::new(copy)];
+        let symbol = Node::group(d.alloc_id(), art.clone());
+        d.symbols.push(Symbol { name: "Raised".into(), dynamic: false, art: Arc::new(symbol) });
+        let instance = instance(&mut d, "Raised");
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(art, 5.0, 5.0)));
+        let marks = |n: &Node| {
+            let mut found = 0;
+            n.walk(&mut |c| found += usize::from(c.extras().raised_copy));
+            found
+        };
+        let hidden = |n: &Node| {
+            let mut n = n.clone();
+            n.appearance.effects = vec![Effect { id: "pathfinder.divide".into(), params: json!({}), visible: false }];
+            n
+        };
+        assert_eq!(marks(&instance_group(&d, &hidden(&instance)).unwrap()), 1, "an instance with a hidden effect");
+        assert_eq!(marks(&instance_group(&d, &instance).unwrap()), 0, "a plain instance");
+        let mut sc = Scratch::new(d, Default::default());
+        assert!(marks(&sc.plain(&hidden(&repeat))) > 0, "a repeat with a hidden effect");
+        assert_eq!(marks(&sc.plain(&repeat)), 0, "a plain repeat");
     }
 
     fn drawn_paths(n: &Node) -> Vec<craft_geom::PathData> {

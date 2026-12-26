@@ -238,10 +238,21 @@ impl Comparison<'_> {
             (x, y) => match (a.children(), b.children()) {
                 (Some(j), Some(k)) => {
                     let areas = matches!(x, NodeKind::Intertwine { .. });
+                    // Only a compound shape combines its shown members by their modes. The area starts with
+                    // the rearmost one, whose mode does not count.
+                    let combines = a.is_compound_shape();
+                    let mut started = false;
                     a.clips() == b.clips()
+                        && combines == b.is_compound_shape()
+                        && a.extras().clip_intersect == b.extras().clip_intersect
                         && j.len() == k.len()
                         && same_options(x, y, effects)
-                        && j.iter().zip(k).all(|(j, k)| (!areas || self.raised_alike(j, k)) && self.draws_alike(j, k, effects))
+                        && j.iter().zip(k).all(|(j, k)| {
+                            let mode_counts = combines && j.visible && std::mem::replace(&mut started, true);
+                            (!mode_counts || j.extras().shape_mode == k.extras().shape_mode)
+                                && (!areas || self.raised_alike(j, k))
+                                && self.draws_alike(j, k, effects)
+                        })
                 }
                 (None, None) => x == y,
                 _ => false,
@@ -984,6 +995,31 @@ mod tests {
             assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "{what}");
             change(Arc::make_mut(&mut art[0]));
             assert!(copies_among(&art, &Cell::new(0)).is_empty(), "{what}, changed");
+        }
+    }
+
+    /// The copy of a compound shape belongs to the member that combines the same paths by the same modes,
+    /// and not to one below it with another area. The mode of its rearmost member does not count, nor do the
+    /// modes of the members of a plain group.
+    #[test]
+    fn a_copy_belongs_to_the_compound_shape_with_its_modes() {
+        use crate::ShapeMode::{self, Add, Subtract};
+        let shape = |id: u64, compound: bool, mode: ShapeMode| {
+            let mut front = Node::clone(&square(id + 1, 5.0));
+            front.extras_mut().shape_mode = mode;
+            let mut n = Node::group(NodeId(id), vec![square(id + 2, 0.0), Arc::new(front)]);
+            n.extras_mut().compound_shape = compound;
+            n
+        };
+        for (what, below) in [("a union", shape(10, true, Add)), ("a plain group", shape(10, false, Subtract))] {
+            let art = marked_art(&[Arc::new(below), raise(shape(20, true, Subtract)), square(3, 5.0)]);
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "{what} below the subtraction");
+        }
+        for (what, compound, changed) in [("the rearmost member", true, 0), ("a member of a plain group", false, 1)] {
+            let mut art = marked_art(&[raise(shape(20, compound, Subtract)), square(3, 5.0)]);
+            let member = &mut Arc::make_mut(&mut art[0]).children_mut().unwrap()[changed];
+            Arc::make_mut(member).extras_mut().shape_mode = ShapeMode::Intersect;
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "{what} in another mode");
         }
     }
 
