@@ -7,6 +7,22 @@ use vectorcraft_doc::NodeId;
 use crate::VectorcraftApp;
 use crate::tests_synthetic::key_frame;
 
+/// The right Alt key counts for a chord by its state at the chord's place, whatever it does later in the pass.
+#[test]
+fn right_alt_state_at_the_chord() {
+    let chord = Some(2);
+    for (name, changes, place, down_after, expected) in [
+        ("held from before the pass", vec![], chord, true, true),
+        ("pressed before the chord", vec![(0, true)], chord, true, true),
+        ("pressed and released before the chord", vec![(0, true), (1, false)], chord, false, false),
+        ("pressed after the chord", vec![(3, true)], chord, true, false),
+        ("released after the chord", vec![(3, false)], chord, false, true),
+        ("no chord place", vec![(0, true)], None, true, true),
+    ] {
+        assert_eq!(super::RightAlt { as_ctrl_alt: true, changes, down_after }.held_at(place), expected, "{name}");
+    }
+}
+
 /// What egui reports for the command key: Cmd on a Mac, Ctrl elsewhere. The keymap reads a
 /// Mac's Ctrl as a key of its own, so Ctrl+L there is not Cmd+L.
 fn cmd() -> Modifiers {
