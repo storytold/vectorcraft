@@ -122,6 +122,8 @@ pub(crate) struct ImageRec {
     pub xform: u32,
     /// Left, bottom, width and height before `xform`, in y-up points.
     pub b: [f64; 4],
+    /// The Transparent setting: the white of a black-and-white or gray picture is see-through.
+    pub transparent: bool,
 }
 
 #[derive(Debug)]
@@ -1224,14 +1226,16 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let _file = x.c.id()?;
     let xform = x.c.id()?;
     let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
-    x.c.skip(18)?;
+    // The lowest bit is Transparent. The meaning of the other bits is not known.
+    let transparent = x.c.u16()? & 1 != 0;
+    x.c.skip(16)?;
     if x.version > 8 {
         let _format = x.c.cstr(1024)?;
     }
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image(ImageRec { style, data, xform, b }))
+    Ok(Rec::Image(ImageRec { style, data, xform, b, transparent }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {

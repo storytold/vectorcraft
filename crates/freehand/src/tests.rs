@@ -853,6 +853,18 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
     }
 }
 
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
+    }
+}
+
 /// A data list counts its pieces in 16 bits, so a file of 65,536 pieces of 32 bytes takes longer ones.
 #[test]
 fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count() {

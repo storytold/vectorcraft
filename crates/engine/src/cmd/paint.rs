@@ -2049,7 +2049,7 @@ pub(super) const PROCESS_ON_TRANSPARENCY: &str =
 
 /// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
 /// of `d`, black or white?
-fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+pub(super) fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
     match paint {
         Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
         _ => true,

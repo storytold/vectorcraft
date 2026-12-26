@@ -892,6 +892,11 @@ pub fn demo() -> Vec<u8> {
 /// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
 /// or longer ones when a data list cannot count that many, stored last piece first.
 pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
+    placed_image_with(file, version, false)
+}
+
+/// [`placed_image`], with the Transparent setting of the picture on or off.
+pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     records.push(("MName".into(), mname("pages")));
@@ -901,7 +906,7 @@ pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
-    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version));
+    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
     let again = push(&mut records, "MList", list(&[image]));
@@ -994,7 +999,7 @@ fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
     w.0
 }
 
-fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
+fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(0);
     w.id(0);
@@ -1009,7 +1014,9 @@ fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
         w.fixed(v);
     }
     // No byte is zero, so a reader that takes a different size misreads the next record.
-    w.0.extend_from_slice(&[0x5A; 18]);
+    // Only the lowest bit of the first two is Transparent.
+    w.u16(if transparent { 0x5A5B } else { 0x5A5A });
+    w.0.extend_from_slice(&[0x5A; 16]);
     if version > 8 {
         w.0.extend_from_slice(b"BMP\0");
     }

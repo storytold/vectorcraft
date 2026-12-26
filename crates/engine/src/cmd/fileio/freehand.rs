@@ -14,10 +14,12 @@ use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
-use super::load::{err, header_layout, is_raster_image, raster_image_shared};
-use super::{psdread, tgaread};
+use super::load::{err, header_layout, is_raster_image, png_with_clip, raster_image_shared};
+use super::ppi::png_chunks;
+use super::{pcxread, psdread, pxrread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
+use crate::cmd::paint::colorizes_transparency;
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
 /// many highly compressed images.
@@ -60,8 +62,20 @@ struct Stored {
     height: u32,
     /// From the picture as it is shown to the picture as the file stores it, both in a unit square.
     turn: Affine,
-    /// Whether the file is black-and-white or gray, so that the drawing can give it a color.
-    gray: bool,
+    color: PictureColor,
+}
+
+/// Which colors the drawing can give a stored picture.
+#[derive(Clone, Copy)]
+enum PictureColor {
+    /// None: it is a color picture and keeps its own colors.
+    Own,
+    /// Any color: it is black-and-white or gray.
+    Any,
+    /// Black or white: it is gray with an alpha channel.
+    BlackOrWhite,
+    /// None: it is gray, but is not stored as a grayscale image.
+    UnavailableGray,
 }
 
 impl Builder {
@@ -181,7 +195,7 @@ impl Builder {
         }
         // Instances of one image file share the stored image, which is decoded once.
         let file = image.file.as_ptr() as usize;
-        let Stored { key, width, height, turn, gray } = match self.images.get(&file) {
+        let Stored { key, width, height, turn, color: picture_color } = match self.images.get(&file) {
             Some((_, stored)) => stored.clone(),
             None => {
                 let stored = self.store(&image.file);
@@ -192,11 +206,33 @@ impl Builder {
         // The pixel grid fills that parallelogram.
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
         let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
-        if gray && image.color.is_some_and(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0) {
-            self.warn("the color of a black-and-white or gray image was left off");
-        }
         let object = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
-        Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
+        let mut node = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)));
+        match picture_color {
+            PictureColor::Any => self.colorize(&mut node, image, false),
+            PictureColor::BlackOrWhite => self.colorize(&mut node, image, true),
+            PictureColor::UnavailableGray if image.transparent || image.color.is_some_and(|c| color(c) != Color::BLACK) => {
+                self.warn("the color or the see-through white of a gray image was left off");
+            }
+            _ => {}
+        }
+        Ok(Arc::new(node))
+    }
+
+    /// Draw `node`, a black-and-white or gray picture, in the color the drawing gives it. Its white is
+    /// see-through or solid, as the drawing says. `alpha` says that its pixels have an alpha channel.
+    fn colorize(&mut self, node: &mut Node, image: &fh::Image, alpha: bool) {
+        let given = image.color.map(|c| Paint::solid(color(c)));
+        let taken = given.clone().filter(|paint| !alpha || colorizes_transparency(&self.doc, paint));
+        if taken != given {
+            self.warn("the color of a gray image with an alpha channel was left off");
+        }
+        // Without a color the picture is black, which only see-through white needs a paint for.
+        let paint = taken.or_else(|| image.transparent.then(|| Paint::solid(Color::BLACK)));
+        let mut extras = node.extras_mut();
+        extras.colorize = paint.map(Box::new);
+        // Kept without a color too, for the color Fill gives the picture later.
+        extras.colorize_opaque = !image.transparent;
     }
 
     /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
@@ -241,13 +277,36 @@ impl Builder {
         if unchecked.is_some_and(|blob| !vectorcraft_render::image_decodable(blob)) {
             return Err(DAMAGED);
         }
-        let r = read.map_err(|_| DAMAGED)?;
+        let mut r = read.map_err(|_| DAMAGED)?;
         // What the picture leaves out of its file, as Place says it.
         if let Some(note) = &r.note {
             self.warn(note);
         }
+        let gray = is_gray(file);
+        let mut gray_source = gray.then(|| r.blob.gray_source()).flatten();
+        // A palette of grays and a gray PSD are stored as RGB. Fill colors only the pixels of a
+        // grayscale image, so the picture is stored again as one, unless that would lose the frames
+        // of an animation.
+        if gray
+            && gray_source.is_none()
+            && craft_image_codecs::has_unretained_source_data(&r.blob.bytes).is_ok_and(|more| !more)
+            && let Some(blob) = r.blob.map_gray(|[level, ..]| level)
+        {
+            (r.width, r.height) = vectorcraft_doc::header_size(&blob.bytes).unwrap_or((r.width, r.height));
+            (r.key, r.blob) = (blob.content_key(), blob);
+            // The new PNG keeps the clipping path of a PSD, as the one it replaces did.
+            let clip = r.clip.take().map(|(path, _)| path);
+            r = png_with_clip(r, clip);
+            gray_source = r.blob.gray_source();
+        }
+        let color = match gray_source {
+            Some(source) if source.alpha => PictureColor::BlackOrWhite,
+            Some(_) => PictureColor::Any,
+            None if gray => PictureColor::UnavailableGray,
+            None => PictureColor::Own,
+        };
         self.doc.images.entry(r.key.clone()).or_insert(r.blob);
-        Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
+        Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), color })
     }
 
     fn path_node(&mut self, path: &FhPath, clipping: bool, painted: bool) -> Arc<Node> {
@@ -464,12 +523,55 @@ fn is_gray(file: &[u8]) -> bool {
     if psdread::is_psd(file) {
         return psdread::is_gray(file);
     }
-    let Some(info) = craft_image_codecs::inspect_raster(file).ok().flatten() else { return false };
+    if pxrread::is_pxr(file) {
+        return pxrread::is_gray(file);
+    }
+    let Some(info) = craft_image_codecs::inspect_raster(file).ok().flatten() else {
+        // The readers of these two formats look at them in this order.
+        return if tgaread::is_targa(file) {
+            tgaread::is_gray(file) || targa_color_map_is_gray(file)
+        } else {
+            pcxread::is_pcx(file) && pcxread::is_gray(file)
+        };
+    };
     match info.palette {
         Some(palette) if !palette.is_empty() => palette.iter().all(|[r, g, b]| r == g && g == b),
-        _ if info.color_type == T::Indexed => tiff_color_map_is_gray(file).unwrap_or(false),
+        _ if info.color_type == T::Indexed => png_palette_is_gray(file).or_else(|| tiff_color_map_is_gray(file)).unwrap_or(false),
         _ => matches!(info.color_type, T::Bitmap | T::Gray | T::GrayAlpha),
     }
+}
+
+/// Whether a Targa file has a color map of grays only.
+fn targa_color_map_is_gray(file: &[u8]) -> bool {
+    let [id_len, 1, 1 | 9, o0, o1, l0, l1, bits @ (15 | 16 | 24 | 32), ..] = *file else { return false };
+    let origin = u16::from_le_bytes([o0, o1]);
+    let len = u16::from_le_bytes([l0, l1]);
+    // The origin is the first index, not an offset into the file.
+    if len == 0 || origin.checked_add(len - 1).is_none() {
+        return false;
+    }
+    let start = 18 + usize::from(id_len);
+    let size = usize::from(bits).div_ceil(8);
+    let Some(map) = file.get(start..start + usize::from(len) * size) else { return false };
+    map.chunks_exact(size).all(|entry| match *entry {
+        [lo, hi] => {
+            let bgr = u16::from_le_bytes([lo, hi]);
+            let (b, g, r) = (bgr & 31, (bgr >> 5) & 31, (bgr >> 10) & 31);
+            r == g && g == b
+        }
+        [b, g, r, ..] => r == g && g == b,
+        _ => false,
+    })
+}
+
+/// Whether every entry of a PNG's palette is a gray, partly see-through ones included. `None` when
+/// the file is not a PNG or has no palette.
+fn png_palette_is_gray(file: &[u8]) -> Option<bool> {
+    if !file.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let (_, palette) = png_chunks(file).take_while(|(ty, _)| *ty != b"IDAT").find(|(ty, _)| *ty == b"PLTE")?;
+    Some(palette.as_chunks::<3>().0.iter().all(|[r, g, b]| r == g && g == b))
 }
 
 /// Whether every entry of a TIFF's ColorMap is a gray, on the page that is shown. `None` when it
@@ -596,7 +698,7 @@ mod tests {
     }
 
     fn placed(file: &[u8]) -> fh::Image {
-        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: Arc::new(file.to_vec()) }
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, transparent: false, file: Arc::new(file.to_vec()) }
     }
 
     /// A PNG is stored as it is, in the buffer the reader joined it in. A BMP becomes a PNG, in a
@@ -835,6 +937,41 @@ mod tests {
     }
 
     #[test]
+    fn a_gray_gif_takes_a_color_only_when_it_has_one_frame() {
+        let frame = |gray| image::Frame::new(image::RgbaImage::from_pixel(4, 2, image::Rgba([gray, gray, gray, 255])));
+        let gif = |frames| {
+            let mut file = Vec::new();
+            image::codecs::gif::GifEncoder::new(&mut file).encode_frames(frames).unwrap();
+            file
+        };
+        let still = gif(vec![frame(90)]);
+        let animated = gif(vec![frame(90), frame(180)]);
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.image(&fh::Image { color: Some(RED), ..placed(&still) }).unwrap();
+        let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+        assert!(builder.doc.images[&picture.key].gray_source().is_some());
+        assert_eq!(node.extras().colorize.as_deref(), Some(&Paint::solid(color(RED))));
+        assert!(builder.warnings.is_empty());
+
+        for given in [None, Some(BLACK), Some(RED)] {
+            for transparent in [false, true] {
+                let mut builder = Builder::new(Document::new(100.0, 80.0));
+                let image = fh::Image { color: given, transparent, ..placed(&animated) };
+                for _ in 0..2 {
+                    let node = builder.image(&image).unwrap();
+                    let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+                    assert_eq!(builder.doc.images[&picture.key].bytes.as_slice(), animated.as_slice());
+                    assert!(node.extras().colorize.is_none());
+                    assert!(!node.extras().colorize_opaque);
+                }
+                let warnings =
+                    if transparent || given == Some(RED) { vec!["the color or the see-through white of a gray image was left off"] } else { vec![] };
+                assert_eq!(builder.warnings, warnings, "{given:?}, transparent {transparent}");
+            }
+        }
+    }
+
+    #[test]
     fn an_image_outside_the_drawing_area_is_not_stored_or_counted() {
         let far = crate::MAX_COORD * 2.0;
         let inside = placed(&png([1, 2, 3]));
@@ -881,10 +1018,13 @@ mod tests {
         [b"8BPS".as_slice(), &header, &palette_size, palette, &[0; 10], &[0, 1, 0, 1, 1, 0, 1, 0]].concat()
     }
 
+    /// A gray Targa file of 4 by 2 pixels.
+    fn gray_targa() -> Vec<u8> {
+        [[0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0].as_slice(), &[90; 8]].concat()
+    }
+
     #[test]
     fn pictures_no_signature_probe_sizes_stop_at_the_allowance() {
-        // A gray Targa file of 4 by 2 pixels.
-        let targa = [[0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0].as_slice(), &[90; 8]].concat();
         // A Pixar picture of 4 by 2 pixels in one tile, which holds no data.
         let mut pixar = vec![0; 520];
         pixar[..2].copy_from_slice(&[0x80, 0xe8]);
@@ -893,7 +1033,7 @@ mod tests {
         }
         // One decoded before its size is known counts even when it is then left out. A Targa file has
         // no signature, and is told by its header.
-        for (name, file, sides, spent) in [("psd", psd(1, &[]), None, 0), ("targa", targa, Some((4, 2)), 0), ("pixar", pixar, None, 31)] {
+        for (name, file, sides, spent) in [("psd", psd(1, &[]), None, 0), ("targa", gray_targa(), Some((4, 2)), 0), ("pixar", pixar, None, 31)] {
             assert_eq!(header_layout(&file).map(|(_, w, h, _)| (w, h)), sides, "{name}");
             for (allowance, kept, left) in [(31, false, 31 - spent), (32, true, 0), (40, true, 8)] {
                 let mut builder = Builder::new(Document::new(100.0, 80.0));
@@ -954,33 +1094,197 @@ mod tests {
         map
     }
 
+    const RED: Rgba = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+
     #[test]
-    fn a_color_on_a_gray_picture_is_named_in_a_warning() {
+    fn a_gray_picture_takes_the_color_of_the_drawing() {
         let gray = encoded(image::GrayImage::from_pixel(4, 2, image::Luma([90])).into(), image::ImageFormat::Png);
         let palette = |palette: &[[u8; 3]]| craft_image_codecs::encode_bmp_indexed(4, 2, &[0, 1, 0, 1, 1, 0, 1, 0], palette).unwrap();
         let gray_palette = palette(&[[40; 3], [90; 3], [200; 3]]);
         let two_colors = palette(&[[200, 0, 0], [0, 0, 200]]);
         let (grays, colors) = (color_map([40; 3], [90; 3]), color_map([200, 0, 0], [0, 0, 200]));
         let bytes = |map: &[u16]| map.iter().map(|v| v.to_be_bytes()[0]).collect::<Vec<_>>();
-        let red = Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
-        let black = Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        for (file, color, warned) in [
-            (&gray, red, true),
-            (&gray, black, false),
-            (&gray, None, false),
-            (&gray_palette, red, true),
-            (&two_colors, red, false),
-            (&png([200, 10, 10]), red, false),
-            (&tiff_with_map(&grays), red, true),
-            (&tiff_with_map(&colors), red, false),
-            (&psd(1, &[]), red, true),
-            (&psd(2, &bytes(&grays)), red, true),
-            (&psd(2, &bytes(&colors)), red, false),
+        // A PCX file of 4 by 2 gray pixels: 8 bits in one plane, 4 bytes a line, no palette.
+        let mut pcx = vec![0; 128];
+        pcx[..12].copy_from_slice(&[0x0a, 5, 1, 8, 0, 0, 0, 0, 3, 0, 1, 0]);
+        pcx[65..67].copy_from_slice(&[1, 4]);
+        pcx.extend([90; 8]);
+        // A 4 by 2 pixel Targa with an ID and a two-entry BGR map starting at index 7.
+        let targa = |second: [u8; 3]| {
+            let mut file = vec![1, 1, 1, 7, 0, 2, 0, 24, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0, b'A', 40, 40, 40];
+            file.extend(second);
+            file.extend([7, 8, 7, 8, 8, 7, 8, 7]);
+            file
+        };
+        for (name, file, takes) in [
+            ("gray png", &gray, true),
+            ("gray palette", &gray_palette, true),
+            ("two colors", &two_colors, false),
+            ("rgb png", &png([200, 10, 10]), false),
+            ("gray color map", &tiff_with_map(&grays), true),
+            ("color map", &tiff_with_map(&colors), false),
+            ("gray psd", &psd(1, &[]), true),
+            ("gray palette psd", &psd(2, &bytes(&grays)), true),
+            ("color palette psd", &psd(2, &bytes(&colors)), false),
+            ("gray targa", &gray_targa(), true),
+            ("gray color map targa", &targa([90; 3]), true),
+            ("color map targa", &targa([90, 90, 200]), false),
+            ("gray pcx", &pcx, true),
         ] {
-            let mut builder = Builder::new(Document::new(100.0, 80.0));
-            assert!(builder.image(&fh::Image { color, ..placed(file) }).is_some());
-            let warnings = if warned { vec!["the color of a black-and-white or gray image was left off"] } else { vec![] };
-            assert_eq!(builder.warnings, warnings, "{color:?}");
+            for (given, transparent, drawn) in [
+                (Some(RED), true, Some(RED)),
+                (Some(RED), false, Some(RED)),
+                (Some(BLACK), false, Some(BLACK)),
+                (None, true, Some(BLACK)),
+                (None, false, None),
+            ] {
+                let case = format!("{name}, {given:?}, transparent {transparent}");
+                let mut builder = Builder::new(Document::new(100.0, 80.0));
+                let node = builder.image(&fh::Image { color: given, transparent, ..placed(file) }).unwrap();
+                assert!(builder.warnings.is_empty(), "{case}: {:?}", builder.warnings);
+                let paint = drawn.filter(|_| takes).map(|c| Paint::solid(color(c)));
+                assert_eq!(node.extras().colorize.as_deref(), paint.as_ref(), "{case}");
+                // Set without a color too, so that a color given with Fill leaves the white solid.
+                assert_eq!(node.extras().colorize_opaque, takes && !transparent, "{case}");
+                let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+                // Fill can change the color of the pictures that take one.
+                assert_eq!(builder.doc.images[&picture.key].gray_source().is_some(), takes, "{case}");
+                let corner = picture.xf * Point::new(f64::from(picture.width), f64::from(picture.height));
+                assert!(corner.distance(Point::new(40.0, 40.0)) < 1e-9, "{case}: {corner:?}");
+            }
+        }
+    }
+
+    /// A 4 by 2 pixel PNG with a palette of half see-through black and solid white.
+    fn png_with_a_partly_clear_palette() -> Vec<u8> {
+        let levels = image::GrayImage::from_fn(4, 2, |x, _| image::Luma([u8::from(x % 2 == 1)]));
+        let mut file = encoded(levels.into(), image::ImageFormat::Png);
+        // The gray levels become palette entries.
+        file[25] = 3;
+        let crc = crc32fast::hash(&file[12..29]).to_be_bytes();
+        file[29..33].copy_from_slice(&crc);
+        file.splice(33..33, [png_chunk(b"PLTE", &[0, 0, 0, 255, 255, 255]), png_chunk(b"tRNS", &[128, 255])].concat());
+        file
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let body = [kind.as_slice(), data].concat();
+        let size = u32::try_from(data.len()).unwrap().to_be_bytes();
+        [size.as_slice(), &body, &crc32fast::hash(&body).to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn an_animated_png_with_a_gray_palette_keeps_its_file() {
+        let mut file = png_with_a_partly_clear_palette();
+        // Two frames, of which the file holds the first.
+        let control = png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        let mut frame = [0; 26];
+        frame[4..8].copy_from_slice(&4u32.to_be_bytes());
+        frame[8..12].copy_from_slice(&2u32.to_be_bytes());
+        frame[21] = 1;
+        file.splice(33..33, [control, png_chunk(b"fcTL", &frame)].concat());
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.image(&fh::Image { color: Some(RED), ..placed(&file) }).unwrap();
+        let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!(builder.doc.images[&picture.key].bytes.as_slice(), file.as_slice());
+        assert!(node.extras().colorize.is_none());
+        assert_eq!(builder.warnings, ["the color or the see-through white of a gray image was left off"]);
+    }
+
+    /// Fill takes only black, white and spot colors on gray pixels with an alpha channel, and so does
+    /// the import.
+    #[test]
+    fn a_gray_picture_with_an_alpha_channel_takes_black_and_warns_of_another_color() {
+        let gray_alpha = encoded(image::GrayAlphaImage::from_pixel(4, 2, image::LumaA([90, 128])).into(), image::ImageFormat::Png);
+        for (name, file) in [("gray and alpha", gray_alpha), ("palette", png_with_a_partly_clear_palette())] {
+            for (given, transparent, black, warned) in
+                [(RED, true, true, true), (RED, false, false, true), (BLACK, true, true, false), (BLACK, false, true, false)]
+            {
+                let case = format!("{name}, {given:?}, transparent {transparent}");
+                let mut builder = Builder::new(Document::new(100.0, 80.0));
+                let node = builder.image(&fh::Image { color: Some(given), transparent, ..placed(&file) }).unwrap();
+                let paint = black.then(|| Paint::solid(Color::BLACK));
+                assert_eq!(node.extras().colorize.as_deref(), paint.as_ref(), "{case}");
+                assert_eq!(node.extras().colorize_opaque, !transparent, "{case}");
+                let warnings = if warned { vec!["the color of a gray image with an alpha channel was left off"] } else { vec![] };
+                assert_eq!(builder.warnings, warnings, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gray_psd_keeps_its_clipping_path() {
+        // A resource block with a name of one letter or none, and data of an even size.
+        let resource = |id: u16, name: [u8; 2], data: &[u8]| {
+            [b"8BIM".as_slice(), &id.to_be_bytes(), &name, &u32::try_from(data.len()).unwrap().to_be_bytes(), data].concat()
+        };
+        let record = |kind: u16, body: &[u8]| {
+            let mut record = [kind.to_be_bytes().as_slice(), body].concat();
+            record.resize(26, 0);
+            record
+        };
+        // The corners of a triangle, down and then across, as 8.24 fixed-point parts of the sides.
+        let knot = |down: u32, across: u32| record(2, &[(down << 24).to_be_bytes(), (across << 24).to_be_bytes()].concat().repeat(3));
+        let path = [record(0, &[0, 3]), knot(0, 0), knot(0, 1), knot(1, 0)].concat();
+        let resources = [resource(2000, [1, b'A'], &path), resource(2999, [0, 0], &[1, b'A', 0, 0, 0, 0, 0, 0])].concat();
+        let mut file = psd(1, &[]);
+        let size = u32::try_from(resources.len()).unwrap().to_be_bytes();
+        file.splice(30..34, [size.as_slice(), &resources].concat());
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.image(&placed(&file)).unwrap();
+        let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+        let blob = &builder.doc.images[&picture.key];
+        assert!(blob.gray_source().is_some());
+        let clip = super::super::load::png_clip(&blob.bytes).unwrap();
+        let corners: Vec<_> = clip.anchors().map(|(_, _, anchor)| (anchor.p.x, anchor.p.y)).collect();
+        assert_eq!(corners, [(0.0, 0.0), (4.0, 0.0), (0.0, 2.0)]);
+    }
+
+    /// A TIFF of 4 by 2 pixels, one bit each, whose left half is black. White is stored as 0.
+    fn one_bit_tiff() -> Vec<u8> {
+        let mut file = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        // Width, height, bits, compression, photometric, strip offset, samples, rows in a strip and
+        // the bytes of the strip, each one short.
+        for (tag, value) in [(256u16, 4u16), (257, 2), (258, 1), (259, 1), (262, 0), (273, 122), (277, 1), (278, 2), (279, 2)] {
+            for part in [tag, 3, 1, 0, value, 0] {
+                file.extend(part.to_le_bytes());
+            }
+        }
+        file.extend([0; 4]);
+        file.extend([0b1100_0000; 2]);
+        file
+    }
+
+    #[test]
+    fn a_black_and_white_picture_shows_the_art_below_through_its_white() {
+        let blue = Rgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        for (transparent, below) in [(true, [0, 0, 255, 255]), (false, [255; 4])] {
+            let picture = fh::Image { color: Some(RED), transparent, ..placed(&one_bit_tiff()) };
+            let items = vec![Item::Path(square(blue)), Item::Image(picture)];
+            let layer = fh::Layer { name: "Ink".into(), visible: true, locked: false, items };
+            let page = fh::Page { x: 0.0, y: 0.0, width: 50.0, height: 50.0 };
+            let mut builder = Builder::new(Document::new(50.0, 50.0));
+            builder.document(&fh::Document { pages: vec![page], layers: vec![layer], warnings: vec![] });
+            assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+            let shown = vectorcraft_render::Renderer::new().render_region(&builder.doc, Rect::new(0.0, 0.0, 50.0, 50.0), 1.0, true).to_straight();
+            let at = |x: usize, y: usize| &shown[(y * 50 + x) * 4..][..4];
+            // The picture is 30 by 20 pt, 10 pt from the left and 20 pt from the top.
+            assert_eq!(at(12, 30), [255, 0, 0, 255], "transparent {transparent}: black takes the color");
+            assert_eq!(at(38, 30), below, "transparent {transparent}: white");
+            assert_eq!(at(5, 30), [0, 0, 255, 255], "transparent {transparent}: beside the picture");
+        }
+    }
+
+    #[test]
+    fn a_drawing_with_a_see_through_picture_opens_with_it_see_through() {
+        for transparent in [false, true] {
+            let (doc, warnings) = import(&fh::synth::placed_image_with(&one_bit_tiff(), 9, transparent)).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let picture = &doc.layers[0].children().unwrap()[0];
+            assert!(matches!(picture.kind, NodeKind::Image(_)), "{:?}", picture.kind);
+            let black = Paint::solid(Color::BLACK);
+            assert_eq!(picture.extras().colorize.as_deref(), transparent.then_some(&black), "transparent {transparent}");
         }
     }
 
