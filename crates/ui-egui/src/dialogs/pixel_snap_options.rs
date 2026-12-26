@@ -1,6 +1,7 @@
-//! Pixel Snapping Options (the Control bar's Snapping menu): whether View › Snap to Pixel lands
-//! drawing, moving and scaling on whole pixels. OK runs `view.snapToPixel.options` (the options live
-//! in the preferences); Cancel leaves them as they were.
+//! Pixel Snapping Options opens from View › Snapping, the Snapping menus of the Control bar and
+//! status bar, and Preferences › Smart Guides. It controls whether View › Snap to Pixel lands
+//! drawing, moving and scaling on whole pixels. OK saves the preferences through
+//! `view.snapToPixel.options`.
 //!
 //! Fields: `drawing`, `moving` and `scaling` (bool). While Snap to Pixel is off at open, the
 //! options stay editable and a note says they take effect once it is on.
@@ -15,15 +16,13 @@ use crate::VectorcraftApp;
 /// The dialog kind of Pixel Snapping Options.
 pub const KIND: &str = "pixelSnapOptions";
 
-/// Open the dialog with the current options.
-pub fn open(app: &mut VectorcraftApp) {
+/// Open the dialog with the current options; an error without a window.
+pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     let opened = app.ui_ctx.clone().and_then(|ctx| {
         let (dialog, ok) = dialog(app, &ctx);
         host::open_held(app, dialog, ok)
     });
-    if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
-    }
+    opened.map(|_| ()).ok_or_else(|| tl!("No window to show the dialog in.").to_string())
 }
 
 /// The dialog with the current options, and what its OK runs.

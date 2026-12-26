@@ -17,21 +17,26 @@ use vectorcraft_doc::NodeKind;
 
 use crate::VectorcraftApp;
 use crate::edits::keep_events;
+use crate::menus::smart_guides::{self, Group};
 use crate::panels::stroke as stroke_panel;
 
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
-    pub const SELECT_SIMILAR: u8 = 1;
+    pub const SELECT_SIMILAR: u8 = 0;
+    /// The Smart Guides menu, which leaves before the Snapping menu.
+    pub const SMART_GUIDES: u8 = 1;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the type groups, the reference point
+    /// first.
     pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
-    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
+    /// they leave after Select Similar, Smart Guides, Snapping and, while they show, the X/Y/W/H fields
+    /// ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork show while type
+    /// is selected.
     pub const TYPE: u8 = 6;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
@@ -175,35 +180,69 @@ fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value
             Some(on) => item.check(on),
             None => item,
         };
-        if item.show(ui).ran {
+        if with_shortcut(item, row.id, &row.params, ui).show(ui).ran {
             ran = Some((row.id, row.params.clone()));
         }
     }
     ran
 }
 
-/// The Control bar's snapping quick access; every change uses its existing command, and Pixel
-/// Snapping Options… opens the dialog of `view.snapToPixel.options`.
-fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let label = tl!("Snapping");
-    let mut ran = None;
-    ranked(ui, rank::SNAPPING, |ui| {
-        let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
-        let checks = SnapChecks::of(app);
-        Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-            ran = snapping_menu_contents(checks, ui);
-        });
-    });
-    if let Some((id, params)) = ran {
-        crate::menus::invoke(app, id, params);
+/// The Control bar's Smart Guides and Snapping menus; every change uses its existing command. Pixel Snapping
+/// Options… and Snap to Glyph Options… open the dialogs of `view.snapToPixel.options` and
+/// `view.snapToGlyph.options`.
+fn snapping_menus(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let checks = SnapChecks::of(app);
+    for (menu, rank) in [(SnapMenu::SmartGuides, rank::SMART_GUIDES), (SnapMenu::Snapping, rank::SNAPPING)] {
+        let mut ran = None;
+        ranked(ui, rank, |ui| ran = menu.show(checks, ui));
+        if let Some((id, params)) = ran {
+            crate::menus::invoke(app, id, params);
+        }
     }
 }
 
-/// What the snapping menu's rows show: the View menu's snapping toggles, the snapping preferences and whether resizes
-/// snap to a marked size.
+/// A menu of snapping commands in the Control and status bars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapMenu {
+    /// The Smart Guides switch and what the guides show.
+    SmartGuides,
+    /// The snapping modes and their limits.
+    Snapping,
+}
+
+impl SnapMenu {
+    /// Shows the menu and the button that opens it, with the rows checked as `checks` has them. Returns the command
+    /// and params of the row chosen.
+    pub(super) fn show(self, checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+        // The status bar also has a Smart Guides switch, so the menu's button has a name of its own, which starts with
+        // the label it paints in every language.
+        let (name, label, icon) = match self {
+            SnapMenu::SmartGuides => {
+                let label = tl!("Smart Guides");
+                (format!("{label} {}", tl!("Options")), label, IconId::new("dc-smart-guides"))
+            }
+            SnapMenu::Snapping => (tl!("Snapping").to_string(), tl!("Snapping"), IconId::new("dc-snapping")),
+        };
+        let button = Button::new(name.clone()).painted(label).icon(icon).trailing_icon(IconId::new("chevron-down")).show(ui);
+        let mut ran = None;
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            ran = match self {
+                SnapMenu::SmartGuides => smart_guides_menu_contents(checks, ui),
+                SnapMenu::Snapping => snapping_menu_contents(checks, ui),
+            };
+        });
+        ran
+    }
+}
+
+/// What the Smart Guides and Snapping menus' rows show: the View menu's snapping toggles, the snapping preferences and
+/// whether resizes snap to a marked size.
 #[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
-    allow_snapping: bool,
+    /// Whether each of [`smart_guides::OPTIONS`] is on.
+    options: smart_guides::States,
+    /// The place in [`smart_guides::ANGLE_SETS`] of the construction guides' angles.
+    angle_set: usize,
     /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
     /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
     snaps_to_marked_size: bool,
@@ -217,8 +256,6 @@ pub(super) struct SnapChecks {
     snap_to_pixel: bool,
     /// View › Snap to Glyph.
     snap_to_glyph: bool,
-    /// The Alignment Guides preference.
-    alignment_guides: bool,
     /// The Snap Moved Objects by Nearest Point preference.
     snap_moved_nearest: bool,
     /// The Snap to Tangent preference.
@@ -236,14 +273,14 @@ impl SnapChecks {
     pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
-            allow_snapping: prefs.allow_snapping,
+            options: smart_guides::states(prefs),
+            angle_set: smart_guides::angle_set(prefs),
             snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
             snap_to_pixel: view.snap_to_pixel,
             snap_to_glyph: view.snap_to_glyph,
-            alignment_guides: prefs.alignment_guides,
             snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
             snap_moved_tangent: prefs.snap_moved_tangent,
@@ -253,8 +290,84 @@ impl SnapChecks {
     }
 }
 
-/// The same live command menu in the Control and Status bars, with the rows checked as `checks` has them.
-pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+/// `item` with `icon` before its label, when it has one.
+fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
+    match icon {
+        Some(icon) => item.icon(icon),
+        None => item,
+    }
+}
+
+/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
+/// has one.
+fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+    let command = craft::keymap::CommandRef::with_params(id, params.clone());
+    match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
+        Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
+        None => item,
+    }
+}
+
+/// Shows the rows of the options of `group`, with their icons while `icons`, and the angles under Construction Guides;
+/// returns the command and params of the one that ran.
+fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let mut ran = None;
+    for (i, option) in smart_guides::of_group(group) {
+        let item = MenuItem::new(tl!(option.label)).check(checks.options[i]).tooltip(option.tip(checks.smart_guides));
+        let icon = smart_guides::icon(option.id).filter(|_| icons);
+        if with_shortcut(with_icon(item, icon), option.id, &json!({}), ui).show(ui).ran {
+            ran = Some((option.id, json!({})));
+        }
+        if option.id == smart_guides::CONSTRUCTION {
+            ran = angle_rows(checks.options[i], checks, ui).or(ran);
+        }
+    }
+    ran
+}
+
+/// Shows the submenu of the angles the construction guides follow, the set in use checked. Its row is dimmed while
+/// Construction Guides (`construction`) is off. Returns the command and params of the set chosen.
+fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(smart_guides::ANGLES_LABEL);
+    let head = MenuItem::submenu(label).enabled(construction).tooltip(smart_guides::angles_tip(checks.smart_guides));
+    let head = with_icon(head, smart_guides::icon(smart_guides::ANGLES)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (i, (set, name)) in smart_guides::ANGLE_SETS.iter().enumerate() {
+            // A single `&` in a row's label marks its letter key.
+            // The rows dim too when Construction Guides goes off while the submenu is open.
+            let row = MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set).enabled(construction);
+            let params = json!({ "angles": set });
+            if with_shortcut(row, smart_guides::ANGLES, &params, ui).show(ui).ran {
+                ran = Some((smart_guides::ANGLES, params));
+            }
+        }
+    });
+    ran
+}
+
+/// The rows of the Smart Guides menu: the switch, the choices of [`smart_guides::SECTIONS`] and the way to their
+/// Preferences page.
+fn smart_guides_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let switch = MenuItem::new(tl!("Smart Guides")).check(checks.smart_guides);
+    let switch = with_icon(switch, smart_guides::icon(smart_guides::SMART_GUIDES));
+    let switch = with_shortcut(switch, smart_guides::SMART_GUIDES, &json!({}), ui).show(ui);
+    let mut ran = switch.ran.then(|| (smart_guides::SMART_GUIDES, json!({})));
+    for (group, title) in smart_guides::SECTIONS {
+        Divider::horizontal().show(ui);
+        MenuItem::heading(tl!(title)).show(ui);
+        ran = option_rows(group, true, &checks, ui).or(ran);
+    }
+    Divider::horizontal().show(ui);
+    let preferences = with_icon(MenuItem::new(tl!(smart_guides::PREFERENCES_LABEL)), smart_guides::icon(smart_guides::PREFERENCES));
+    if with_shortcut(preferences, smart_guides::PREFERENCES, &json!({}), ui).show(ui).ran {
+        ran = Some((smart_guides::PREFERENCES, json!({})));
+    }
+    ran
+}
+
+/// The rows of the Snapping menu.
+fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let toggle = |label, id, on| CommandRow { label, check: Some(on), enabled: true, id, params: json!({}) };
     let preference = |label, key: &'static str, on: bool| CommandRow {
         label,
@@ -264,37 +377,37 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
         params: json!({"key": key, "value": !on}),
     };
     let action = |label, id, enabled| CommandRow { label, check: None, enabled, id, params: json!({}) };
-    let sections = [
-        vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
+    let mut ran = option_rows(Group::Allow, false, &checks, ui);
+    let modes = [
         vec![
-            toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
             toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
             toggle(tl!("Snap to Grid"), "view.snapToGrid", checks.snap_to_grid),
             toggle(tl!("Snap to Pixel"), "view.snapToPixel", checks.snap_to_pixel),
             toggle(tl!("Snap to Glyph"), "view.snapToGlyph", checks.snap_to_glyph),
             action(tl!("Pixel Snapping Options…"), "view.snapToPixel.options", true),
+            action(tl!("Snap to Glyph Options…"), "view.snapToGlyph.options", true),
         ],
         vec![
-            preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
             preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
             preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
             preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
         ],
-        vec![
-            action(tl!("Mark Size Reference"), "select.markSizeReference", true),
-            action(tl!("Clear Size Reference"), "select.clearSizeReference", checks.snaps_to_marked_size),
-        ],
     ];
-    let mut ran = None;
-    for (i, rows) in sections.iter().enumerate() {
-        if i > 0 {
-            Divider::horizontal().show(ui);
-        }
-        ran = command_rows(ui, rows).or(ran.take());
+    for rows in &modes {
+        Divider::horizontal().show(ui);
+        ran = command_rows(ui, rows).or(ran);
     }
-    ran
+    Divider::horizontal().show(ui);
+    MenuItem::heading(tl!(smart_guides::SCOPE_HEADING)).show(ui);
+    ran = option_rows(Group::Scope, false, &checks, ui).or(ran);
+    Divider::horizontal().show(ui);
+    let size = [
+        action(tl!("Mark Size Reference"), "select.markSizeReference", true),
+        action(tl!("Clear Size Reference"), "select.clearSizeReference", checks.snaps_to_marked_size),
+    ];
+    command_rows(ui, &size).or(ran)
 }
 
 /// The Control bar's isolation action: icon, name and command. In isolation mode it is Exit Isolation Mode,
@@ -634,7 +747,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     let count = st.selection.objects.len();
     let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
     if group_on(app, "snapping") {
-        snapping_menu(app, ui);
+        snapping_menus(app, ui);
     }
     let anchors = anchor_controls(app);
     let (label, image) = match object_name(app, anchors) {

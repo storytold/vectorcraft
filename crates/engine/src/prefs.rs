@@ -480,7 +480,7 @@ pub struct Prefs {
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
     /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
-    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus.
     pub hide_status_bar_snapping: bool,
     /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
     /// panel leaves out the Snap Options section it shows with nothing selected.

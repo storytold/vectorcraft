@@ -78,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 32] = [
+const UI_STEP_COMMANDS: [&str; 33] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -110,6 +110,7 @@ const UI_STEP_COMMANDS: [&str; 32] = [
     "view.snapToPixel",
     "view.snapToPoint",
     "view.snapToGlyph",
+    super::smart_guides::ANGLES,
     super::snapping_presets::COMMAND,
 ];
 
@@ -117,7 +118,7 @@ const UI_STEP_COMMANDS: [&str; 32] = [
 /// ([`UI_STEP_COMMANDS`]). Action playback runs such a step on its own, as its menu item runs it,
 /// and not inside `command.batch`.
 pub fn plays_in_app(id: &str) -> bool {
-    UI_STEP_COMMANDS.contains(&id)
+    UI_STEP_COMMANDS.contains(&id) || super::smart_guides::option(id).is_some()
 }
 
 /// Whether the item labeled `label` in menu `title`, which runs command `id` with `p`, can be a step

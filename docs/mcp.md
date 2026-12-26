@@ -10284,10 +10284,11 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.insertMenuItem {set?, action?, step?, command, params?}` inserts a menu item's command as a step
   without running it. `command` and `params` (default: `{}`) must be those of an item in the menus that can be a step:
   an item that runs a document command, or a View menu item that the app runs itself (Outline, Pixel Preview, Trim
-  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), without
+  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, the show, hide and snap items, and the
+  choices of the Smart Guides and Snapping submenus except Presets › Custom), without
   opening a dialog first, outside the File, Window and Help menus, and not Undo, Redo, a Paste command, Object › Image
   Trace › Make or Make and Expand (the menu traces off the UI thread, with progress and Cancel), Object › Pattern ›
-  Make or Edit Pattern (the menu also opens the Pattern Options panel), a preference
+  Make or Edit Pattern (the menu also opens the Pattern Options panel), any other preference
   toggle, an Actions command, a Perspective Grid preset of the preferences or a recent-font, saved-selection or saved-view slot. Disabled items are listed, and playback checks the step when it runs. An Object › Align item's step
   keeps the `to` its click sends at insertion (`key` while the selection has a key object or key guide, `artboard` for one selected
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
@@ -17401,9 +17402,11 @@ up to two decimals; on, they show and take whole percents, and a color the Color
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
-default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu),
+default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
+and Snapping menus),
 `hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
-nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Snapping menu), `swatchGroupFolders` (off by
+nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Smart Guides and
+Snapping menus), `swatchGroupFolders` (off by
 default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
@@ -17659,7 +17662,15 @@ Without a document, the readouts that need one show a dash.
 
 The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_gesture` with Smart Guides on (the
 default view) and to the mouse; they change what the tools show, how far a target pulls and what moved or drawn art
-lands on:
+lands on. In the desktop app, View › Smart Guides and View › Snapping have commands for some of the choices that are on
+or off, such as `view.smartGuides.rotationAngleTicks`, `view.smartGuides.objectHighlighting` and `view.allowSnapping`.
+Each one takes no parameters, flips its preference and returns the new state. None of them turns Smart Guides on.
+Choices with no command there, such as `snapToSlices` and `snapMovedNearest`, change with `prefs.set`.
+`view.smartGuides.constructionAngles {angles?}` sets `constructionAngles` to one of the sets listed below, or with `{}`
+reads the set in use, and returns `{angles}`; any other value or parameter is refused and changes nothing.
+In the desktop app, while Construction Guides is off, `invoke_menu` refuses a set with "turn on Construction Guides
+first" and leaves the preference unchanged. Empty params still read the set, and `run_command` can still read or set it.
+`view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
   points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
@@ -17827,21 +17838,22 @@ lands on:
   inside one of those modes is. It takes `true` or `false`, also as the strings `"true"` and `"false"`; any other
   value is refused.
 
-The Snap to Glyph options (the desktop app's Character panel menu › Show Snap to Glyph Options; View › Snap to Glyph
-is the desktop app's): `view.snapToGlyph.options {baseline?, xHeight?, bounds?, proximity?, angular?, anchors?}` (or
+The Snap to Glyph options (in the desktop app, Character panel menu › Show Snap to Glyph Options, and View › Snapping
+and the Snapping menus › Snap to Glyph Options…; View › Snap to Glyph is the desktop app's): `view.snapToGlyph.options {baseline?, xHeight?, bounds?, proximity?, angular?, anchors?}` (or
 `prefs.get`/`prefs.set` with key `glyphSnap`, a partial object) reads and sets which guides Snap to Glyph gives, all on
 by default: the baseline and the x-height of a single line of type, the glyph bounds (each glyph's edges and corners, turning with rotated type), the
 proximity guides at both edges of each character's width, the angular guides (along a glyph's slanted strokes, and
-every guide of rotated type, which runs at its angle) and the glyphs' anchor points. `{}` reads them; a key it doesn't
+every guide of rotated type, which runs at its angle) and the glyphs' anchor points. `{}` reads them, except through
+`invoke_menu` in the desktop app, which opens the Snap to Glyph Options dialog; a key it doesn't
 know or a value that isn't a boolean is refused and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"view.snapToGlyph.options","params":{"angular":false,"anchors":false}}}
 ```
 
-The Pixel Snapping Options (the desktop app's Control bar › Snapping menu › Pixel Snapping Options…, described on the
-help page,
-<https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/draw-pixel-perfect-art.html>):
+In the desktop app, Pixel Snapping Options opens from View › Snapping, the Snapping menus of the Control bar and the
+status bar, and Preferences › Smart Guides. See the
+[pixel snapping help page](https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/draw-pixel-perfect-art.html).
 `view.snapToPixel.options {drawing?, moving?,
 scaling?}` (or `prefs.get`/`prefs.set` with key `pixelSnap`, a partial object) reads and sets which edits View › Snap to
 Pixel lands on whole pixels. All three are on by default, which is VectorCraft's own default. `drawing` covers the
@@ -17857,7 +17869,8 @@ Quick Pen tools label an anchor that a click would take instead of a whole pixel
 moved selection, which goes to the nearest whole pixels from where they pull it. A move that Shift constrains stays on
 its line, so on a diagonal its top-left can reach a whole pixel on one axis only.
 `{}` reads
-them; a key it doesn't know or a value that isn't a boolean is refused and changes nothing. Align New Objects to Pixel
+them, except through `invoke_menu` in the desktop app, which opens the Pixel Snapping Options dialog; a key it doesn't
+know or a value that isn't a boolean is refused and changes nothing. Align New Objects to Pixel
 Grid and the objects' pixel-aligned property (see Align to Pixel Grid) do not depend on these options.
 
 ```json
@@ -18520,8 +18533,8 @@ floats and where it floats are kept with the workspace, and a workspace saved wi
 names, or at the top. Another `edge`, or none, fails with "`edge` must be one of top, bottom, float" and leaves the bar
 where it is.
 `window.control.options {group, visible?}` (desktop app) turns a group of the Control bar's options on (`visible:
-true`), off (`false`) or toggles it (omitted), and returns `{group, visible}`. The groups are `snapping` (the Snapping
-menu), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options), `objectOptions` (Isolate Selected
+true`), off (`false`) or toggles it (omitted), and returns `{group, visible}`. The groups are `snapping` (the Smart
+Guides and Snapping menus), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options), `objectOptions` (Isolate Selected
 Object or Exit Isolation Mode, the envelope controls, the symbol instance controls and Select Similar Objects),
 `imageOptions` (a selected
 image's or Image Trace object's controls), `fillStroke` (the fill and stroke chips, Stroke and its weight and width
