@@ -1019,8 +1019,8 @@ fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
     fn is_shape(c: &Node) -> bool {
         matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
     }
-    // Shapes painted by a group or layer's own fills and strokes share its id.
-    fn collect_painted(c: &Node, painters: &HashSet<NodeId>, painted: &mut Vec<(Rect, Node)>) {
+    // Shapes painted by a group or layer's own fills and strokes share its id, which they are listed by.
+    fn collect_painted(c: &Node, painters: &HashSet<NodeId>, painted: &mut HashMap<NodeId, Vec<(Rect, Node)>>) {
         if !c.visible || c.opacity <= 0.0 {
             return;
         }
@@ -1029,7 +1029,7 @@ fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
             && c.appearance.paints_members()
             && let Some(bounds) = c.geometric_bounds()
         {
-            painted.push((bounds.inflate(SLOP, SLOP), c.clone()));
+            painted.entry(c.id).or_default().push((bounds.inflate(SLOP, SLOP), c.clone()));
         }
         for child in c.children().into_iter().flatten() {
             collect_painted(child, painters, painted);
@@ -1041,16 +1041,14 @@ fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
         return;
     }
     let painters: HashSet<_> = masks.values().flat_map(|ids| ids.iter().copied()).collect();
-    let mut painted = Vec::new();
+    let mut painted = HashMap::new();
     if !painters.is_empty() {
         collect_painted(art, &painters, &mut painted);
     }
     let covered = |c: &Node, b: Rect, painters: &[NodeId]| {
         let outline = OnceCell::new();
-        painted.iter().filter(|(a, _)| a.x0 <= b.x0 && a.y0 <= b.y0 && b.x1 <= a.x1 && b.y1 <= a.y1).any(|(_, shape)| {
-            if !painters.contains(&shape.id) {
-                return false;
-            }
+        let near = painters.iter().filter_map(|id| painted.get(id)).flatten();
+        near.filter(|(a, _)| a.x0 <= b.x0 && a.y0 <= b.y0 && b.x1 <= a.x1 && b.y1 <= a.y1).any(|(_, shape)| {
             let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }) = &shape.kind else { return false };
             let (Some(piece), Some(paint)) = (outline.get_or_init(|| c.stroke_path()), shape.stroke_path()) else { return false };
             let contains = |p| (shape.appearance.has_drawn_fill() && fill_contains(&paint, *rule, p)) || stroke_contains(&paint, 0.0, SLOP, p);
