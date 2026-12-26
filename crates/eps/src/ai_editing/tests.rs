@@ -13,6 +13,7 @@ use vectorcraft_doc::{
 use super::*;
 
 mod copies;
+mod expanded;
 mod on_path;
 mod read_symbols;
 mod v14;

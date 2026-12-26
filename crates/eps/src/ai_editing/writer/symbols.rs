@@ -11,6 +11,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind
 
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
+use super::styles::members;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
@@ -232,6 +233,28 @@ fn serialized(overrides: &[SymbolOverride], most: usize) -> Option<Vec<u8>> {
 /// as outlines: is it not among `typed`, the type written there as type with an art style?
 fn outlined_type(n: &Node, typed: Option<&HashSet<NodeId>>) -> bool {
     !super::texts::plain(n) && typed.is_none_or(|typed| !typed.contains(&n.id))
+}
+
+/// Whether the changes `overrides` to a symbol's art `live` change the same parts of `art`, what baking
+/// left of it for the symbol's definition. Where baking made art of a part, such as outlines of type in
+/// a group with a Warp, a new fill or stroke would paint over that art, and a path past the part names
+/// an object in it. A path through a container that baking gave other members names another object.
+pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverride]) -> bool {
+    overrides.iter().filter(|o| !o.is_empty()).all(|o| {
+        let (mut live, mut art) = (live, art);
+        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+            let (before, after) = match (members(live), members(art)) {
+                (None, None) => break,
+                (Some(before), Some(after)) if before.len() == after.len() && live.clips() == art.clips() => (before, after),
+                _ => return false,
+            };
+            let (Some(next), Some(made)) = (before.get(i as usize), after.get(i as usize)) else { break };
+            (live, art) = (next, made);
+        }
+        let shape = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let same = std::mem::discriminant(&live.kind) == std::mem::discriminant(&art.kind) || (shape(live) && shape(art));
+        same || (o.fill.is_none() && o.stroke.is_none())
+    })
 }
 
 /// Whether the targets of the changes `overrides` to `art` remain safe after import. `held`: symbol
@@ -462,10 +485,10 @@ impl Writer<'_> {
     }
 
     /// Whether the texts that live instance `id` of symbol `sym` is written with are kept: the symbol's
-    /// name and the instance's changes `overrides` ([`serialized`], [`changes_kept`]), which go in
-    /// [`Self::instance_entries`] as the symbol's definition holds the art ([`changes_held`]). In a copy
-    /// of art they must fit in the room for copies ([`Self::text_room`]), where they are then charged
-    /// ([`long_text`]).
+    /// name and the instance's changes `overrides` ([`serialized`], [`names_same_parts`],
+    /// [`changes_kept`]), which go in [`Self::instance_entries`] as the symbol's definition holds the art
+    /// ([`changes_held`]). In a copy of art they must fit in the room for copies ([`Self::text_room`]),
+    /// where they are then charged ([`long_text`]).
     fn instance_text(&mut self, id: NodeId, sym: &Symbol, overrides: &[SymbolOverride]) -> bool {
         let name = long_text(sym.name.len());
         let Some(room) = self.text_room().checked_sub(name) else {
@@ -481,6 +504,10 @@ impl Writer<'_> {
                 let to_held = self.definition_xf(&sym.name);
                 // The changes name the parts of the art as it is before baking makes outlines of its type.
                 let (art, _) = self.unbaked_art(&sym.name, &sym.art);
+                let live = self.live.symbols.iter().find(|s| s.name == sym.name);
+                if live.is_some_and(|live| !names_same_parts(&live.art, &art, overrides)) {
+                    return false;
+                }
                 let typed = self.symbol_type.get(&sym.name);
                 if !changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version) {
                     return false;

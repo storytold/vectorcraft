@@ -80,12 +80,21 @@ pub(super) type LentStyles = Vec<(NodeId, Option<Arc<Node>>)>;
 /// The type in each of `doc`'s symbols' art, by symbol name, and the objects of the opacity masks' art
 /// there and in each of its patterns' tile art, by pattern name, that may be written with an art
 /// style, as [`styled_objects`] finds them on the layers. A definition's other objects outside its
-/// masks' art are not among them, and definitions without such objects are left out. A symbol's
-/// objects are as its definition holds them ([`crate::symbol_guides::definition_art`]), its art's root
-/// shown.
+/// masks' art are not among them, and definitions without such objects are left out. Neither is type
+/// whose id another object of the symbol's art has, as the writer finds an object's style by its id. A
+/// symbol's objects are as its definition holds them ([`crate::symbol_guides::definition_art`]), its
+/// art's root shown.
 pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
-    let art = |s| shown(&crate::symbol_guides::definition_art(doc, s));
-    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(&[art(s)], is_type, true)));
+    let in_symbol = |s| {
+        let art = [shown(&crate::symbol_guides::definition_art(doc, s))];
+        let mut styled = styled_in(&art, is_type, true);
+        if !styled.is_empty() {
+            let times = id_counts(&art[0]);
+            styled.retain(|id, n| !is_type(n) || times.get(id).is_none_or(|t| *t == 1));
+        }
+        styled
+    };
+    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), in_symbol(s)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, |_| false, true)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
@@ -100,14 +109,14 @@ fn shown(n: &Arc<Node>) -> Arc<Node> {
     n
 }
 
-fn is_type(n: &Node) -> bool {
+pub(super) fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
 }
 
 /// The objects of `nodes` that may be written with an art style ([`styled_objects`]): those of
 /// `nodes` and their members that `own` takes and, with `masks`, all those of their opacity masks'
 /// art.
-fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> StyledMap {
+pub(super) fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> StyledMap {
     // `wrapping`: `nodes` are in an object with text wrap options.
     fn walk(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool, wrapping: bool, out: &mut StyledMap) {
         for n in nodes {
@@ -133,36 +142,101 @@ fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> Styled
     out
 }
 
-/// The type in each of `doc`'s symbols' art that baking changes, by symbol name and id, as it is before
-/// baking: the type that may be written with an art style ([`styled_objects`]) and whose id no other
-/// object of the art has. Type that is a clipping path, or in one, is left out, because baking makes it
-/// the path that clips, and so is type with a color adjustment and inline graphics, whose images it
-/// adds to the document.
-pub(in crate::ai_editing) fn unbaked_type(doc: &Document) -> BTreeMap<String, StyledMap> {
+/// Type in a symbol's art that baking changes, as it is before baking ([`unbaked_type`]).
+#[derive(Default)]
+pub(in crate::ai_editing) struct UnbakedType {
+    /// The type whose id no other object of the art has, by that id.
+    by_id: StyledMap,
+    /// The other type, by its place in the art: the index of each object on the way to it.
+    by_place: BTreeMap<Vec<u32>, Arc<Node>>,
+}
+
+impl UnbakedType {
+    /// All of the type.
+    pub(in crate::ai_editing) fn values_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
+        self.by_id.values_mut().chain(self.by_place.values_mut())
+    }
+}
+
+/// The type in each of `doc`'s symbols' art that baking changes, by symbol name, as it is before
+/// baking: the type that may be written with an art style ([`styled_objects`]). Type that is a clipping
+/// path, or in one, is left out, because baking makes it the path that clips, and so is type with a
+/// color adjustment and inline graphics, whose images it adds to the document.
+pub(in crate::ai_editing) fn unbaked_type(doc: &Document) -> BTreeMap<String, UnbakedType> {
+    fn walk(n: &Arc<Node>, place: &mut Vec<u32>, wrapping: bool, out: &mut Vec<(Vec<u32>, Arc<Node>)>) {
+        let wrapping = wrapping || n.extras().wrap.is_some();
+        if is_type(n) && candidate(n, wrapping) && vectorcraft_effects::needs_bake(n) && !(inline_type(n) && vectorcraft_effects::has_adjustment(n)) {
+            out.push((place.clone(), n.clone()));
+        }
+        let Some(members) = members(n).filter(|_| !bakes_members(n)) else { return };
+        for (i, c) in (0_u32..).zip(members).skip(usize::from(n.clips())) {
+            place.push(i);
+            walk(c, place, wrapping, out);
+            place.pop();
+        }
+    }
     let of = |art: &Arc<Node>| {
-        let mut types = styled_in(std::slice::from_ref(art), is_type, false);
-        types.retain(|_, n| {
-            let inline = type_of(n).is_some_and(|t| t.runs.iter().any(|r| r.inline.is_some()));
-            vectorcraft_effects::needs_bake(n) && !(inline && vectorcraft_effects::has_adjustment(n))
-        });
-        if types.is_empty() {
-            return types;
+        let mut found = vec![];
+        walk(art, &mut vec![], false, &mut found);
+        if found.is_empty() {
+            return None;
         }
         let times = id_counts(art);
-        let mut clipping = HashSet::new();
-        art.walk(&mut |n| {
-            if n.clips()
-                && let Some(clip) = n.children().and_then(|c| c.first())
-            {
-                clip.walk(&mut |n| {
-                    clipping.insert(n.id);
-                });
+        let mut types = UnbakedType::default();
+        for (place, n) in found {
+            if times.get(&n.id) == Some(&1) {
+                types.by_id.insert(n.id, n);
+            } else {
+                types.by_place.insert(place, n);
             }
-        });
-        types.retain(|id, _| times.get(id) == Some(&1) && !clipping.contains(id));
-        types
+        }
+        Some(types)
     };
-    doc.symbols.iter().map(|s| (s.name.clone(), of(&s.art))).filter(|(_, types)| !types.is_empty()).collect()
+    doc.symbols.iter().filter_map(|s| Some((s.name.clone(), of(&s.art)?))).collect()
+}
+
+/// The members of layer or group `n`.
+pub(super) fn members(n: &Node) -> Option<&[Arc<Node>]> {
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => Some(children),
+        _ => None,
+    }
+}
+
+/// Is `n` type with inline graphics?
+pub(super) fn inline_type(n: &Node) -> bool {
+    type_of(n).is_some_and(|t| t.runs.iter().any(|r| r.inline.is_some()))
+}
+
+/// `made`, what baking left of `live`, with what `new` gives for each of its objects that is type in
+/// `live`: `new` takes the object's `place` in the art, the type and the object. `None` when nothing
+/// changes. The objects are told by their place, so those of a container that has other members than in
+/// `live`, or that baking changes itself, stay as they are, and so do clipping paths.
+pub(super) fn with_live_type(
+    live: &Arc<Node>,
+    made: &Arc<Node>,
+    place: &mut Vec<u32>,
+    new: &mut dyn FnMut(&[u32], &Arc<Node>, &Arc<Node>) -> Option<Arc<Node>>,
+) -> Option<Arc<Node>> {
+    if is_type(live) {
+        return new(place, live, made);
+    }
+    let (before, after) = (members(live)?, members(made)?);
+    if before.len() != after.len() || live.clips() != made.clips() || bakes_members(live) {
+        return None;
+    }
+    let mut out: Option<Node> = None;
+    for (i, (before, after)) in before.iter().zip(after).enumerate().skip(usize::from(live.clips())) {
+        place.push(u32::try_from(i).unwrap_or(u32::MAX));
+        let changed = with_live_type(before, after, place, new);
+        place.pop();
+        if let Some(changed) = changed
+            && let Some(slot) = out.get_or_insert_with(|| (**made).clone()).children_mut().and_then(|c| c.get_mut(i))
+        {
+            *slot = changed;
+        }
+    }
+    out.map(Arc::new)
 }
 
 /// How many objects of `art` have each id, those of opacity masks' art aside.
@@ -174,7 +248,7 @@ fn id_counts(art: &Node) -> HashMap<NodeId, usize> {
 
 /// `n` with what `new` gives for it, or else for the objects in its layers and groups, in their place;
 /// `None` when nothing changes.
-fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+pub(super) fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
     if let Some(made) = new(n) {
         return Some(made);
     }
@@ -193,7 +267,7 @@ fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Nod
 }
 
 /// Give the objects of `n` that have the id `from` the id `to`.
-fn change_id(n: &mut Node, from: NodeId, to: NodeId) {
+pub(super) fn change_id(n: &mut Node, from: NodeId, to: NodeId) {
     if n.id == from {
         n.id = to;
     }
@@ -253,7 +327,7 @@ pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
 }
 
 /// Does container `n` need baking for what it has itself, whatever its members hold?
-fn bakes_members(n: &Node) -> bool {
+pub(super) fn bakes_members(n: &Node) -> bool {
     let mut own = n.clone();
     if let Some(children) = own.children_mut() {
         children.clear();
@@ -343,7 +417,7 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
 /// its drawn look, and around one with an art style only where the style holds solid colors
 /// ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
 /// style for its fills' and strokes' own transparency, which its one path holds.
-fn candidate(n: &Node, wrapping: bool) -> bool {
+pub(super) fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let one_path = || super::visible_items(n).len() <= 1 && n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
     let stack = paint_stack(n) && !(wrapping && one_path());
@@ -1751,27 +1825,42 @@ impl Writer<'_> {
             return known.clone();
         }
         let mut baked = 0_u64;
-        let unbaked = with_objects(art, &mut |n| {
-            let before = types.get(&n.id)?;
+        let mut unbaked = with_objects(art, &mut |n| {
+            let before = types.by_id.get(&n.id)?;
             baked = baked.saturating_add(n.count() as u64);
             Some(before.clone())
-        });
-        let made = (unbaked.unwrap_or_else(|| art.clone()), baked);
+        })
+        .unwrap_or_else(|| art.clone());
+        if !types.by_place.is_empty()
+            && let Some(live) = self.live.symbols.iter().find(|s| s.name == symbol)
+        {
+            let all = with_live_type(&live.art, &unbaked, &mut vec![], &mut |place, _, n| {
+                let before = types.by_place.get(place)?;
+                baked = baked.saturating_add(n.count() as u64);
+                Some(before.clone())
+            });
+            unbaked = all.unwrap_or(unbaked);
+        }
+        let made = (unbaked, baked);
         self.unbaked_symbols.insert(symbol.to_string(), made.clone());
         made
     }
 
-    /// The art of symbol `symbol`, `art`, that an instance written as its art places, and how many more
-    /// objects its type may be written as. On the layers ([`Self::on_live_layers`]) it is the art before
-    /// baking changed its type ([`Self::unbaked_art`]): that type is baked where the instance puts it
-    /// ([`Self::placed_type`]), as the canvas draws it. An instance cut by 9-slice guides (`sliced`) can
-    /// have the type in each of its nine cells.
-    pub(super) fn instance_source(&mut self, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Arc<Node>, u64) {
-        if !self.on_live_layers() {
-            return (art.clone(), 0);
+    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places, with the
+    /// instance's own changes and stain, and how many more objects its type may be written as. On the
+    /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
+    /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
+    /// the canvas draws it. An instance cut by 9-slice guides (`sliced`) can have the type in each of its
+    /// nine cells. The third value tells that the art is the whole art before baking
+    /// ([`Self::unbaked_instance_art`]), which [`Self::baked_where_placed`] bakes where the instance puts
+    /// it.
+    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
+        let cells = if sliced { 9 } else { 1 };
+        let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
+        match self.unbaked_instance_art(n, symbol, &art, sliced) {
+            Some(live) => (live, (art.count() as u64).saturating_add(baked).saturating_mul(cells), true),
+            None => (vectorcraft_brush::instance_art(&art, n), baked.saturating_mul(cells), false),
         }
-        let (art, baked) = self.unbaked_art(symbol, art);
-        (art, baked.saturating_mul(if sliced { 9 } else { 1 }))
     }
 
     /// `art`, the art of a symbol as an instance places it, ready for [`Self::instance_art`]: when the
