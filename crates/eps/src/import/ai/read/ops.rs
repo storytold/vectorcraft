@@ -615,6 +615,7 @@ impl<'a> Reader<'a> {
             return;
         };
         let p = Paint::Pattern { pattern: name.as_deref().map(|n| self.global_names.get(Global::Pattern, n).to_string()).unwrap_or_default(), xf };
+        self.painted_patterns.extend(name);
         if w == "p" {
             self.pending_unread_fill = false;
             self.gs.fill = p;
@@ -748,6 +749,7 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let Some(n) = self.layers_object(id) else { return };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
+        self.restore_paths_transparency(id);
         self.layer_state = Some(state);
     }
 
@@ -758,17 +760,22 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+        if self.parts_transparency() {
+            return;
+        }
         let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
         if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = state;
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
         }
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
-    /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
+    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance, text that
+    /// was never updated whose art is one clipping path or a compound clipping path that is type alone
+    /// ([`Reader::legacy_clip`]), theirs too, and
     /// right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP` (before
     /// their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's
     /// ([`Self::last_object_before_layer_state`]).
@@ -796,15 +803,20 @@ impl<'a> Reader<'a> {
         if let Some(n) = self.last_object().filter(|n| own(n)) {
             // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
             // kept for either.
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.mesh_undo = Some((n.id, before));
+            self.mesh_undo = Some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
+        } else if self.after_object && self.parts_transparency() {
+            // A container's whose objects are parts of the compound path around it.
+            self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
             // A symbol instance's or such text's, as a group's.
@@ -1134,7 +1146,9 @@ impl<'a> Reader<'a> {
             if self.style_links.len() < MAX_NODES {
                 self.style_links.push((object.id, style.clone()));
             }
+            let id = object.id;
             f.children.push(object);
+            self.replace_paths_transparency(id);
             return;
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
@@ -1214,6 +1228,9 @@ impl<'a> Reader<'a> {
                 f.children.push(group);
             }
             return;
+        }
+        if let Some(st) = self.styles.get(&style) {
+            hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
         show_look_members(look, &self.own_states, &self.joined_hidden);
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
@@ -1808,11 +1825,11 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
-/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], by
-/// `own` and `joined`). With `varied`, the differences are weighed against the pixels where it
-/// shows: the stroke with a centered width array, or the looks put back in the group. Unless the
-/// look is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`)
-/// are left out, but not the text slots of `kept_type` ([`strip`]).
+/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
+/// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
+/// against the pixels where it shows: the stroke with a centered width array, or the looks put back
+/// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
+/// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1833,6 +1850,7 @@ fn look_alike(
     if !hidden {
         strip(&mut plain, hidden_ids, kept_type);
     }
+    hide_copies(&mut plain, object, &appearance.effects, own, joined);
     show_look_members(&mut plain, own, joined);
     show_look_members(&mut live, own, joined);
     for n in [&mut live, &mut plain] {
@@ -1922,11 +1940,17 @@ fn put_back_alike(
     let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
     let mut spent = crate::import::ai::envelope::Spent::default();
     let weighed = put_back.weighed(appearance, !look.visible);
-    let mut group = put_back.group.clone();
+    let (mut group, mut look) = (put_back.group.clone(), look.clone());
     if !look.visible {
+        // With its members shown, the group no longer says that they are hidden with it. The look's
+        // copies on `%_` lines are no part of what it draws ([`look_alike`]).
+        if !hidden {
+            strip(&mut look, copies.0, copies.1);
+        }
+        hide_copies(&mut look, &group, &appearance.effects, states.0, states.1);
         show_members(&mut group);
     }
-    look_alike(&group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
+    look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -2017,6 +2041,59 @@ pub(crate) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, jo
         c.visible &= !keys;
         show_look_members(c, own, joined);
         c.visible = keys || own.get(&c.id).copied().unwrap_or(true);
+    }
+}
+
+/// The look of a group whose Transform makes copies can hold the group's members in groups that the
+/// object doesn't have, one for each copy, written as shown. Where the state that hides `object`, a
+/// group whose `effects` have such a Transform, hides all its members, and its drawn look `look`
+/// holds nothing but hidden objects and such groups, hide those groups too, for
+/// [`show_look_members`] to show with what they hold. Any other look stays as it is, and so does that
+/// of an object with a shown group of its own that holds only hidden objects.
+fn hide_copies(look: &mut Node, object: &Node, effects: &[vectorcraft_doc::Effect], own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let copies = |e: &vectorcraft_doc::Effect| e.visible && e.id == "distort.transform" && e.params["copies"].as_f64().is_some_and(|n| n >= 1.0);
+    if !effects.iter().any(copies) || !hides_members(object, own, joined) || has_shown_group_of_hidden(object, joined) {
+        return;
+    }
+    let mut hidden = look.clone();
+    hide_added_groups(&mut hidden, own, joined);
+    if hides_members(&hidden, own, joined) {
+        *look = hidden;
+    }
+}
+
+/// Does the state that hides group `n` hide all its members too, as [`show_look_members`] takes it?
+fn hides_members(n: &Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) -> bool {
+    !n.visible && !own.contains_key(&n.id) && holds_hidden_only(n, joined)
+}
+
+/// Is `n` a group with members, all of them hidden (those in `joined` count as hidden)?
+fn holds_hidden_only(n: &Node, joined: &HashSet<NodeId>) -> bool {
+    let NodeKind::Group { children, .. } = &n.kind else { return false };
+    !children.is_empty() && children.iter().all(|c| !c.visible || joined.contains(&c.id))
+}
+
+/// Is there a shown group in `n`, at any depth, that holds only hidden objects? Those in `joined`
+/// count as hidden.
+fn has_shown_group_of_hidden(n: &Node, joined: &HashSet<NodeId>) -> bool {
+    let shown = |c: &Node| c.visible && !joined.contains(&c.id);
+    n.children().into_iter().flatten().any(|c| (shown(c) && holds_hidden_only(c, joined)) || has_shown_group_of_hidden(c, joined))
+}
+
+/// Hide the shown groups in `look` that hold only hidden objects or such groups, or nothing, apart
+/// from text slots. `look` is the drawn look of a group whose members are all hidden, so the group
+/// has no shown member that one of them could draw. What a hidden object holds isn't looked into, and
+/// a group in `own` keeps its state.
+fn hide_added_groups(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let NodeKind::Group { children, .. } = &mut look.kind else { return };
+    for c in children {
+        let slot = slot_of(c.name.as_deref()).is_some();
+        if c.visible && !slot && matches!(c.kind, NodeKind::Group { .. }) && !own.contains_key(&c.id) {
+            let c = Arc::make_mut(c);
+            hide_added_groups(c, own, joined);
+            let empty = c.children().is_some_and(|c| c.is_empty());
+            c.visible = !empty && !holds_hidden_only(c, joined);
+        }
     }
 }
 
@@ -2658,9 +2735,10 @@ pub(crate) struct ParsedStyle {
 }
 
 /// Art style `name` of `section` (the text between `%AI9_BeginArtStyles` and its end) as the reader
-/// parses it. `None` when the section doesn't define it.
-pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle> {
-    crate::import::ai::style::art_styles(section).remove(name).map(|style| ParsedStyle { style })
+/// parses it in a file whose raster effects resolution is `ppi`. `None` when the section doesn't
+/// define it.
+pub(crate) fn parse_art_style(section: &[u8], name: &str, ppi: f64) -> Option<ParsedStyle> {
+    crate::import::ai::style::art_styles_at(section, ppi).remove(name).map(|style| ParsedStyle { style })
 }
 
 /// The color type takes from art style `parsed` when a character's fill or stroke names it (key 5

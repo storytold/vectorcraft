@@ -1519,20 +1519,24 @@ fn url_path(name: &str) -> String {
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    family: String,
+pub(crate) struct Settings {
+    pub(crate) family: String,
     #[serde(default)]
-    features: Features,
+    pub(crate) features: Features,
     #[serde(default, rename = "autoSpace")]
-    auto_space: bool,
+    pub(crate) auto_space: bool,
     #[serde(default = "default_margin")]
-    margin: u16,
+    pub(crate) margin: u16,
     #[serde(default)]
-    sequence: String,
+    pub(crate) sequence: String,
     #[serde(default = "default_baseline")]
-    baseline: u16,
+    pub(crate) baseline: u16,
     #[serde(default)]
-    pairs: String,
+    pub(crate) pairs: String,
+    /// The record of Auto Space and Kern, in the form of `pairs`. A pair that is not here with the same value was set by
+    /// hand, and one that only the record has was deleted.
+    #[serde(default, rename = "autoKerning", skip_serializing_if = "String::is_empty")]
+    pub(crate) auto_kerning: String,
     #[serde(default)]
     sample: String,
     #[serde(default, rename = "characterSets", skip_serializing_if = "BTreeMap::is_empty")]
@@ -1548,36 +1552,41 @@ pub(crate) fn default_baseline() -> u16 {
 }
 
 pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
-    const CMD: &str = "document.setFontSettings";
+    Ok(json!({"changed": save(session, p, "document.setFontSettings", "Save Font Settings")?}))
+}
+
+/// Checks the font settings `p` for `cmd` and saves them as the undo step `step`. → whether they changed.
+pub(crate) fn save(session: &mut crate::Session, p: &Value, cmd: &str, step: &str) -> crate::Result<bool> {
     if !p.is_object() || p.get("features").is_some_and(|v| !v.is_object()) {
-        return Err(bad(CMD, "Use objects for font settings and features."));
+        return Err(bad(cmd, "Use objects for font settings and features."));
     }
-    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if settings.baseline > 1000 {
-        return Err(bad(CMD, "Use an integer baseline from 0 to 1,000."));
+        return Err(bad(cmd, "Use an integer baseline from 0 to 1,000."));
     }
     if settings.margin > 500 {
-        return Err(bad(CMD, "Use an integer margin from 0 to 500."));
+        return Err(bad(cmd, "Use an integer margin from 0 to 500."));
     }
     if settings.character_sets.len() > MAX_CUSTOM_CHARACTER_SETS {
-        return Err(bad(CMD, "Save at most 32 custom character sets."));
+        return Err(bad(cmd, "Save at most 32 custom character sets."));
     }
     for (name, characters) in &settings.character_sets {
-        validate_character_set(name, characters).map_err(|e| bad(CMD, e))?;
+        validate_character_set(name, characters).map_err(|e| bad(cmd, e))?;
     }
+    crate::font_auto_kern::parse_record(&settings.auto_kerning).map_err(|e| bad(cmd, format!("autoKerning: {e}")))?;
     let st = session.doc()?;
     let letters =
-        validated_draft_letters(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, &settings.features).map_err(|e| bad(CMD, e))?;
-    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
+        validated_draft_letters(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, &settings.features).map_err(|e| bad(cmd, e))?;
+    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(cmd, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
-        return Ok(json!({"changed":false}));
+        return Ok(false);
     }
-    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
-    session.edit("Save Font Settings", move |doc, _| {
+    let value = serde_json::to_value(&settings).map_err(|e| bad(cmd, e.to_string()))?;
+    session.edit(step, move |doc, _| {
         doc.unknown.insert(KEY.into(), value);
         Ok(())
     })?;
-    Ok(json!({"changed":true}))
+    Ok(true)
 }
 
 /// Checks ligature carets of drafted `letters` against `fixed_advance` of each glyph that is not fitted.
@@ -1596,7 +1605,14 @@ fn validate_draft_carets(letters: &Letters, features: &Features, auto_space: boo
     crate::font_opentype::validate_ligature_caret_bounds(letters, advance)
 }
 
-fn validated_draft_letters(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, features: &Features) -> Result<Letters, String> {
+/// The mapped and named glyphs of `doc` without their outlines, checked as Save Settings checks them.
+pub(crate) fn validated_draft_letters(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    features: &Features,
+) -> Result<Letters, String> {
     let ArtboardMapping { mut letters, .. } =
         map_artboards(&doc.without_edit_modes(), sequence, baseline, auto_space, OutlineUse::Output("ttf"), features)?;
     features.validate_draft(&mut letters, auto_space)?;
@@ -1887,8 +1903,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         // Suggestions check the font metrics as Save Settings and export check them.
         features.font_metrics.validate(baseline as i16).map_err(|e| bad(cmd, e))?;
     }
-    let requested = suggest.then_some(sample);
-    let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
+    let requested: Option<String> = suggest.then(|| sample.chars().take(80).collect());
+    let use_for = requested.as_deref().map_or(OutlineUse::Output(format), OutlineUse::Kerning);
     let mut letters = collect_outlines(&st.doc, sequence, baseline, auto_space, margin, use_for, &features).map_err(|e| bad(cmd, e))?;
     if suggest {
         let gap = p
@@ -2050,7 +2066,7 @@ pub fn collect_for_preview(
 }
 
 #[derive(Clone, Copy)]
-enum OutlineUse<'a> {
+pub(crate) enum OutlineUse<'a> {
     Output(&'a str),
     /// A TrueType font that glyphs may still be missing from.
     Preview,
@@ -2212,7 +2228,7 @@ fn map_artboards(
     }
     let sampled = sample
         .map(|text| {
-            let text: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
+            let text: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.to_owned() };
             let masters = if features.kerning_uses_true_type_outlines(&letters) { features.metric_masters()? } else { BTreeMap::new() };
             let (_, required) = features.kerning_outline_sources(&text, &masters)?;
             Ok::<_, String>(required.into_iter().collect::<String>())
@@ -2850,6 +2866,24 @@ fn collect_named_and_nominal_shapes(
     Ok(nominal)
 }
 
+/// Reports a `glyph:` artboard whose outline is too wide for `margin` on each side. One that is empty or not ready for
+/// export, such as one with an open path or a too tall outline, passes, since it can be finished later.
+pub(crate) fn check_named_margins(doc: &Document, baseline: u16, margin: u16) -> Result<(), String> {
+    if named_glyph_artboards(doc)?.is_empty() {
+        return Ok(());
+    }
+    let doc = &*doc.without_edit_modes();
+    let ArtboardMapping { named_boards, .. } = map_artboards(doc, "", baseline, true, OutlineUse::Preview, &Features::default())?;
+    let boards: Vec<_> = named_boards.iter().map(|(name, rect, matrix)| (name.as_str(), *rect, *matrix)).collect();
+    for (name, paths) in collect_glyph_shapes(doc, &boards, |_| false, false)? {
+        let Ok(outline) = resolved_fill(name, &paths) else { continue };
+        if !outline.is_empty() && crate::font_design::has_fill(&outline).unwrap_or(false) {
+            crate::font_spacing::fitted_advance(&outline, margin).map_err(|error| format!("{error}\n{name}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The box that takes the place of a glyph that is not drawn yet on the artboard `rect`, in font units: about as high as
 /// a capital letter, in the middle of the glyph's advance.
 fn stand_in(rect: craft_geom::Rect, baseline: i16) -> BezPath {
@@ -2881,7 +2915,7 @@ fn fill_in_undrawn(letters: &mut Letters, shapes: &mut GlyphShapes, boards: &[Gl
     Ok(())
 }
 
-fn collect_outlines(
+pub(crate) fn collect_outlines(
     doc: &Document,
     sequence: &str,
     baseline: u16,
