@@ -77,7 +77,7 @@ pub const MAX_ENGINE_NAME_BYTES: usize = 64;
 /// Where the lines of an expanded source came from: file 0 is the file expanded, the others the
 /// files it included.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SourceMap {
+pub struct SourceMap {
     files: Vec<Arc<str>>,
     segments: Vec<Segment>,
 }
@@ -95,7 +95,7 @@ struct Segment {
 impl SourceMap {
     /// Line `line`, column `column` of the expanded source → the file it is in (its index and name)
     /// and the line and column there.
-    pub(crate) fn locate(&self, line: u32, column: u32) -> (usize, Arc<str>, u32, u32) {
+    pub fn locate(&self, line: u32, column: u32) -> (usize, Arc<str>, u32, u32) {
         let at = self.segments.partition_point(|s| s.out_line <= line);
         let Some(seg) = at.checked_sub(1).and_then(|i| self.segments.get(i)) else {
             return (0, self.files.first().cloned().unwrap_or_else(|| Arc::from("")), line, column);
@@ -107,7 +107,7 @@ impl SourceMap {
 
     /// The memory the map holds, in bytes: its lists and its file names, each name counted in full
     /// even when another map shares it.
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         let names: usize = self.files.iter().map(|f| f.len() + 2 * size_of::<usize>()).sum();
         self.files.capacity() * size_of::<Arc<str>>() + self.segments.capacity() * size_of::<Segment>() + names
     }
@@ -115,7 +115,7 @@ impl SourceMap {
 
 /// How a preprocessor failure ends the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailKind {
+pub enum FailKind {
     /// A line that is not a valid preprocessor line, or a file that is not a valid script.
     Syntax,
     /// A file that is missing, refused or unreadable, or a cycle.
@@ -127,7 +127,7 @@ pub(crate) enum FailKind {
 /// A preprocessor failure, at line `line`, column `column` of the file `file` (index `index` of
 /// the expansion's [`SourceMap`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Failure {
+pub struct Failure {
     pub kind: FailKind,
     pub message: String,
     pub index: usize,
@@ -139,7 +139,7 @@ pub(crate) struct Failure {
 /// A source with its preprocessor lines read: the text to run, where its lines came from, the
 /// name its `#script` line gave, what its last `#strict` line set (`None` without one), and the
 /// engine its `#targetengine` or `#engine` line named, with that line's line and column.
-pub(crate) struct Expanded {
+pub struct Expanded {
     pub source: String,
     pub map: SourceMap,
     pub name: Option<String>,
@@ -225,7 +225,7 @@ struct Frame {
 
 /// The files of one run: its scope, the `#includepath` list, what it has read and the files open
 /// now, innermost last.
-pub(crate) struct Files {
+pub struct Files {
     scope: ScriptScope,
     jsinclude: Vec<PathBuf>,
     include_path: Vec<String>,
@@ -253,12 +253,12 @@ pub(crate) struct Files {
 /// [`vectorcraft_js::Options::es2017`] when its file name ends in `.js` or `.mjs` (in any letter
 /// case); a `.jsx` script, any other file and a script given as text run as ECMAScript 5.1 with
 /// the ExtendScript extensions.
-pub(crate) fn es2015_script(path: Option<&str>) -> bool {
+pub fn es2015_script(path: Option<&str>) -> bool {
     path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
 }
 
 /// A script at `path` runs as a module when its file name ends in `.mjs` (in any letter case).
-pub(crate) fn module_script(path: Option<&str>) -> bool {
+pub fn module_script(path: Option<&str>) -> bool {
     path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("mjs"))
 }
 
@@ -363,7 +363,7 @@ fn unquote(value: &str) -> Option<&str> {
 /// The folder the file at `path` is in, without Windows' `\\?\` prefix: under that prefix `..` and
 /// `/` in the names joined to it would be read as plain characters.
 fn folder_of(path: &Path) -> Option<PathBuf> {
-    path.parent().map(|p| crate::cmd::findfiles::plain(p.to_path_buf()))
+    path.parent().map(|p| crate::paths::plain(p.to_path_buf()))
 }
 
 /// Does the path `p` have a `..` name, with `/` or `\` between names?
@@ -387,7 +387,7 @@ pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
     });
     let mut forms = Vec::new();
     for form in drive.iter().map(String::as_str).chain(drive.is_none().then_some(value)) {
-        let decoded = crate::script::files::decode(form);
+        let decoded = crate::files::decode(form);
         for f in [decoded.as_str(), form] {
             if f != value && !has_parent(f) && !(windows && f.replace('\\', "/").starts_with("//")) && !forms.iter().any(|g| g == f) {
                 forms.push(f.to_string());
@@ -399,14 +399,14 @@ pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
 
 /// A real path as people read it.
 fn display(path: &Path) -> Arc<str> {
-    Arc::from(crate::cmd::findfiles::plain(path.to_path_buf()).to_string_lossy().as_ref())
+    Arc::from(crate::paths::plain(path.to_path_buf()).to_string_lossy().as_ref())
 }
 
 impl Files {
     /// The files of a run of the script at `path` (`None` for a script given as text), with the
     /// `JSINCLUDE` folders `jsinclude`. `checked` is the script's real path when the read of its text
     /// found it, which the run's folder then comes from; without it, `path` is looked up.
-    pub(crate) fn new(path: Option<&str>, checked: Option<PathBuf>, jsinclude: Vec<PathBuf>) -> Self {
+    pub fn new(path: Option<&str>, checked: Option<PathBuf>, jsinclude: Vec<PathBuf>) -> Self {
         let scope_of_checked = checked.as_deref().and_then(Path::parent).map(|d| ScriptScope::of_real_folder(d.to_path_buf()));
         let real = checked.or_else(|| path.and_then(|p| std::fs::canonicalize(p).ok()));
         let dir = real.as_deref().and_then(folder_of);
@@ -428,12 +428,12 @@ impl Files {
     }
 
     /// Makes the run's files read ECMAScript 2015, as a module run given as text does.
-    pub(crate) fn read_es2015(&mut self) {
+    pub fn read_es2015(&mut self) {
         self.es2015 = true;
     }
 
     /// The module `text`, the script's own, as a source of one file. → its key and the source.
-    pub(crate) fn module_entry(&mut self, text: &str) -> Result<(String, Expanded), Failure> {
+    pub fn module_entry(&mut self, text: &str) -> Result<(String, Expanded), Failure> {
         self.bytes = self.bytes.saturating_add(text.len());
         let shown = self.frames.first().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let key = self.chain.first().map(|real| module_key(real)).unwrap_or_default();
@@ -446,7 +446,7 @@ impl Files {
     /// The module `specifier` names for the module `referrer` (a key [`Files::module_entry`] or
     /// this function gave). → the module's key, with its text and source map the first time the
     /// run reads it.
-    pub(crate) fn module(&mut self, referrer: &str, specifier: &str) -> Result<(String, Option<(String, SourceMap)>), LoadError> {
+    pub fn module(&mut self, referrer: &str, specifier: &str) -> Result<(String, Option<(String, SourceMap)>), LoadError> {
         let names = specifier_names(specifier)?;
         let mut path = self.module_dirs.get(referrer).cloned().ok_or_else(|| LoadError::Other(format!("module not found: '{referrer}'")))?;
         for name in names {
@@ -474,7 +474,7 @@ impl Files {
         // Another path to a module already read gives that module: the file is not read again, and
         // its text is not counted again.
         let loaded = &self.module_dirs;
-        let read = self.scope.read_unless(&candidate, crate::script::MAX_SOURCE_BYTES, |real| loaded.contains_key(&module_key(real)));
+        let read = self.scope.read_unless(&candidate, crate::MAX_SOURCE_BYTES, |real| loaded.contains_key(&module_key(real)));
         let (real, bytes) = match read {
             Ok(found) => found,
             Err(ScriptRead::Missing) => return Err(LoadError::Other(format!("module file not found: {specifier}"))),
@@ -507,13 +507,13 @@ impl Files {
     }
 
     /// The options a file of this run is parsed with, preprocessor lines aside.
-    pub(crate) fn options(&self) -> Options {
+    pub fn options(&self) -> Options {
         Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.
-    pub(crate) fn jsinclude_env() -> Vec<PathBuf> {
-        #[cfg(test)]
+    pub fn jsinclude_env() -> Vec<PathBuf> {
+        #[cfg(any(test, feature = "test-access"))]
         if let Some(list) = super::TEST_JSINCLUDE.with(|t| t.borrow().clone()) {
             return list;
         }
@@ -522,22 +522,22 @@ impl Files {
 
     /// The file being run now: the script, or the file `$.evalFile` is running (empty for a script
     /// given as text). `$.fileName` gives it to code that `eval` or `Function` compiled.
-    pub(crate) fn file_name(&self) -> String {
+    pub fn file_name(&self) -> String {
         self.frames.last().map(|f| f.shown.to_string()).unwrap_or_default()
     }
 
     /// The `#includepath` list, as `$.includePath` gives it.
-    pub(crate) fn include_path(&self) -> String {
+    pub fn include_path(&self) -> String {
         self.include_path.join(";")
     }
 
     /// The folders the run's own files are read from.
-    pub(crate) fn scope(&self) -> &ScriptScope {
+    pub fn scope(&self) -> &ScriptScope {
         &self.scope
     }
 
     /// The script's own text, `text`, with its preprocessor lines read.
-    pub(crate) fn expand_script(&mut self, text: &str) -> Result<Expanded, Failure> {
+    pub fn expand_script(&mut self, text: &str) -> Result<Expanded, Failure> {
         self.bytes = self.bytes.saturating_add(text.len());
         let shown = self.frames.first().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let dir = self.frames.first().and_then(|f| f.dir.clone());
@@ -545,7 +545,7 @@ impl Files {
     }
 
     /// The folder of the module `key` ([`Files::module`] gave it), from the script's folder.
-    pub(crate) fn module_dir(&self, key: &str) -> Option<PathBuf> {
+    pub fn module_dir(&self, key: &str) -> Option<PathBuf> {
         let names = self.module_dirs.get(key)?;
         let root = self.frames.first().and_then(|f| f.dir.clone())?;
         Some(names.iter().fold(root, |p, name| p.join(name)))
@@ -553,14 +553,14 @@ impl Files {
 
     /// The script's folder when the run is a module run ([`Files::module_entry`] read the script),
     /// or `None` for a script run.
-    pub(crate) fn entry_module_dir(&self) -> Option<PathBuf> {
+    pub fn entry_module_dir(&self) -> Option<PathBuf> {
         self.module_dir(self.entry_key.as_deref()?)
     }
 
     /// The file `path` names for `$.evalFile`, relative to the file being run now, or to the folder
     /// `module_dir` when a module's code calls it, read and with its preprocessor lines read. It
     /// becomes the file being run until [`Files::end_eval`].
-    pub(crate) fn eval_file(&mut self, path: &str, module_dir: Option<PathBuf>) -> Result<Expanded, Failure> {
+    pub fn eval_file(&mut self, path: &str, module_dir: Option<PathBuf>) -> Result<Expanded, Failure> {
         let current = self.frames.last().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let fail = |kind, message: String| Failure { kind, message, index: 0, file: current.clone(), line: 0, column: 0 };
         let dir = module_dir.or_else(|| self.frames.last().and_then(|f| f.dir.clone()));
@@ -578,7 +578,7 @@ impl Files {
     }
 
     /// The file `$.evalFile` ran has ended.
-    pub(crate) fn end_eval(&mut self) {
+    pub fn end_eval(&mut self) {
         if self.frames.len() > 1 {
             self.frames.pop();
             self.chain.pop();
@@ -630,7 +630,7 @@ impl Files {
             if self.probes > MAX_PROBES {
                 return Err((FailKind::Limit, format!("include search limit ({MAX_PROBES} paths) reached")));
             }
-            match self.scope.read(&candidate, crate::script::MAX_SOURCE_BYTES) {
+            match self.scope.read(&candidate, crate::MAX_SOURCE_BYTES) {
                 Ok(found) => return Ok(found),
                 Err(ScriptRead::Missing) => {}
                 Err(ScriptRead::Refused) if passed_over_when_refused => {

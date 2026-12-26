@@ -4,7 +4,7 @@
 //!
 //! A run changes only its own copy, so its later calls see its earlier ones. When the run fails or
 //! is stopped, its changes are dropped. When it ends and its changes are kept, the session holds
-//! them ([`crate::Session::take_script_workspace_changes`]) for the frontend, which makes them in
+//! them (`Session::take_script_workspace_changes`) for the frontend, which makes them in
 //! order.
 //!
 //! The limit [`MAX_WORKSPACE_CALLS`] is VectorCraft's own.

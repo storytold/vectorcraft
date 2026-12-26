@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use super::rules::{Siblings, unprefixed, without_verbatim};
+use vectorcraft_engine_base::paths::{unprefixed, without_verbatim};
+
+use super::rules::Siblings;
 use super::walk::{Pool, start_in};
 use super::*;
 

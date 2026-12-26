@@ -4,7 +4,7 @@
 //!
 //! A run that prints to a printer sends nothing while it runs: each job is composed in memory and
 //! kept with the run. When the run fails or is stopped, its jobs are dropped with its changes. When
-//! it ends and its changes are kept, the session holds its jobs ([`crate::Session::take_script_prints`])
+//! it ends and its changes are kept, the session holds its jobs (`Session::take_script_prints`)
 //! for the frontend, which sends them only when the person at the computer approves them.
 //!
 //! A printer name is only a key into the list the frontend gave: it never becomes a path, a URL or

@@ -17,6 +17,7 @@ pub mod oklab;
 pub mod palette_io;
 pub mod recolor;
 pub mod swatch;
+pub mod value;
 pub mod wcag;
 
 pub use blend::BlendMode;

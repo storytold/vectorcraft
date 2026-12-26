@@ -175,7 +175,7 @@ impl Console {
     }
 
     /// Adds a line, dropping the oldest ones past the limits. `cut`: the line's text was cut.
-    pub(crate) fn push(&mut self, line: ConsoleLine, cut: bool) {
+    pub fn push(&mut self, line: ConsoleLine, cut: bool) {
         if cut {
             self.truncated = self.truncated.saturating_add(1);
         }
@@ -192,7 +192,7 @@ impl Console {
     }
 
     /// `{lines: [text…], droppedLines, truncatedLines}`, as a run report gives its console.
-    pub(crate) fn report(&self) -> Value {
+    pub fn report(&self) -> Value {
         let lines: Vec<String> = self.lines.iter().map(|l| l.entry.text()).collect();
         json!({"lines": lines, "droppedLines": self.dropped, "truncatedLines": self.truncated})
     }
@@ -208,7 +208,7 @@ impl Console {
 
 /// `c` as the console shows it: a control character as its Control Picture, a line or paragraph
 /// separator as U+2424, anything else as it is.
-pub(crate) fn shown(c: char) -> char {
+pub fn shown(c: char) -> char {
     match c {
         '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
         '\u{7f}' => '\u{2421}',
@@ -232,7 +232,7 @@ fn append(line: &mut String, text: &str) -> bool {
 
 /// A script's name as console lines give it: shown as a line shows its text, and cut to
 /// [`MAX_NAME_BYTES`] with [`CUT_MARK`].
-pub(crate) fn line_name(name: &str) -> Arc<str> {
+pub fn line_name(name: &str) -> Arc<str> {
     let mut out = String::new();
     for c in name.chars().map(shown) {
         if out.len() + c.len_utf8() > MAX_NAME_BYTES {
@@ -256,7 +256,7 @@ fn mark_cut(line: &mut String, limit: usize) {
 
 /// What `$.write` has written of the line it has not ended yet.
 #[derive(Debug, Default)]
-pub(crate) struct Pending {
+pub struct Pending {
     text: String,
     /// Part of the line did not fit; the rest is left out until the line ends.
     cut: bool,
@@ -266,7 +266,7 @@ pub(crate) struct Pending {
 
 impl Pending {
     /// Writes `text`, calling `done` with each line it ends and whether that line was cut.
-    pub(crate) fn write(&mut self, text: &str, mut done: impl FnMut(String, bool)) {
+    pub fn write(&mut self, text: &str, mut done: impl FnMut(String, bool)) {
         if text.is_empty() {
             return;
         }
@@ -289,7 +289,7 @@ impl Pending {
     }
 
     /// Ends the current line, empty or not.
-    pub(crate) fn end_line(&mut self, mut done: impl FnMut(String, bool)) {
+    pub fn end_line(&mut self, mut done: impl FnMut(String, bool)) {
         let cut = self.cut;
         done(self.take_line(), cut);
         self.cut = false;
@@ -297,7 +297,7 @@ impl Pending {
     }
 
     /// Is part of a line waiting for its end?
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_empty() && !self.cut
     }
 

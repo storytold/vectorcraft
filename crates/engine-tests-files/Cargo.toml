@@ -35,6 +35,8 @@ vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
+vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }

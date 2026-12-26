@@ -85,6 +85,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-base", Class::Layer(2)),
     ("engine-art", Class::Layer(3)),
     ("graph", Class::Layer(4)),
+    ("script", Class::Layer(4)),
     ("import", Class::Layer(4)),
 ];
 
