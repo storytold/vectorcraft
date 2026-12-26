@@ -35,6 +35,9 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
 
+/// The shape a live object gives a clipping path, with its effects (see [`Hooks::clip_member`]).
+pub type ClipMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
+
 /// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
 pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
 
@@ -117,7 +120,9 @@ pub struct Hooks<'a> {
     pub frame_placed: bool,
     /// The art being evaluated is what a clip group clips, in Expand of an envelope that supplies a
     /// clipping region: a placed document gives its painted art instead of its frame, and type keeps
-    /// its painted frame, also with [`Self::clipping`] set.
+    /// its painted frame, also with [`Self::clipping`] set. Where the clip group is in an object that
+    /// takes its members as shapes ([`crate::intertwine::MarkRaised`]), a placed document gives the
+    /// shapes of its art, and type its glyphs.
     #[doc(hidden)]
     pub clipped_art: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
@@ -127,11 +132,22 @@ pub struct Hooks<'a> {
     /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
+    /// A live object that is a clipping path inside the art that [`expand_deep_hooks`] evaluates, or
+    /// that a clipping path clips by at any depth of its groups, as the shape it gives the region, with
+    /// any effects left on it for the caller (`None` when none of its effects reshapes it). It is not
+    /// asked for the live objects in a live object that supplies a region, for the members of a
+    /// compound shape or of a group or layer whose Pathfinder effect combines them, nor for what a
+    /// clip group in a clipping path clips.
+    pub clip_member: Option<ClipMemberHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
     /// are evaluated.
     pub enter_member: Option<EnterMemberHook<'a>>,
+    /// Does something take the members of this group or layer as shapes, as a compound shape does?
+    /// While they are evaluated, the copies of raised members of the Intertwine groups in them are
+    /// marked ([`crate::intertwine::MarkRaised`]), also in the contents of an envelope.
+    pub takes_shapes: Option<fn(&Node) -> bool>,
     /// Asked when evaluation reaches art that does not draw: an object that draws nothing
     /// ([`Node::draws_nothing`]) outside a clipping path and a compound path, or an opacity mask
     /// that is disabled or masks such an object. What it
@@ -199,16 +215,30 @@ impl Hooks<'_> {
         (!self.clipping && n.draws_nothing()).then_some(self.enter_hidden).flatten().map(|enter| enter())
     }
 
+    /// Mark the copies of raised members while the members of `n` are evaluated, when
+    /// [`Self::takes_shapes`] says so.
+    fn mark_raised_in(&self, n: &Node) -> Option<crate::intertwine::MarkRaised> {
+        self.takes_shapes.is_some_and(|takes| takes(n)).then(crate::intertwine::MarkRaised::enter)
+    }
+
     /// The hooks for the members of `n`. A hidden contour of a compound path still shapes it.
     fn members_of(self, n: &Node) -> Self {
         if matches!(n.kind, NodeKind::Compound { .. }) { Self { enter_hidden: None, ..self } } else { self }
+    }
+
+    /// The hooks for a member of `n`, which a clip group `clipped` or not, without
+    /// [`Self::clip_member`] where the member does not supply the region of a clipping path itself.
+    fn clip_members_of(self, n: &Node, clipped: bool) -> Self {
+        let apart = self.clipping && (clipped || is_drawn_live(n) || combines_members(n));
+        if apart { Self { clip_member: None, ..self } } else { self }
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
             None => {
-                let clip = self.outline_clip.filter(|_| self.clipping && !self.clipped_art && matches!(n.kind, NodeKind::Text(_)));
+                let region = self.clipping && (!self.clipped_art || crate::intertwine::MarkRaised::on());
+                let clip = self.outline_clip.filter(|_| region && matches!(n.kind, NodeKind::Text(_)));
                 clip.or(self.outline).and_then(|h| h(n))
             }
         }
@@ -544,7 +574,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         // Its art is plain, so it warps at this depth.
         NodeKind::PlacedDocument(_) => {
-            let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            let hooks = match w.hooks.clipped_art {
+                // The shapes of its art, whose strokes add none.
+                true if crate::intertwine::MarkRaised::on() => Hooks { clipped_art: false, ..w.hooks.with_clipping(|_| false) },
+                true => w.hooks.painted_art(),
+                false => w.hooks,
+            };
             return Warper { hooks, ..*w }.map_generated(&expanded_member(n, hooks), before);
         }
         _ => {}
@@ -623,15 +658,21 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
             // An effect on the clip, or on what it clips, can show the image outside the clip.
             let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
-            // In a clipping path, a clip group gives only its first member's region.
+            // In a clipping path, a clip group gives only its first member's region, except in an
+            // object that takes its members as shapes, which takes the clipped art too.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
-            let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let region_only =
+                visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) && !crate::intertwine::MarkRaised::on();
+            let _raised = w.hooks.mark_raised_in(n);
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let hooks = w.hooks.members_of(n).member(index == 0 && clips);
+                let mut hooks = w.hooks.members_of(n).member(index == 0 && clips);
+                hooks.clipped_art |= clips && index > 0 && hooks.clipping && crate::intertwine::MarkRaised::on();
                 let shown = shown.filter(|_| !has_effects(c));
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, ..*w })?);
+                let mut mapped = map_node(c, &Warper { hidden, hooks, shown, ..*w })?;
+                mapped.take_shape_mode(c);
+                *c = Arc::new(mapped);
             }
         }
         NodeKind::Mesh(m) => {
@@ -1262,7 +1303,7 @@ fn copy_anchors(n: &Node, hooks: Hooks, left: &Cell<usize>) -> usize {
     }
     let count = || match hooks.copy_anchors {
         Some(count) => count(n),
-        None => super::drawn_anchors(&expand_deep_hooks(n, Hooks { reserve: None, live_member: None, ..hooks }), &none),
+        None => super::drawn_anchors(&expand_deep_hooks(n, Hooks { reserve: None, live_member: None, clip_member: None, ..hooks }), &none),
     };
     let refusals = generation_refusals();
     let anchors = super::without_copies(|| {
@@ -1439,7 +1480,7 @@ pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
 /// [`expanded_group_hooks`] for a clipping path, counted against [`MAX_GENERATED`]. The placement
 /// budget pays once for each object: what the evaluation reserved is not charged again. `None`
 /// when either limit refuses it.
-pub(crate) fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
+pub fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
     let before = PlacementBudget::left();
     let art = expanded_group_hooks(n, hooks);
     let fits = !PlacementBudget::active() || {
@@ -1528,7 +1569,9 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them.
+/// [`Hooks::live_member`] gives as the art they draw with them, and those of clipping paths that
+/// [`Hooks::clip_member`] applies or keeps on the shape. The art of a member of a compound shape
+/// keeps the member's shape mode.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1575,6 +1618,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
+    let _raised = hooks.mark_raised_in(&out);
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
             if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
@@ -1589,12 +1633,14 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.members_of(n).member(index == 0 && clips);
+                let hooks = hooks.members_of(n).clip_members_of(n, index > 0 && clips).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
-                let art = live_member_art(c, hooks).unwrap_or_else(|| {
+                let shape = clip_member_art(c, hooks, keep_mounted).or_else(|| live_member_art(c, hooks));
+                let mut art = shape.unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted)
                 });
+                art.take_shape_mode(c);
                 *c = Arc::new(art);
             }
         }
@@ -1608,7 +1654,8 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 /// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
-    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+    let hooks = Hooks { outline: text, clipping: true, takes_shapes: Some(crate::intertwine::takes_shapes), ..Default::default() };
+    let Some(mut art) = expanded_clip_group(n, hooks) else {
         return Node::group(n.id, vec![]);
     };
     if let Some(framed) = art.placed_frames_pass(text, region_only) {
@@ -1618,10 +1665,7 @@ pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only:
     // the members of a group or layer and leaves a live object as it is, so the group drops it.
     art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
     art.set_clipping_path(n.is_clipping_path());
-    let mode = n.extras().shape_mode;
-    if mode != Default::default() {
-        art.extras_mut().shape_mode = mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 
@@ -1640,6 +1684,27 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
         return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
     }
     Some(art)
+}
+
+/// Does an operation combine the members of `n`: is it a compound shape, or a group or layer with a
+/// visible Pathfinder effect other than Trap, which keeps them? The effect of one object's flat pieces
+/// combines the faces its 3D effect builds and not the pieces ([`Node::awaits_faces`]).
+fn combines_members(n: &Node) -> bool {
+    let combines = |e: &crate::Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
+    n.is_compound_shape() || (crate::intertwine::takes_shapes(n) && !n.awaits_faces() && n.appearance.effects.iter().any(combines))
+}
+
+/// The shape [`Hooks::clip_member`] gives for `n`, a clipping path or part of one, with the live
+/// objects that shape still holds evaluated.
+fn clip_member_art(n: &Node, hooks: Hooks, keep_mounted: bool) -> Option<Node> {
+    if !hooks.clipping || !is_live(n) || hooks.skips(n) {
+        return None;
+    }
+    let shape = (hooks.clip_member?)(n)?;
+    if !subtree_has_drawn_live(&shape) {
+        return Some(shape);
+    }
+    Some(expand_deep_drawing(&shape, Hooks { clip_member: None, ..hooks }, keep_mounted))
 }
 
 /// Hidden contours and clipping paths still supply geometry to their containers.
@@ -2518,6 +2583,114 @@ mod tests {
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
         assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
+    }
+
+    /// The clip member hook gets the live objects that a clipping path clips by itself: not the
+    /// clipped art, the members of a live object, of a compound shape or of a group that a Pathfinder
+    /// effect combines, or what a nested clip group clips. A hidden effect and Trap combine nothing, and
+    /// an effect on the flat pieces of an object with a 3D effect leaves the pieces apart.
+    #[test]
+    fn the_clip_member_hook_gets_the_live_objects_that_supply_the_region() {
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let nested = Node::new(NodeId(20), NodeKind::Group { children: vec![mesh(6), mesh(7)], clip: true });
+        let mut shape = Node::group(NodeId(21), vec![mesh(8)]);
+        shape.extras_mut().compound_shape = true;
+        let woven = Node::new(NodeId(9), NodeKind::Intertwine { children: vec![mesh(10)] });
+        let with_effect = |id, member, effect: &str, visible| {
+            let mut group = Node::group(NodeId(id), vec![mesh(member)]);
+            group.appearance.effects = vec![crate::Effect { id: effect.into(), params: serde_json::json!({}), visible }];
+            Arc::new(group)
+        };
+        let combined = with_effect(25, 11, "pathfinder.add", true);
+        let hidden = with_effect(26, 12, "pathfinder.add", false);
+        let trapped = with_effect(27, 13, "pathfinder.trap", true);
+        let mut pieces = with_effect(28, 14, "pathfinder.add", true);
+        let faces = crate::Effect { id: "threeD.extrude".into(), params: serde_json::json!({}), visible: true };
+        Arc::make_mut(&mut pieces).appearance.effects.push(faces);
+        Arc::make_mut(&mut pieces).extras_mut().object_pieces = true;
+        let members = vec![mesh(5), Arc::new(nested), Arc::new(shape), Arc::new(woven), combined, hidden, trapped, pieces];
+        let clip = Node::group(NodeId(22), members);
+        let clipped = Node::new(NodeId(23), NodeKind::Group { children: vec![Arc::new(clip), mesh(4)], clip: true });
+        let root = Node::group(NodeId(24), vec![Arc::new(clipped), mesh(3)]);
+        let asked = std::cell::RefCell::new(vec![]);
+        let own = |n: &Node| {
+            asked.borrow_mut().push(n.id);
+            (n.id == NodeId(5)).then(|| Node::group(NodeId(50), vec![]))
+        };
+        let art = expand_deep_hooks(&root, Hooks { clip_member: Some(&own), ..Default::default() });
+        assert_eq!(asked.take(), [5, 6, 9, 12, 13, 14].map(NodeId));
+        let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
+        assert_eq!(*member(&member(&member(&art, 0), 0), 0), Node::group(NodeId(50), vec![]), "the hook's shape stands for the object");
+        assert!(!subtree_has_live(&art), "the others are evaluated");
+    }
+
+    /// The art of a live object in a compound shape keeps the object's shape mode, when the live
+    /// member hook gives it, when it is evaluated, and when an envelope around the shape bends it.
+    #[test]
+    fn evaluated_members_of_a_compound_shape_keep_their_shape_modes() {
+        fn modes(n: &Node, out: &mut Vec<crate::ShapeMode>) {
+            out.extend(Some(n.extras().shape_mode).filter(|m| *m != crate::ShapeMode::Add));
+            for c in n.children().into_iter().flatten() {
+                modes(c, out);
+            }
+        }
+        let with_mode = |mut n: Node, id: u64, mode: crate::ShapeMode| {
+            n.id = NodeId(id);
+            n.extras_mut().shape_mode = mode;
+            Arc::new(n)
+        };
+        let woven = Node::new(NodeId(0), NodeKind::Intertwine { children: vec![Arc::new(mesh_fixture())] });
+        let members = vec![with_mode(mesh_fixture(), 3, crate::ShapeMode::Subtract), with_mode(woven, 4, crate::ShapeMode::Exclude)];
+        let mut shape = Node::group(NodeId(2), members);
+        shape.extras_mut().compound_shape = true;
+        let want = [crate::ShapeMode::Subtract, crate::ShapeMode::Exclude];
+        let own = |n: &Node, _: usize| (n.id == NodeId(3)).then(|| Node::group(NodeId(60), vec![]));
+        let version = crate::live::WARP_NET;
+        let warp = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(shape.clone())],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let root = |n: Node| Node::group(NodeId(1), vec![Arc::new(n)]);
+        for (what, n) in [("the shape", root(shape)), ("an envelope around it", root(Node::new(NodeId(5), envelope)))] {
+            let mut found = vec![];
+            modes(&expand_deep_hooks(&n, Hooks { live_member: Some(&own), ..Default::default() }), &mut found);
+            assert_eq!(found, want, "{what}");
+        }
+    }
+
+    /// The copies of raised members are marked in a group that takes the shapes of its members, and not in
+    /// one that does not, also when an envelope bends both.
+    #[test]
+    fn raised_copies_are_marked_where_a_group_takes_shapes() {
+        use craft_geom::shapes::rectangle;
+        let square = |id| Node::path(NodeId(id), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let group_with_raised = |id: u64| {
+            let mut back = square(id + 1);
+            back.extras_mut().intertwine = Some(Box::new(rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+            let woven = Node::new(NodeId(id + 2), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(square(id + 3))] });
+            Arc::new(Node::group(NodeId(id), vec![Arc::new(woven)]))
+        };
+        let both = Node::group(NodeId(1), vec![group_with_raised(10), group_with_raised(20)]);
+        let version = crate::live::WARP_NET;
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(both.clone())],
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        for (what, n) in [("the groups", both), ("an envelope around them", Node::new(NodeId(2), envelope))] {
+            let art = expand_deep_hooks(&n, Hooks { takes_shapes: Some(|n| n.id == NodeId(10)), ..Default::default() });
+            let mut marks = vec![];
+            art.walk(&mut |c| marks.extend(c.clips().then_some(c.extras().raised_copy)));
+            assert_eq!(marks, [true, false], "{what}");
+        }
     }
 
     /// What the hidden hook returns is held while Distort Appearance bakes a hidden object, the

@@ -3037,7 +3037,7 @@ fn an_instances_own_effect_reaches_an_intertwine_group_in_its_symbol() {
 }
 
 /// Under an instance's own effect, an Intertwine group in its symbol keeps its URL, knocks out no
-/// solids of its 3D effect, and is no operand of the compound shape that holds it.
+/// solids of its 3D effect, and takes part in the compound shape that holds it as its members.
 #[test]
 fn an_intertwine_group_under_an_instances_effect_stays_what_it_is() {
     use vectorcraft_doc::Knockout;
@@ -3066,8 +3066,9 @@ fn an_intertwine_group_under_an_instances_effect_stays_what_it_is() {
     let mut shape = Node::group(NodeId(4), vec![Arc::new(square_at_100()), Arc::new(woven)]);
     shape.extras_mut().compound_shape = true;
     let (paths, _, _) = paths_and_rest(&drawn(shape));
-    // The square united with the group's object would be 150 pt wide.
-    assert!(!paths.is_empty() && paths.iter().all(|p| p.width() < 101.0), "{paths:?}");
+    // The square, 100 pt wide, united with the group's object.
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!((paths[0].x0 - 130.0).abs() < 1e-6 && (paths[0].width() - 150.0).abs() < 1e-6, "{paths:?}");
 }
 
 /// A group's Transform effect moves and scales what a blend in an instance's symbol draws with the rest
@@ -3356,6 +3357,11 @@ fn a_symbol_with_effects_in_itself_takes_part_once() {
 /// symbol art: their widths, how much of the room they use, whether it ran out, and how many symbol
 /// instances were given as art.
 fn drawn_with_room(doc: &Document, symbol: &str, room: u64) -> (Vec<f64>, u64, bool, usize) {
+    object_with_room(doc, &instance_of(6, symbol), room)
+}
+
+/// [`drawn_with_room`] for any object `n`.
+fn object_with_room(doc: &Document, n: &Node, room: u64) -> (Vec<f64>, u64, bool, usize) {
     let made = std::cell::Cell::new(0);
     let hook = |n: &Node| {
         made.set(made.get() + 1);
@@ -3364,7 +3370,7 @@ fn drawn_with_room(doc: &Document, symbol: &str, room: u64) -> (Vec<f64>, u64, b
     let nodes = SymbolNodes::default();
     nodes.restart_with(room);
     let mut out = vec![];
-    leaves(Some(doc), &instance_of(6, symbol), Some(&hook), &nodes, &mut out);
+    leaves(Some(doc), n, Some(&hook), &nodes, &mut out);
     let widths = out.iter().filter_map(Node::geometric_bounds).map(|b| b.width().round()).collect();
     (widths, room - nodes.left(), nodes.spent(), made.get())
 }
@@ -4141,6 +4147,1416 @@ fn an_instance_in_a_symbols_compound_shape_keeps_its_shape_mode() {
         let leaves = member_leaves(Some(&doc), &instance_of(6, "shape"), Some(&hook));
         assert_eq!(leaves.len(), 1);
         assert!((area(&leaves[0]) - want).abs() < 0.01, "offset {offset}: {}", area(&leaves[0]));
+    }
+}
+
+/// One object of each live kind, made of 100 pt squares whose left side is at `x`.
+fn live_kinds(x: f64) -> Vec<(&'static str, Node)> {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, live};
+    let square = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    let blend = NodeKind::Blend {
+        children: vec![square(101, x), square(102, x + 100.0)],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![square(103, x)],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let color = |_: usize, _: usize, _: Point| (Color::BLACK, 1.0);
+    let mesh = live::GradientMesh::from_grid(&[0.0, 1.0], &[0.0, 1.0], &|u, v| Point::new(x + 100.0 * u, 100.0 + 100.0 * v), &color);
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/live-kinds.vectorcraft"),
+        key: format!("live-kinds-at-{x}"),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: craft_geom::Affine::translate((x, 100.0)),
+        placement: Default::default(),
+    };
+    let art = Node::path(NodeId(104), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), black());
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    // The area where the back square is raised reaches past both squares.
+    let mut raised = square(106, x);
+    let area = shapes::rectangle(Rect::new(x + 50.0, 50.0, x + 150.0, 250.0));
+    Arc::make_mut(&mut raised).extras_mut().intertwine = Some(Box::new(area));
+    let live = |kind: NodeKind| Node::new(NodeId(110), kind);
+    vec![
+        ("blend", live(blend)),
+        ("envelope", live(envelope)),
+        ("mesh", live(NodeKind::Mesh(mesh))),
+        ("repeat", one_cell(Arc::unwrap_or_clone(square(105, x)))),
+        ("placed document", live(NodeKind::PlacedDocument(Box::new(placed)))),
+        ("intertwine", live(NodeKind::Intertwine { children: vec![raised, square(107, x + 100.0)] })),
+    ]
+}
+
+/// `n` as the art of the symbol "one", which is an object of the art of the symbol "two".
+fn doc_with_nested(n: &Node) -> Document {
+    doc_with_symbols(vec![
+        ("one", Node::group(NodeId(20), vec![Arc::new(n.clone())])),
+        ("two", Node::group(NodeId(21), vec![Arc::new(instance_of(8, "one"))])),
+    ])
+}
+
+/// A live object in a symbol, one and two symbols deep, gives a Pathfinder operation the shapes it
+/// gives outside one, with an effect of its own and without. The effect applies once: it halves the
+/// width.
+#[test]
+fn live_objects_in_a_symbol_take_part_as_they_do_outside_one() {
+    let width = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap().width();
+    for (what, plain) in live_kinds(100.0) {
+        let halved = with_effect(plain.clone(), scaled(50.0));
+        let mut widths = vec![];
+        for n in [plain, halved] {
+            let doc = doc_with_nested(&n);
+            let outside = leaf_boxes(&doc, &n);
+            assert!(!outside.is_empty(), "{what}: no shapes outside a symbol");
+            for symbol in ["one", "two"] {
+                let inside = leaf_boxes(&doc, &instance_of(6, symbol));
+                assert_eq!(inside.len(), outside.len(), "{what} in {symbol}");
+                for (a, b) in inside.into_iter().zip(&outside) {
+                    assert!(near(a, *b), "{what} in {symbol}: {a:?}, not {b:?}");
+                }
+            }
+            widths.push(width(&outside));
+        }
+        assert!((widths[1] - 0.5 * widths[0]).abs() < 1e-3, "{what}: {widths:?}");
+    }
+}
+
+/// A clip group whose clipping path is `clip`, with a black square 700 pt from the left in it.
+fn clip_group_of(clip: Node) -> Node {
+    let square = Node::path(NodeId(120), shapes::rectangle(Rect::new(700.0, 100.0, 750.0, 150.0)), black());
+    Node::new(NodeId(121), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square)], clip: true })
+}
+
+/// The area and box of the region that `clip` clips to on the canvas.
+fn clipped_region(clip: &Node) -> (f64, Rect) {
+    let (path, rule) = crate::clip_outline(clip).unwrap();
+    let path = craft_geom::PathData::from_bezpath(&path);
+    (po::area(&path, rule).abs(), path.bounds().unwrap())
+}
+
+/// A live object that is the clipping path of a clip group takes part in a Pathfinder operation as the
+/// outline it clips to on the canvas, with its geometry effects: on a layer, in a symbol, one and two
+/// symbols deep, in a group with an effect and as the clipping path of a nested clip group. It is one
+/// shape, and one for each copy that a Transform effect makes. A clipped Repeater clips to its boundary.
+#[test]
+fn a_live_clipping_path_takes_part_as_the_outline_it_clips_to() {
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 1000, "copies": 2}));
+    let small = Node::path(NodeId(111), shapes::rectangle(Rect::new(100.0, 100.0, 110.0, 110.0)), black());
+    let repeater = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(small)], Arc::new(square_at_100()));
+    let repeater = Node::new(NodeId(112), NodeKind::Repeat(repeater));
+    assert!(near(clipped_region(&repeater).1, Rect::new(100.0, 100.0, 200.0, 200.0)), "the boundary");
+    for (what, plain) in live_kinds(100.0).into_iter().chain([("clipped Repeater", repeater)]) {
+        for (how, e, most) in [("offset", offset_10(), 1), ("scaled", scaled(50.0), 1), ("copied", copied.clone(), 3)] {
+            let clip = with_effect(plain.clone(), e);
+            let (want_area, want_box) = clipped_region(&clip);
+            assert_ne!(want_box, clipped_region(&plain).1, "{what}, {how}: the effect changes the region");
+            let group = clip_group_of(clip);
+            let mut nested = clip_group_of(group.clone());
+            nested.id = NodeId(122);
+            let moved = effect("distort.transform", serde_json::json!({"moveV": 5000}));
+            let moved = with_effect(Node::group(NodeId(123), vec![Arc::new(group.clone())]), moved);
+            let doc = doc_with_nested(&group);
+            let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+            let down = craft_geom::Vec2::new(0.0, 5000.0);
+            for (place, n, clipped, by) in [
+                ("on a layer", group, 1, craft_geom::Vec2::ZERO),
+                ("in a symbol", instance_of(6, "one"), 1, craft_geom::Vec2::ZERO),
+                ("two symbols deep", instance_of(6, "two"), 1, craft_geom::Vec2::ZERO),
+                ("in a nested clip group", nested, 2, craft_geom::Vec2::ZERO),
+                ("in a group with an effect", moved.clone(), 1, down),
+            ] {
+                let mut leaves = member_leaves(Some(&doc), &n, Some(&hook));
+                let shapes = leaves.len().checked_sub(clipped).unwrap();
+                assert!((1..=most).contains(&shapes), "{what}, {how}, {place}: {shapes} shapes");
+                leaves.truncate(shapes);
+                let whole: f64 = leaves.iter().map(area).sum();
+                assert!((whole - want_area).abs() < 0.1, "{what}, {how}, {place}: {whole}, not {want_area}");
+                let bounds = leaves.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b)).unwrap();
+                assert!(near(bounds - by, want_box), "{what}, {how}, {place}: {bounds:?}, not {want_box:?}");
+            }
+            // The canvas clips to it in the group with an effect too.
+            let drawn = evaluate_container(Some(&doc), &moved).unwrap();
+            let (_, bounds) = clipped_region(&drawn.children().unwrap()[0].children().unwrap()[0]);
+            assert!(near(bounds - down, want_box), "{what}, {how}, drawn: {bounds:?}, not {want_box:?}");
+        }
+    }
+}
+
+/// A shadow on a live clipping path leaves the shapes it takes part as alone.
+#[test]
+fn a_shadow_on_a_live_clipping_path_changes_no_shape() {
+    for (what, plain) in live_kinds(100.0) {
+        let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 30, "y": 30, "blur": 5}));
+        let shadowed = clip_group_of(with_effect(plain.clone(), shadow));
+        let plain = clip_group_of(plain);
+        let (doc, shadow_doc) = (doc_with_nested(&plain), doc_with_nested(&shadowed));
+        for (place, a, b) in [
+            ("on a layer", leaf_boxes(&doc, &plain), leaf_boxes(&shadow_doc, &shadowed)),
+            ("in a symbol", leaf_boxes(&doc, &instance_of(6, "one")), leaf_boxes(&shadow_doc, &instance_of(6, "one"))),
+        ] {
+            assert!(a.len() > 1, "{what}, {place}: the clipping path takes part");
+            assert_eq!(a, b, "{what}, {place}");
+        }
+    }
+}
+
+/// Effects that leave nothing of a live clipping path leave only what it clips, also when an Outline
+/// Stroke among them would leave a ring of the 20 pt stroke in it.
+#[test]
+fn a_live_clipping_path_that_its_effects_remove_gives_no_shape() {
+    let inset = |by: f64| effect("path.offsetPath", serde_json::json!({"offset": -by}));
+    let mut stroked = square_at_100();
+    stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0).into();
+    let ring = with_effect(one_cell(stroked), effect("path.outlineStroke", serde_json::json!({})));
+    let ring_first = with_effect(with_effect(ring.clone(), inset(5.0)), effect("path.outlineStroke", serde_json::json!({})));
+    let whole = with_effect(one_cell(square_at_100()), inset(60.0));
+    for (what, gone) in [("inset", whole), ("ring", with_effect(ring, inset(5.0))), ("ring first", ring_first)] {
+        let group = clip_group_of(gone);
+        let doc = doc_with_nested(&group);
+        for n in [group, instance_of(6, "one")] {
+            let boxes = leaf_boxes(&doc, &n);
+            assert_eq!(boxes.len(), 1, "{what}: {boxes:?}");
+            assert!(near(boxes[0], Rect::new(700.0, 100.0, 750.0, 150.0)), "{what}: {boxes:?}");
+        }
+    }
+}
+
+/// The shape of a live clipping path has the fills and strokes of its topmost object, also when that
+/// object is in another live object, and the opacity of both. So has the area of a compound shape in it.
+#[test]
+fn the_shape_of_a_live_clipping_path_has_the_paint_of_its_topmost_object() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let filled = Appearance::basic(red.clone(), Paint::None, 0.0);
+    let stroked = Appearance::basic(Paint::None, red.clone(), 2.0);
+    for (what, look) in [("filled", filled), ("stroked", stroked)] {
+        for compound in [false, true] {
+            let mut top = sq(2, 5.0, Color::BLACK);
+            let mut inner = Node::group(NodeId(3), vec![]);
+            if compound {
+                inner.extras_mut().compound_shape = true;
+                (inner.appearance, inner.opacity) = (look.clone().into(), 0.5);
+            } else {
+                let top = Arc::make_mut(&mut top);
+                (top.appearance, top.opacity) = (look.clone().into(), 0.5);
+            }
+            *inner.children_mut().unwrap() = vec![sq(1, 0.0, Color::BLACK), top];
+            let mut grid = one_cell(one_cell(inner));
+            grid.opacity = 0.5;
+            let mut leaves = member_leaves(None, &clip_group_of(with_effect(grid, offset_10())), None);
+            // Only the shapes that paint are compared.
+            leaves.retain(|l| l.appearance.items.iter().any(paints));
+            let [shape, _] = &leaves[..] else { panic!("{what}, {compound}: two shapes, not {}", leaves.len()) };
+            let paints: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.is_fill(), i.paint().clone())).collect();
+            assert_eq!(paints, [(what == "filled", red.clone())], "{what}, compound shape {compound}");
+            assert!((shape.opacity - 0.25).abs() < 1e-6, "{what}, compound shape {compound}: {}", shape.opacity);
+        }
+    }
+}
+
+/// A path or compound path without points on top in a live clipping path shows nothing, so the shape has
+/// the fill and the opacity of the square below it.
+#[test]
+fn a_path_without_points_gives_a_live_clipping_path_no_paint() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let bare = Node::path(NodeId(2), PathData::default(), Appearance::basic(Paint::solid(red), Paint::None, 0.0));
+    let mut compound = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(bare.clone())], rule: FillRule::NonZero });
+    compound.appearance = bare.appearance.clone();
+    for (what, top) in [("path", bare), ("compound path", compound)] {
+        let mut square = square_at_100();
+        square.opacity = 0.5;
+        let clip = one_cell(Node::group(NodeId(4), vec![Arc::new(square), Arc::new(top)]));
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+        assert_eq!((fill, shape.opacity), (Some(&Paint::solid(Color::BLACK)), 0.5), "{what}");
+    }
+}
+
+/// The shape of a repeat of type that clips has the opacity and blend mode of the type, and the opacity
+/// of a repeat around it.
+#[test]
+fn the_shape_of_clipping_type_in_a_repeat_is_as_transparent_as_the_type() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 60.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = TextObject::point(Point::new(120.0, 180.0), "II", style);
+    let mut text = Node::new(NodeId(31), NodeKind::Text(Box::new(text)));
+    (text.opacity, text.blend) = (0.5, BlendMode::Multiply);
+    let repeat = one_cell(text);
+    let around = Node { opacity: 0.5, ..one_cell(repeat.clone()) };
+    for (what, clip, opacity) in [("repeat", repeat, 0.5), ("repeat in a repeat", around, 0.25)] {
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        assert!((shape.opacity - opacity).abs() < 1e-6, "{what}: {}, not {opacity}", shape.opacity);
+        assert_eq!(shape.blend, BlendMode::Multiply, "{what}");
+    }
+}
+
+/// The strokes in a live clipping path change nothing in the outline that Outline Stroke makes of its
+/// region, as on the canvas. A shadow before a Transform effect moves the point it scales about as it
+/// does there, and Scale Strokes & Effects scales the 20 pt stroke of the shape.
+#[test]
+fn the_shape_of_a_live_clipping_path_has_the_effects_that_the_canvas_applies() {
+    let mut square = square_at_100();
+    square.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0).into();
+    let outline = || effect("path.outlineStroke", serde_json::json!({}));
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 30, "y": 30, "blur": 5}));
+    let strokes = || effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50, "strokes": true}));
+    for (what, effects, size, weight) in [
+        ("outlined", vec![outline()], 101.0, 20.0),
+        ("shadow first", vec![shadow, scaled(50.0)], 50.0, 20.0),
+        ("strokes scaled", vec![strokes()], 50.0, 10.0),
+        ("outlined, strokes scaled", vec![outline(), strokes()], 50.5, 10.0),
+        ("strokes scaled, outlined", vec![strokes(), outline()], 51.0, 10.0),
+    ] {
+        let clip = effects.into_iter().fold(one_cell(square.clone()), with_effect);
+        let (want_area, want_box) = clipped_region(&clip);
+        assert!((want_box.width() - size).abs() < 1e-3, "{what}: {want_box:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        for n in [group, instance_of(6, "one")] {
+            let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+            let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+            let bounds = shape.geometric_bounds().unwrap();
+            assert!(near(bounds, want_box), "{what}: {bounds:?}, not {want_box:?}");
+            assert!((area(shape) - want_area).abs() < 0.1, "{what}: {}, not {want_area}", area(shape));
+            assert_eq!(shape.appearance.stroke().map(|s| s.width), Some(weight), "{what}");
+        }
+    }
+}
+
+/// An arc envelope of `square` with 60 pt type in front of it that has the fill `fill` and no stroke.
+fn envelope_of_type_over(square: Node, fill: Paint) -> Node {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let mut text = TextObject::point(Point::new(120.0, 180.0), "HH", CharStyle::default());
+    for r in &mut text.runs {
+        (r.style.size, r.style.fill, r.style.stroke) = (60.0, fill.clone(), Paint::None);
+    }
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square), Arc::new(Node::new(NodeId(31), NodeKind::Text(Box::new(text))))],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET }),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    Node::new(NodeId(42), envelope)
+}
+
+/// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
+/// envelope bends without paint there. So has that of a repeat of the envelope.
+#[test]
+fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let envelope = envelope_of_type_over(square_at_100(), blue.clone());
+    for (what, clip) in [("envelope", envelope.clone()), ("repeat", one_cell(envelope))] {
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+        assert_eq!(fill, Some(&blue), "{what}");
+    }
+}
+
+/// Type without paint on top in a clipping envelope does not stand for the art below it: the shape has
+/// the fill, the opacity and the blend mode of the square there.
+#[test]
+fn unpainted_type_on_top_in_a_clipping_envelope_leaves_the_look_of_the_art_below() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut square = square_at_100();
+    (square.opacity, square.blend) = (0.5, BlendMode::Multiply);
+    let clip = with_effect(envelope_of_type_over(square, Paint::None), offset_10());
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let [shape, _] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(shape.appearance.items.iter().any(|i| i.is_fill() && paints(i)), "the fill of the square");
+    assert_eq!((shape.opacity, shape.blend), (0.5, BlendMode::Multiply));
+}
+
+/// A Distorted Repeater that adds nothing to a clipping path, as it is hidden or a clip group in the
+/// path clips it, does not change the region: the Intertwine clips by its square without that square's
+/// own Offset Path, as it does without the Repeater.
+#[test]
+fn a_distorted_repeater_that_adds_nothing_to_a_clipping_path_leaves_its_region() {
+    let square = || Arc::new(with_effect(square_at_100(), offset_10()));
+    let woven = |children| Node::new(NodeId(40), NodeKind::Intertwine { children });
+    let mut hidden = distorted_repeater(true);
+    hidden.visible = false;
+    let inside = Node::path(NodeId(41), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), black());
+    let clipped = NodeKind::Group { children: vec![Arc::new(inside), Arc::new(distorted_repeater(true))], clip: true };
+    let (area, want) = clipped_region(&woven(vec![square()]));
+    assert!(near(want, Rect::new(100.0, 100.0, 200.0, 200.0)), "{want:?}");
+    for (what, other) in [("hidden", hidden), ("clipped", Node::new(NodeId(42), clipped))] {
+        let (made, drawn) = clipped_region(&woven(vec![square(), Arc::new(other)]));
+        assert!(near(drawn, want) && (made - area).abs() < 1e-3, "{what}: {drawn:?}, area {made}");
+    }
+}
+
+/// A blend shows the steps made from a hidden Distorted Repeater, so as a clipping path it clips by
+/// them with the effects of the Repeater's boundary, which move them to the right.
+#[test]
+fn the_steps_of_a_hidden_distorted_repeater_clip_with_its_boundarys_effects() {
+    let left = |distorted: bool| {
+        let mut hidden = distorted_repeater(true);
+        hidden.visible = false;
+        let NodeKind::Repeat(spec) = &mut hidden.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        let far = Node::path(NodeId(41), shapes::rectangle(Rect::new(1000.0, 0.0, 1100.0, 100.0)), black());
+        let steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(far)], spec: Box::new(steps) };
+        clipped_region(&Node::new(NodeId(40), blend)).1.x0
+    };
+    let (moved, plain) = (left(true), left(false));
+    assert!(moved > plain + 1.0, "{moved}, not past {plain}");
+}
+
+/// A Repeater of a 10 pt square whose boundary, a 100 pt square at the origin, moves the copies 20 pt
+/// to the right with a Transform effect, clipped to that boundary or not.
+fn distorted_repeater(clipped: bool) -> Node {
+    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), black());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(31, 10.0))], Arc::new(square(32, 100.0)));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.distorted, grid.clipped) = (true, clipped);
+    let effects = vec![effect("distort.transform", serde_json::json!({"moveH": 20}))];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(NodeId(30), NodeKind::Repeat(spec))
+}
+
+/// A Distorted Repeater that is a clipping path takes part with its boundary's effects, which run
+/// before its own, and the canvas clips to the same area, also when it is in a repeat. A clipped one
+/// takes part as its boundary alone, without the copies that the boundary clips and with their fill, and
+/// another one as each of its copies. The shapes are as transparent as the Repeater and the repeat.
+#[test]
+fn a_distorted_repeater_that_clips_takes_part_as_the_canvas_clips() {
+    let kinds = [(true, false), (true, true), (false, false), (false, true)];
+    for (clipped, nested, by) in kinds.into_iter().flat_map(|(clipped, nested)| [(clipped, nested, 0.0), (clipped, nested, 10.0)]) {
+        let what = format!("clipped {clipped}, nested {nested}, offset by {by}");
+        let mut repeater = distorted_repeater(clipped);
+        repeater.opacity = 0.5;
+        let copies = vectorcraft_doc::live::expanded_group(&repeater, None);
+        let mut shapes = 0;
+        copies.walk(&mut |c| shapes += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        assert!(shapes > 2, "{what}: {shapes} shapes");
+        let (shapes, side) = if clipped { (1, 100.0) } else { (shapes, 10.0) };
+        let want = copies.geometric_bounds().unwrap().inflate(by, by) + craft_geom::Vec2::new(20.0, 0.0);
+        let opacity = if nested { 0.25 } else { 0.5 };
+        let mut clip = if nested { Node { opacity: 0.5, ..one_cell(repeater) } } else { repeater };
+        if by > 0.0 {
+            clip = with_effect(clip, offset_10());
+        }
+        let (drawn_area, drawn) = clipped_region(&clip);
+        assert!(near(drawn, want), "{what}: {drawn:?}, not {want:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        for n in [group, instance_of(6, "one"), instance_of(6, "two")] {
+            let mut leaves = member_leaves(Some(&doc), &n, Some(&hook));
+            leaves.pop();
+            assert_eq!(leaves.len(), shapes, "{what}");
+            for leaf in &leaves {
+                let size = leaf.geometric_bounds().unwrap().width();
+                assert!((size - side - 2.0 * by).abs() < 1e-3, "{what}: {size}");
+                assert!(leaf.appearance.items.iter().any(paints), "{what}: it has the fill of the copies");
+                assert!((leaf.opacity - opacity).abs() < 1e-6, "{what}: opacity {}", leaf.opacity);
+            }
+            let whole = leaves.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b)).unwrap();
+            assert!(near(whole, want), "{what}: {whole:?}, not {want:?}");
+            // The copies overlap once they are offset.
+            if clipped || by == 0.0 {
+                let total: f64 = leaves.iter().map(area).sum();
+                assert!((total - drawn_area).abs() < 0.1, "{what}: {total}, not {drawn_area}");
+            }
+        }
+    }
+}
+
+/// A boundary effect that scales a clipping Distorted Repeater to half its size about a point of its
+/// box takes that point from the boundary, on the canvas and in an operation. The copies on the edges
+/// reach 5 pt past the boundary and do not count.
+#[test]
+fn a_distorted_repeater_that_clips_scales_about_its_boundary() {
+    // The top left, center and bottom right points of the 100 pt boundary at the origin.
+    for (reference, at) in [(0, 0.0), (4, 25.0), (8, 50.0)] {
+        let mut clip = distorted_repeater(true);
+        let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        let half = effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50, "reference": reference}));
+        grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![half] }));
+        let want = Rect::new(at, at, at + 50.0, at + 50.0);
+        let (_, drawn) = clipped_region(&clip);
+        assert!(near(drawn, want), "about point {reference}: {drawn:?}, not {want:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        for n in [group, instance_of(6, "one")] {
+            let mut boxes = leaf_boxes(&doc, &n);
+            boxes.pop();
+            assert_eq!(boxes.len(), 1, "about point {reference}: {boxes:?}");
+            assert!(near(boxes[0], want), "about point {reference}: {:?}, not {want:?}", boxes[0]);
+        }
+    }
+}
+
+/// The boundary of a clipped Distorted Repeater takes part with the fill its copies show: a compound
+/// shape's own fill, not that of its members, and, as Outline Stroke makes it, the paint of copies that
+/// only have a stroke.
+#[test]
+fn a_clipped_distorted_repeater_has_the_fill_that_its_copies_show() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut compound = Node::group(NodeId(3), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+    compound.extras_mut().compound_shape = true;
+    compound.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    // The front square takes all of the back one, so only the blue square below shows.
+    let mut front = Arc::unwrap_or_clone(sq(2, 0.0, Color::BLACK));
+    front.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut emptied = compound.clone();
+    *emptied.children_mut().unwrap() = vec![sq(1, 0.0, Color::BLACK), Arc::new(front)];
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let over_blue = Node::group(NodeId(4), vec![sq(5, 0.0, blue), Arc::new(emptied)]);
+    let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
+    stroked.appearance = Appearance::basic(Paint::None, red.clone(), 2.0).into();
+    let outline = effect("path.outlineStroke", serde_json::json!({}));
+    for (what, copied, own, want) in [
+        ("compound shape", compound, None, red.clone()),
+        ("empty compound shape", over_blue, None, Paint::solid(blue)),
+        ("stroked", stroked, Some(outline), red),
+    ] {
+        let mut clip = distorted_repeater(true);
+        let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+        spec.source[0] = Arc::new(copied);
+        let clip = own.into_iter().fold(clip, with_effect);
+        let mut leaves = member_leaves(None, &clip_group_of(clip), None);
+        leaves.pop();
+        leaves.retain(|l| l.appearance.items.iter().any(paints));
+        let [shape] = &leaves[..] else { panic!("{what}: one shape, not {}", leaves.len()) };
+        let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.is_fill(), i.paint().clone())).collect();
+        assert_eq!(painted, [(true, want)], "{what}");
+    }
+}
+
+/// The dither of a gradient stroke, which strokes ignore, does not come into the fill that a clipped
+/// Distorted Repeater with Outline Stroke has from it.
+#[test]
+fn a_clipped_distorted_repeater_leaves_the_dither_of_a_stroke_behind() {
+    let mut gradient = vectorcraft_color::GradientPaint::new(Default::default());
+    gradient.gradient.dither = true;
+    let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
+    stroked.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 2.0).into();
+    let mut clip = distorted_repeater(true);
+    let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(stroked);
+    let clip = with_effect(clip, effect("path.outlineStroke", serde_json::json!({})));
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let fills: Vec<_> = leaves
+        .iter()
+        .flat_map(|l| &l.appearance.items)
+        .filter(|i| i.is_fill())
+        .filter_map(|i| if let Paint::Gradient(g) = i.paint() { Some(g.gradient.dither) } else { None })
+        .collect();
+    assert_eq!(fills, [false]);
+}
+
+/// A compound shape without paint that clips a nested clip group in an Intertwine takes part, beside a
+/// Distorted Repeater, with the fill and the opacity of the art that shows in it.
+#[test]
+fn a_nested_clipping_compound_shape_has_the_fill_of_the_art_it_clips() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)), look);
+    let mut compound = Node::group(NodeId(41), vec![Arc::new(square(43, black()))]);
+    compound.extras_mut().compound_shape = true;
+    let mut art = square(44, Appearance::basic(red.clone(), Paint::None, 0.0));
+    art.opacity = 0.5;
+    let inner = Node::new(NodeId(42), NodeKind::Group { children: vec![Arc::new(compound), Arc::new(art)], clip: true });
+    let clip = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(distorted_repeater(true)), Arc::new(inner)] });
+    let mut leaves = member_leaves(None, &clip_group_of(clip), None);
+    leaves.pop();
+    leaves.retain(|l| l.appearance.items.iter().any(paints));
+    let [_, shape] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(near(shape.geometric_bounds().unwrap(), Rect::new(300.0, 0.0, 400.0, 100.0)));
+    let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| i.paint().clone()).collect();
+    assert_eq!(painted, [red]);
+    assert!((shape.opacity - 0.5).abs() < 1e-6, "{}", shape.opacity);
+}
+
+/// An Intertwine that is a clipping path and holds a clipped Distorted Repeater takes part as the
+/// Repeater's boundary, its other member and the area where that one is raised, which reaches past both.
+#[test]
+fn a_raised_area_beside_a_distorted_repeater_takes_part_in_a_clipping_path() {
+    let mut raised = Node::path(NodeId(41), shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)), black());
+    raised.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(350.0, -50.0, 450.0, 150.0))));
+    let children = vec![Arc::new(distorted_repeater(true)), Arc::new(raised)];
+    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children });
+    let want = [Rect::new(20.0, 0.0, 120.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0), Rect::new(350.0, -50.0, 450.0, 150.0)];
+    for (by, clip) in [(0.0, woven.clone()), (10.0, with_effect(woven, offset_10()))] {
+        let (_, drawn) = clipped_region(&clip);
+        assert!(near(drawn, Rect::new(20.0 - by, -50.0 - by, 450.0 + by, 150.0 + by)), "offset by {by}: {drawn:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        for n in [group, instance_of(6, "one")] {
+            let mut boxes = leaf_boxes(&doc, &n);
+            boxes.pop();
+            assert_eq!(boxes.len(), want.len(), "offset by {by}: {boxes:?}");
+            for (made, want) in boxes.iter().zip(want) {
+                assert!(near(*made, want.inflate(by, by)), "offset by {by}: {made:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// The clipping path of a clip group in a live clipping path keeps the effects of its own fill: with
+/// a Distorted Repeater beside it, it takes part grown by the 10 pt of that fill, as the canvas clips.
+#[test]
+fn a_nested_clipping_path_keeps_the_effects_of_its_fill() {
+    let mut square = square_at_100();
+    square.transform(craft_geom::Affine::translate((200.0, 0.0)), false);
+    square.appearance.items[0].effects_mut().push(offset_10());
+    let inner = Node { id: NodeId(42), ..clip_group_of(square) };
+    let woven = NodeKind::Intertwine { children: vec![Arc::new(distorted_repeater(true)), Arc::new(inner)] };
+    let clip = Node::new(NodeId(40), woven);
+    let (_, drawn) = clipped_region(&clip);
+    assert!(near(drawn, Rect::new(20.0, 0.0, 410.0, 210.0)), "{drawn:?}");
+    let group = clip_group_of(clip);
+    let doc = doc_with_nested(&group);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut leaves = member_leaves(Some(&doc), &group, Some(&hook));
+    leaves.pop();
+    assert_eq!(leaves.len(), 2);
+    let items: Vec<_> = leaves[1].appearance.items.iter().map(|i| i.effects().len()).collect();
+    assert_eq!(items, [1, 0], "the fill keeps its effect for the operation to apply");
+}
+
+/// A click reaches the art that a clipped Distorted Repeater clips where the canvas shows it: inside
+/// the boundary moved 20 pt to the right, also when the Repeater has no effect of its own or is in a repeat.
+#[test]
+fn a_click_reaches_what_a_distorted_repeater_clips_where_it_shows() {
+    use vectorcraft_doc::hit;
+    hit::set_clip_region(crate::reshaped_clip_outline);
+    for (what, clip) in [("Repeater", distorted_repeater(true)), ("repeat", one_cell(distorted_repeater(true)))] {
+        let mut doc = Document::new(800.0, 800.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group_of(clip)).unwrap();
+        let shown = |x: f64| hit::ancestor_clips_contain(&doc, NodeId(120), Point::new(x, 50.0), Default::default());
+        assert_eq!([10.0, 50.0, 110.0, 130.0].map(shown), [false, true, true, false], "{what}");
+    }
+}
+
+/// A click finds a symbol instance on the art that a clipped Distorted Repeater in the symbol shows past
+/// its plain boundary, also when the symbol is in the art of another one.
+#[test]
+fn a_click_reaches_what_a_distorted_repeater_clips_in_a_symbol() {
+    use vectorcraft_doc::hit;
+    hit::set_clip_region(crate::reshaped_clip_outline);
+    let square = Node::path(NodeId(120), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), black());
+    let children = vec![Arc::new(distorted_repeater(true)), Arc::new(square)];
+    let group = Node::new(NodeId(121), NodeKind::Group { children, clip: true });
+    for symbol in ["one", "two"] {
+        let mut doc = doc_with_nested(&group);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), 0, Node { id, ..instance_of(6, symbol) }).unwrap();
+        let found = |x: f64| hit::hit_test(&doc, Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
+        assert_eq!([60.0, 115.0, 130.0].map(found), [Some(id), Some(id), None], "{symbol}");
+    }
+}
+
+/// A live object in a group whose Pathfinder effect is hidden, or is Trap, which keeps the members,
+/// takes part as in a plain group when the group is the clipping path.
+#[test]
+fn a_live_object_in_a_clipping_group_without_an_operation_keeps_its_effects() {
+    for (id, visible) in [("pathfinder.add", false), (crate::TRAP, true)] {
+        let mut clip = Node::group(NodeId(41), vec![Arc::new(with_effect(one_cell(square_at_100()), offset_10()))]);
+        clip.appearance.effects.push(Effect { visible, ..effect(id, serde_json::json!({})) });
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        for n in [group, instance_of(6, "one")] {
+            let boxes = leaf_boxes(&doc, &n);
+            assert_eq!(boxes.len(), 2, "{id}: {boxes:?}");
+            assert!(near(boxes[0], Rect::new(90.0, 90.0, 210.0, 210.0)), "{id}: {boxes:?}");
+        }
+    }
+}
+
+/// The copies of a repeat that is a clipping path count against the budget of live art and against
+/// what the caller reserves, before the shape is made: with room for one object less, it has none.
+#[test]
+fn the_copies_in_a_live_clipping_path_keep_to_the_budgets() {
+    use vectorcraft_doc::live;
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (2, 3);
+    }
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 1000, "copies": 50}));
+    let grid = with_effect(Node::new(NodeId(12), NodeKind::Repeat(grid)), copied);
+    let made = live::expanded_group(&grid, None).count();
+    assert!(made > 6, "{made}");
+    let shapes = |n: Option<Node>| n.unwrap().children().unwrap().len();
+    let within = |room: usize| shapes(live::with_generation_budget(room, || crate::clip::live_clip_shape(&grid, None)));
+    assert_eq!((within(made), within(made - 1)), (1, 0));
+
+    let asked = std::cell::Cell::new(0);
+    let reserving = |n: &Node, room: usize| {
+        asked.set(0);
+        let reserve = |n: usize| {
+            asked.set(asked.get() + n);
+            asked.get() <= room
+        };
+        shapes(crate::clip::live_clip_shape(n, Some(&reserve)))
+    };
+    assert_eq!(reserving(&grid, usize::MAX), 1);
+    let cost = asked.get();
+    assert!((6..=2 * made).contains(&cost), "the six copies, not those of the effect: {cost}");
+    assert_eq!((reserving(&grid, cost), reserving(&grid, cost - 1)), (1, 0));
+    // The copies that a live object in the clipping path makes count as well.
+    let around = with_effect(one_cell(grid), offset_10());
+    assert_eq!(reserving(&around, usize::MAX), 1);
+    let nested = asked.get();
+    assert!(nested > cost, "{nested}, not more than {cost}");
+    assert_eq!((reserving(&around, nested), reserving(&around, nested - 1)), (1, 0));
+}
+
+/// The area of the compound shape of a 100 pt square and `front`, which subtracts from it: as an
+/// object of its own, and in a symbol, one and two symbols deep.
+fn subtracted_areas(mut front: Node) -> [f64; 3] {
+    front.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(30), vec![Arc::new(square_at_100()), Arc::new(front)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let doc = doc_with_nested(&shape);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    [shape, instance_of(6, "one"), instance_of(6, "two")].map(|n| {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        assert_eq!(leaves.len(), 1);
+        area(&leaves[0])
+    })
+}
+
+/// A live object in a compound shape inside a symbol keeps its shape mode, with an effect of its own
+/// or without. Added to the 100 pt square, each of these would make an area of more than 10,001.
+#[test]
+fn a_live_object_in_a_symbols_compound_shape_keeps_its_shape_mode() {
+    for (what, plain) in live_kinds(150.0) {
+        for (how, front) in [("plain", plain.clone()), ("scaled", with_effect(plain, scaled(50.0)))] {
+            let [outside, one, two] = subtracted_areas(front);
+            assert!(outside < 10_001.0, "{what}, {how}: {outside}");
+            if what == "intertwine" {
+                // Its squares cover the right half of the 100 pt square, and scaled none of it.
+                let want = if how == "plain" { 5_000.0 } else { 10_000.0 };
+                assert!((outside - want).abs() < 0.1, "{what}, {how}: {outside}");
+            }
+            assert!((one - outside).abs() < 0.1 && (two - outside).abs() < 0.1, "{what}, {how}: {one} and {two}, not {outside}");
+        }
+    }
+}
+
+/// So does type, whose outlines take its place.
+#[test]
+fn type_in_a_symbols_compound_shape_keeps_its_shape_mode() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = TextObject::point(Point::new(120.0, 180.0), "HH", CharStyle::default());
+    for r in &mut text.runs {
+        r.style.size = 60.0;
+    }
+    let [outside, one, two] = subtracted_areas(Node::new(NodeId(31), NodeKind::Text(Box::new(text))));
+    assert!(outside < 9_999.0, "{outside}");
+    assert!((one - outside).abs() < 0.1 && (two - outside).abs() < 0.1, "{one} and {two}, not {outside}");
+}
+
+/// The instances in an Intertwine count toward the symbol art of the operation, also when it is in a
+/// symbol: all of them take part with room for exactly their art, and room for one object less is too
+/// little.
+#[test]
+fn the_instances_in_an_intertwine_keep_to_the_symbol_art_of_the_operation() {
+    let members = [30, 31].map(|id| Arc::new(with_effect(instance_of(id, "a"), offset_10())));
+    let woven = Node::new(NodeId(32), NodeKind::Intertwine { children: members.into() });
+    let mut doc = doc_with_nested(&woven);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "a".into(), art: Arc::new(square_at_100()) });
+    for (what, n) in [("outside", woven), ("one", instance_of(6, "one")), ("two", instance_of(6, "two"))] {
+        let (widths, used, spent, _) = object_with_room(&doc, &n, crate::SYMBOL_ART_MAX_NODES);
+        assert_eq!((widths, spent), (vec![120.0; 2], false), "{what}");
+        let (widths, _, spent, _) = object_with_room(&doc, &n, used);
+        assert_eq!((widths.len(), spent), (2, false), "{what}: room for all of it");
+        assert!(object_with_room(&doc, &n, used - 1).2, "{what}: one object too many");
+    }
+}
+
+/// An Intertwine of two 10 pt squares at 0 and 5, the back one raised in `area`.
+fn squares_raised_in(area: Rect) -> Node {
+    let mut back = sq(1, 0.0, Color::BLACK);
+    Arc::make_mut(&mut back).extras_mut().intertwine = Some(Box::new(shapes::rectangle(area)));
+    Node::new(NodeId(32), NodeKind::Intertwine { children: vec![back, sq(2, 5.0, Color::BLACK)] })
+}
+
+/// [`squares_raised_in`] an area that reaches 5 pt past the squares above and below.
+fn raised_squares() -> Node {
+    squares_raised_in(Rect::new(5.0, -5.0, 10.0, 15.0))
+}
+
+/// A compound shape with an Intertwine in a member draws the shapes of its members in a group with an
+/// effect: 10 pt high, scaled to 5, without the raised area, which is 20 pt high.
+#[test]
+fn a_compound_shape_in_a_group_with_an_effect_leaves_raised_areas_out() {
+    let mut shape = Node::group(NodeId(33), vec![Arc::new(Node::group(NodeId(34), vec![Arc::new(raised_squares())]))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let outer = with_effect(Node::group(NodeId(35), vec![Arc::new(shape)]), scaled(50.0));
+    let height = drawn_bounds(&outer).unwrap().height();
+    assert!((height - 5.0).abs() < 1e-6, "{height}");
+}
+
+/// How many clip groups are in `n`, and how many copies of raised members that are marked as such.
+fn clips_and_raised(n: &Node) -> (usize, usize) {
+    let (mut clips, mut raised) = (0, 0);
+    n.walk(&mut |c| {
+        clips += usize::from(c.clips());
+        raised += usize::from(c.extras().raised_copy);
+    });
+    (clips, raised)
+}
+
+/// A Pathfinder operation past its budget draws the members as they are, also the raised one of an
+/// Intertwine: on a group that has a geometry effect too, and for a compound shape in a group with one.
+/// Baked for a document, the copy of the raised member has no mark. Within its budget, the operation
+/// replaces the members.
+#[test]
+fn an_operation_past_its_budget_draws_the_raised_members_of_an_intertwine() {
+    let bars = |n: usize| {
+        let mut g = crossing_bars(n, "pathfinder.divide");
+        g.children_mut().unwrap().push(Arc::new(raised_squares()));
+        g
+    };
+    let compound = |n: usize| {
+        let mut shape = bars(n);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        Node::group(NodeId(35), vec![Arc::new(shape)])
+    };
+    // 130 x 130 bars overlap in more than `PATHFINDER_MAX_OVERLAPS` pairs.
+    for (n, clips) in [(130, 1), (2, 0)] {
+        for (what, g) in [("a Pathfinder group", bars(n)), ("a compound shape", compound(n))] {
+            let g = with_effect(g, scaled(50.0));
+            assert_eq!(clips_and_raised(&evaluate_container(None, &g).unwrap()).0, clips, "{what} of {n} x {n} bars");
+            let baked = crate::bake::bake_art(&mut Document::new(800.0, 800.0), &g).unwrap();
+            assert_eq!(clips_and_raised(&baked), (clips, 0), "{what} of {n} x {n} bars, baked");
+        }
+        // The Intertwine expanded in the document draws and leaves out the same copy.
+        let mut g = bars(n);
+        let woven = Arc::make_mut(g.children_mut().unwrap().last_mut().unwrap());
+        let members = {
+            let _marks = MarkRaised::enter();
+            vectorcraft_doc::intertwine::expand(woven.children().unwrap()).into_iter().map(Arc::new).collect()
+        };
+        woven.kind = NodeKind::Group { children: members, clip: false };
+        crate::settle_raised_copies(&mut g);
+        assert_eq!(clips_and_raised(&g), (1, 1), "{n} x {n} bars, expanded");
+        let g = with_effect(g, scaled(50.0));
+        assert_eq!(clips_and_raised(&evaluate_container(None, &g).unwrap()).0, clips, "{n} x {n} bars, expanded and drawn");
+    }
+}
+
+/// The area that an envelope around a compound shape of `members` clips to.
+fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let mut shape = Node::group(NodeId(41), members);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(shape)],
+        kind: Box::new(warp),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let mut envelope = Node::new(NodeId(42), envelope);
+    envelope.set_clipping_path(true);
+    let (path, rule) = crate::clip_outline(&envelope).unwrap();
+    po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+}
+
+/// Area type in a compound shape in an envelope that clips takes part as its glyphs: subtracted from a
+/// rectangle of the size of its frame, it leaves the rest of it, also when the frame is painted.
+#[test]
+fn a_painted_type_frame_in_a_clipping_envelope_is_no_part_of_its_compound_shape() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let frame = || shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let base = || Arc::new(Node::path(NodeId(40), frame(), black()));
+    let subtracted = |painted: bool| {
+        let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "II", style);
+        text.kind = vectorcraft_doc::TextKind::Area { frame: frame() };
+        if painted {
+            text.type_path_paint = Some(Box::new(black()));
+        }
+        let mut text = Node::new(NodeId(43), NodeKind::Text(Box::new(text)));
+        text.extras_mut().shape_mode = ShapeMode::Subtract;
+        area_clipped_by_bent_shape(vec![base(), Arc::new(text)])
+    };
+    let (whole, painted, plain) = (area_clipped_by_bent_shape(vec![base()]), subtracted(true), subtracted(false));
+    assert!(plain > whole * 0.5 && plain < whole - 50.0, "{plain} of {whole}");
+    assert!((painted - plain).abs() < 1e-6, "{painted}, not {plain}");
+}
+
+/// A clipping path that is an envelope around a compound shape clips to the area the operation leaves,
+/// with a raised member of an Intertwine in it as without one.
+#[test]
+fn an_envelope_around_a_compound_shape_clips_to_the_area_it_leaves() {
+    let base = || Arc::new(Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black()));
+    let clipped = area_clipped_by_bent_shape;
+    let subtracted = |raised: bool| {
+        let mut woven = raised_squares();
+        if !raised {
+            Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = None;
+        }
+        woven.extras_mut().shape_mode = ShapeMode::Subtract;
+        clipped(vec![base(), Arc::new(woven)])
+    };
+    let (whole, with, without) = (clipped(vec![base()]), subtracted(true), subtracted(false));
+    // The two squares cover part of the base.
+    assert!(without > 0.0 && without < whole * 0.9, "{without} of {whole}");
+    assert!((with - without).abs() < 1e-6, "{with}, not {without}");
+}
+
+/// A Pathfinder effect on an envelope that clips does nothing, also when the envelope holds a compound
+/// shape: it clips to that shape and the square beside it, where Subtract would leave the shape alone.
+/// The compound shape in it still subtracts.
+#[test]
+fn a_pathfinder_effect_on_a_clipping_envelope_leaves_its_art_apart() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let clipped = |content: Vec<Arc<Node>>, effects: &[Effect]| {
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content,
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let mut envelope = Node::new(NodeId(42), envelope);
+        envelope.appearance.effects.extend(effects.iter().cloned());
+        envelope.set_clipping_path(true);
+        let (path, rule) = crate::clip_outline(&envelope).unwrap();
+        po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+    };
+    let shape = |mode: ShapeMode| {
+        let mut front = sq(2, 5.0, Color::BLACK);
+        Arc::make_mut(&mut front).extras_mut().shape_mode = mode;
+        let mut shape = Node::group(NodeId(41), vec![sq(1, 0.0, Color::BLACK), front]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        Arc::new(shape)
+    };
+    let subtract = effect("pathfinder.subtract", serde_json::json!({}));
+    let content = |mode| vec![shape(mode), sq(3, 20.0, Color::BLACK)];
+    let without = clipped(content(ShapeMode::Subtract), &[]);
+    let added = clipped(content(ShapeMode::Add), &[]);
+    // Before the bend, the art is 15 pt wide in all, and 25 pt when the shape adds its members.
+    assert!(without > 0.0 && without < added * 0.8, "{without} of {added}");
+    let with = clipped(content(ShapeMode::Subtract), &[subtract]);
+    assert!((with - without).abs() < 1e-6, "{with}, not {without}");
+}
+
+/// With Distort Appearance, a geometry effect of a member of a compound shape bends with the art in a
+/// clipping path as it does in the envelope drawn: the 20 pt square is moved to the middle of the base
+/// first, and then bent there.
+#[test]
+fn an_effect_in_an_envelope_that_clips_bends_with_the_art() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let base = Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), black());
+    let square = Node::path(NodeId(41), shapes::rectangle(Rect::new(0.0, 15.0, 20.0, 35.0)), black());
+    let mut square = with_effect(square, effect("distort.transform", serde_json::json!({"moveH": 90})));
+    square.extras_mut().shape_mode = ShapeMode::Intersect;
+    let mut shape = Node::group(NodeId(42), vec![Arc::new(base), Arc::new(square)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(shape)],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: live::EnvelopeOptions { distort_appearance: true, ..Default::default() },
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let mut envelope = Node::new(NodeId(43), envelope);
+    let drawn = crate::expand_live_deep(None, &envelope);
+    let mut area = None;
+    drawn.walk(&mut |n| {
+        if n.is_compound_shape() {
+            area = compound_shape_area(None, n, None).and_then(|area| area.bounds());
+        }
+    });
+    let want = area.unwrap();
+    envelope.set_clipping_path(true);
+    let (path, _) = crate::clip_outline(&envelope).unwrap();
+    let got = craft_geom::PathData::from_bezpath(&path).bounds().unwrap();
+    let apart = (got.x0 - want.x0).abs() + (got.y0 - want.y0).abs() + (got.x1 - want.x1).abs() + (got.y1 - want.y1).abs();
+    assert!(apart < 1e-3, "{got:?}, not {want:?}");
+}
+
+/// A scaled group and a scaled repeat with an Intertwine give a compound shape the same shapes when a
+/// group with an effect is around that shape as when none is, also when a raised area reaches past the
+/// members on one side.
+#[test]
+fn scaled_members_of_a_compound_shape_are_measured_alike_in_a_group_with_an_effect() {
+    let woven = squares_raised_in(Rect::new(5.0, -15.0, 10.0, 10.0));
+    let group = Node::group(NodeId(34), vec![Arc::new(woven.clone())]);
+    for (what, member) in [("a group", group), ("a repeat", one_cell(woven))] {
+        let mut shape = Node::group(NodeId(33), vec![Arc::new(with_effect(member, scaled(50.0)))]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        let hook = |c: &Node| crate::outline_object(None, c);
+        let alone = compound_shape_area(None, &shape, Some(&hook)).unwrap().bounds().unwrap();
+        assert!((alone.height() - 5.0).abs() < 1e-6, "{what}: {alone:?}");
+        let moved = with_effect(Node::group(NodeId(35), vec![Arc::new(shape)]), effect("distort.transform", serde_json::json!({"moveH": 40})));
+        let inside = drawn_bounds(&moved).unwrap();
+        let want = alone + craft_geom::Vec2::new(40.0, 0.0);
+        assert!((inside.origin() - want.origin()).hypot() < 1e-6 && (inside.height() - 5.0).abs() < 1e-6, "{what}: {inside:?}, not {want:?}");
+    }
+}
+
+/// An Intertwine in a group with an effect, in a repeat or in an envelope also gives its two members
+/// alone, without the copy of the raised one and the area that clips it.
+#[test]
+fn an_intertwine_in_other_art_takes_part_as_its_members() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let woven = raised_squares();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(woven.clone())],
+        kind: Box::new(warp),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let group = with_effect(Node::group(NodeId(33), vec![Arc::new(woven.clone())]), scaled(50.0));
+    for (what, n) in [("a group", group), ("a repeat", one_cell(woven)), ("an envelope", Node::new(NodeId(36), envelope))] {
+        let doc = doc_with_nested(&n);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        for n in [n, instance_of(6, "one"), instance_of(6, "two")] {
+            assert_eq!(member_leaves(Some(&doc), &n, Some(&hook)).len(), 2, "{what}");
+        }
+    }
+}
+
+/// A compound shape that subtracts an Intertwine from a square gives the same shapes in an envelope with a
+/// raised member in the Intertwine as without one, on the canvas and for export. A group that divides
+/// both gives the raised member the overlap, which the other one has without it. The raised area reaches
+/// past the members, over the square.
+#[test]
+fn an_operation_in_an_envelope_takes_raised_areas_only_for_their_order() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let base = Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black());
+    let bent = |operation: &str, raised: bool| {
+        let mut woven = red_under_blue(raised.then_some(Rect::new(4.0, -5.0, 11.0, 15.0)));
+        let mut g = Node::group(NodeId(41), vec![Arc::new(base.clone())]);
+        if operation == "subtract" {
+            woven.extras_mut().shape_mode = ShapeMode::Subtract;
+            g.extras_mut().compound_shape = true;
+            g.appearance = black().into();
+        } else {
+            g = with_effect(g, effect("pathfinder.divide", serde_json::json!({})));
+        }
+        g.children_mut().unwrap().push(Arc::new(woven));
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(g)],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let envelope = Node::new(NodeId(42), envelope);
+        let deep = crate::expand_live_deep(None, &envelope);
+        [crate::expand_live_for_drawing(None, &envelope).remove(0), (*deep.children().unwrap()[0]).clone()]
+    };
+    let outlines = |g: &Node| {
+        let mut out = vec![];
+        for piece in pathfinder_children(None, g, None).unwrap() {
+            piece.walk(&mut |c| out.extend(c.path_data().cloned()));
+        }
+        out
+    };
+    for operation in ["subtract", "divide"] {
+        let (with, without) = (bent(operation, true), bent(operation, false));
+        for (way, (with, without)) in ["canvas", "export"].into_iter().zip(with.iter().zip(&without)) {
+            // The copy stays in the bent art, for effects to measure.
+            assert_eq!((clips_and_raised(with), clips_and_raised(without)), ((1, 1), (0, 0)), "{operation}, {way}");
+            if operation == "subtract" {
+                let want = outlines(without);
+                assert!(!want.is_empty(), "{operation}, {way}");
+                assert_eq!(outlines(with), want, "{operation}, {way}");
+                continue;
+            }
+            let [with, without] = [with, without].map(|g| pathfinder_children(None, g, None).unwrap());
+            let [(red, blue), (red_below, blue_above)] = [&with, &without].map(|p| (area_of(p, RED), area_of(p, BLUE)));
+            assert!(red > 1.5 * red_below && red_below > 0.0, "{operation}, {way}: {red} and {red_below}");
+            assert!((red + blue - red_below - blue_above).abs() < 0.5, "{operation}, {way}: {red}, {blue}, {red_below}, {blue_above}");
+        }
+        let mut settled = with[0].clone();
+        crate::settle_raised_copies(&mut settled);
+        assert_eq!(settled, with[0], "{operation}, in a document");
+    }
+}
+
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const BLUE: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+
+/// An Intertwine of a red 10 pt square at 0 and a blue one at 5 in front of it, the red one raised in
+/// `area`.
+fn red_under_blue(area: Option<Rect>) -> Node {
+    let mut red = sq(1, 0.0, RED);
+    Arc::make_mut(&mut red).extras_mut().intertwine = area.map(|r| Box::new(shapes::rectangle(r)));
+    Node::new(NodeId(32), NodeKind::Intertwine { children: vec![red, sq(2, 5.0, BLUE)] })
+}
+
+/// An area over the upper half of the overlap of [`red_under_blue`], which reaches past both squares.
+const UPPER_HALF: Rect = Rect::new(2.0, -5.0, 20.0, 5.0);
+
+/// The area of the `pieces` filled with `color`, to a thousandth of a square point.
+fn area_of(pieces: &[Arc<Node>], color: Color) -> f64 {
+    let filled = pieces.iter().filter(|n| n.appearance.fill_paint().color() == Some(color));
+    (filled.map(|n| area(n)).sum::<f64>() * 1e3).round() / 1e3
+}
+
+/// The areas of the red and the blue pieces that Pathfinder effect `id` leaves of `members`, and how many
+/// pieces there are.
+fn red_and_blue(doc: &Document, id: &str, members: Vec<Node>) -> (f64, f64, usize) {
+    let hook = |c: &Node| crate::outline_object(Some(doc), c);
+    let g = with_effect(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect()), effect(id, serde_json::json!({})));
+    let pieces = pathfinder_children(Some(doc), &g, Some(&hook)).unwrap();
+    (area_of(&pieces, RED), area_of(&pieces, BLUE), pieces.len())
+}
+
+/// Divide, Trim and Merge give the part of the overlap where the back square is raised its paint, and
+/// Crop does inside the cropping shape: wherever the Intertwine is in the group, in a symbol, and also
+/// once it is expanded among the members of the group.
+#[test]
+fn pathfinder_effects_paint_the_overlap_as_the_raised_square_shows_it() {
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let doc = doc_with_nested(&woven);
+    let group = Node::group(NodeId(33), vec![Arc::new(woven.clone())]);
+    let still = effect("distort.transform", serde_json::json!({"moveH": 0, "copies": 0, "scaleH": 100}));
+    let cases = [
+        ("alone", vec![woven.clone()]),
+        ("in a group", vec![group.clone()]),
+        ("in a group with an effect", vec![with_effect(group, still)]),
+        ("in a repeat", vec![one_cell(woven)]),
+        ("in a symbol", vec![instance_of(6, "one")]),
+        ("in a nested symbol", vec![instance_of(6, "two")]),
+        ("expanded", expanded),
+    ];
+    let crop = Node::path(NodeId(9), shapes::rectangle(Rect::new(2.0, 2.0, 13.0, 8.0)), black());
+    for (what, members) in cases {
+        // The edges of the raised area split neither square outside the overlap.
+        assert_eq!(red_and_blue(&doc, "pathfinder.divide", members.clone()), (75.0, 75.0, 4), "{what}: divide");
+        assert_eq!(red_and_blue(&doc, "pathfinder.trim", members.clone()), (75.0, 75.0, 2), "{what}: trim");
+        assert_eq!(red_and_blue(&doc, "pathfinder.merge", members.clone()), (75.0, 75.0, 2), "{what}: merge");
+        let mut cropped = members;
+        cropped.push(crop.clone());
+        assert_eq!(red_and_blue(&doc, "pathfinder.crop", cropped), (33.0, 33.0, 2), "{what}: crop");
+    }
+}
+
+/// A layer with a Pathfinder effect follows the raised areas of an Intertwine in it as a group does.
+#[test]
+fn a_layer_follows_the_raised_areas_of_an_intertwine() {
+    for (id, pieces) in [("pathfinder.divide", 4), ("pathfinder.trim", 2), ("pathfinder.merge", 2)] {
+        let mut layer = with_effect(Node::layer(NodeId(10), "Layer", vectorcraft_doc::LayerColor::Preset(0)), effect(id, serde_json::json!({})));
+        layer.children_mut().unwrap().push(Arc::new(red_under_blue(Some(UPPER_HALF))));
+        let out = pathfinder_children(None, &layer, None).unwrap();
+        assert_eq!((area_of(&out, RED), area_of(&out, BLUE), out.len()), (75.0, 75.0, pieces), "{id}");
+    }
+}
+
+/// Where two members are raised over a third, the one of the higher tier is in front, whichever is
+/// further back in the stacking order.
+#[test]
+fn trim_puts_the_member_of_the_higher_tier_in_front() {
+    let doc = Document::new(100.0, 100.0);
+    let [left, upper] = [Rect::new(-1.0, -1.0, 5.0, 11.0), Rect::new(-1.0, -1.0, 11.0, 5.0)].map(shapes::rectangle);
+    for (red_above, want) in [(true, (50.0, 25.0, 3)), (false, (25.0, 50.0, 3))] {
+        let (mut red, mut blue) = (sq(1, 0.0, RED), sq(2, 0.0, BLUE));
+        let (low, high) = if red_above { (&mut blue, &mut red) } else { (&mut red, &mut blue) };
+        // The lower tier is raised in the left half and the higher one in the upper half.
+        Arc::make_mut(low).extras_mut().intertwine = Some(Box::new(left.clone()));
+        Arc::make_mut(high).extras_mut().intertwine_tiers = vec![upper.clone()];
+        let woven = Node::new(NodeId(32), NodeKind::Intertwine { children: vec![red, blue, sq(3, 0.0, Color::BLACK)] });
+        assert_eq!(red_and_blue(&doc, "pathfinder.trim", vec![woven]), want, "red above: {red_above}");
+    }
+}
+
+/// An Intertwine with nothing raised gives every Pathfinder effect exactly what a plain group of its
+/// members gives, and so do raised areas with the effects that take each member as one shape or draw
+/// only outlines.
+#[test]
+fn raised_areas_change_only_the_effects_that_paint_by_order() {
+    let run = |id: &str, member: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member), sq(4, 7.0, Color::BLACK)]), effect(id, serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap()
+    };
+    let mut same = vec![];
+    for id in PATHFINDER_EFFECTS.map(|(id, _, _)| id).into_iter().chain([crate::trap::TRAP]) {
+        let plain = run(id, Node::group(NodeId(32), red_under_blue(None).children().unwrap().clone()));
+        if id == crate::trap::TRAP {
+            // Trap keeps the members as they are, below its traps.
+            assert_eq!(run(id, red_under_blue(None))[2..], plain[2..], "{id}");
+            continue;
+        }
+        assert_eq!(run(id, red_under_blue(None)), plain, "{id}");
+        if run(id, red_under_blue(Some(UPPER_HALF))) == plain {
+            same.push(id.trim_start_matches("pathfinder."));
+        }
+    }
+    // Hard Mix gives the same colors in any order.
+    assert_eq!(same, ["add", "intersect", "exclude", "subtract", "minusBack", "outline", "hardMix"]);
+}
+
+/// The pieces of a raised member have its opacity and blend mode in the raised area too, also those of
+/// Hard Mix.
+#[test]
+fn a_raised_piece_has_the_transparency_of_its_member() {
+    let mut woven = red_under_blue(Some(UPPER_HALF));
+    let red = Arc::make_mut(&mut woven.children_mut().unwrap()[0]);
+    (red.opacity, red.blend) = (0.5, BlendMode::Multiply);
+    for id in ["pathfinder.divide", "pathfinder.trim", "pathfinder.hardMix"] {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(woven.clone())]), effect(id, serde_json::json!({})));
+        let pieces = pathfinder_children(None, &g, None).unwrap();
+        let clear: f64 = pieces.iter().filter(|n| (n.opacity, n.blend) == (0.5, BlendMode::Multiply)).map(|n| area(n)).sum();
+        assert!((clear - 75.0).abs() < 1e-6, "{id}: {clear}");
+    }
+}
+
+/// Soft Mix mixes the color of the raised square over that of the other one where it is in front.
+#[test]
+fn soft_mix_mixes_in_the_order_that_shows() {
+    let params = serde_json::json!({"mixingRate": 25.0});
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(red_under_blue(Some(UPPER_HALF)))]), effect("pathfinder.softMix", params));
+    let pieces = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(pieces.len(), 4);
+    for (what, shade) in [("blue over red", Color::cmyk(0.25, 0.75, 0.75, 0.0)), ("red over blue", Color::cmyk(0.75, 0.25, 0.25, 0.0))] {
+        assert_eq!(area_of(&pieces, shade), 25.0, "{what}: {pieces:?}");
+    }
+}
+
+/// Trap makes its strips along the edges that show: where the yellow square is raised, inside the blue
+/// one along the yellow one's far edge.
+#[test]
+fn trap_follows_the_edges_that_show() {
+    let far_edge = |area: Option<Rect>| {
+        let mut woven = red_under_blue(area);
+        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        Arc::make_mut(&mut woven.children_mut().unwrap()[0]).appearance = Appearance::basic(yellow, Paint::None, 0.0).into();
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(woven)]), effect(crate::trap::TRAP, serde_json::json!({"thickness": 1.0})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_eq!(out.len(), 2, "the Intertwine and one trap");
+        out[1].geometric_bounds().unwrap().x1
+    };
+    let (raised, plain) = (far_edge(Some(UPPER_HALF)), far_edge(None));
+    assert!((raised - 11.0).abs() < 0.02 && (plain - 6.0).abs() < 0.02, "{raised} and {plain}");
+}
+
+/// The segments of raised areas count against the budget of an operation before it runs. Past it, the
+/// operation takes the members in their stacking order.
+#[test]
+fn raised_areas_count_against_the_budget_of_an_operation() {
+    // A closed polygon of `n` segments over the upper half of the overlap.
+    let around = |n: usize| {
+        let at = |i: usize| std::f64::consts::TAU * i as f64 / n as f64;
+        let points = (0..n).map(|i| Point::new(7.5 + 9.0 * at(i).cos(), -4.0 + 9.0 * at(i).sin()));
+        PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] }
+    };
+    // Each square has four segments.
+    for (segments, fits) in [(PATHFINDER_MAX_SEGMENTS - 8, true), (PATHFINDER_MAX_SEGMENTS - 7, false)] {
+        let mut woven = red_under_blue(None);
+        Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = Some(Box::new(around(segments)));
+        let mut found = Leaves::default();
+        woven_leaves(None, &woven, None, &SymbolNodes::default(), &mut found);
+        assert_eq!((found.shapes.len(), found.weaves.len()), (2, 1), "{segments} segments");
+        assert_eq!(woven_within_budget(&found.shapes, &found.weaves), fits, "{segments} segments");
+        assert_eq!(fitting_weaves(found.shapes.iter(), found.weaves).unwrap().len(), usize::from(fits), "{segments} segments");
+        if !fits {
+            assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", vec![woven]), (50.0, 100.0, 3));
+        }
+    }
+}
+
+/// The marked copy of a raised symbol instance that has an effect of its own takes the art drawn for
+/// the instance, which counts once in the allowance for symbol art.
+#[test]
+fn a_raised_instance_with_an_effect_is_drawn_once() {
+    let doc = doc_with_nested(&sq(1, 0.0, RED));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+    symbol.extras_mut().intertwine = Some(Box::new(shapes::rectangle(UPPER_HALF)));
+    let art = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), sq(2, 5.0, BLUE)])
+    };
+    assert_eq!(art.len(), 3, "two members and a copy");
+    let drawn = |children: &[Node]| {
+        let nodes = SymbolNodes::default();
+        let mut group = Node::group(NodeId(10), children.iter().cloned().map(Arc::new).collect());
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        (nodes.left(), group.children().unwrap().clone())
+    };
+    let (left, members) = drawn(&art[..2]);
+    assert!(matches!(members[0].kind, NodeKind::Group { .. }), "the instance is drawn");
+    let (left_with_copy, all) = drawn(&art);
+    assert_eq!(left_with_copy, left);
+    assert_eq!(all[..2], members[..]);
+    assert_eq!(all[2].children().unwrap()[1], members[0]);
+}
+
+/// Past the allowance for the art of raised copies, a plain member beside the instance keeps its stacking
+/// order as well.
+#[test]
+fn past_the_allowance_no_member_of_the_group_is_raised() {
+    let doc = doc_with_nested(&sq(1, 0.0, RED));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+    symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF)];
+    let mut plain = sq(3, 2.0, BLUE);
+    Arc::make_mut(&mut plain).extras_mut().intertwine = Some(Box::new(shapes::rectangle(UPPER_HALF)));
+    let art = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), plain, sq(2, 5.0, BLUE)])
+    };
+    assert_eq!(art.len(), 5, "three members and two copies");
+    for (room, raised) in [(true, 2), (false, 0)] {
+        let nodes = SymbolNodes::default();
+        assert!(nodes.charge_copies(if room { 0 } else { crate::SYMBOL_ART_MAX_NODES }));
+        let mut group = Node::group(NodeId(10), art.iter().cloned().map(Arc::new).collect());
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let mut found = Leaves::default();
+        leaves_of_each(Some(&doc), group.children().unwrap(), Some(&hook), &nodes, &mut found);
+        assert_eq!(found.shapes.len(), 3, "room: {room}");
+        assert_eq!(found.weaves.iter().map(|w| w.raised.len()).sum::<usize>(), raised, "room: {room}");
+    }
+}
+
+/// An effect that paints by the order of its members is incomplete once the areas of their marked copies
+/// are left out for a limit. One that does not use those areas is whole, and so is one over a live
+/// Intertwine, which has no such copies.
+#[test]
+fn an_effect_without_its_raised_areas_is_incomplete() {
+    let doc = Document::new(100.0, 100.0);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let live = [woven];
+    let whole = |id: &str, members: &[Node], compared: usize| {
+        let g = Node::group(NodeId(10), members.iter().cloned().map(Arc::new).collect());
+        let g = with_effect(g, effect(id, serde_json::json!({})));
+        let nodes = SymbolNodes::default();
+        nodes.compared.set(compared);
+        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_ok())
+    };
+    for id in ["pathfinder.divide", crate::trap::TRAP] {
+        assert_eq!(whole(id, &expanded, 0), Ok(true), "{id}");
+        assert_eq!(whole(id, &expanded, usize::MAX), Err(crate::IncompleteEffect), "{id}");
+        assert_eq!(whole(id, &live, usize::MAX), Ok(true), "{id}");
+    }
+    assert_eq!(whole("pathfinder.add", &expanded, usize::MAX), Ok(true));
+}
+
+/// The art drawn for a raised instance counts once more for each of its copies, with its anchors. Past the
+/// allowance for them no copy takes the art, and the members keep their stacking order while the operation
+/// still runs.
+#[test]
+fn the_art_of_many_raised_copies_of_an_instance_is_limited() {
+    const ANCHORS: usize = 30_000;
+    let turn = |i: usize| std::f64::consts::TAU * i as f64 / ANCHORS as f64;
+    let points = (0..ANCHORS).map(|i| Point::new(5.0 + 5.0 * turn(i).cos(), 5.0 + 5.0 * turn(i).sin()));
+    let path = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] };
+    let doc = doc_with_nested(&Node::path(NodeId(1), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0)));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (copies, given) in [(8, 8), (9, 0)] {
+        let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+        symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF); copies];
+        let art = {
+            let _marks = MarkRaised::enter();
+            vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), sq(2, 5.0, BLUE)])
+        };
+        let mut group = Node::group(NodeId(10), art.into_iter().map(Arc::new).collect());
+        let nodes = SymbolNodes::default();
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let members = group.children().unwrap();
+        assert_eq!(members.len(), 2 + copies);
+        let shared = members[2..].iter().filter(|c| Arc::ptr_eq(&c.children().unwrap()[1], &members[0])).count();
+        assert_eq!(shared, given, "{copies} copies");
+        let size = objects_and_anchors(&members[0]);
+        assert!(size > ANCHORS as u64 && 8 * size <= crate::SYMBOL_ART_MAX_NODES && 9 * size > crate::SYMBOL_ART_MAX_NODES, "{size}");
+        assert_eq!((nodes.refused_copies(), nodes.spent()), (given == 0, false), "{copies} copies");
+        let mut found = Leaves::default();
+        leaves_of_each(Some(&doc), members, Some(&hook), &nodes, &mut found);
+        let raised: usize = found.weaves.iter().map(|w| w.raised.len()).sum();
+        assert_eq!((found.shapes.len(), raised, found.unraised), (2, given, given == 0), "{copies} copies");
+        if given > 0 {
+            // The count holds the art of each copy, and nothing more.
+            assert!(nodes.charge_copies(crate::SYMBOL_ART_MAX_NODES - 8 * size));
+        }
+        assert!(!nodes.charge_copies(1), "{copies} copies");
+    }
+}
+
+/// An Intertwine takes part as its members in their stacking order, without the area where one is
+/// raised, and its opacity and blend mode reach them, in a symbol as well.
+#[test]
+fn an_intertwine_takes_part_as_its_members_with_its_transparency() {
+    let mut woven = raised_squares();
+    (woven.opacity, woven.blend) = (0.5, BlendMode::Multiply);
+    let doc = doc_with_nested(&woven);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (what, n) in [("outside", woven), ("one", instance_of(6, "one")), ("two", instance_of(6, "two"))] {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        let looks: Vec<_> = leaves.iter().map(|l| (l.geometric_bounds().unwrap().x0, l.opacity, l.blend)).collect();
+        assert_eq!(looks, [(0.0, 0.5, BlendMode::Multiply), (5.0, 0.5, BlendMode::Multiply)], "{what}");
+    }
+}
+
+/// The geometry effects of an Intertwine itself reshape its members before the operation, and its
+/// opacity reaches each of them once, without the area where one is raised, in a symbol as well.
+#[test]
+fn an_intertwine_with_an_effect_takes_part_as_its_reshaped_members() {
+    let mut woven = with_effect(raised_squares(), effect("distort.transform", serde_json::json!({"moveH": 40})));
+    woven.opacity = 0.5;
+    let doc = doc_with_nested(&woven);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (what, n) in [("outside", woven), ("one", instance_of(6, "one")), ("two", instance_of(6, "two"))] {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        let boxes: Vec<_> = leaves.iter().map(|l| (l.geometric_bounds().unwrap(), l.opacity)).collect();
+        let want = [40.0, 45.0].map(|x| (Rect::new(x, 0.0, x + 10.0, 10.0), 0.5));
+        assert_eq!(boxes, want, "{what}");
     }
 }
 
@@ -6066,8 +7482,78 @@ fn a_reshaped_group_with_an_empty_nested_operation_takes_part_without_area() {
     assert_eq!(combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(moved)], "pathfinder.intersect"), (0.0, None));
 }
 
-/// So does a path whose fill an inward Offset Path effect removes before a Transform effect with Scale
-/// Strokes & Effects, in a group with an effect.
+/// A group with an Intertwine takes part without area where the same group of the plain members does:
+/// when its effect leaves nothing of them, and when a nested operation on a member leaves nothing. An
+/// Intertwine without geometry takes no part.
+#[test]
+fn an_intertwine_that_effects_leave_nothing_of_takes_part_without_area() {
+    let intertwine = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(32), NodeKind::Intertwine { children: members }));
+    let group = |member: Arc<Node>, e: Effect| Arc::new(with_effect(Node::group(NodeId(33), vec![member]), e));
+    let inset = || effect("path.offsetPath", serde_json::json!({"offset": -10}));
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 20}));
+    let nested = Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    let nested = Arc::new(with_effect(nested, effect("pathfinder.intersect", serde_json::json!({}))));
+    let point_free = Arc::new(Node::path(NodeId(1), PathData::default(), black()));
+    for (what, member, want) in [
+        ("inset", group(Arc::new(raised_squares()), inset()), 0.0),
+        ("a nested operation", group(intertwine(vec![nested]), moved()), 0.0),
+        ("no geometry", group(intertwine(vec![point_free]), inset()), 100.0),
+    ] {
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), member], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "{what}: {got}, not {want}");
+    }
+}
+
+/// The marked copy of a raised member alone is no geometry for a nested operation: the group takes no
+/// part. Without its mark, the copy is a clip group whose shapes take part.
+#[test]
+fn a_nested_operation_on_a_marked_copy_alone_takes_no_part() {
+    for (marked, want) in [(true, 100.0), (false, 0.0)] {
+        let members = vec![sq(1, 20.0, Color::BLACK), sq(2, 20.0, Color::BLACK)];
+        let mut copy = Node::new(NodeId(0), NodeKind::Group { children: members, clip: true });
+        copy.extras_mut().raised_copy = marked;
+        let nested = Node::group(NodeId(11), vec![Arc::new(copy)]);
+        let nested = with_effect(nested, effect("pathfinder.subtract", serde_json::json!({})));
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(nested)], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "marked {marked}: {got}, not {want}");
+    }
+}
+
+/// So is one that holds an operation, in a group with a geometry effect: the group takes no part, although
+/// the operation in the copy has geometry. Without its mark, the shapes of the copy take part.
+#[test]
+fn an_operation_in_a_marked_copy_gives_a_group_with_an_effect_no_part() {
+    for (marked, want) in [(true, 100.0), (false, 0.0)] {
+        let nested = Node::group(NodeId(11), vec![sq(1, 20.0, Color::BLACK), sq(2, 40.0, Color::BLACK)]);
+        let nested = with_effect(nested, effect("pathfinder.intersect", serde_json::json!({})));
+        let mut copy = Node::new(NodeId(0), NodeKind::Group { children: vec![sq(4, 20.0, Color::BLACK), Arc::new(nested)], clip: true });
+        copy.extras_mut().raised_copy = marked;
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 20}));
+        let group = with_effect(Node::group(NodeId(12), vec![Arc::new(copy)]), moved);
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(group)], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "marked {marked}: {got}, not {want}");
+    }
+}
+
+/// A Pathfinder effect of a live object's own does nothing to its art in an operation around it, alone
+/// and beside a geometry effect: a blend of five 100 square pt squares takes part as all of them.
+#[test]
+fn a_live_objects_own_pathfinder_effect_leaves_its_art_whole_in_an_operation() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for moved in [false, true] {
+        let children = vec![sq(1, 0.0, Color::BLACK), sq(2, 40.0, Color::BLACK), sq(3, 80.0, Color::BLACK)];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut blend = with_effect(Node::new(NodeId(5), NodeKind::Blend { children, spec }), effect("pathfinder.subtract", serde_json::json!({})));
+        if moved {
+            blend = with_effect(blend, effect("distort.transform", serde_json::json!({"moveH": 5})));
+        }
+        let (got, _) = combined(vec![sq(4, 200.0, Color::BLACK), Arc::new(blend)], "pathfinder.add");
+        assert!((got - 600.0).abs() < 0.1, "moved {moved}: {got}");
+    }
+}
+
+/// A path whose fill an inward Offset Path effect removes before a Transform effect with Scale
+/// Strokes & Effects takes part without area too, in a group with an effect.
 #[test]
 fn a_fill_emptied_before_its_transform_takes_part_without_area() {
     let moved = |strokes: bool| effect("distort.transform", serde_json::json!({"moveH": 1, "strokes": strokes}));
@@ -6313,6 +7799,125 @@ fn a_collapsed_member_with_point_free_leaves_takes_part_without_area() {
     let point_free = Arc::new(Node::group(NodeId(12), vec![empty(2), empty(3)]));
     let (got, _) = combined(vec![square(), point_free], "pathfinder.intersect");
     assert!((got - 100.0).abs() < 0.01, "{got}");
+}
+
+/// A member of a compound shape that only has paths without points takes no part, alone or in an
+/// Intertwine. One that its effect shrinks to nothing takes part without area, and so does a compound
+/// shape whose members leave none.
+#[test]
+fn a_member_without_points_takes_no_part_in_a_compound_shape() {
+    let empty = || Arc::new(Node::path(NodeId(2), PathData::default(), black()));
+    let woven = |member| Arc::new(Node::new(NodeId(11), NodeKind::Intertwine { children: vec![member] }));
+    let gone = sq_with_fill_effect(2, 0.0, effect("path.offsetPath", serde_json::json!({"offset": -10})));
+    let gone = Arc::new(with_effect(Node::group(NodeId(12), vec![gone]), effect("pathfinder.add", serde_json::json!({}))));
+    let shape_of = |mut front: Arc<Node>| {
+        Arc::make_mut(&mut front).extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(13), vec![sq(14, 0.0, Color::BLACK), front]);
+        shape.extras_mut().compound_shape = true;
+        Arc::new(shape)
+    };
+    for (what, mut member, want) in [
+        ("a path", empty(), 100.0),
+        ("an Intertwine", woven(empty()), 100.0),
+        ("an Intertwine shrunk to nothing", woven(gone), 0.0),
+        ("a compound shape without area", shape_of(sq(15, 50.0, Color::BLACK)), 0.0),
+        ("a compound shape beside a path without points", shape_of(empty()), 100.0),
+    ] {
+        Arc::make_mut(&mut member).extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), member]);
+        shape.extras_mut().compound_shape = true;
+        let got = po::area(&compound_shape_area(None, &shape, None).unwrap(), FillRule::NonZero).abs();
+        assert!((got - want).abs() < 0.01, "{what}: {got}, not {want}");
+    }
+}
+
+/// A symbol instance whose art has no points takes no part in a compound shape. A bounded placement is
+/// charged for that art once, and not again for the look at whether it had geometry, for an instance
+/// with an effect of its own too.
+#[test]
+fn a_member_without_points_is_charged_to_a_placement_once() {
+    use vectorcraft_doc::live::with_placement_work;
+
+    let doc = doc_with_symbols(vec![("s", Node::path(NodeId(1), PathData::default(), black()))]);
+    let outline = |n: &Node| crate::live::outline_object(Some(&doc), n);
+    let hook = Some(&outline as OutlineHook);
+    let cost = |evaluate: &dyn Fn()| {
+        let mut left = 1000;
+        let made = with_placement_work(&mut left, || {
+            evaluate();
+            ((), 0)
+        });
+        assert!(made.is_some(), "there is room");
+        1000 - left
+    };
+    let moved = with_effect(instance_of(2, "s"), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    for (what, mut member) in [("an instance", instance_of(2, "s")), ("an instance with an effect", moved)] {
+        let nodes = SymbolNodes::default;
+        let once = cost(&|| {
+            instance_as_drawn(Some(&doc), &member, &outline, &nodes()).expect("the instance has art");
+        });
+        assert!(once > 0, "{what}: the art is charged");
+        let taken = cost(&|| leaves(Some(&doc), &member, hook, &nodes(), &mut vec![]));
+        assert_eq!(taken, once, "{what}: the member alone");
+        member.extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(10), vec![sq(3, 0.0, Color::BLACK), Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        let mut left = once;
+        let made = with_placement_work(&mut left, || (compound_shape_area(Some(&doc), &shape, hook), 0));
+        let (area, _) = made.unwrap_or_else(|| panic!("{what}: room for the art once is enough"));
+        assert!((po::area(&area.unwrap(), FillRule::NonZero).abs() - 100.0).abs() < 0.01, "{what}: it takes no part");
+    }
+}
+
+/// A compound shape with an effect of its own that takes part in an operation inside a group with an
+/// effect charges a bounded placement for its symbol art once. When its area is empty, the look at
+/// whether it had geometry charges nothing more.
+#[test]
+fn an_empty_compound_shape_operand_is_charged_to_a_placement_once() {
+    use vectorcraft_doc::live::with_placement_work;
+
+    let doc = doc_with_symbols(vec![("s", Node::path(NodeId(1), PathData::default(), black()))]);
+    let mut shape = Node::group(NodeId(10), vec![Arc::new(instance_of(2, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    let shape = with_effect(shape, effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let cost = |evaluate: &dyn Fn()| {
+        let mut left = 1000;
+        let made = with_placement_work(&mut left, || {
+            evaluate();
+            ((), 0)
+        });
+        assert!(made.is_some(), "there is room");
+        1000 - left
+    };
+    let once = cost(&|| {
+        let area = compound_shape_area(Some(&doc), &shape, Some(&|n: &Node| member_art(Some(&doc), n)));
+        assert!(area.is_some_and(|area| area.is_empty()), "the shape has no area");
+    });
+    assert!(once > 0, "the art is charged");
+    let taken = cost(&|| {
+        let _operand = OperandArt::enter();
+        let art = compound_shape_operand(Some(&doc), &shape).expect("the shape takes part");
+        assert!(art.children().is_some_and(|ch| ch.is_empty()) && !art.extras().drawn_object, "without an area or a mark");
+    });
+    assert_eq!(taken, once, "the art is charged once");
+}
+
+/// Once a compound shape has no room left for symbol art, it places no more of it to look at whether a
+/// member had geometry, and it has no area.
+#[test]
+fn a_compound_shape_past_its_symbol_art_places_no_more_of_it() {
+    let calls = std::cell::Cell::new(0);
+    let hook = |_: &Node| {
+        calls.set(calls.get() + 1);
+        Some(Node::path(NodeId(4), PathData::default(), black()))
+    };
+    let mut shape = Node::group(NodeId(10), (1..=3).map(|id| Arc::new(instance_of(id, "s"))).collect());
+    shape.extras_mut().compound_shape = true;
+    let nodes = SymbolNodes::default();
+    nodes.restart_with(0);
+    let area = compound_shape_area_in(None, &shape, Some(&hook), &nodes);
+    assert!(area.is_err() && nodes.spent());
+    assert_eq!(calls.get(), 1, "only the first instance is placed, which spends the room");
 }
 
 /// A fill whose Transform copies each carry a shadow keeps both effects on the result.
@@ -7979,6 +9584,28 @@ fn an_instance_with_its_own_effect_in_a_clipping_path_is_no_leaf() {
     let mut region = Node::group(NodeId(1), vec![sq(2, 0.0, red), Arc::new(instance)]);
     region.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
     let mut clipped = Node::group(NodeId(4), vec![Arc::new(region), sq(5, 5.0, red)]);
+    clipped.set_clips(true);
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    let leaves = member_leaves(Some(&doc), &clipped, Some(&hook));
+    let widths: Vec<_> = leaves.iter().filter_map(|l| l.geometric_bounds()).map(|b| b.width()).collect();
+    assert_eq!(widths.len(), 2, "the square that clips and the one it clips: {widths:?}");
+    assert!(widths.iter().all(|w| *w < 25.0), "{widths:?}");
+}
+
+/// The same instance as a member of an Intertwine in that group takes no part either, while the other
+/// member does.
+#[test]
+fn an_instance_with_its_own_effect_in_an_intertwine_in_a_clipping_path_is_no_leaf() {
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), look);
+    let mut doc = Document::new(100.0, 100.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+    let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true });
+    let intertwine = Node::new(NodeId(6), NodeKind::Intertwine { children: vec![sq(2, 0.0, Color::BLACK), Arc::new(instance)] });
+    let mut region = Node::group(NodeId(1), vec![Arc::new(intertwine)]);
+    region.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let mut clipped = Node::group(NodeId(4), vec![Arc::new(region), sq(5, 5.0, Color::BLACK)]);
     clipped.set_clips(true);
     let hook = |n: &Node| crate::outline_object(Some(&doc), n);
     let leaves = member_leaves(Some(&doc), &clipped, Some(&hook));

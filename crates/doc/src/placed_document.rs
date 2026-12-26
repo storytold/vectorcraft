@@ -3331,6 +3331,55 @@ mod tests {
         assert!(matches!(framed.children().unwrap()[0].kind, NodeKind::Path { .. }), "a hidden clipping path becomes its frame");
     }
 
+    /// In a clipping path with a Pathfinder effect, the copy of a raised placed document becomes the frame
+    /// that the placed document becomes, so the operation still finds the member it is drawn from. That
+    /// holds for a live Intertwine and for one that was expanded. Without the mark, the art that a clip
+    /// group clips stays.
+    #[test]
+    fn the_copy_of_a_raised_placed_document_becomes_its_frame_too() {
+        let mut raised = small_art("clip-frame-raised", 2, 0.0);
+        raised.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(Rect::new(50.0, 0.0, 100.0, 60.0))));
+        let front = Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(50.0, 0.0, 120.0, 60.0)), Appearance::default_art());
+        let members = vec![Arc::new(raised), Arc::new(front)];
+        let holder = |children: Vec<Arc<Node>>| {
+            let mut n = Node::group(NodeId(4), children);
+            n.appearance.effects.push(crate::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+            n
+        };
+        let expanded = || {
+            let _marks = crate::intertwine::MarkRaised::enter();
+            crate::intertwine::expand(&members).into_iter().map(Arc::new).collect::<Vec<_>>()
+        };
+        let copies = |art: &[Arc<Node>]| {
+            let runs = crate::intertwine::raised_runs(art, &std::cell::Cell::new(0));
+            runs.into_iter().flat_map(|r| r.copies).collect::<Vec<_>>()
+        };
+        let holds_placed = |n: &Node| {
+            let mut found = false;
+            n.walk(&mut |n| found |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+            found
+        };
+        let live = holder(vec![Arc::new(Node::new(NodeId(5), NodeKind::Intertwine { children: members.clone() }))]);
+        let framed = live.with_placed_frames(None).unwrap();
+        let group = &framed.children().unwrap()[0];
+        assert!(!holds_placed(&framed), "live: every placed document is a frame");
+        assert_eq!(copies(group.children().unwrap()), [(2, 0)], "live");
+
+        let plain = holder(expanded());
+        let framed = plain.with_placed_frames(None).unwrap();
+        assert!(!holds_placed(&framed), "expanded: every placed document is a frame");
+        assert_eq!(copies(framed.children().unwrap()), [(2, 0)], "expanded");
+        // In an envelope the art stays, clipped to its frame, in the member and in the copy.
+        let framed = plain.with_framed_placed_art().unwrap();
+        assert!(framed.children().unwrap()[0].clips(), "the member is clipped to its frame");
+        assert_eq!(copies(framed.children().unwrap()), [(2, 0)], "with its art");
+
+        let mut unmarked = expanded();
+        Arc::make_mut(&mut unmarked[2]).extras_mut().raised_copy = false;
+        let framed = holder(unmarked).with_placed_frames(None).unwrap();
+        assert!(!holds_placed(&framed.children().unwrap()[0]) && holds_placed(&framed.children().unwrap()[2]), "a plain clip group");
+    }
+
     #[test]
     fn mounted_aliases_share_reads_and_draw_after_cache_eviction() {
         let mut doc = Document::new(100.0, 100.0);

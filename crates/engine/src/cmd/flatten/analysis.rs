@@ -489,6 +489,7 @@ impl Scratch {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
         self.faces = Faces::around(source, root);
+        let _marks = crate::cmd::intertwine::marks_around(source, root);
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
@@ -576,7 +577,7 @@ impl Scratch {
     /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
     /// past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
-        use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
+        use vectorcraft_doc::live::{expanded_group_charged, generation_refusals};
 
         let xf = self.placed_xf;
         let effect_scale = effects::effect_reach(xf);
@@ -622,15 +623,7 @@ impl Scratch {
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
         if self.clipping {
-            let hooks = Hooks {
-                outline: effects::text_outliner(),
-                symbols: Some(doc),
-                clipping: true,
-                visible_appearance_only: true,
-                without_masks: true,
-                ..Default::default()
-            };
-            let art = expanded_group_charged(n, hooks, &mut left);
+            let art = expanded_group_charged(n, effects::clip_region_hooks(Some(doc)), &mut left);
             self.symbol_nodes_left = left as u64;
             return art.and_then(|(art, _)| finish(self, art, BTreeSet::new()));
         }
@@ -1114,6 +1107,8 @@ impl Scratch {
                     carried.appearance.effects = distortion;
                     effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
                 }
+                // As in [`instance_group`].
+                effects::settle_raised_copies(&mut carried);
                 Some(carried)
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
@@ -1180,6 +1175,8 @@ impl Scratch {
             // clipping path itself or paints in the region.
             let region_used = !clips_nothing || ch.iter().any(|c| c.visible);
             let mut unused_refused = false;
+            // The art made for a member stays marked for the operation, which takes its shapes later.
+            let _marks = effects::holds_pathfinder(&m).then(vectorcraft_doc::intertwine::MarkRaised::enter);
             let mut children: Vec<Arc<Node>> = ch
                 .iter()
                 .enumerate()
@@ -1564,7 +1561,12 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(d, n, g, false))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| {
+        let mut g = carry(d, n, g, false);
+        // The effects of `n` count: under a hidden Pathfinder effect the copies stay marked.
+        effects::settle_raised_copies(&mut g);
+        g
+    })
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
@@ -1657,6 +1659,7 @@ pub(super) fn draws_faces(n: &Node) -> bool {
 /// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
     with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
+        effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         g.take_text_wrap(n);
         g
@@ -2076,6 +2079,7 @@ fn outline_text_as(
     finish: &dyn Fn(&mut Node),
 ) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let _marks = crate::cmd::intertwine::marks_around(d, id);
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
     let piece = |d: &mut Document, n: &Node| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces) } else { None };
     if let Clips::Holder(holder) = clips
@@ -3862,6 +3866,42 @@ mod tests {
         let made = instance_group(&d, &n).unwrap();
         assert_eq!(made.appearance.effects, [hidden]);
         assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
+    }
+
+    /// The art of a symbol keeps the marks on the copies of raised members. The group that stands for an
+    /// instance of it, or for a repeat of such art, keeps them under a hidden Pathfinder effect, which can
+    /// be shown again, and loses them without one.
+    #[test]
+    fn the_art_under_a_hidden_pathfinder_effect_keeps_the_marks_of_raised_copies() {
+        use serde_json::json;
+        use vectorcraft_doc::{RepeatSpec, Symbol};
+
+        let mut d = Document::new(200.0, 200.0);
+        let member = black_square(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0));
+        let area = black_square(&mut d, Rect::new(60.0, 50.0, 80.0, 70.0));
+        let mut copy = Node::group(d.alloc_id(), vec![Arc::new(area), Arc::new(member.clone())]);
+        copy.set_clips(true);
+        copy.extras_mut().raised_copy = true;
+        let art = vec![Arc::new(member), Arc::new(copy)];
+        let symbol = Node::group(d.alloc_id(), art.clone());
+        d.symbols.push(Symbol { name: "Raised".into(), dynamic: false, art: Arc::new(symbol) });
+        let instance = instance(&mut d, "Raised");
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(art, 5.0, 5.0)));
+        let marks = |n: &Node| {
+            let mut found = 0;
+            n.walk(&mut |c| found += usize::from(c.extras().raised_copy));
+            found
+        };
+        let hidden = |n: &Node| {
+            let mut n = n.clone();
+            n.appearance.effects = vec![Effect { id: "pathfinder.divide".into(), params: json!({}), visible: false }];
+            n
+        };
+        assert_eq!(marks(&instance_group(&d, &hidden(&instance)).unwrap()), 1, "an instance with a hidden effect");
+        assert_eq!(marks(&instance_group(&d, &instance).unwrap()), 0, "a plain instance");
+        let mut sc = Scratch::new(d, Default::default());
+        assert!(marks(&sc.plain(&hidden(&repeat))) > 0, "a repeat with a hidden effect");
+        assert_eq!(marks(&sc.plain(&repeat)), 0, "a plain repeat");
     }
 
     fn drawn_paths(n: &Node) -> Vec<craft_geom::PathData> {

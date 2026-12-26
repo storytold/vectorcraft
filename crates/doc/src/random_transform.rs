@@ -176,6 +176,15 @@ pub fn settle_own(n: &mut Node) {
     }
 }
 
+/// `n` after [`settle_own`], when that changes it.
+pub(crate) fn settled(n: &Node) -> Option<Node> {
+    is_random_here(n).then(|| {
+        let mut n = n.clone();
+        settle_own(&mut n);
+        n
+    })
+}
+
 /// The room for the objects of the blends that become groups ([`settle_deep`]).
 #[derive(Clone, Copy)]
 pub(crate) struct BlendRoom<'a> {

@@ -355,8 +355,8 @@ fn stray_boxes(clip: &Node) -> Vec<Rect> {
 
 /// Does `n` hold a clip group whose region [`drawn_box`] cannot place? That is one in a symbol, in a
 /// live object (a blend, envelope, repeat or intertwine) or in a group with paint or effects, whose
-/// clipping path has effects, type or a blend in it. A symbol that holds an instance of itself
-/// counts as one.
+/// clipping path has effects, type, a blend or a distorted Repeater in it. A symbol that holds an
+/// instance of itself counts as one.
 fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
     fn holds(cx: &Context, n: &Node, moved: bool) -> bool {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -380,7 +380,13 @@ fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
 
 /// Can the region `clip` clips to lie outside its own box?
 fn moves_clip(clip: &Node) -> bool {
-    vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip)
+    vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip) || holds_distorted_repeater(clip)
+}
+
+/// Is `n`, or an object in it, a Repeater whose boundary's effects distort its copies and move the
+/// region it clips to?
+fn holds_distorted_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) || n.children().is_some_and(|c| c.iter().any(|c| holds_distorted_repeater(c)))
 }
 
 /// Does `n` hold type, whose glyphs can stand outside its path or frame, or a blend, whose steps can

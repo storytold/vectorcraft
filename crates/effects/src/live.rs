@@ -88,6 +88,24 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     }
 }
 
+/// The hooks that evaluate a live object in a clipping path for the region it clips to: type as its
+/// glyphs alone in the paint of its characters, without its painted frame, no opacity masks and, with
+/// Distort Appearance, geometry effects that bend with the art. `symbols` lists the document's symbols.
+pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
+    Hooks {
+        outline: text_outliner(),
+        outline_clip: Some(&crate::clip::glyph_runs),
+        appearance: Some(&bake_clip_appearance),
+        clip_appearance: Some(&bake_clip_appearance),
+        symbols,
+        clipping: true,
+        visible_appearance_only: true,
+        without_masks: true,
+        takes_shapes: Some(crate::holds_pathfinder),
+        ..Default::default()
+    }
+}
+
 /// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
 /// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
 /// region and the paint alike.
@@ -133,6 +151,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         pattern: Some(&tiles),
         symbols: doc,
         placed_art: Some(&placed_art),
+        takes_shapes: Some(crate::holds_pathfinder),
         ..Default::default()
     };
     if !crate::bake::baking_clipping_path() {
@@ -175,6 +194,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         clip_appearance: Some(&clip_appearance),
         separate_clip_paint: Some(&separate_clip_paint),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
+        takes_shapes: Some(crate::holds_pathfinder),
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
         ..Default::default()
     })

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
@@ -117,7 +118,7 @@ fn item_transform_options(item: &AppearanceItem) -> bool {
 }
 
 /// Is `e` a visible Transform effect whose Transform Patterns or Scale Strokes & Effects is on?
-fn reaches_appearance(e: &Effect) -> bool {
+pub(crate) fn reaches_appearance(e: &Effect) -> bool {
     e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance()
 }
 
@@ -688,6 +689,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         let print = transfer.print.map(|(cache, _, outline)| (cache, &charge as ReserveArtwork<'_>, outline));
         row_member_art(node, RowTransfer { print, level: transfer.level + level, ..transfer })
     };
+    let clip_member = |node: &Node| crate::clip::live_clip_shape(node, Some(&charge));
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
@@ -723,6 +725,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let art = crate::live::with_distort_hooks(transfer.doc, Some(&charge), |h| {
         let hooks = Hooks {
             live_member: Some(&live_member),
+            clip_member: Some(&clip_member),
             enter_member: Some(&enter_member),
             outline_at_depth: Some(DepthOutliner::new(&outline)),
             separate_clip: Some(&separate_type_clip),
@@ -858,9 +861,13 @@ impl PathShapes {
     }
 
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
-    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own.
-    fn for_members_of(n: &Node) -> Option<Self> {
-        (crate::group::has_pathfinder(n) || crate::group::has_own_paint(n)).then(Self::enter)
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
+    /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
+    /// marked: they add no shapes to the operation, only where members are raised, and are still drawn
+    /// with the members where the operation leaves them as they are.
+    fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
+        let pathfinder = crate::group::has_pathfinder(n);
+        (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))
     }
 
     pub(crate) fn on() -> bool {
@@ -2515,8 +2522,8 @@ pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbo
 /// `n` with each visible Intertwine group in it, at any depth of its groups and layers, as the plain
 /// group of the art it draws with its own effects ([`art_with_own_effects`]). One in a clipping path
 /// stays, and so does one in a compound shape or a group with a Pathfinder effect, whose operation
-/// it is no operand of, and one whose art does not fit in `left` objects, from which the art of the
-/// others is taken. `None` when none is replaced.
+/// takes its members as shapes, and one whose art does not fit in `left` objects, from which the art
+/// of the others is taken. `None` when none is replaced.
 fn intertwines_as_groups(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
     if matches!(n.kind, NodeKind::Intertwine { .. }) {
         let Some(art) = crate::live::expand_live_charged(doc, n, left) else {
@@ -2695,6 +2702,11 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
+    /// The steps taken to compare raised copies with their members
+    /// ([`vectorcraft_doc::intertwine::raised_runs`]).
+    pub(crate) compared: Cell<usize>,
+    /// The objects and anchors of the art given to raised copies ([`Self::charge_copies`]).
+    copied: Cell<u64>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -2794,6 +2806,23 @@ impl SymbolNodes {
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.count.set(if fits { total } else { u64::MAX });
         fits
+    }
+
+    /// Count `size` objects and anchors of art that raised copies are given, which later passes copy for
+    /// each of them: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then on. They have a
+    /// count of their own, so that the operation still runs without the raised areas past it.
+    pub(crate) fn charge_copies(&self, size: u64) -> bool {
+        let total = self.copied.get().saturating_add(size);
+        let fits = total <= SYMBOL_ART_MAX_NODES;
+        self.copied.set(if fits { total } else { u64::MAX });
+        fits
+    }
+
+    /// Has comparing raised copies with their members, or giving them art, passed its limit? Both counts
+    /// go on when the count of symbol art starts again or goes back ([`Self::restart_with`],
+    /// [`Self::restore`]), as they stand for work that has been done.
+    pub(crate) fn refused_copies(&self) -> bool {
+        self.compared.get() == usize::MAX || self.copied.get() == u64::MAX
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
@@ -2953,10 +2982,12 @@ pub(crate) fn has_instance_geometry(n: &Node) -> bool {
 /// A visible live object inside `n` with effects of its own becomes the art it draws with them
 /// ([`live_member_art`]), except in a clipping path and in the contents of an envelope
 /// ([`Hooks::live_member`]), and its raster effects follow the Transform
-/// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). An
-/// instance that art still holds ends the art of a symbol that holds itself, so it stays an
-/// instance. The effects of `n` itself are left to the caller. An envelope bends its strokes and
-/// effects as its options ask, except for [`PathShapes`].
+/// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). One
+/// that is a clipping path becomes the shape it clips to and keeps its geometry effects, for the
+/// caller to apply as those of a path that clips ([`crate::clip::live_clip_shape`]). An instance that
+/// art still holds ends the art of a symbol that holds itself, so it stays an instance. The effects
+/// of `n` itself are left to the caller. An envelope bends its strokes and effects as its options
+/// ask, except for [`PathShapes`].
 /// `reserve` is charged for live art while it is generated. It is given only with an `outline` that
 /// leaves symbol instances in place, and a placed document is then expanded without `file_art`,
 /// which does not charge what it makes.
@@ -3019,6 +3050,7 @@ fn resolved_with(
         note_instances(&art, &mut finished.borrow_mut());
         Some(art)
     };
+    let clip_member = |m: &Node| crate::clip::live_clip_shape(m, reserve);
     // Counting what a copy holds takes none of the objects that the art of symbols and inline graphics
     // may still have. The art made for it has as many of its own, for all copies together, and a copy
     // past them has no room.
@@ -3074,6 +3106,7 @@ fn resolved_with(
                 symbols: doc,
                 placed_art: if reserve.is_none() { Some(&placed) } else { None },
                 live_member: Some(&live_member),
+                clip_member: Some(&clip_member),
                 enter_member: Some(&enter_member),
                 reserve,
                 ..h
@@ -3177,9 +3210,7 @@ fn copied_count(n: &Node) -> u64 {
 pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
-    if art.extras().shape_mode != n.extras().shape_mode {
-        art.extras_mut().shape_mode = n.extras().shape_mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 
@@ -3661,7 +3692,8 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
 /// given ([`as_art`]). Type in a clip group's clipping path (all of `n` when `clipping` is set) becomes
 /// its outlines with its visibility and effects ([`clipping_text_outline`]), and its fills and
-/// strokes become art of their own ([`paint_type_clip`]). The swatches and patterns that
+/// strokes become art of their own ([`paint_type_clip`]). The outlines of type in a compound shape
+/// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
     if !clipping {
@@ -3677,7 +3709,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
             _ => None,
         };
         let (raised, tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
-        if let Some(o) = art {
+        if let Some(mut o) = art {
+            o.take_shape_mode(c);
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
@@ -5264,6 +5297,7 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
         None => {
             let _later = later_effects_of(art);
             let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
+            let clip_member = |m: &Node| crate::clip::live_clip_shape(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let _shapes = PathShapes::for_members_of(art);
             let _total = live_total(art);
@@ -5275,6 +5309,7 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
                     symbols: doc,
                     reserve: Some(&hook_charge),
                     live_member: Some(&live_member),
+                    clip_member: Some(&clip_member),
                     enter_member: Some(&enter_member),
                     ..h
                 };

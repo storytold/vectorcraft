@@ -4340,7 +4340,7 @@ fn effects_weight(effects: &[crate::Effect]) -> usize {
 }
 
 /// The appearance rows and their owned lists copied or interpolated for each member pair.
-fn appearance_weight(a: &Appearance) -> usize {
+pub(crate) fn appearance_weight(a: &Appearance) -> usize {
     a.items
         .iter()
         .map(|item| {
@@ -4464,8 +4464,19 @@ fn link_weight(link: &crate::LinkInfo) -> usize {
 /// runs and bytes, including member and opacity mask art, text frames and wrap paths, blend spines
 /// and envelope geometry.
 fn weight(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
+    let own = kind_weight(&n.kind)
+        .saturating_add(appearance_weight(&n.appearance))
+        .saturating_add(extras_weight(n.extras()))
+        .saturating_add(n.name.as_ref().map_or(0, String::len))
+        .saturating_add(1);
+    n.children().into_iter().flatten().map(|c| weight(c)).fold(own.saturating_add(mask), usize::saturating_add)
+}
+
+/// The variable-length data of an object of kind `kind`, without its members.
+pub(crate) fn kind_weight(kind: &NodeKind) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
-    let own = match &n.kind {
+    match kind {
         NodeKind::Path { path, live, .. } => anchors(path).saturating_add(live.as_deref().map_or(0, |live| match live {
             LiveShape::Polygon { radii, kinds, .. } | LiveShape::Star { radii, kinds, .. } => radii.len().saturating_add(kinds.len()),
             LiveShape::Path { base, radii, kinds, .. } => anchors(base).saturating_add(radii.len()).saturating_add(kinds.len()),
@@ -4528,15 +4539,7 @@ fn weight(n: &Node) -> usize {
             crate::EnvelopeKind::Warp { style, .. } => style.len(),
         },
         _ => 0,
-    };
-    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
-    let own = own
-        .saturating_add(mask)
-        .saturating_add(appearance_weight(&n.appearance))
-        .saturating_add(extras_weight(n.extras()))
-        .saturating_add(n.name.as_ref().map_or(0, String::len))
-        .saturating_add(1);
-    n.children().into_iter().flatten().map(|c| weight(c)).fold(own, usize::saturating_add)
+    }
 }
 
 /// The pairs a path makes with `n` when it stands in for a group ([`stands_in_for_group`]): one
@@ -5426,6 +5429,14 @@ impl Lerp {
         self.step(t, tc, false)
     }
 
+    /// Mark clip group `step` as the copy of a raised member ([`crate::NodeExtras::raised_copy`])
+    /// when both keys are such copies.
+    fn mark_raised(&self, step: &mut Node) {
+        if step.clips() && self.a.extras().raised_copy && self.b.extras().raised_copy {
+            step.extras_mut().raised_copy = true;
+        }
+    }
+
     /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
     /// objects of the keys it is made from: of the nearer one where two are paired.
     fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
@@ -5439,6 +5450,7 @@ impl Lerp {
                 let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
                 g.isolate = base.isolate;
                 g.knockout = base.knockout;
+                self.mark_raised(&mut g);
                 g
             }
             Shape::Mesh => {

@@ -492,6 +492,49 @@ fn art_with_a_clip_that_cannot_be_measured_is_kept() {
     }
 }
 
+/// Art in a symbol or an Intertwine is kept when the clipping path there is a Repeater whose boundary's
+/// Transform effect moves the region onto the artboard. Without that effect the art does not show.
+#[test]
+fn art_clipped_by_a_distorted_repeater_is_kept() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+    for in_symbol in [false, true] {
+        for distorted in [false, true] {
+            let mut s = session();
+            let mask = rect(&mut s, 600.0, 0.0, 20.0, 20.0);
+            let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            let group = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+            s.edit("t", |d, _| {
+                let shape = d.node(mask).unwrap().clone();
+                let boundary = Node { id: d.alloc_id(), ..shape.clone() };
+                let shape = Node { id: d.alloc_id(), ..shape };
+                let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                (grid.clipped, grid.distorted) = (true, distorted);
+                let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true }];
+                grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+                *d.node_mut(mask).unwrap() = Node::new(mask, NodeKind::Repeat(spec));
+                Ok(())
+            })
+            .unwrap();
+            let live = wrap(&mut s, group, |children| NodeKind::Intertwine { children });
+            if in_symbol {
+                s.edit("t", |d, _| {
+                    let art = Arc::new(d.node(group).unwrap().clone());
+                    let art = Arc::new(Node::group(d.alloc_id(), vec![art]));
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+                    d.node_mut(live).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let off = usize::from(!distorted);
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "in a symbol: {in_symbol}, distorted: {distorted}");
+        }
+    }
+}
+
 /// Type on a path clips by its glyphs, which stand above the path: art over the glyphs that does
 /// not touch the path is shown, and art above them is not.
 #[test]

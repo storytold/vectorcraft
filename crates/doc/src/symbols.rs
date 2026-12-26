@@ -3026,6 +3026,9 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let char_reach = crate::live::max_char_reach(shown, symbols);
     let brush = widest_brush(shown, symbols);
     let mut effects = false;
+    // Whether the art has a Repeater whose boundary's effects distort its copies, which moves the region
+    // that the Repeater clips to, or shows a symbol whose art has a reshaped region.
+    let mut distorted = false;
     let mut sliced = false;
     let mut estimated = false;
     let mut has_transformed_placements = false;
@@ -3039,6 +3042,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             uniform_minimum = uniform_minimum.max(minimum_uniform_scale(n));
         }
         if let NodeKind::Repeat(repeat) = &n.kind {
+            distorted |= repeat.distorted();
             // A reflected copy can rebuild live source geometry in its new frame.
             has_transformed_placements |= match repeat.kind {
                 RepeatKind::Grid { flip_rows, flip_cols, rows, cols, .. } => {
@@ -3064,6 +3068,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             if let Some(nested) = symbols.art(symbol) {
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
+                distorted |= nested.reshaped.is_some();
                 sliced |= nested.sliced;
                 estimated |= nested.estimated || symbols.shown_art(n, symbol).is_some_and(|shown| shown.estimated);
                 let [a, b, c, d, ..] = xf.as_coeffs();
@@ -3076,7 +3081,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         }
     });
     let mut reshaped = None;
-    if effects {
+    if effects || distorted {
         art.walk(&mut |n| {
             let b = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } if symbols.art(symbol).is_some_and(|a| a.reshaped.is_some()) => n.reach(Some(symbols)),

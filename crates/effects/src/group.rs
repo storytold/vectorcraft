@@ -22,13 +22,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hasher;
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::live::RepeaterCharges;
+use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
+use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -165,11 +167,25 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies
+/// of raised members in it keep their marks ([`settle_raised_copies`]), also while the effect is hidden.
+pub fn holds_pathfinder(n: &Node) -> bool {
+    vectorcraft_doc::intertwine::takes_shapes(n)
+}
+
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
 /// with a visible Pathfinder effect other than Trap, which only adds traps over its members? Its
 /// hidden members, at any depth of its groups, are not among the art that replaces them.
 pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
+/// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a
+/// compound shape or a Pathfinder effect, Trap included, is around them, in `n` or, under
+/// [`MarkRaised`], outside it, and lose them elsewhere
+/// ([`vectorcraft_doc::intertwine::settle_raised_copies`]).
+pub fn settle_raised_copies(n: &mut Node) {
+    vectorcraft_doc::intertwine::settle_raised_copies(n, holds_pathfinder);
 }
 
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and
@@ -178,13 +194,15 @@ pub fn cuts_members(n: &Node) -> bool {
 pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
-/// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, a group or layer with a Pathfinder effect as the shapes the operation leaves,
-/// and type and symbol instances as their art through `hook`. A symbol instance
-/// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
-/// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
-/// art. A placed document takes part as its art, and in a clipping path as its frame. The swatches
-/// and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
+/// back to front: a compound shape as its area, an Intertwine as its members, reshaped as one by its
+/// own geometry effects, any other live object or an object with a warp as the art it draws, a group
+/// or layer with a Pathfinder effect as the shapes the operation leaves, and type and symbol instances
+/// as their art through `hook`. A symbol instance in a clipping path, which draws nothing and does not
+/// clip, adds nothing, and neither do further instances past
+/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art. A placed document takes
+/// part as its art, and in a clipping path as its frame. A live object with geometry effects that is a
+/// clipping path takes part as the one outline the canvas clips to ([`crate::clip_outline`]). The
+/// swatches and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
 /// ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
@@ -208,7 +226,7 @@ fn empty_operand(n: &Node) -> Node {
 }
 
 /// Is `l`, one of [`leaves`], a path or compound path without points, or an [`empty_operand`]?
-fn has_no_points(l: &Node) -> bool {
+pub(crate) fn has_no_points(l: &Node) -> bool {
     match &l.kind {
         NodeKind::Path { path, .. } => path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().all(|c| has_no_points(c)),
@@ -224,101 +242,194 @@ fn is_empty_operand(l: &Node) -> bool {
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, and an
 /// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
 /// while the symbol art budget permits the check. `n` is inside the art of the symbols that it names
-/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
+/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). An Intertwine in what `n` evaluates to is its
+/// members too: its copies of raised members are marked and add nothing ([`MarkRaised`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let mut found = Leaves { shapes: std::mem::take(out), ..Default::default() };
+    woven_leaves(doc, n, hook, nodes, &mut found);
+    *out = found.shapes;
+}
+
+/// The [`leaves`] of an object, with where the members of an Intertwine in it are drawn over each other.
+#[derive(Default)]
+struct Leaves {
+    /// The shapes, with the members of an Intertwine in their stacking order.
+    shapes: Vec<Node>,
+    /// The parts of `shapes` that pass over each other, those inside a part of another one first.
+    weaves: Vec<po::Weave>,
+    /// Have the areas of some marked copies been left out of `weaves` for a limit
+    /// ([`SymbolNodes::refused_copies`])?
+    unraised: bool,
+}
+
+impl Leaves {
+    /// Add the weave of `parts` of the shapes, unless nothing in it is raised.
+    fn weave(&mut self, parts: Vec<Range<usize>>, raised: Vec<po::Raised>) {
+        if !raised.is_empty() {
+            self.weaves.push(po::Weave { parts, raised });
+        }
+    }
+
+    /// Report the operation that uses these weaves as incomplete when some areas are missing from them.
+    fn note_unraised(&self) {
+        if self.unraised {
+            crate::note_incomplete_effect();
+        }
+    }
+}
+
+/// [`leaves`], with the areas where members of an Intertwine are raised.
+fn woven_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Leaves) {
     let _operand = OperandArt::enter();
     let _refused = RefusedScope::enter(doc);
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
+    let _marks = MarkRaised::enter();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
 
-fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+/// The [`woven_leaves`] of each of `members`, objects of one group or layer. The marked copies of raised
+/// members among them, which add no shapes, give the areas where those members are raised.
+fn leaves_of_each(doc: Option<&Document>, members: &[Arc<Node>], hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Leaves) {
+    let mut parts = vec![];
+    for c in members {
+        let first = out.shapes.len();
+        woven_leaves(doc, c, hook, nodes, out);
+        parts.push(first..out.shapes.len());
+    }
+    weave_copies(members, &parts, nodes, out);
+}
+
+/// Add to `out` the areas where the marked copies among `members` raise some of them, whose shapes in
+/// `out` are at `parts`. The search for the member of each copy counts in `nodes`. Once `nodes` refuses
+/// some copies, none of `members` is raised: without some of the copies, a member could be raised over
+/// one that is raised higher.
+fn weave_copies(members: &[Arc<Node>], parts: &[Range<usize>], nodes: &SymbolNodes, out: &mut Leaves) {
+    if !members.iter().any(|c| c.visible && c.extras().raised_copy) {
+        return;
+    }
+    let runs = vectorcraft_doc::intertwine::raised_runs(members, &nodes.compared);
+    if nodes.refused_copies() {
+        out.unraised = true;
+        return;
+    }
+    for run in runs {
+        let first = run.members.start;
+        let raised = run.copies.iter().filter_map(|&(copy, member)| {
+            let (area, rule) = geometry(members.get(copy)?.children()?.first()?)?;
+            Some(po::Raised { part: member - first, area, rule })
+        });
+        out.weave(parts.get(run.members).unwrap_or_default().to_vec(), raised.collect());
+    }
+}
+
+fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Leaves) {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
     // An image drawn with its own effects adds nothing, as one without effects does.
-    if !n.visible || crate::reshape::is_drawn_image(n) {
+    if !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) {
         return;
     }
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
+    let refusals = generation_refusals();
     if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
         if is_instance_art {
             // The reshaped paths receive the instance's transparency below.
             art.extras_mut().instance_art = false;
         }
-        let first = out.len();
-        in_symbol_of(n, || leaves(doc, &art, hook, nodes, out));
+        let (first, woven) = (out.shapes.len(), out.weaves.len());
+        in_symbol_of(n, || woven_leaves(doc, &art, hook, nodes, out));
         // Is `art` the pieces that the live-effect plug-in of a path or compound shape paints? A compound
         // shape past the budget is still one, with its members.
         let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
         let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
         // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
-        // plug-in returns no pieces for it.
-        let drawn = out.get(first..).unwrap_or_default();
-        if !nodes.spent()
-            && drawn.iter().all(has_no_points)
-            && (((pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
-        {
-            out.truncate(first);
-            out.push(empty_operand(n));
+        // plug-in returns no pieces for it. A placement was charged for the art above, and is not charged
+        // again for the look at it.
+        let drawn = out.shapes.get(first..).unwrap_or_default();
+        let supplies = || (pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false);
+        let takes_part = || supplies() || holds_operation(doc, n, hook, nodes);
+        if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
+            out.shapes.truncate(first);
+            out.weaves.truncate(woven);
+            out.shapes.push(empty_operand(n));
         }
         // Every path of a live object's, type's or symbol instance's art, and every piece of a path
         // or compound shape whose live-effect plug-in paints its pieces, is drawn inside the object's
         // opacity and blend mode.
         if crate::needs_outline(n) || pieces || is_instance_art {
-            for l in out.iter_mut().skip(first) {
+            for l in out.shapes.iter_mut().skip(first) {
                 within(l, n);
             }
         }
         return;
     }
     match &n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.shapes.push(n.clone()),
         // The art of a symbol instance is drawn as the instance's art below.
         NodeKind::Group { .. } if is_instance_art => {
             let mut art = n.clone();
             transparency_into_members(&mut art);
-            let first = out.len();
-            for c in art.children().into_iter().flatten() {
-                leaves(doc, c, hook, nodes, out);
-            }
-            for l in out.iter_mut().skip(first) {
+            let first = out.shapes.len();
+            leaves_of_each(doc, art.children().map(Vec::as_slice).unwrap_or_default(), hook, nodes, out);
+            for l in out.shapes.iter_mut().skip(first) {
                 within(l, n);
             }
         }
         // A compound shape takes part as its area, styled like it, or as a shape without area when its
         // own Pathfinder effects leave nothing of it.
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
-            Ok(art) if art.path_data().is_some_and(|path| !path.is_empty() && effects_leave_nothing(n, path)) => out.push(empty_operand(n)),
-            Ok(art) => out.push(art),
+            Ok(art) if art.path_data().is_some_and(|path| !path.is_empty() && effects_leave_nothing(n, path)) => out.shapes.push(empty_operand(n)),
+            Ok(art) => out.shapes.push(art),
             // Past the budget its members take part, as those of a group do.
-            Err(Some(members)) => out.extend(members),
+            Err(Some(members)) => out.shapes.extend(members),
             Err(None) => {
                 let region = |m: &Node| region_art(hook, m);
                 let clipping_path = usize::from(n.clips());
                 for c in children.iter().take(clipping_path) {
+                    let shaped = crate::clip::with_live_clip_shapes(c);
+                    let c: &Node = shaped.as_ref().unwrap_or(c);
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
-                    in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
+                    in_region(true, || woven_leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
                 }
-                let first = out.len();
+                let first = out.shapes.len();
                 // The original shapes of a Shaper group are not drawn, so they take no part.
-                for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
-                    leaves(doc, c, hook, nodes, out);
-                }
+                let hidden = usize::from(n.clips() || n.extras().shaper.is_some());
+                leaves_of_each(doc, children.get(hidden..).unwrap_or_default(), hook, nodes, out);
                 // The art of a path or compound shape in a group with an effect, which its own effects
                 // left no path in. An instance's art has the marks of the objects in it. In type's art it
                 // stays one of the type's shapes.
-                if out.len() == first && n.extras().drawn_object && !n.extras().drawn_instance && !nodes.spent() {
+                if out.shapes.len() == first && n.extras().drawn_object && !n.extras().drawn_instance && !nodes.spent() {
                     let mut emptied = empty_operand(n);
                     if let Some(source) = n.extras().shape_source {
                         emptied.extras_mut().shape_source = Some(source);
                     }
-                    out.push(emptied);
+                    out.shapes.push(emptied);
                 }
             }
         },
+        // An Intertwine without geometry effects ([`reshaped_art`]) takes part as its members in their
+        // stacking order, drawn inside its opacity and blend mode. The areas where it raises one over
+        // another change none of their shapes, only which is in front.
+        NodeKind::Intertwine { children } => {
+            let first = out.shapes.len();
+            let mut parts = vec![];
+            for c in children {
+                let start = out.shapes.len();
+                woven_leaves(doc, c, hook, nodes, out);
+                parts.push(start..out.shapes.len());
+            }
+            for l in out.shapes.iter_mut().skip(first) {
+                within(l, n);
+            }
+            let shown = children.iter().enumerate().filter(|(_, c)| c.visible);
+            let mut areas: Vec<_> = shown.flat_map(|(i, c)| tier_areas(c).map(move |(tier, area)| (tier, i, area))).collect();
+            areas.sort_by_key(|(tier, i, _)| (*tier, *i));
+            let raised = areas.into_iter().map(|(_, part, area)| po::Raised { part, area: area.clone(), rule: FillRule::NonZero });
+            out.weave(parts, raised.collect());
+        }
         _ => {
             // Every path of the outline art, at any depth, is drawn inside the object's opacity
             // and blend mode. A symbol's art has nothing left for `hook` to give.
@@ -327,9 +438,9 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 _ => h(n),
             };
             if let Some(art) = hook.and_then(art) {
-                let first = out.len();
-                in_symbol_of(n, || leaves(doc, &art, None, nodes, out));
-                for l in out.iter_mut().skip(first) {
+                let first = out.shapes.len();
+                in_symbol_of(n, || woven_leaves(doc, &art, None, nodes, out));
+                for l in out.shapes.iter_mut().skip(first) {
                     within(l, n);
                 }
             }
@@ -452,7 +563,8 @@ pub(crate) fn instance_on_plane(doc: Option<&Document>, n: &Node, hook: OutlineH
 /// after the ones of the group or instance around them. Each is drawn inside the art of the symbols
 /// that it names ([`vectorcraft_doc::NodeExtras::inside_symbols`]), and one without art draws nothing.
 /// A group or layer with geometry effects that holds one is reshaped by them first. Those in a
-/// clipping path stay: they add nothing to the region, which their art would widen.
+/// clipping path stay: they add nothing to the region, which their art would widen. The marked copies of
+/// raised members that hold such an instance take the art of their members ([`share_drawn_art`]).
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
         let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips())).filter(|c| c.visible);
@@ -462,7 +574,16 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
         return;
     }
     let clipping_path = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible) {
+    let members = n.children().map(Vec::as_slice).unwrap_or_default();
+    let is_left = |c: &Arc<Node>| !c.extras().raised_copy && (crate::reshape::has_instance_geometry(c) || holds_left(c));
+    let left: Vec<bool> = members.iter().map(is_left).collect();
+    let mut copies = vec![];
+    // Art without such an instance leaves the count of comparisons to `weave_copies`.
+    if left.contains(&true) {
+        let runs = vectorcraft_doc::intertwine::raised_runs(members, &nodes.compared);
+        copies.extend(runs.into_iter().flat_map(|r| r.copies).filter(|&(_, member)| left.get(member) == Some(&true)));
+    }
+    for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible && !c.extras().raised_copy) {
         if is_container(c)
             && !c.is_compound_shape()
             && !crate::reshape::geometry_effects(c).is_empty()
@@ -481,6 +602,39 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
         }
     }
+    share_drawn_art(n, &copies, nodes);
+}
+
+/// Give each of `copies`, the place of a marked copy among the members of `n` and that of its member, the
+/// art drawn for the member. That art counts once in `nodes` as symbol art, and for each copy in
+/// [`SymbolNodes::charge_copies`], as the transparency and the effects around it change every copy apart.
+/// When that has no room, these copies keep the art they have, and [`weave_copies`] raises nothing.
+fn share_drawn_art(n: &mut Node, copies: &[(usize, usize)], nodes: &SymbolNodes) {
+    if copies.is_empty() {
+        return;
+    }
+    let Some(children) = n.children_mut() else { return };
+    let mut sizes = HashMap::new();
+    let mut size_of = |member: usize| *sizes.entry(member).or_insert_with(|| children.get(member).map_or(0, |m| objects_and_anchors(m)));
+    let size = copies.iter().fold(0u64, |total, &(_, member)| total.saturating_add(size_of(member)));
+    if !nodes.charge_copies(size) {
+        return;
+    }
+    for &(copy, member) in copies {
+        let Some(drawn) = children.get(member).cloned() else { continue };
+        if let Some(art) = children.get_mut(copy).and_then(|c| Arc::make_mut(c).children_mut()?.get_mut(1)) {
+            *art = drawn;
+        }
+    }
+}
+
+/// The objects and the path anchors that `n` holds, opacity masks included.
+fn objects_and_anchors(n: &Node) -> u64 {
+    let mut size = 0u64;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        size = size.saturating_add(1).saturating_add(c.path_data().map_or(0, |p| p.anchor_count() as u64));
+    });
+    size
 }
 
 /// Does [`members_as_drawn`] leave symbol instance `n` with its own geometry effects for a mask: its
@@ -504,7 +658,7 @@ fn stays_with_effects(doc: Option<&Document>, n: &Node, masked: &mut HashMap<Str
 
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
 /// not Normal.
-fn within(l: &mut Node, n: &Node) {
+pub(crate) fn within(l: &mut Node, n: &Node) {
     drawn_in(l, n.opacity, n.blend);
 }
 
@@ -541,8 +695,9 @@ fn source_symbol_art(n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -
 fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, outlined: bool) -> bool {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    // An image drawn with its own effects supplies none, as one without effects does.
-    if !n.visible || nodes.spent() || crate::reshape::is_drawn_image(n) {
+    // An image drawn with its own effects supplies none, as one without effects does. Nor does the
+    // copy of a raised member, whose member is beside it.
+    if !n.visible || n.extras().raised_copy || nodes.spent() || crate::reshape::is_drawn_image(n) {
         return false;
     }
     match &n.kind {
@@ -561,7 +716,11 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
             let art = source_symbol_art(n, hook, nodes);
             art.is_some_and(|art| in_symbol_of(n, || has_visible_geometry(doc, &art, hook, nodes, true)))
         }
-        NodeKind::Intertwine { .. } => hook.and_then(|h| h(n)).is_some_and(|art| has_visible_geometry(doc, &art, None, nodes, false)),
+        // It takes part as its members, and type in it as it does beside it, unless its effects outline it.
+        NodeKind::Intertwine { children } => {
+            let outlined = outlined || crate::has_geometry(&n.appearance.effects);
+            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+        }
         NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) => {
             let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), nodes);
             // One that a limit leaves as it is has no paths.
@@ -591,7 +750,7 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
 fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> bool {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    if !n.visible || nodes.spent() {
+    if !n.visible || n.extras().raised_copy || nodes.spent() {
         return false;
     }
     // The check covers the descendants too: an operation inside `n` on visible geometry gives `n` that geometry.
@@ -599,7 +758,12 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
         return has_visible_geometry(doc, n, hook, nodes, false);
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+        NodeKind::Group { .. }
+        | NodeKind::Layer { .. }
+        | NodeKind::Intertwine { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_) => {
             let region = |m: &Node| region_art(hook, m);
             let holds = |c: &Arc<Node>| holds_operation(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes);
             // The original shapes of a Shaper group are not drawn.
@@ -801,10 +965,14 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// (without one, pieces that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
     let _operand = OperandArt::enter();
-    shape_art_in(doc, n, hook, &SymbolNodes::default())
+    let _marks = MarkRaised::enter();
+    let art = shape_art_in(doc, n, hook, &SymbolNodes::default())?;
+    Some(without_raised_copies(&art).into_owned())
 }
 
-/// [`shape_art`], with the symbol art given so far counted in `nodes`.
+/// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked
+/// copies of raised members as the canvas does, and the art keeps those copies, which tell where a
+/// member is raised ([`leaves_of_each`]).
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
     let _refused = RefusedScope::enter(doc);
@@ -925,8 +1093,9 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
-        // An Intertwine group is no operand of its own.
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::Intertwine { .. } => None,
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+        // An Intertwine without geometry effects takes part as its members ([`leaves_inside`]).
+        NodeKind::Intertwine { .. } if fx.is_empty() => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
             crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
         }
@@ -1053,9 +1222,17 @@ fn combined_members(
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
     for c in children {
-        let before = all.len();
+        let (before, refusals) = (all.len(), generation_refusals());
         leaves(doc, c, hook, nodes, &mut all);
-        if all.len() > before {
+        // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
+        // members leave no area has points, and takes part without area. `leaves` has counted the member's
+        // symbol art in `nodes` and charged a placement for it: the count here only bounds the look at it.
+        // Once `nodes` is spent, no area is made and nothing more is looked at.
+        let own = SymbolNodes::default();
+        let supplies = || nodes.spent() || has_visible_geometry(doc, c, hook, &own, false);
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !without_second_charge(refusals, supplies) {
+            all.truncate(before);
+        } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
@@ -1435,7 +1612,7 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     }
     let effects = own_effects_of_area(n);
     let hook = |c: &Node| member_art(doc, c);
-    let (placed, nested) = (PlacedTotal::placed(), crate::bake::nested_counts());
+    let (placed, nested, refusals) = (PlacedTotal::placed(), crate::bake::nested_counts(), generation_refusals());
     let area = compound_shape_area(doc, n, Some(&hook));
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
@@ -1456,9 +1633,10 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if path.is_empty() || effects_leave_nothing(n, &path) {
         let mut emptied = Node::group(n.id, vec![]);
         // As where the compound shape is a member itself, one with an empty area and no effect to
-        // leave it so is not marked.
-        let by_effect = !path.is_empty()
-            || !crate::reshape::geometry_effects(n).is_empty() && has_visible_geometry(doc, n, Some(&hook), &SymbolNodes::default(), false);
+        // leave it so is not marked. A placement was charged for the area, and is not charged again.
+        let nodes = SymbolNodes::default();
+        let visible = || has_visible_geometry(doc, n, Some(&hook), &nodes, false);
+        let by_effect = !path.is_empty() || !crate::reshape::geometry_effects(n).is_empty() && without_second_charge(refusals, visible);
         emptied.extras_mut().drawn_object = by_effect;
         return Some(emptied);
     }
@@ -1546,13 +1724,62 @@ fn front_strokes(leaves: &[Node]) -> Vec<Node> {
 /// false when they have no area left at `precision`.
 fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> bool {
     let at = front_shapes_at(leaves);
-    let Some(id) = leaves.last().map(|l| l.id).filter(|_| leaves.len() - at > 1) else { return true };
+    let last = leaves.last().map(|l| (l.id, l.extras().operand));
+    let Some((id, operand)) = last.filter(|_| leaves.len() - at > 1) else { return true };
     let parts: Vec<(PathData, FillRule)> = leaves.drain(at..).filter_map(|l| geometry(&l)).collect();
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
     let united = po::unite_all_with(&refs, precision);
     let has_area = !united.is_empty();
-    leaves.push(Node::path(id, united, Appearance::default()));
+    let mut shape = Node::path(id, united, Appearance::default());
+    if operand.is_some() {
+        shape.extras_mut().operand = operand;
+    }
+    leaves.push(shape);
     has_area
+}
+
+/// Does `op` give each place the paint of what is in front there, or mix the paint of what lies there
+/// in its order? The others take each member as one shape, or give only outlines.
+fn paints_by_order(op: PathfinderOp) -> bool {
+    use PathfinderOp::{Crop, Divide, HardMix, Merge, SoftMix, Trim};
+    matches!(op, Divide | Trim | Merge | Crop | HardMix | SoftMix)
+}
+
+/// Number the shapes of `all`, the members of a group back to front, when `weaves` raise some of them
+/// ([`vectorcraft_doc::NodeExtras::operand`]).
+fn number_operands(all: &mut [Vec<Node>], weaves: &[po::Weave]) {
+    if weaves.is_empty() {
+        return;
+    }
+    for (i, l) in all.iter_mut().flatten().enumerate() {
+        l.extras_mut().operand = Some(i);
+    }
+}
+
+/// `weaves` in a stack that has the shapes from number `i` of their own stack on at `place(i)`.
+fn weaves_at(mut weaves: Vec<po::Weave>, place: impl Fn(usize) -> usize) -> Vec<po::Weave> {
+    for part in weaves.iter_mut().flat_map(|w| &mut w.parts) {
+        *part = place(part.start)..place(part.end);
+    }
+    weaves
+}
+
+/// `weaves` in a stack that keeps only the shapes with the numbers `kept`, which ascend.
+pub(crate) fn weaves_of(weaves: Vec<po::Weave>, kept: &[usize]) -> Vec<po::Weave> {
+    weaves_at(weaves, |i| kept.partition_point(|&k| k < i))
+}
+
+/// `weaves` of the numbered shapes ([`number_operands`]) in the stack `shapes`, which `op` takes and whose
+/// keys index `sources`. None when nothing that `op` gives depends on which shape is in front.
+fn weaves_of_shapes(op: PathfinderOp, weaves: Vec<po::Weave>, shapes: &[po::Shape], sources: &[Node]) -> Vec<po::Weave> {
+    let taken: Vec<&Node> = shapes.iter().filter_map(|s| sources.get(s.key as usize)).collect();
+    // Hard Mix mixes the same color in any order. The shape in front gives only its transparency.
+    let look = |n: &Node| (n.opacity, n.blend);
+    if op == PathfinderOp::HardMix && taken.windows(2).all(|w| look(w[0]) == look(w[1])) {
+        return vec![];
+    }
+    let kept: Vec<usize> = taken.iter().filter_map(|n| n.extras().operand).collect();
+    weaves_of(weaves, &kept)
 }
 
 /// A shape that Merge joins with others: its bounds, its path to test points against and its source.
@@ -1649,10 +1876,30 @@ impl Counts {
 /// in x that keeps the active boxes in two Fenwick trees over their y extents, so the check costs
 /// O(n log n) however the boxes are laid out.
 pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+    woven_within_budget(leaves, &[])
+}
+
+/// `weaves` when an operation takes them with `leaves`, and none of them when it takes only `leaves`:
+/// the shapes then keep their stacking order. `None` when `leaves` alone are past the budget.
+fn fitting_weaves<'a>(leaves: impl Iterator<Item = &'a Node> + Clone, weaves: Vec<po::Weave>) -> Option<Vec<po::Weave>> {
+    if woven_within_budget(leaves.clone(), &weaves) {
+        return Some(weaves);
+    }
+    if weaves.is_empty() || !within_budget(leaves) {
+        return None;
+    }
+    crate::note_incomplete_effect();
+    Some(vec![])
+}
+
+/// [`within_budget`] of `leaves` with the areas where `weaves` raise some of them, which the operation
+/// sweeps with the shapes: each area counts as a shape.
+fn woven_within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>, weaves: &[po::Weave]) -> bool {
     let mut segments = 0usize;
     let mut boxes: Vec<Rect> = vec![];
-    for l in leaves {
-        let Some((path, _)) = geometry(l) else { continue };
+    let areas = weaves.iter().flat_map(|w| &w.raised).map(|r| std::borrow::Cow::Borrowed(&r.area));
+    let paths = leaves.into_iter().filter_map(|l| geometry(l).map(|(path, _)| std::borrow::Cow::Owned(path)));
+    for path in paths.chain(areas) {
         segments += path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>();
         if segments > PATHFINDER_MAX_SEGMENTS {
             return false;
@@ -1815,32 +2062,35 @@ fn pathfinder_pieces(
     let _marked = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::reshape::ShapeSources::mark);
     for e in effects() {
         if e.id == crate::trap::TRAP {
-            let (mut lv, own) = (vec![], SymbolNodes::default());
+            let (mut found, own) = (Leaves::default(), SymbolNodes::default());
             let nodes = shared.unwrap_or(&own);
             // The live objects among the members stay live under the traps.
             let charges = RepeaterCharges::now();
-            for c in &stack {
-                leaves(doc, c, hook, nodes, &mut lv);
-            }
-            let lv = shaped_leaves(doc, lv, &mut 0);
+            leaves_of_each(doc, &stack, hook, nodes, &mut found);
+            found.note_unraised();
+            let Leaves { shapes, weaves, .. } = found;
+            let lv = shaped_leaves(doc, shapes, &mut 0);
             charges.take_back();
-            if nodes.spent() || !within_budget(&lv) {
+            let Some(weaves) = fitting_weaves(lv.iter(), weaves).filter(|_| !nodes.spent()) else {
                 return past_budget(lv, members, nodes, taken_in);
-            }
+            };
             taken_in = true;
-            let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
+            let (kept, srcs): (Vec<usize>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
-                .filter_map(|l| {
+                .enumerate()
+                .filter_map(|(i, l)| {
                     let (path, rule) = geometry(l)?;
                     let fill = top_painting_fill(&l.appearance).map_or(Paint::None, |i| i.paint().clone());
-                    Some((l.id, crate::trap::TrapSource { path, rule, fill }))
+                    Some((i, crate::trap::TrapSource { path, rule, fill }))
                 })
                 .unzip();
-            let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
+            let options = crate::trap::TrapOptions::from_params(&e.params);
+            let Some(made) = crate::trap::try_woven_traps(&srcs, weaves_of(weaves, &kept), &options) else {
                 crate::note_incomplete_effect();
                 continue;
             };
-            stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(ids.get(p.from).copied().unwrap_or(NodeId(0)), p))));
+            let id = |from: usize| kept.get(from).and_then(|&i| lv.get(i)).map_or(NodeId(0), |l| l.id);
+            stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(id(p.from), p))));
             continue;
         }
         let Some(op) = op_of(&e.id) else { continue };
@@ -1849,22 +2099,36 @@ fn pathfinder_pieces(
             matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let mut segments = 0;
+        let (mut segments, mut parts) = (0, vec![]);
+        // Where the members of an Intertwine are raised, with the numbers of all shapes back to front.
+        let mut woven = Leaves::default();
         let mut all: Vec<Vec<Node>> = stack
             .iter()
             .map(|c| {
-                let mut lv = vec![];
-                leaves(doc, c, hook, nodes, &mut lv);
-                shaped_leaves(doc, lv, &mut segments)
+                let first = parts.last().map_or(0, |p: &Range<usize>| p.end);
+                let mut found = Leaves::default();
+                woven_leaves(doc, c, hook, nodes, &mut found);
+                woven.weaves.extend(weaves_at(found.weaves, |i| i + first));
+                woven.unraised |= found.unraised;
+                parts.push(first..first + found.shapes.len());
+                shaped_leaves(doc, found.shapes, &mut segments)
             })
             .collect();
-        if nodes.spent() || !within_budget(all.iter().flatten()) {
+        weave_copies(&stack, &parts, nodes, &mut woven);
+        let weaves = if paints_by_order(op) {
+            woven.note_unraised();
+            woven.weaves
+        } else {
+            vec![]
+        };
+        let Some(weaves) = fitting_weaves(all.iter().flatten(), weaves).filter(|_| !nodes.spent()) else {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
-        }
+        };
         taken_in = true;
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
         }
+        number_operands(&mut all, &weaves);
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
@@ -1944,17 +2208,18 @@ fn pathfinder_pieces(
         if shapes.is_empty() {
             return Ok(vec![]);
         }
+        let weaves = weaves_of_shapes(op, weaves, &shapes, &sources);
         // Remove Redundant Points: each result loses the anchors that don't change its shape.
         let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
         stack = if op == PathfinderOp::SoftMix {
             let rate = mixing_rate(&e.params);
-            po::regions_with(&shapes, options.precision)
+            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Order)
                 .into_iter()
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Arc::new(soft_mix_face(tidy(r.path), &r.sources, rate, &shapes, &sources)))
                 .collect()
         } else if op == PathfinderOp::HardMix {
-            po::regions_with(&shapes, options.precision)
+            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Front)
                 .into_iter()
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)))
@@ -1971,7 +2236,7 @@ fn pathfinder_pieces(
             let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
             let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
-            po::pathfinder_with(op, &shapes, options.precision)
+            po::pathfinder_woven(op, &shapes, &weaves, options.precision)
                 .into_iter()
                 .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
                 .map(|r| {

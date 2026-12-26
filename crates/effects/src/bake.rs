@@ -2672,7 +2672,15 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    crate::drawing_three_d_members(false, || bake_node(doc, n))
+    crate::drawing_three_d_members(false, || bake_whole(doc, n))
+}
+
+/// [`bake_node`] for a whole object of a document, whose art keeps no marks of evaluation on the
+/// copies of raised members ([`crate::settle_raised_copies`]).
+fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
+    let mut art = bake_node(d, n)?;
+    crate::settle_raised_copies(&mut art);
+    Some(art)
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -2821,14 +2829,21 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     let layers = d.layers.clone();
     let mut bake_layer = |l: &Arc<Node>| {
         if !faces.contains(&true) {
-            return bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
+            return bake_whole(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
         }
         let mut layer = l.clone();
-        for (c, faces) in Arc::make_mut(&mut layer).children_mut().into_iter().flatten().zip(faces) {
+        let whole = Arc::make_mut(&mut layer);
+        let mut changed = false;
+        for (c, faces) in whole.children_mut().into_iter().flatten().zip(faces) {
             FACES.set(*faces);
             if let Some(baked) = crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c))) {
                 *c = Arc::new(baked);
+                changed = true;
             }
+        }
+        // As in `bake_whole`.
+        if changed {
+            crate::settle_raised_copies(whole);
         }
         layer
     };

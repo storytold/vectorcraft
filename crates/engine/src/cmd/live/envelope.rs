@@ -384,7 +384,8 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
 /// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)). An error when
 /// `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to outline
 /// completely, or when a geometry effect that the distorted content replaces could not be applied in
-/// full.
+/// full. The raised parts of an Intertwine in it stay marked for a compound shape or a Pathfinder
+/// effect around them ([`super::super::intertwine::evaluated_for`]).
 pub(in super::super) fn envelope_art(
     d: &mut Document,
     n: &Node,
@@ -393,9 +394,11 @@ pub(in super::super) fn envelope_art(
 ) -> Result<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let doc = &*d;
-    let mut g = try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
-        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
-        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))??;
+    let mut g = super::super::intertwine::evaluated_for(doc, n.id, || {
+        try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
+            .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
+            .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?
+    })?;
     keep_own_look(n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
