@@ -402,6 +402,76 @@ fn live_art_past_its_limit_is_left_out() {
     assert_eq!(text(&out), "IN;PU;SP0;");
 }
 
+/// `steps` steps between a clipping group with a red member and a blue path.
+fn group_to_path_blend(steps: u32) -> Document {
+    doc_with(|d| {
+        let clip = Node::path(d.alloc_id(), rect(10.0, 10.0, 30.0, 30.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let member = filled(d, rect(10.0, 10.0, 30.0, 30.0), Color::rgb8(255, 0, 0));
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let last = filled(d, rect(150.0, 10.0, 170.0, 30.0), Color::rgb8(0, 0, 255));
+        vec![blend_of(d, vec![window, last], steps)]
+    })
+}
+
+/// The first step of a blend between a clipping group and a path is the clipping group with the
+/// path's fill as its own: the outline of that fill is drawn with the pen of the path.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_drawn() {
+    let d = group_to_path_blend(3);
+    let out = plot(&d, &HpglOptions { version: Version::Hpgl2, ..opts(&d) });
+    assert!(!out.warnings.iter().any(|w| w == LIVE_LEFT_OUT), "{:?}", out.warnings);
+    let lines = polylines(&super::super::import(&out.bytes).unwrap().document);
+    // The reader's artboard is round what the art paints, whose left edge is at 10.
+    let edge = lines.iter().flat_map(|l| &l.0).map(|p| p.x).fold(f64::INFINITY, f64::min) - 10.0;
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    for (x0, x1) in [(45.0, 65.0), (80.0, 100.0), (115.0, 135.0), (150.0, 170.0)] {
+        let inside = |p: &Point| (x0 - 0.2..=x1 + 0.2).contains(&(p.x - edge));
+        let drawn = lines.iter().any(|(points, color)| color.as_ref() == Some(&blue) && points.iter().any(inside));
+        assert!(drawn, "a blue outline from {x0} to {x1}: {lines:?}");
+    }
+}
+
+/// The fills that groups among the steps have of their own count toward the plot's limit (1,000 in
+/// tests): 450 steps fit, and the fills of the 225 that are groups do not all fit after them.
+#[test]
+fn the_paint_of_steps_past_the_limit_for_live_art_is_reported() {
+    for (steps, warned) in [(3, false), (450, true)] {
+        let d = group_to_path_blend(steps);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == LIVE_LEFT_OUT), warned, "{steps} steps: {:?}", out.warnings);
+        assert!(text(&out).contains("PD"), "{steps} steps are plotted");
+    }
+}
+
+#[test]
+fn invisible_group_paint_leaves_room_to_plot_a_later_blend() {
+    let mut d = Document::new(200.0, 100.0);
+    let first = filled(&mut d, rect(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let last = filled(&mut d, rect(150.0, 10.0, 170.0, 30.0), Color::BLACK);
+    let mut painted = Node::group(d.alloc_id(), vec![Arc::new(first.clone())]);
+    painted.appearance = first.appearance.clone();
+    let blend = blend_of(&mut d, vec![first, last], 3);
+    let blend_art = vectorcraft_effects::expand_live(Some(&d), &blend);
+    let room = blend_art.iter().map(|c| c.count() as u64).sum::<u64>();
+
+    for hidden in [true, false] {
+        let mut skipped = Node::group(d.alloc_id(), vec![Arc::new(painted.clone())]);
+        skipped.visible = !hidden;
+        skipped.opacity = if hidden { 1.0 } else { 0.0 };
+        let expanded = Node::group(d.alloc_id(), vec![Arc::new(skipped)]);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.origin = Some(Point::ZERO);
+        walk.generated = MAX_GENERATED - room;
+
+        walk.paint_groups(&mut [expanded]);
+        walk.node(&blend, false);
+
+        assert!(!walk.warnings.iter().any(|w| w == LIVE_LEFT_OUT), "hidden {hidden}: {:?}", walk.warnings);
+        assert!(!walk.runs.is_empty(), "blend plots with hidden {hidden}");
+    }
+}
+
 /// A line shorter than a plotter unit draws nothing and takes no pen.
 #[test]
 fn a_line_that_draws_nothing_takes_no_pen() {

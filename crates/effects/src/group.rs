@@ -2116,34 +2116,69 @@ pub fn has_plain_group_paint(n: &Node) -> bool {
 ///
 /// Before the art is made, each fill and stroke of a group is charged the most objects it can make
 /// ([`vectorcraft_doc::live::charge_generated`]): one for each shape it paints, and their group when
-/// there are several. `false` when that is refused: such a group keeps its paint as it is.
+/// there are several. A live object left in `art`, which can give many shapes, is evaluated to count
+/// them. `false` when that is refused: such a group keeps its paint as it is.
 pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
-    fn holds(n: &Node) -> bool {
-        has_plain_group_paint(n) || n.children().is_some_and(|c| c.iter().any(|c| holds(c)))
+    paint_groups_where(doc, art, |_| true)
+}
+
+/// Convert group paint only in subtrees accepted by `visit`.
+pub(crate) fn paint_groups_where(doc: Option<&Document>, art: &mut Node, visit: fn(&Node) -> bool) -> bool {
+    fn holds(n: &Node, visit: fn(&Node) -> bool) -> bool {
+        visit(n) && (has_plain_group_paint(n) || n.children().is_some_and(|c| c.iter().any(|c| holds(c, visit))))
     }
-    /// The most shapes of `n` that [`member_shapes`] gives: a clip group is one, its region.
+    if !visit(art) {
+        return true;
+    }
+    let mut painted = !has_plain_group_paint(art) || paint_group(doc, art);
+    for c in art.children_mut().into_iter().flatten().filter(|c| holds(c, visit)) {
+        painted &= paint_groups_where(doc, Arc::make_mut(c), visit);
+    }
+    painted
+}
+
+/// [`paint_groups`] for the fills and strokes of `art` itself, a group that has some.
+fn paint_group(doc: Option<&Document>, art: &mut Node) -> bool {
+    use vectorcraft_doc::live::{charge_generated, generation_refusals, is_live, without_second_charge};
+
+    /// The most shapes of `n` that [`member_shapes`] gives, but for those of live objects: a clip
+    /// group is one, its region.
     fn most_shapes(n: &Node) -> usize {
         match &n.kind {
-            NodeKind::Group { children, clip: false } => children.iter().map(|c| most_shapes(c)).sum(),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.clips() => children.iter().map(|c| most_shapes(c)).sum(),
             _ => 1,
         }
     }
-    let mut painted = true;
-    if has_plain_group_paint(art) {
-        let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
-        let shapes = most_shapes(art);
-        if vectorcraft_doc::live::charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
-            if let Some(evaluated) = evaluate_container(doc, art) {
-                *art = evaluated;
-            }
-        } else {
-            painted = false;
+    /// Does [`member_shapes`] of `n` evaluate a live object? Not one inside a clip group.
+    fn shapes_live_art(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => !n.clips() && children.iter().any(|c| shapes_live_art(c)),
+            _ => is_live(n),
         }
     }
-    for c in art.children_mut().into_iter().flatten().filter(|c| holds(c)) {
-        painted &= paint_groups(doc, Arc::make_mut(c));
+    let refusals = generation_refusals();
+    let live = shapes_live_art(art);
+    let shapes = if live {
+        // The members are evaluated again for the art, so the budgets for placed art start over.
+        let (placed, nested, charges) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
+        let shapes = member_shapes(doc, art).len();
+        charges.take_back();
+        PlacedTotal::restore(placed);
+        crate::bake::restore_nested(nested);
+        shapes
+    } else {
+        most_shapes(art)
+    };
+    let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+    // A live member that does not fit would leave its shapes out of the paint.
+    if generation_refusals() != refusals || !charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
+        return false;
     }
-    painted
+    let evaluated = if live { without_second_charge(refusals, || evaluate_container(doc, art)) } else { evaluate_container(doc, art) };
+    if let Some(evaluated) = evaluated {
+        *art = evaluated;
+    }
+    true
 }
 
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
