@@ -415,7 +415,7 @@ impl ImagePolicies {
         let blobs = self.own_profiles().then_some(blobs).into_iter().flatten();
         let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
         for n in nodes {
-            crate::cmd::place::adopt::each_mut(n, &mut |n| {
+            vectorcraft_engine_art::each_mut(n, &mut |n| {
                 if let NodeKind::Image(im) = &n.kind {
                     let own = own.contains(&im.key);
                     set_shown_profile(n, own);

@@ -22539,8 +22539,10 @@ fn a_cmyk_documents_brush_stays_by_the_strokes_own_colorization() {
 }
 
 /// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
+/// The test's thread then makes only so many comparisons an import that a few paths reach them.
 fn many_shades(name: &str) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    crate::import::use_test_look_comparisons();
     let block = |i: u16| {
         let v = f32::from(i) / 255.0;
         let r = Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 8.0);
@@ -23056,6 +23058,7 @@ fn paths_with_their_own_brush_settings_past_the_readers_checks_are_written_as_ar
 #[test]
 fn paths_with_their_own_settings_of_a_large_brush_past_the_readers_work_are_written_as_art() {
     use vectorcraft_brush::{BrushKind, Colorization};
+    crate::import::use_test_draw_work();
     let mut brush = many_shades("Blocks");
     let BrushKind::Art(a) = &mut brush.kind else { panic!("art") };
     a.colorization = Colorization::None;
@@ -23093,6 +23096,7 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_readers_work_are_writ
 #[test]
 fn a_long_path_with_its_own_settings_the_reader_wouldnt_draw_is_written_as_art() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    crate::import::use_test_draw_work();
     let stripe = |i: u32| {
         let r = Rect::new(0.0, 10.0 * f64::from(i), 40.0, 10.0 * f64::from(i) + 10.0);
         let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
