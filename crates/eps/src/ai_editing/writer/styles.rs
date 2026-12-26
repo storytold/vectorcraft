@@ -214,16 +214,14 @@ pub(super) fn inline_type(n: &Node) -> bool {
     type_of(n).is_some_and(|t| t.runs.iter().any(|r| r.inline.is_some()))
 }
 
+/// Gives the object for the type at a place in the art, from the type and what baking made of it.
+type LiveTypeAt<'a> = dyn FnMut(&[u32], &Arc<Node>, &Arc<Node>) -> Option<Arc<Node>> + 'a;
+
 /// `made`, what baking left of `live`, with what `new` gives for each of its objects that is type in
 /// `live`: `new` takes the object's `place` in the art, the type and the object. `None` when nothing
 /// changes. The objects are told by their place, so those of a container that has other members than in
 /// `live`, or that baking changes itself, stay as they are, and so do clipping paths.
-pub(super) fn with_live_type(
-    live: &Arc<Node>,
-    made: &Arc<Node>,
-    place: &mut Vec<u32>,
-    new: &mut dyn FnMut(&[u32], &Arc<Node>, &Arc<Node>) -> Option<Arc<Node>>,
-) -> Option<Arc<Node>> {
+pub(super) fn with_live_type(live: &Arc<Node>, made: &Arc<Node>, place: &mut Vec<u32>, new: &mut LiveTypeAt<'_>) -> Option<Arc<Node>> {
     if is_type(live) {
         return new(place, live, made);
     }
