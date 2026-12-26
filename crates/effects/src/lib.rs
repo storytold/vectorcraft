@@ -153,8 +153,9 @@ pub use solids::{
     takes_three_d_art,
 };
 pub use solids::{
-    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
-    divide_mapped, graphics_work, map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
+    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MAX_RUN_SURFACES, MapSurface,
+    MeshMap, SIDE_STAYS_WHOLE, SurfaceKind, SurfaceMap, divide_mapped, graphics_work, map_surfaces_at, map_surfaces_at_checked, map_surfaces_with,
+    map_surfaces_with_checked, maps_runs, paths_reach, split_side_map, surface_maps, takes_map_art, with_surface_map,
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;

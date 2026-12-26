@@ -3,9 +3,14 @@ use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
 
-use super::super::super::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, solid_art_in, validate_three_d_at_in, validate_three_d_in};
+use super::super::super::{
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
+};
 use super::*;
 use crate::CLASSIC_REVOLVE;
+
+#[path = "tests_map_runs.rs"]
+mod runs;
 
 const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
 const GREEN: Color = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
@@ -100,8 +105,7 @@ fn the_surfaces_are_the_caps_then_each_wall_then_each_bevel() {
     let mut round = Node::path(NodeId(7), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
     round.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &json!({})).unwrap());
     assert_eq!(kinds(&round), vec![front, back, SurfaceKind::Wall]);
-    // Revolve (Classic) has its side, and Rotate (Classic) takes no maps.
-    assert_eq!(kinds(&object(CLASSIC_REVOLVE, json!({}))), vec![SurfaceKind::Side]);
+    // Rotate (Classic) takes no maps.
     assert_eq!(map_surfaces_at(Some(&document()), &object(CLASSIC_ROTATE, json!({})), None, 0), None);
     // Seen straight on, only the front cap is turned toward the viewer.
     let seen: Vec<bool> = surfaces(&solid).iter().map(|s| s.visible).collect();
@@ -475,7 +479,7 @@ fn art_past_the_paint_copies_allowance_leaves_the_allowance_to_later_art() {
     let draw = |copies: &mut usize, budget: &mut MapBudget| {
         let mapped = crate::solids::classic::Mapped { art: &art, layout: &layout, budget, copies };
         let blend = vectorcraft_doc::color::BlendMode::Normal;
-        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped), false).0
+        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped)).0
     };
     let (mut copies, mut budget) = (0, MapBudget::default());
     assert!(!filled(&draw(&mut copies, &mut budget), RED).is_empty());
@@ -563,9 +567,12 @@ fn a_revolved_group_past_its_shared_limits_lists_no_surface() {
         g
     };
     let d = document();
-    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(1));
-    // 4,000 of them together are past the anchors the members share.
-    assert!(map_surfaces_at(Some(&d), &group(4000), None, 0).is_none());
+    // Four straight parts each.
+    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(8));
+    // The 20,000 anchors exceed the shared profile limit.
+    let past = group(4000);
+    assert!(map_surfaces_at(Some(&d), &past, None, 0).is_none());
+    assert_eq!(map_surfaces_at_checked(Some(&d), &past, None, 0).unwrap().unwrap_err(), "Revolve profile is too complex");
 }
 
 #[test]

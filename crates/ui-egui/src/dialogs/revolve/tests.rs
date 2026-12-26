@@ -238,6 +238,103 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
 }
 
+/// The surfaces Map Art lists for the dialog's effect, by kind.
+fn listed(h: &ThreeD) -> Vec<vectorcraft_effects::SurfaceKind> {
+    h.surfaces().expect("Map Art lists the surfaces").iter().map(|s| s.kind).collect()
+}
+
+#[test]
+fn map_art_places_art_on_each_part_of_a_revolved_profile() {
+    use vectorcraft_effects::SurfaceKind;
+
+    // The square touches the axis, so the side of it there is no surface.
+    let mut h = opened(with_symbol("M50 50L150 50L150 150L50 150Z"), json!({"effect": CLASSIC_REVOLVE, "item": null}));
+    h.set("__page", json!("mapArt"));
+    let parts = listed(&h);
+    assert_eq!(parts, [SurfaceKind::Wall; 3]);
+    assert!(h.fixture.by_label("Split into Surfaces").is_none(), "there is no map to split");
+    h.set("__mapSurface", json!(2));
+    h.choose("Symbol", "None", "Mark");
+    assert_eq!(maps(&h).iter().map(|m| m.surface).collect::<Vec<_>>(), [2]);
+    assert_eq!(h.json("mapRuns"), json!(true), "the map is on a part");
+    assert_eq!(listed(&h), parts, "a map leaves the list as it was");
+    h.press("Clear All");
+    h.settle();
+    assert_eq!(listed(&h), parts, "and so does clearing it");
+    h.cancel();
+}
+
+/// A map of a drawing saved before the parts were numbered lies around the whole side, the one surface listed, until
+/// Split gives each part its own.
+#[test]
+fn split_gives_a_saved_map_its_part_of_the_profile() {
+    use vectorcraft_effects::SurfaceKind;
+
+    let mut app = with_symbol("M50 50L150 50L150 150L50 150Z");
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let saved = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    app.run("effect.apply", json!({"effect": CLASSIC_REVOLVE, "item": null, "params": saved})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "index": 0, "item": null}));
+    h.set("__page", json!("mapArt"));
+    assert_eq!(listed(&h), [SurfaceKind::Side]);
+    h.press("Split into Surfaces");
+    h.settle();
+    assert_eq!(listed(&h), [SurfaceKind::Wall; 3]);
+    assert_eq!(maps(&h).iter().map(|m| m.surface).collect::<Vec<_>>(), [2], "the outer wall holds the middle of the side");
+    assert_eq!(h.json("__mapSurface").as_f64(), Some(2.0), "the page shows the art's surface");
+    assert!(h.fixture.by_label("Split into Surfaces").is_none(), "the side is split");
+    let moved = maps(&h)[0].clone();
+    assert!(moved.x != 0.0, "the middle of the side is not the middle of the part: {moved:?}");
+    assert_eq!(h.fields().number("mapX"), Some(moved.x), "the page shows where the art is now");
+    h.ok();
+    assert_eq!(stored(&h, CLASSIC_REVOLVE)["mapRuns"], json!(true));
+    undo(&h);
+    assert_eq!(stored(&h, CLASSIC_REVOLVE)["mapRuns"], json!(false), "the split and its preview are one step");
+}
+
+#[test]
+fn split_requires_one_target() {
+    use super::super::three_d_classic::MAP_SPLIT;
+
+    let mut app = with_symbol(SQUARE);
+    let first = app.session.doc().unwrap().selection.objects[0].0;
+    let second = app.run("path.create", json!({"d": "M20 20 L80 40 L60 140 Z"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [first, second]})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let saved = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    app.run("effect.apply", json!({"effect": CLASSIC_REVOLVE, "item": null, "params": saved})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "index": 0, "item": null}));
+    h.set("__page", json!("mapArt"));
+    let before = maps(&h);
+    h.press("Split into Surfaces");
+    h.settle();
+    let fields = h.fields();
+    let reason = fields.text(MAP_SPLIT).expect("a split refusal");
+    assert!(reason.contains("Select one object"));
+    assert!(h.fixture.texts().iter().any(|t| t.text.contains(reason)));
+    assert_eq!(maps(&h), before);
+    assert_eq!(h.json("mapRuns"), json!(false));
+    h.cancel();
+}
+
+/// A profile with more parts than Map Art lists keeps its side as one surface, and the page says why.
+#[test]
+fn map_art_says_why_a_long_profile_has_one_surface() {
+    let zigzag = (1..=300).fold("M100 0".to_string(), |d, i| format!("{d}L{} {i}", 100 + i % 2 * 10));
+    let mut app = with_symbol(&zigzag);
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "item": null}));
+    h.set("__page", json!("mapArt"));
+    assert_eq!(listed(&h), [vectorcraft_effects::SurfaceKind::Side]);
+    let note = vectorcraft_effects::SIDE_STAYS_WHOLE;
+    assert!(h.fixture.texts().iter().any(|t| t.text.contains(note)), "the note is on the page");
+    assert!(h.fixture.by_label("Split into Surfaces").is_none());
+    // Its first map is marked as around the whole side, where it stays when the profile gets fewer parts.
+    h.choose("Symbol", "None", "Mark");
+    assert_eq!((maps(&h).len(), h.json("mapRuns")), (1, json!(false)));
+    h.cancel();
+}
+
 /// The line Map Art shows under Symbol while the document has no symbols.
 const NO_SYMBOLS: &str = "Add artwork to the Symbols panel to map it here.";
 
@@ -568,6 +665,36 @@ fn releasing_a_map_art_box_drag_at_the_press_point_keeps_the_map_exactly() {
     assert_eq!(state.doc, doc_before, "the document is as it was");
 }
 
+/// Map Art with Preview on outlines the surface it shows in red on the artboard; the dialog's other pages do not.
+#[test]
+fn map_art_outlines_its_surface_on_the_artboard_while_previewing() {
+    use craft::ui::dialog::StackDialog as _;
+
+    fn red_lines(panel: &mut crate::tests::panel_harness::Panel) -> usize {
+        let red = |shape: &egui::Shape| match shape {
+            egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::RED),
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == egui::Color32::RED,
+            _ => false,
+        };
+        panel.clipped_shapes().iter().filter(|(_, shape)| red(shape)).count()
+    }
+
+    let (mut panel, _, _) = map_art_panel(&fractional_map());
+    let ctx = panel.ctx().clone();
+    let set = |panel: &mut crate::tests::panel_harness::Panel, key: &str, value: Value| {
+        let done = super::super::three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, key, value));
+        assert!(matches!(done, Some(Ok(()))), "{key}: {done:?}");
+        settle_panel(panel);
+    };
+    assert!(red_lines(&mut panel) > 0, "the dialog opens with Preview on");
+    set(&mut panel, "__page", json!("object"));
+    assert_eq!(red_lines(&mut panel), 0, "another page");
+    set(&mut panel, "__page", json!("mapArt"));
+    assert!(red_lines(&mut panel) > 0, "back on Map Art");
+    set(&mut panel, "preview", json!(false));
+    assert_eq!(red_lines(&mut panel), 0, "Preview off");
+}
+
 /// The theme's plot size, as a pass of the app's interface resolves it.
 fn plot_size() -> egui::Vec2 {
     let mut plot = None;
@@ -623,6 +750,26 @@ fn map_art_maps_no_more_surfaces_than_an_object_takes() {
         h.fixture.click(&mark);
     }
     assert_eq!(maps(&h).len(), max, "no map past the limit is written");
+}
+
+#[test]
+fn map_art_surfaces_stay_with_the_effect_when_selection_changes() {
+    let mut app = with_symbol(SQUARE);
+    let original = app.session.doc().unwrap().selection.objects[0];
+    let other = app.run("path.create", json!({"d": "M20 20 L80 40 L60 140 Z"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [original.0]})).unwrap();
+    app.run("effect.apply", json!({"effect": CLASSIC_EXTRUDE, "item": null})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_EXTRUDE, "index": 0, "item": null}));
+    h.set("preview", json!(false));
+    h.set("__page", json!("mapArt"));
+    let surfaces = h.surfaces().unwrap();
+
+    h.app().run("select.set", json!({"ids": [other]})).unwrap();
+    h.settle();
+
+    assert_eq!(h.app().session.doc().unwrap().selection.objects[0].0, other.as_u64().unwrap());
+    assert_eq!(h.surfaces().unwrap(), surfaces);
+    assert_eq!(h.app().canvas.map_surfaces.as_ref().unwrap().0.object, original);
 }
 
 #[test]
@@ -1109,11 +1256,12 @@ fn a_3d_dialog_in_a_millimeters_document_shows_its_lengths_in_millimeters() {
 
 #[test]
 fn reset_all_keeps_map_art_and_its_options() {
-    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    let mut h = drawn(SQUARE, CLASSIC_REVOLVE);
     let maps = json!([{"surface": 1, "symbol": "Mark"}]);
     // The maps and their options as the Map Art page leaves them.
     super::super::three_d::with_fields(&mut h.app(), |d| {
         d.set_field("mapArt", FieldValue::Json(maps.clone()));
+        d.set_field("mapRuns", true.into());
         d.set_field("mapShade", true.into());
         d.set_field("mapInvisible", true.into());
     });
@@ -1124,6 +1272,7 @@ fn reset_all_keeps_map_art_and_its_options() {
     assert_eq!(h.json("mapArt"), maps, "the maps stay");
     let fields = h.fields();
     assert!(fields.bool("mapShade") == Some(true) && fields.bool("mapInvisible") == Some(true), "Shade Artwork and Invisible Geometry stay");
+    assert_eq!(fields.bool("mapRuns"), Some(true), "the maps stay on the parts of the profile");
     h.cancel();
 }
 

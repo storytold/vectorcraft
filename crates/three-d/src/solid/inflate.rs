@@ -244,7 +244,8 @@ fn mark_surface(b: &mut Builder<'_>, before: usize, points: [Point; 3], center: 
     let Some(f) = b.facets.last_mut() else { return };
     let Some(page) = f.contours.first().filter(|c| c.len() == 3).cloned() else { return };
     let shows = !f.away && f.normal[0] * outward.0 + f.normal[1] * outward.1 + f.normal[2] * outward.2 > 0.0;
-    f.surface = Some(crate::SurfaceCell { page, uv: points.iter().map(|q| Point::new(q.x - center.x, q.y - center.y)).collect(), outward: shows });
+    let uv = points.iter().map(|q| Point::new(q.x - center.x, q.y - center.y)).collect();
+    f.surface = Some(crate::SurfaceCell { surface: 0, page, uv, outward: shows });
     f.membrane = Some(face);
 }
 

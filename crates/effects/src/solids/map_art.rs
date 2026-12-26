@@ -9,19 +9,22 @@
 //! `mapInvisible` draws the mapped art without the solid's faces.
 //!
 //! The surfaces of Extrude & Bevel (Classic) are numbered through its solids in the order they are
-//! built, each solid's as [`vectorcraft_three_d::extrude_surfaces`] lists them. Revolve (Classic)
-//! has one surface, its swept side (in a group, the side of the member with the longest profile).
-//! A map whose number is past the object's surfaces draws nothing.
+//! built, each solid's as [`vectorcraft_three_d::extrude_surfaces`] lists them. Those of Revolve
+//! (Classic) are numbered through the shapes it sweeps in order, each shape's as
+//! [`vectorcraft_three_d::revolve_surfaces`] lists them: one for each part of the profile between
+//! corner anchors, then the cut faces of a partial sweep. Its `mapRuns` says that its maps are placed
+//! on those: maps without it are of a drawing saved when the whole side was one surface, and stay on
+//! that surface ([`maps_runs`]). A map whose number is past the object's surfaces draws nothing.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind};
-use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, PlanarFace, SolidSurface, SurfaceKind, View};
+use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, MeshFace, PlanarFace, Revolve, SolidSurface, SurfaceKind, View};
 
 use super::{
     MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_SEAM, SURFACE_TOLERANCE, SymbolArt, Unrolled, counterclockwise, map_path,
@@ -36,6 +39,17 @@ pub const MAP_SHADE: &str = "mapShade";
 
 /// The effect parameter of Invisible Geometry.
 pub const MAP_INVISIBLE: &str = "mapInvisible";
+
+/// The Revolve (Classic) parameter that marks its maps as placed on the parts of the profile between
+/// corner anchors, and not around the whole side ([`maps_runs`]).
+pub const MAP_RUNS: &str = "mapRuns";
+
+/// The most surfaces Revolve (Classic) lists for one object. The side of an object with more is one
+/// surface.
+pub const MAX_RUN_SURFACES: usize = 256;
+
+/// Why the side of an object with more than [`MAX_RUN_SURFACES`] surfaces is one surface.
+pub const SIDE_STAYS_WHOLE: &str = "The object has more than 256 surfaces, so its side stays one surface";
 
 /// The most surfaces of one 3D effect that carry a map.
 pub const MAX_MAPS: usize = 64;
@@ -162,6 +176,13 @@ pub fn surface_maps(p: &Value) -> Vec<SurfaceMap> {
     list.iter().filter_map(|v| SurfaceMap::from_value(v).ok()).filter(|m| seen.insert(m.surface)).take(MAX_MAPS).collect()
 }
 
+/// Does Revolve (Classic) with parameters `p` number its surfaces part by part of the profile? True
+/// without a map, and with maps that [`MAP_RUNS`] marks as placed on them. Maps without the mark lie
+/// around the whole side, as drawings made before the parts were numbered hold them.
+pub fn maps_runs(p: &Value) -> bool {
+    p.get(MAP_RUNS).and_then(Value::as_bool).unwrap_or(false) || surface_maps(p).is_empty()
+}
+
 /// Are the maps in parameters `p` of 3D effect `id` valid? Only Extrude & Bevel (Classic) and
 /// Revolve (Classic) take maps, at most [`MAX_MAPS`] of them, one for a surface.
 pub fn validate(id: &str, p: &Value) -> Result<(), String> {
@@ -190,22 +211,68 @@ pub fn validate(id: &str, p: &Value) -> Result<(), String> {
 }
 
 /// `p` with the map of surface `surface` replaced by `map`, or removed with `None`. The maps stay
-/// in the order of their surfaces.
+/// in the order of their surfaces. The first map of an effect that has [`MAP_RUNS`] sets it, since it
+/// is placed on the surfaces the effect lists without a map ([`maps_runs`]).
 pub fn with_surface_map(p: &Value, surface: usize, map: Option<&SurfaceMap>) -> Value {
-    let mut maps: Vec<SurfaceMap> = surface_maps(p).into_iter().filter(|m| m.surface != surface).collect();
+    let kept = surface_maps(p);
+    let first = kept.is_empty() && map.is_some();
+    let mut maps: Vec<SurfaceMap> = kept.into_iter().filter(|m| m.surface != surface).collect();
     maps.extend(map.cloned());
     maps.sort_by_key(|m| m.surface);
     let mut out = p.as_object().cloned().unwrap_or_else(Map::new);
+    if let Some(runs) = out.get_mut(MAP_RUNS).filter(|_| first) {
+        *runs = Value::Bool(true);
+    }
     out.insert(MAP_ART.into(), Value::Array(maps.iter().map(SurfaceMap::to_value).collect()));
     Value::Object(out)
 }
 
 /// One solid's place among its object's numbered surfaces: the index of its first surface, its
-/// surfaces, and for a solid with planar ends the bounds, options and view it was built with.
+/// surfaces, and for a solid with planar ends how it was built.
 pub(crate) struct SolidLayout {
     pub(crate) first: usize,
     pub(crate) surfaces: Vec<SolidSurface>,
-    pub(crate) ends: Option<(Rect, Extrude, View)>,
+    pub(crate) ends: Option<SolidEnds>,
+}
+
+/// How a solid with planar ends was built, which places the points of its ends' own planes.
+pub(crate) enum SolidEnds {
+    /// The caps of Extrude & Bevel: the bounds, options and view.
+    Extrude(Box<(Rect, Extrude, View)>),
+    /// The cut faces of Revolve's partial sweep: the bounds and options.
+    Revolve(Box<(Rect, Revolve)>),
+}
+
+impl SolidEnds {
+    /// The map of `end` from its own plane to the page. `None` for a cut face of Revolve turned away
+    /// from the viewer: Revolve draws its faces whichever way they are turned, and that one shows its
+    /// inside.
+    pub(crate) fn face_map(&self, end: PlanarFace) -> Option<FaceMap> {
+        match self {
+            Self::Extrude(built) => {
+                let (bounds, options, view) = **built;
+                vectorcraft_three_d::extrude_face_map(bounds, options, view, end)
+            }
+            Self::Revolve(built) => {
+                let (bounds, options) = **built;
+                vectorcraft_three_d::revolve_face_map(bounds, options, end).filter(|map| map.visible)
+            }
+        }
+    }
+
+    /// `end` in the solid's mesh.
+    pub(crate) fn mesh_face(&self, end: PlanarFace) -> Option<MeshFace> {
+        match self {
+            Self::Extrude(built) => {
+                let (bounds, options, view) = **built;
+                vectorcraft_three_d::extrude_mesh_face(bounds, options, view, end)
+            }
+            Self::Revolve(built) => {
+                let (bounds, options) = **built;
+                vectorcraft_three_d::revolve_mesh_face(bounds, options, end)
+            }
+        }
+    }
 }
 
 /// The drawing work of the mapped art of one object, against the limits its maps share.
@@ -217,6 +284,12 @@ pub(crate) struct MapBudget {
     /// The points the maps' art draws on the faces, against [`MAX_SURFACE_POINTS`].
     points: usize,
     cuts: usize,
+}
+
+struct EndArt {
+    node: Arc<Node>,
+    elements: usize,
+    paint_bytes: usize,
 }
 
 /// The maps of one 3D effect, with the document whose symbols they place.
@@ -266,6 +339,7 @@ impl<'a> MapArt<'a> {
     ) -> Option<Vec<Vec<Arc<Node>>>> {
         let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; facets.len()];
         let mut flat: HashMap<usize, Vec<Unrolled>> = HashMap::new();
+        let mut ends = HashMap::new();
         for (f, parts) in facets.iter().zip(out.iter_mut()) {
             if f.away {
                 continue;
@@ -276,12 +350,26 @@ impl<'a> MapArt<'a> {
                 let (Some(m), Some(center)) = (self.map_of(layout.first + local), layout.surfaces.get(local).and_then(|s| s.center)) else {
                     continue;
                 };
-                let Some((bounds, options, view)) = layout.ends else { continue };
-                let Some(map) = vectorcraft_three_d::extrude_face_map(bounds, options, view, end) else { continue };
-                parts.extend(self.end_art(id, m, (end, &map), center, f, &recolor, budget, copies)?);
+                // Facets on one end share the projection and shading.
+                let art = match ends.entry(local) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let Some(map) = layout.ends.as_ref().and_then(|ends| ends.face_map(end)) else { continue };
+                        e.insert(self.end_art(id, m, (end, &map), center, &recolor, MAX_ELEMENTS.saturating_sub(budget.elements))?)
+                    }
+                };
+                if let Some(art) = art {
+                    // Each clip draws the entire projected group.
+                    budget.elements = budget.elements.saturating_add(art.elements);
+                    *copies = copies.saturating_add(art.paint_bytes);
+                    if budget.elements > MAX_ELEMENTS || *copies > crate::revolve::MAX_PAINT_COPIES {
+                        return None;
+                    }
+                    parts.push(clip_end_art(id, f, Arc::clone(&art.node)));
+                }
             } else if let Some(cell) = f.cell.as_deref() {
                 let (Some(m), Some(surface)) = (self.map_of(layout.first + cell.surface), layout.surfaces.get(cell.surface)) else { continue };
-                if let std::collections::hash_map::Entry::Vacant(e) = flat.entry(cell.surface) {
+                if let Entry::Vacant(e) = flat.entry(cell.surface) {
                     e.insert(self.unrolled(m, surface, budget)?);
                 }
                 let Some(pieces) = flat.get(&cell.surface) else { continue };
@@ -291,23 +379,19 @@ impl<'a> MapArt<'a> {
         Some(out)
     }
 
-    /// The art of map `m` on planar end `end` of a solid, drawn on its facet `f` through `map`,
-    /// for an end whose bounds have center `center`: one clipping group, as a graphic on a cap is
-    /// drawn. Empty for a missing symbol or one that fails to read. `None` past the drawing limits.
-    #[allow(clippy::too_many_arguments)]
+    /// Project a planar end's art before clipping it to its facets. An empty group is omitted.
+    /// The outer option is `None` past the drawing limits.
     fn end_art(
         &self,
         id: NodeId,
         m: &SurfaceMap,
         (end, map): (PlanarFace, &FaceMap),
         center: Point,
-        f: &Facet,
         recolor: &dyn Fn(Color) -> Color,
-        budget: &mut MapBudget,
-        copies: &mut usize,
-    ) -> Option<Vec<Arc<Node>>> {
-        let Some(Ok(pieces)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(vec![]) };
-        let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(vec![]) };
+        limit: usize,
+    ) -> Option<Option<EndArt>> {
+        let Some(Ok(pieces)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(None) };
+        let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(None) };
         let place = m.placement(bounds, center, end == PlanarFace::Back);
         let affine = map.local_affine(center).filter(|_| map.is_affine());
         // Gradients follow the end's map as it is near the art's center, or near the middle of the
@@ -317,17 +401,18 @@ impl<'a> MapArt<'a> {
             let sum = part.iter().fold(Point::ZERO, |s, p| s + p.to_vec2());
             map.local_affine(Point::new(sum.x / part.len() as f64, sum.y / part.len() as f64))
         });
-        let Some(local) = local else { return Some(vec![]) };
+        let Some(local) = local else { return Some(None) };
         let gradient_map = local * place;
         let mut children = vec![];
+        let mut elements = 0usize;
+        let mut paint_bytes = 0usize;
         for piece in pieces.iter() {
             let placed = piece.path.transformed(place);
             let least: usize = placed.subpaths.iter().map(|s| s.anchors.len()).sum();
-            let before = budget.elements;
-            if before.saturating_add(least) > MAX_ELEMENTS {
+            let room = limit - elements;
+            if least > room {
                 return None;
             }
-            let room = MAX_ELEMENTS - before;
             let mut rule = piece.rule;
             let mapped = match map_path(&placed, map, affine, room) {
                 Err(NotMapped::Behind) => {
@@ -355,23 +440,14 @@ impl<'a> MapArt<'a> {
                 Err(NotMapped::Full) => return None,
                 Err(NotMapped::Behind) => continue,
             };
-            budget.elements = before.saturating_add(mapped.elements().len());
-            if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
+            elements += mapped.elements().len();
+            paint_bytes = paint_bytes.saturating_add(crate::revolve::paint_bytes(&piece.paint));
+            if paint_bytes > crate::revolve::MAX_PAINT_COPIES {
                 return None;
             }
             children.push(Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (mapped, rule), gradient_map, recolor, None)));
         }
-        if children.is_empty() {
-            return Some(vec![]);
-        }
-        // An end's holes are contours of the same path wound against its outline, so turning the
-        // whole path keeps them holes under the nonzero rule.
-        let mut outline = f.path().to_bezpath();
-        if craft_geom::kurbo::Shape::area(&outline) < 0.0 {
-            outline = outline.reverse_subpaths();
-        }
-        let clip = Node::path(id, PathData::from_bezpath(&outline), Appearance::default());
-        Some(vec![Arc::new(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true }))])
+        Some((!children.is_empty()).then(|| EndArt { node: Arc::new(Node::group(id, children)), elements, paint_bytes }))
     }
 
     /// The areas of map `m`'s symbol placed on `surface` laid out flat, cut into straight pieces.
@@ -401,6 +477,16 @@ impl<'a> MapArt<'a> {
         }
         Some(pieces)
     }
+}
+
+fn clip_end_art(id: NodeId, facet: &Facet, art: Arc<Node>) -> Arc<Node> {
+    let mut outline = facet.path().to_bezpath();
+    // Reverse the outline and its holes together to preserve their opposite winding.
+    if craft_geom::kurbo::Shape::area(&outline) < 0.0 {
+        outline = outline.reverse_subpaths();
+    }
+    let clip = Arc::new(Node::path(id, PathData::from_bezpath(&outline), Appearance::default()));
+    Arc::new(Node::new(id, NodeKind::Group { children: vec![clip, art], clip: true }))
 }
 
 /// The map on one numbered surface of a 3D (Classic) object's mesh ([`super::MeshGraphics::map`]).
@@ -464,7 +550,7 @@ impl MeshMaps {
 
     /// Does the mapped art fit the limits it is drawn within on the canvas? The art on the caps draws
     /// at most [`MAX_ELEMENTS`] path elements together. That on the walls, the bevels or Revolve's
-    /// side takes at most as many points together, cut into straight pieces and within reach. The art
+    /// surfaces takes at most as many points together, cut into straight pieces and within reach. The art
     /// of each map is also at most as many path elements, the most one picture draws.
     /// `surface` gives, by its number, the kind of a surface and its center laid out flat
     /// ([`flat_center`]), and `None` past the object's surfaces, where a map draws nothing. Every
@@ -531,8 +617,8 @@ impl MeshMaps {
 }
 
 /// The center of `surface` laid out flat, which a map's offset is measured from: the middle of a
-/// wall or a bevel, whose flat coordinates start at its corner, and the origin of Revolve's side,
-/// whose flat coordinates start at its middle.
+/// wall or a bevel, whose flat coordinates start at its corner, and the origin of Revolve's whole
+/// side, whose flat coordinates start at its middle.
 pub fn flat_center(surface: &SolidSurface) -> Point {
     match surface.kind {
         SurfaceKind::Side => Point::ZERO,

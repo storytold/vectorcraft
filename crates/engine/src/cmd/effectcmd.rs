@@ -316,6 +316,14 @@ fn effect_reply(ids: &[NodeId], anchor: usize, item: Option<usize>, index: Optio
 /// effects), and the position in that list.
 type EffectTarget = (NodeId, Option<usize>, usize);
 
+impl Session {
+    /// Resolve the effect slots an effect dialog applies to or edits.
+    pub fn effect_dialog_targets(&self, p: &Value, index: Option<usize>) -> Result<Vec<(NodeId, Option<usize>, usize)>> {
+        let cmd = if index.is_some() { "effect.setParams" } else { "effect.apply" };
+        effect_targets(self, p, item_target(self, p, cmd)?, index, cmd)
+    }
+}
+
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
     Ok(resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?
         .into_iter()

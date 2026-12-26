@@ -6,6 +6,7 @@ mod cut_sides;
 mod lighting;
 mod multiple_lights;
 mod profile_limits;
+mod runs;
 mod smooth;
 
 #[test]

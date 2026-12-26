@@ -528,7 +528,7 @@ impl<'a> Builder<'a> {
                         // show its inside (on a hollow solid) nor kept turned away.
                         let n = normal.unit();
                         let outward = !f.away && f.normal[0] * n.0 + f.normal[1] * n.1 + f.normal[2] * n.2 > 0.0;
-                        f.surface = Some(crate::SurfaceCell { page: page.clone(), uv: uv.to_vec(), outward });
+                        f.surface = Some(crate::SurfaceCell { surface: 0, page: page.clone(), uv: uv.to_vec(), outward });
                     }
                 }
                 // A band is split only when it is one facet with four corners on the page and on its surfaces.

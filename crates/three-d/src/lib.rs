@@ -15,7 +15,8 @@ mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
     TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_art, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate,
-    inflate_each, inflate_mesh_art, inflate_together, plane, plane_face_map, plane_lines, plane_mesh_art, plane_mesh_face, revolve_mesh_art,
+    inflate_each, inflate_mesh_art, inflate_together, plane, plane_face_map, plane_lines, plane_mesh_art, plane_mesh_face, revolve_face_map,
+    revolve_mesh_art, revolve_mesh_face,
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod shading;
@@ -30,8 +31,10 @@ mod caps;
 mod mesh;
 pub use mesh::{
     Mesh, MeshPart, MeshProjection, MeshedSolid, NumberedMesh, SurfaceMesh, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh,
-    plane_meshed, revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
+    plane_meshed, revolve_mesh, revolve_mesh_numbered, revolve_mesh_projection, revolve_mesh_surface,
 };
+mod runs;
+pub use runs::{revolve_split, revolve_surfaces};
 mod shadow;
 pub use shadow::{
     MAX_SHADOW_FACES, Shadow, ShadowCaster, ShadowPlane, ShadowPosition, SolidFaces, TOO_COMPLEX_SHADOW, extrude_shadowed, inflate_shadowed,
@@ -136,6 +139,11 @@ pub struct Revolve {
     /// that does not touch the axis takes an anchor where its side is cut. Off by default, which
     /// leaves the faces as they are without graphics.
     pub map_surface: bool,
+    /// Graphics are mapped onto the runs of the profile between corner anchors, each its own
+    /// surface, and onto the two cut faces of a partial sweep ([`revolve_surfaces`]): the side's
+    /// faces carry a [`SurfaceCell`] on their run and the cut faces name their end. Takes the place
+    /// of [`Revolve::map_surface`]. Off by default.
+    pub map_runs: bool,
 }
 
 /// The default light's Rotation and Height: the light of the earlier default direction (45° to the
@@ -169,6 +177,7 @@ impl Default for Revolve {
             fill_rule: FillRule::NonZero,
             curve_samples: None,
             map_surface: false,
+            map_runs: false,
         }
     }
 }
@@ -428,6 +437,9 @@ pub struct Face {
     /// For a face of the swept side (not an end cap): where its corners lie on the side surface,
     /// for a graphic mapped onto it.
     pub surface: Option<SurfaceCell>,
+    /// For a cut face of a partial sweep with [`Revolve::map_runs`], which one it is: the front
+    /// shows the profile as it lies on the page, and the back shows it mirrored.
+    pub end: Option<PlanarFace>,
     /// The face's plane in view space and the projection it was drawn with, for its depth at a
     /// point of the drawing ([`DepthPlane::depth_at`]). `None` when its corners lie more than
     /// 0.001 pt off one plane or a corner is at or past the eye.
@@ -444,8 +456,13 @@ pub struct Face {
 /// touch the axis the middle is where its outer side crosses the middle height of its bounds. The
 /// middle of the surface around the axis is the side that faces the viewer before the rotation
 /// ([`surface_middle`]). Only the faces of the longest contour of a compound profile carry a cell.
+/// With [`Revolve::map_runs`] every contour's faces do, each on its own run of the profile laid out
+/// from its top left corner ([`revolve_surfaces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceCell {
+    /// The surface the face lies on, counted from 0: always 0 but on Revolve's side with
+    /// [`Revolve::map_runs`].
+    pub surface: usize,
     /// The corners of the face on the page: its `points` before an edge along an end cap's ring
     /// is curved.
     pub page: Vec<Point>,
@@ -757,6 +774,7 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
             cap: false,
             visibility_pieces: None,
             surface: None,
+            end: None,
             plane,
         }));
     }
@@ -811,6 +829,7 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
         cap: false,
         visibility_pieces: None,
         surface: None,
+        end: None,
         plane,
     }))
 }
@@ -881,7 +900,28 @@ pub fn revolve(path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Fa
 /// [`revolve`]'s faces as facets, back to front, for the classic surfaces: each keeps its
 /// view-space normal, and its brightness and illumination are those of `options`.
 pub fn revolve_facets(path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Facet>, String> {
-    Ok(revolve(path, bounds, options)?.into_iter().map(Facet::of_face).collect())
+    RevolveBudget::default().facets(path, bounds, options)
+}
+
+/// Counts the points and faces of numbered Revolve profiles after splitting at contour crossings.
+#[derive(Default)]
+pub struct RevolveBudget {
+    points: usize,
+    faces: usize,
+    kept_points: usize,
+    kept_faces: usize,
+}
+
+impl RevolveBudget {
+    /// Sweep one profile, counting its drawn faces against the shared budget.
+    pub fn faces(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Face>, String> {
+        revolve_sweep(path, options.fill_rule, bounds, options, (true, self), None, None).map(|(faces, _)| faces)
+    }
+
+    /// Sweep one profile as facets against the shared budget.
+    pub fn facets(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Facet>, String> {
+        Ok(self.faces(path, bounds, options)?.into_iter().map(Facet::of_face).collect())
+    }
 }
 
 const TOO_COMPLEX_PROFILE: &str = "Revolve profile is too complex";
@@ -1067,6 +1107,15 @@ impl HoleSearch {
         Ok(out)
     }
 
+    /// How much of the length of the line from `a` to `b` on subpath `own` walls a hole.
+    fn walled(&mut self, own: usize, a: Point, b: Point) -> Result<f64, String> {
+        let mut from = a;
+        Ok(self.parts(own, a, b)?.into_iter().fold(0.0, |sum, (end, hole)| {
+            let length = std::mem::replace(&mut from, end).distance(end);
+            if hole { sum + length } else { sum }
+        }))
+    }
+
     /// Where the line from `a` to `b` on closed subpath `own` crosses another closed contour, as
     /// sorted fractions of the way from `a` to `b`, strictly between them.
     fn crossings(&mut self, own: usize, a: Point, b: Point) -> Result<Vec<f64>, String> {
@@ -1108,29 +1157,31 @@ fn revolve_projection(bounds: Rect, o: Revolve) -> shadow::Projection {
 /// closed contour may take one more edge where its side is cut ([`ring_cut`]): the surface may
 /// hold that edge's faces past [`MAX_REVOLVE_FACES`], which the profile was planned within.
 fn revolve_face_limit(o: Revolve) -> usize {
-    MAX_REVOLVE_FACES + if o.map_surface { o.steps().saturating_mul(2) } else { 0 }
+    MAX_REVOLVE_FACES + if o.map_surface && !o.map_runs { o.steps().saturating_mul(2) } else { 0 }
 }
 
 /// [`revolve`], or with `mesh` the surface's faces before projection, kept there instead of drawn,
 /// each turned out of the region `rule` fills.
 fn revolve_faces(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve, mesh: Option<&mut Vec<solid::Face3>>) -> Result<Vec<Face>, String> {
     let draw = mesh.is_none();
-    revolve_sweep(path, rule, bounds, options, draw, mesh, None).map(|(faces, _)| faces)
+    revolve_sweep(path, rule, bounds, options, (draw, &mut RevolveBudget::default()), mesh, None).map(|(faces, _)| faces)
 }
 
 /// The faces of Revolve's surface before projection, kept in `faces` as [`revolve_faces`] keeps
 /// them, and in `surface` where the corners of each face of the side lie on the side surface
-/// ([`SurfaceCell`]), as the drawn faces place them. Only a sweep with [`Revolve::map_surface`] lays
-/// out its side; only the longest contour of a compound profile has one.
+/// ([`SurfaceCell`]), as the drawn faces place them. A sweep with [`Revolve::map_surface`] lays out
+/// its side whole, of which only the longest contour of a compound profile has one, and a sweep with
+/// [`Revolve::map_runs`] every contour's runs, numbered.
 pub(crate) fn revolve_surface_faces(
     path: &PathData,
     rule: FillRule,
     bounds: Rect,
     options: Revolve,
     faces: &mut Vec<solid::Face3>,
-    surface: &mut SurfaceQuads,
+    surface: &mut LaidOut,
+    budget: &mut RevolveBudget,
 ) -> Result<(), String> {
-    revolve_sweep(path, rule, bounds, options, false, Some(faces), Some(surface)).map(|_| ())
+    revolve_sweep(path, rule, bounds, options, (false, budget), Some(faces), Some(surface)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1140,12 +1191,85 @@ thread_local! {
 }
 
 /// One contour's profile as a sweep takes it: its points, the tangents at the ends of each edge,
-/// and whether each edge walls a hole.
+/// whether each edge walls a hole, how much of its length does (0 when the runs of the profile are
+/// not laid out), and the contour's segment each edge was sampled from.
 #[derive(Default)]
 struct Swept {
     points: Vec<Point>,
     tangents: Vec<[Vec2; 2]>,
     holes: Vec<bool>,
+    walled: Vec<f64>,
+    segments: Vec<usize>,
+}
+
+impl Swept {
+    /// Add point `p`, counted in `count`. More than `limit` points is an error.
+    fn point(&mut self, p: Point, (count, limit): (&mut usize, usize)) -> Result<(), String> {
+        self.points.push(p);
+        *count += 1;
+        if *count > limit { Err(TOO_COMPLEX_PROFILE.into()) } else { Ok(()) }
+    }
+
+    /// Add the edge from the last point to `end`, sampled from `segment`, and whether it walls a
+    /// hole. Its end is counted as [`Swept::point`] counts it.
+    fn edge(&mut self, (end, hole): (Point, bool), tangents: [Vec2; 2], segment: usize, counted: (&mut usize, usize)) -> Result<(), String> {
+        self.tangents.push(tangents);
+        self.holes.push(hole);
+        self.walled.push(self.points.last().filter(|_| hole).map_or(0.0, |from| from.distance(end)));
+        self.segments.push(segment);
+        self.point(end, counted)
+    }
+
+    /// Add the edge from `a` to `b` in `parts`. With `smooth`, the tangent where two parts meet is
+    /// between the edge's own `tangents`, by the share of its length.
+    fn edge_in_parts(
+        &mut self,
+        [a, b]: [Point; 2],
+        parts: &[(Point, bool)],
+        tangents: [Vec2; 2],
+        smooth: bool,
+        segment: usize,
+        (count, limit): (&mut usize, usize),
+    ) -> Result<(), String> {
+        let [mut from, last] = tangents;
+        for &(end, hole) in parts {
+            let to = if smooth && end != b {
+                let share = a.distance(end) / a.distance(b);
+                tangents[0] + (last - tangents[0]) * share
+            } else {
+                last
+            };
+            self.edge((end, hole), [from, to], segment, (&mut *count, limit))?;
+            from = to;
+        }
+        Ok(())
+    }
+}
+
+/// The rings that close the first and last points of an open `profile` swept about `axis`, with
+/// caps on: none for an end on the axis, or when the two ends meet.
+fn cap_rings(
+    profile: &[Point],
+    closed: bool,
+    axis: f64,
+    bounds: Rect,
+    o: Revolve,
+    steps: usize,
+    curve_budget: &mut usize,
+) -> Result<[Option<caps::Ring>; 2], String> {
+    let mut rings = [None, None];
+    if o.cap_ends
+        && !closed
+        && let [first, .., last] = profile
+        && first.distance(*last) > 1e-10
+    {
+        for (ring, end) in rings.iter_mut().zip([first, last]) {
+            if (end.x - axis).abs() > 1e-10 {
+                *ring = Some(caps::Ring::new(*end, bounds, o, steps, curve_budget)?);
+            }
+        }
+    }
+    Ok(rings)
 }
 
 /// Where a sweep places a profile: about the axis at `axis` and the middle height `center_y`,
@@ -1188,15 +1312,15 @@ fn cap_outward(profile: &[Point], index: usize, center_y: f64) -> Option<(Point,
 /// `turn` says (its holes' walls turned the other way): a quad for each edge at each step, then for
 /// each end in `caps` (0 the first, 1 the last) the disk, or for a sweep of less than a full turn
 /// the sector with its center on the axis. `keep` keeps one face with its outward normal and, for a
-/// quad of the side when `surface` lays it out, where each of its corners lies on the side surface
-/// ([`SurfaceCell`]); its error, or an edge with invalid coordinates, stops the faces.
+/// quad of the side that `surface` lays out, the surface it lies on and where each of its corners
+/// lies there ([`SurfaceCell`]); its error, or an edge with invalid coordinates, stops the faces.
 fn keep_profile(
     at: &Sweeping,
     s: &Swept,
     turn: f64,
     caps: &[usize],
     surface: Option<SurfaceLayout<'_>>,
-    mut keep: impl FnMut(Vec<V3>, V3, Option<[Point; 4]>, MeshPart, solid::Attrs) -> Result<(), String>,
+    mut keep: impl FnMut(Vec<V3>, V3, Option<(usize, [Point; 4])>, MeshPart, solid::Attrs) -> Result<(), String>,
 ) -> Result<(), String> {
     let (o, steps) = (at.o, at.steps);
     // For the mesh's texture, the side runs around the sweep (0 to 1 from its start) and along the
@@ -1224,7 +1348,7 @@ fn keep_profile(
             let (dr, dy) = ((b.x - a.x) * turn, (b.y - a.y) * turn);
             let (sin, cos) = (at.sweep * (j as f64 + 0.5) / steps as f64).sin_cos();
             // The corners on the side surface, as the drawn faces place them.
-            let uv = surface.map(|(along, angle)| surface_corners(*a, *b, at.axis, along.get(i).copied().unwrap_or_default(), angle(j)));
+            let uv = surface.and_then(|corners| corners(i, [*a, *b], j));
             let (u0, u1, w0, w1) = (around(j), around(j + 1), along(i), along(i + 1));
             let texture = solid::Attrs::Corners(vec![vec![([u0, w0], None), ([u0, w1], None), ([u1, w1], None), ([u1, w0], None)]]);
             keep(vec![v0, v1, v2, v3], o.rotate(V3(dy * cos, -dr, dy * sin)), uv, MeshPart::Side, texture)?;
@@ -1250,21 +1374,24 @@ fn keep_profile(
     Ok(())
 }
 
-/// How a contour's side lies on the side surface ([`SurfaceCell`]): the surface y of each end of
-/// each piece of its profile ([`along_profile`]) and the surface angle at each end of a step.
-type SurfaceLayout<'a> = (&'a [[f64; 2]], &'a dyn Fn(usize) -> [f64; 2]);
+/// How a contour's side lies on its surfaces ([`SurfaceCell`]): for an edge of its profile by index,
+/// that edge's ends and a step, the surface of the quad the edge sweeps in the step and the surface
+/// point of each of the quad's corners. `None` for a quad on no surface.
+type SurfaceLayout<'a> = &'a dyn Fn(usize, [Point; 2], usize) -> Option<(usize, [Point; 4])>;
 
 /// Where the corners of the faces of the mesh of Revolve or Extrude & Bevel lie on its side
 /// unrolled: the index of a face among the faces kept, and the surface point of each of its four
 /// corners, in order.
 pub(crate) type SurfaceQuads = Vec<(usize, [Point; 4])>;
 
-/// Where the corners of the faces of Extrude & Bevel's mesh lie on its surfaces laid out flat.
+/// Where the corners of the faces of the mesh of Extrude & Bevel or Revolve lie on its surfaces laid
+/// out flat.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LaidOut {
-    /// On the side unrolled, with [`Extrude::map_surface`].
+    /// On the side unrolled, with [`Extrude::map_surface`] or [`Revolve::map_surface`].
     pub(crate) side: SurfaceQuads,
-    /// On the numbered walls and bevels, with [`Extrude::map_surfaces`].
+    /// On the numbered walls and bevels, with [`Extrude::map_surfaces`], or on the runs of Revolve's
+    /// profile, with [`Revolve::map_runs`].
     pub(crate) numbered: SurfaceQuads,
     /// The surface each of `numbered` lies on, as [`MapCell::surface`] counts them.
     pub(crate) surfaces: Vec<usize>,
@@ -1379,16 +1506,29 @@ fn cut_face(at: &Sweeping, regions: &[&Vec<Point>], step: usize, eye: Option<f64
 }
 
 /// Both cut sides of a partial sweep drawn, a face for each outline among `regions` with its holes
-/// ([`cut_face`]), those seen edge on left out; none for no regions.
+/// ([`cut_face`]), those seen edge on left out; none for no regions. With [`Revolve::map_runs`] each
+/// face names the cut side it is part of.
 fn cut_faces(at: &Sweeping, regions: &[Vec<Point>], eye: Option<f64>, light: V3) -> Result<Vec<Face>, String> {
     let groups = cut_groups(regions);
     let mut out = vec![];
-    for (step, _) in cut_sides(at) {
+    for ((step, _), end) in cut_sides(at).into_iter().zip(runs::cut_kinds(at.o.edge)) {
         for group in &groups {
-            out.extend(cut_face(at, group, step, eye, light)?);
+            let face = cut_face(at, group, step, eye, light)?;
+            out.extend(face.map(|face| Face { end: at.o.map_runs.then_some(end), ..face }));
         }
     }
     Ok(out)
+}
+
+/// Which way the profile `points`, `closed` or not, runs round the region it sweeps about `axis`
+/// (closed against the axis at its ends when it is open): 1 or -1.
+fn turn_of(points: &[Point], closed: bool, axis: f64) -> f64 {
+    let mut ring: Vec<(f64, f64)> = points.iter().map(|p| (p.x - axis, p.y)).collect();
+    if let (false, Some(first), Some(last)) = (closed, points.first(), points.last()) {
+        ring.extend([(0.0, last.y), (0.0, first.y)]);
+    }
+    let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum();
+    if area < 0.0 { -1.0 } else { 1.0 }
 }
 
 /// The profiles whose regions the cut sides of a partial sweep close, contour by contour, each with
@@ -1531,16 +1671,16 @@ fn lose_mesh(draw: bool, mesh: &mut Option<&mut Vec<solid::Face3>>, lost: &mut O
 /// there from the same sweep, each turned out of the region `rule` fills. While faces are drawn, an
 /// error keeping faces for the mesh stops only the mesh: the error comes back beside the faces
 /// drawn, and `mesh` keeps no more faces. Without `draw` that error is the result. With `surface`,
-/// the faces kept of the side of the contour that carries the graphics are listed there with their
-/// corners on the side surface ([`revolve_surface_faces`]).
+/// the faces kept of the side that carries graphics are listed there with their corners on its
+/// surface ([`revolve_surface_faces`]).
 fn revolve_sweep(
     path: &PathData,
     rule: FillRule,
     bounds: Rect,
     options: Revolve,
-    draw: bool,
+    (draw, budget): (bool, &mut RevolveBudget),
     mut mesh: Option<&mut Vec<solid::Face3>>,
-    mut surface: Option<&mut SurfaceQuads>,
+    mut surface: Option<&mut LaidOut>,
 ) -> Result<(Vec<Face>, Option<String>), String> {
     #[cfg(test)]
     REVOLVED.with(|n| n.set(n.get() + 1));
@@ -1559,11 +1699,16 @@ fn revolve_sweep(
             Err(e) => lose_mesh(draw, &mut mesh, &mut lost, e)?,
         }
     }
-    let face_limit = revolve_face_limit(o);
+    let mut local = RevolveBudget::default();
+    let budget = if o.map_runs { budget } else { &mut local };
+    let point_limit = MAX_PROFILE_POINTS - budget.points;
+    let kept_point_limit = MAX_PROFILE_POINTS - budget.kept_points;
+    let face_limit = revolve_face_limit(o) - budget.faces;
+    let kept_face_limit = revolve_face_limit(o) - budget.kept_faces;
     // A face kept for a mesh: its normal follows from its corners.
     let keep = |mesh: &mut Vec<solid::Face3>, face: Vec<V3>, normal: V3, part: MeshPart, attrs: solid::Attrs| {
         mesh.push(solid::Face3 { contours: vec![face], normal, part, attrs });
-        if mesh.len() > face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
+        if mesh.len() > kept_face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
     };
     if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite() && v.abs() <= 1e8) {
         return Err("Revolve requires finite profile coordinates within 100 million points".into());
@@ -1593,8 +1738,14 @@ fn revolve_sweep(
         }
         [start, start - (to - from)]
     };
-    // Only the longest contour of a compound profile carries the graphics.
-    let surface_contour = o.map_surface.then(|| longest_contour(path, axis)).flatten();
+    // Only the longest contour of a compound profile carries the graphics of a side that is one
+    // surface. With runs every contour carries its own.
+    let surface_contour = (o.map_surface && !o.map_runs).then(|| longest_contour(path, axis)).flatten();
+    let runs = o.map_runs.then(|| runs::Runs::of(path, axis, sweep));
+    // With runs, split drawn edges where they cross another contour, as for the mesh.
+    let mut drawn_search = if draw && runs.is_some() { Some(HoleSearch::new(path, rule)?) } else { None };
+    // The angles at the ends of step `j`, from the start of the sweep.
+    let run_angle = |j: usize| [sweep * j as f64 / steps as f64, sweep * (j + 1) as f64 / steps as f64];
     let mut faces = Vec::new();
     let at = Sweeping { o, axis, center_y, sweep, steps };
     let vertex = |p: Point, step: usize| at.vertex(p, step);
@@ -1624,18 +1775,12 @@ fn revolve_sweep(
         let (mut drawn, mut kept) = (Swept::default(), Swept::default());
         if let Some(first) = sp.anchors.first() {
             if draw {
-                drawn.points.push(first.p);
-                count += 1;
-                if count > MAX_PROFILE_POINTS {
-                    return Err(TOO_COMPLEX_PROFILE.into());
-                }
+                drawn.point(first.p, (&mut count, point_limit))?;
             }
-            if mesh.is_some() {
-                kept.points.push(first.p);
-                kept_count += 1;
-                if kept_count > MAX_PROFILE_POINTS {
-                    lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
-                }
+            if mesh.is_some()
+                && let Err(e) = kept.point(first.p, (&mut kept_count, kept_point_limit))
+            {
+                lose_mesh(draw, &mut mesh, &mut lost, e)?;
             }
         }
         let segments = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
@@ -1669,87 +1814,74 @@ fn revolve_sweep(
                 };
                 let ends = [tangent(t0), tangent(t1)];
                 if draw {
-                    drawn.tangents.push(ends);
-                    drawn.holes.push(false);
-                    drawn.points.push(b);
-                    count += 1;
-                    if count > MAX_PROFILE_POINTS {
-                        return Err(TOO_COMPLEX_PROFILE.into());
-                    }
+                    let a = drawn.points.last().copied().unwrap_or(b);
+                    let parts = drawn_search.as_mut().map(|search| search.parts(contour, a, b)).transpose()?;
+                    drawn.edge_in_parts([a, b], parts.as_deref().unwrap_or(&[(b, false)]), ends, smooth, i, (&mut count, point_limit))?;
                 }
                 let Some(search) = search.as_mut().filter(|_| mesh.is_some()) else { continue };
                 let a = kept.points.last().copied().unwrap_or(b);
-                let parts = match search.parts(contour, a, b) {
-                    Ok(parts) => parts,
-                    Err(e) => {
-                        lose_mesh(draw, &mut mesh, &mut lost, e)?;
-                        continue;
-                    }
-                };
-                for (end, hole) in parts {
-                    kept.tangents.push(ends);
-                    kept.holes.push(hole);
-                    kept.points.push(end);
-                    kept_count += 1;
-                    if kept_count > MAX_PROFILE_POINTS {
-                        lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
-                        break;
-                    }
+                let added = search
+                    .parts(contour, a, b)
+                    .and_then(|parts| parts.into_iter().try_for_each(|part| kept.edge(part, ends, i, (&mut kept_count, kept_point_limit))));
+                if let Err(e) = added {
+                    lose_mesh(draw, &mut mesh, &mut lost, e)?;
                 }
             }
         }
         // The two profiles start and end at the same points: the parts of the last edge end where
         // it does.
         let profile = if draw { &drawn.points } else { &kept.points };
-        let ends = o.cap_ends && !sp.closed && profile.len() >= 2 && profile.first().zip(profile.last()).is_some_and(|(a, b)| a.distance(*b) > 1e-10);
-        let mut rings = [None, None];
-        if ends {
-            for (ring, end) in rings.iter_mut().zip([profile.first(), profile.last()]) {
-                if let Some(end) = end
-                    && (end.x - axis).abs() > 1e-10
-                {
-                    *ring = Some(caps::Ring::new(*end, bounds, o, steps, &mut curve_budget)?);
-                }
-            }
-        }
+        let rings = cap_rings(profile, sp.closed, axis, bounds, o, steps, &mut curve_budget)?;
         // Which way a profile runs round the region it sweeps (closed against the axis at its ends
         // when it is open), so the faces' normals point out of the solid. A closed contour that does
         // not touch the axis has its side cut opposite the middle of its outer side; an anchor goes
         // there, so no face runs across the cut. That one anchor is not counted against the limit
         // on the profile's points.
         let prepare = |s: &mut Swept| {
-            let turn = {
-                let mut ring: Vec<(f64, f64)> = s.points.iter().map(|p| (p.x - axis, p.y)).collect();
-                if let (false, Some(first), Some(last)) = (sp.closed, s.points.first(), s.points.last()) {
-                    ring.extend([(0.0, last.y), (0.0, first.y)]);
-                }
-                let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum();
-                if area < 0.0 { -1.0 } else { 1.0 }
-            };
+            let turn = turn_of(&s.points, sp.closed, axis);
             if sp.closed
                 && surface_contour == Some(contour)
                 && let Some((k, t)) = ring_cut(&s.points, axis)
-                && let (Some(a), Some(b), Some([ta, tb]), Some(hole)) =
-                    (s.points.get(k), s.points.get(k + 1), s.tangents.get(k).copied(), s.holes.get(k).copied())
+                && let (Some(a), Some(b), Some([ta, tb]), Some(hole), Some(segment)) =
+                    (s.points.get(k), s.points.get(k + 1), s.tangents.get(k).copied(), s.holes.get(k).copied(), s.segments.get(k).copied())
             {
                 let point = *a + (*b - *a) * t;
                 let middle = ta + (tb - ta) * t;
                 s.points.insert(k + 1, point);
                 s.tangents.splice(k..=k, [[ta, middle], [middle, tb]]);
                 s.holes.insert(k + 1, hole);
+                let walled = s.walled.get(k).copied().unwrap_or_default();
+                s.walled.splice(k..=k, [walled * t, walled * (1.0 - t)]);
+                s.segments.insert(k + 1, segment);
             }
             turn
         };
+        // The runs the profile `s` lies on, when each is its own surface.
+        let on_runs =
+            |s: &Swept, turn: f64| runs.as_ref().map(|r| r.layout(contour, &s.points, &s.segments, &s.walled, runs::unmirrored(turn, o.edge)));
         if let Some(m) = mesh.as_deref_mut() {
             let turn = prepare(&mut kept);
             cuts.add(&kept, sp.closed, true);
             let caps: Vec<usize> = rings.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|_| i)).collect();
+            let on_runs = surface.is_some().then(|| on_runs(&kept, turn)).flatten();
             let along = (surface.is_some() && surface_contour == Some(contour)).then(|| along_profile(&kept.points, axis, sp.closed));
-            let layout = along.as_deref().map(|along| (along, &surface_angle as &dyn Fn(usize) -> [f64; 2]));
-            let kept = keep_profile(&at, &kept, turn, &caps, layout, |face, normal, uv, part, attrs| {
+            let laid_out = |piece: usize, ends: [Point; 2], j: usize| match (&on_runs, &along) {
+                (Some(layout), _) => layout.corners(piece, ends, axis, run_angle(j)),
+                (None, Some(along)) => {
+                    let [a, b] = ends;
+                    Some((0, surface_corners(a, b, axis, along.get(piece).copied().unwrap_or_default(), surface_angle(j))))
+                }
+                (None, None) => None,
+            };
+            let kept = keep_profile(&at, &kept, turn, &caps, Some(&laid_out), |face, normal, uv, part, attrs| {
                 keep(m, face, normal, part, attrs)?;
-                if let (Some(uv), Some(s)) = (uv, surface.as_deref_mut()) {
-                    s.push((m.len() - 1, uv));
+                if let (Some((k, uv)), Some(s)) = (uv, surface.as_deref_mut()) {
+                    if o.map_runs {
+                        s.numbered.push((m.len() - 1, uv));
+                        s.surfaces.push(k);
+                    } else {
+                        s.side.push((m.len() - 1, uv));
+                    }
                 }
                 Ok(())
             });
@@ -1762,6 +1894,7 @@ fn revolve_sweep(
         }
         let turn = prepare(&mut drawn);
         cuts.add(&drawn, sp.closed, false);
+        let on_runs = on_runs(&drawn, turn);
         let profile = &drawn.points;
         let along = along_profile(profile, axis, sp.closed);
         for (i, ((pair, [ta, tb]), hole)) in profile.windows(2).zip(drawn.tangents.iter().copied()).zip(drawn.holes.iter().copied()).enumerate() {
@@ -1775,10 +1908,13 @@ fn revolve_sweep(
                 let [v0, v1, v2, v3] = [vertex(*a, j), vertex(*b, j), vertex(*b, j + 1), vertex(*a, j + 1)];
                 let first = (i == 0).then(|| rings.first().and_then(Option::as_ref).and_then(|r| r.arcs.get(j))).flatten();
                 let last = (i + 2 == profile.len()).then(|| rings.last().and_then(Option::as_ref).and_then(|r| r.arcs.get(j))).flatten();
-                // Where the corners lie on the unrolled side surface, and whether the face shows
-                // its outside: the edge's outward normal swept to the middle of the step.
-                let corners = surface_corners(*a, *b, axis, ends, surface_angle(j));
-                let on_surface = surface_contour == Some(contour);
+                // The surface the face lies on and where its corners lie there laid out flat, and
+                // whether the face shows its outside: the edge's outward normal swept to the middle
+                // of the step.
+                let on_surface = match &on_runs {
+                    Some(layout) => layout.corners(i, [*a, *b], axis, run_angle(j)),
+                    None => (surface_contour == Some(contour)).then(|| (0, surface_corners(*a, *b, axis, ends, surface_angle(j)))),
+                };
                 let outward = {
                     let (dr, dy) = ((b.x - a.x) * turn, (b.y - a.y) * turn);
                     let (s, c) = (sweep * (j as f64 + 0.5) / steps as f64).sin_cos();
@@ -1792,9 +1928,9 @@ fn revolve_sweep(
                     if let Some(face) = &mut face {
                         let page = face.points.clone();
                         caps::curve_edges(face, edges);
-                        if on_surface {
+                        if let Some((surface, corners)) = on_surface {
                             let uv = uv.iter().filter_map(|k| corners.get(*k).copied()).collect();
-                            face.surface = Some(SurfaceCell { page, uv, outward });
+                            face.surface = Some(SurfaceCell { surface, page, uv, outward });
                         }
                     }
                     Ok::<_, String>(face)
@@ -1819,7 +1955,13 @@ fn revolve_sweep(
             }
         }
     }
-    cuts.close(&at, (rule, axis), (draw, &mut mesh, &mut lost), face_limit, eye, light)?.into_iter().try_for_each(|face| emit(Some(face), 1))?;
+    cuts.close(&at, (rule, axis), (draw, &mut mesh, &mut lost), kept_face_limit, eye, light)?.into_iter().try_for_each(|face| emit(Some(face), 1))?;
+    budget.points += count;
+    budget.faces += mesh_cost;
+    if let Some(kept) = mesh {
+        budget.kept_points += kept_count;
+        budget.kept_faces += kept.len();
+    }
     faces.sort_by(|a, b| a.depth.total_cmp(&b.depth));
     Ok((faces, lost))
 }
