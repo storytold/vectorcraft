@@ -1614,14 +1614,14 @@ impl Writer<'_> {
     }
 
     /// An object isn't written with the style found since `mark`: the comparisons for its own brush,
-    /// its gradient definitions and its warnings, `told`, go too. The gradients stay when a definition
-    /// has been written since, which may use them.
+    /// its gradient definitions and its warnings, `told`, go too. The gradients and warnings stay when a
+    /// definition has been written since, which may use them.
     fn style_taken_back(&mut self, mark: StyleMark, told: &[String]) {
         self.compare_back(mark.charges);
         if self.definition_objects == mark.definitions {
             self.gradient_rollback(mark.gradients);
+            self.warnings.retain(|w| !told.contains(w));
         }
-        self.warnings.retain(|w| !told.contains(w));
     }
 
     /// [`Self::with_style`] for `orig`, type `t` on the layers and a frame of `thread`: written with
@@ -2169,7 +2169,9 @@ fn type_gradients(n: &Node, orig: &Node, t: &TextObject) -> Option<(Appearance, 
             return None;
         }
         let place = placed.geom?;
-        let mut same = drawn.iter().filter(|g| g.gradient == placed.gradient).peekable();
+        // Gradients written with the same stops share a name in the file.
+        let written = super::paints::curve_as_stops(&placed.gradient);
+        let mut same = drawn.iter().filter(|g| super::paints::curve_as_stops(&g.gradient) == written).peekable();
         let fitted = same.peek().is_none();
         if (fitted && (own.geom.is_some() || shows())) || !same.all(|g| g.geom.is_some_and(|g| same_place(&g, &place))) {
             return None;

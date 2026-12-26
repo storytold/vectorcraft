@@ -13004,7 +13004,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 23] = [
+    let cases: [(&str, Make); 24] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -13082,6 +13082,11 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         }),
         ("one gradient on a fill and a stroke", |doc| {
             let n = with(doc, vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]);
+            put(doc, n);
+        }),
+        ("two gradients that are written with the same stops on a fill and a stroke", |doc| {
+            let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
+            let n = with(doc, vec![graded_fill(mixed.as_classic_curve()), graded_stroke(mixed, 2.0)], vec![]);
             put(doc, n);
         }),
         ("a very short gradient on a fill and back on a stroke", |doc| {
