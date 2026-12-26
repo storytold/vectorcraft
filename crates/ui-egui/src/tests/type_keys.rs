@@ -87,14 +87,22 @@ impl Win {
         self.settle();
     }
 
-    /// The center of the control the accessibility tree names `name`.
-    fn center(&self, role: Role, name: &str) -> Pos2 {
+    /// The centers of the controls the accessibility tree names `name`, in no order.
+    fn centers(&self, role: Role, name: &str) -> Vec<Pos2> {
         let nodes = &self.tree.as_ref().unwrap().nodes;
-        let bounds = nodes.iter().rev().filter(|(_, n)| n.role() == role && n.label() == Some(name)).find_map(|(_, n)| n.bounds());
-        let b = bounds.unwrap_or_else(|| panic!("no {role:?} {name:?}"));
-        Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        let bounds = nodes.iter().filter(|(_, n)| n.role() == role && n.label() == Some(name)).filter_map(|(_, n)| n.bounds());
+        bounds.map(|b| Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)).collect()
     }
 
+    /// The center of the one control the accessibility tree names `name`.
+    #[track_caller]
+    fn center(&self, role: Role, name: &str) -> Pos2 {
+        let found = self.centers(role, name);
+        assert_eq!(found.len(), 1, "one {role:?} is named {name:?}: {found:?}");
+        found[0]
+    }
+
+    #[track_caller]
     fn click_control(&mut self, role: Role, name: &str) {
         self.click(self.center(role, name));
         self.settle();
@@ -212,14 +220,21 @@ fn letters_go_into_the_text_after_a_popup_closes() {
     assert!(!w.app.dialog_has_keys(), "Escape closes the context menu");
     w.assert_types(id, "the context menu");
 
-    for (role, name) in [(Role::ComboBox, "Style"), (Role::Button, "More Options")] {
-        w.click_control(role, name);
-        assert!(w.app.dialog_has_keys(), "{name} is open");
+    // The task bar, which is over the canvas, and the Properties panel have controls of the same names.
+    for (role, name, in_bar) in [(Role::ComboBox, "Style", true), (Role::ComboBox, "Style", false), (Role::Button, "More Options", true)] {
+        let name_in = format!("{name} in the {}", if in_bar { "task bar" } else { "Properties panel" });
+        let canvas = w.app.canvas_view().unwrap().rect;
+        let mut found = w.centers(role, name);
+        found.retain(|at| canvas.contains(*at) == in_bar);
+        assert_eq!(found.len(), 1, "one control is {name_in}: {found:?}");
+        w.click(found[0]);
+        w.settle();
+        assert!(w.app.dialog_has_keys(), "{name_in} is open");
         // Escape closes the popup, not the edit: the popup has the keys.
         w.tap(Key::Escape);
-        assert!(!w.app.dialog_has_keys(), "Escape closes {name}");
-        assert!(w.app.session.tool_wants_text(), "the edit goes on after {name}");
-        w.assert_types(id, name);
+        assert!(!w.app.dialog_has_keys(), "Escape closes {name_in}");
+        assert!(w.app.session.tool_wants_text(), "the edit goes on after {name_in}");
+        w.assert_types(id, &name_in);
     }
 
     // The first Escape leaves the field the popup opened on, the second closes the popup.
@@ -273,7 +288,13 @@ fn letters_go_into_the_text_after_a_list_in_a_flyout_closes() {
     let (mut w, id) = Win::editing();
     w.click_control(Role::Button, "Character");
     assert_eq!(w.app.ui.open_panel.as_deref(), Some("character"), "the panel is open");
-    w.click_control(Role::ComboBox, "Style");
+    // The task bar and the Properties panel have a Style list too, on other layers than the flyout.
+    let flyout = w.ctx.layer_id_at(w.center(Role::Tab, "Character"));
+    let mut lists = w.centers(Role::ComboBox, "Style");
+    lists.retain(|at| w.ctx.layer_id_at(*at) == flyout);
+    assert_eq!(lists.len(), 1, "the flyout has one Style list: {lists:?}");
+    w.click(lists[0]);
+    w.settle();
     assert!(w.app.dialog_has_keys(), "the list is open");
     w.tap(Key::Escape);
     assert!(!w.app.dialog_has_keys(), "Escape closes the list");

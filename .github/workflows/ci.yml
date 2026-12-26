@@ -71,15 +71,15 @@ jobs:
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
       # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
-      # vectorcraft-engine's and vectorcraft-ui-egui's library test harnesses one at a time and
-      # alone (xtask/src/rustc_lock.rs), and writes one nextest archive per shard with that shard's
-      # test binaries (`cargo xtask ci archive`), then runs the doctests from the same build
-      # (`cargo xtask ci doctests`). The test legs and the cache save wait for that job, so steps
-      # that need a build of their own run elsewhere. Five test legs download their own archive and
-      # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
-      # shards 3 to 5 the tests of their own crates (xtask/src/shards.rs). The `lint (<os>)` leg and
-      # the `font-tests` job below run the other `cargo xtask ci` steps beside them, each with a
-      # dependency cache of its own.
+      # the library test harnesses of vectorcraft-engine, the vectorcraft-engine-tests crates and
+      # vectorcraft-ui-egui one at a time and alone (xtask/src/rustc_lock.rs), and writes one
+      # nextest archive per shard with that shard's test binaries (`cargo xtask ci archive`), then
+      # runs the doctests from the same build (`cargo xtask ci doctests`). The test legs and the
+      # cache save wait for that job, so steps that need a build of their own run elsewhere. Five
+      # test legs download their own archive and run it without building: shards 1 and 2 each run
+      # half of vectorcraft-ui-egui's tests, and shards 3 to 5 the tests of their own crates
+      # (xtask/src/shards.rs). The `lint (<os>)` leg and the `font-tests` job below run the other
+      # `cargo xtask ci` steps beside them, each with a dependency cache of its own.
       # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
       # check of its own.
       test-shards: 5
@@ -100,7 +100,7 @@ jobs:
       shard-members: |
         vectorcraft-ui-egui
         vectorcraft-ui-egui
-        vectorcraft-engine
+        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-paint vectorcraft-engine-tests-files vectorcraft-engine-tests-session
         vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
