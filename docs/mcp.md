@@ -12367,8 +12367,8 @@ Of the rest of the document, the graphic keeps the swatches, styles, symbols and
 layer that does not print, whose art prints in the graphic, and what the graphic does not keep: Page Isolated Blending
 or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. `library.use` centers the
 art that shows, which the size measures. Copies placed before stay as they are. Once the document is saved to a file of
-its own, or the graphic or its library is deleted (the document then counts as not saved), Save works as in any other
-document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
+its own, or the graphic is moved to another library or it or its library is deleted (the document then counts as not
+saved), Save works as in any other document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
 `command.batch` that fails puts the document back, not the library: what a step saved there stays, also from a second
 document opened from the same graphic, and the document counts as not saved. A double click on a graphic in the panel,
 or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
@@ -12388,8 +12388,9 @@ art. `library.renameItem {library?, kind, item, name}` renames an item in place,
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on every kind of item but a color. A right-click on a
-character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
-Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Copy To, Move
+To, Move to Group, Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+On one of several selected items the menu has only Copy To, Move To, Move to Group and Delete, for all of them.
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
@@ -12494,7 +12495,7 @@ library keeps what it had, and the document can be saved to it again. When the w
 overwrite the library's file, the error names the copies that are kept: put the file back from the one of the file as
 it was before saving to the library again, or save the document to a file of its own. A library whose file was deleted is written again.
 When that write fails partway, there is no file as it was to put back, and the error names only the copy of the new content: remove the partial
-library file before saving to the library again, or save the document to a file of its own. Deleting the item or its library in VectorCraft makes the
+library file before saving to the library again, or save the document to a file of its own. Moving the item to another library, or deleting it or its library, in VectorCraft makes the
 document one that was never saved, as for a graphic. Copies placed before stay as they are. A double click on a text item in the panel,
 or Edit in its context menu, runs the command. Scripts and plug-ins can't run it. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
@@ -12510,6 +12511,38 @@ of its kind), just before or after that item in the order its kind is listed and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
 [{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
+
+`library.copyItems {library?, items: [{kind, item}], to}` copies items to the library `to` (an id or a name), and
+`library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
+the added items follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and
+contents, is not added again (`existing: true`) and keeps its place and group; the names of a color theme's colors are
+part of its contents. A name another item of its kind has there gets a number (`Blue 2`), and a graphic
+whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
+is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. An item that `items` names twice, such as a
+graphic by its id and by its name, goes once. A document open to edit a moved graphic or text item is one that was
+never saved from then on. The file of `to` is written also when `to` has every item already.
+A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
+`library.delete` deletes those links with it. Both
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in or kept in the same file, are errors that
+change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
+library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
+a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
+leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
+file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
+first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
+whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
+file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
+not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
+not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
+from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
+panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
+Copy To and Move To (submenus of the other libraries, with the file names of those that share a name), Move to Group and Delete for the whole selection; the first two
+are in the menu of a single item too
+([help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/create-and-manage-creative-cloud-libraries.html)).
+Dragging a selected item in the panel moves the selected items of its list with it; dropped on the canvas, only the
+grabbed graphic or text item is placed.
 
 `library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
