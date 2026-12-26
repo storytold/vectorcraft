@@ -6,7 +6,7 @@ use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 use vectorcraft_doc::NodeExtras;
 
-use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
+use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
@@ -448,6 +448,7 @@ impl Exporter<'_> {
             Some(b) if shown.key != im.key && !b.is_cmyk() => (doc.image_blob(im), Some(b)),
             b => (b, None),
         };
+        let mut shown_instead = false;
         let img = source.filter(|b| b.is_cmyk()).and_then(|blob| {
             let mut alpha = crate::images::mask_alpha(doc.image_blob(mi)?, im.width, im.height, m.clip)?;
             if let Some(hidden) = hidden {
@@ -456,13 +457,30 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
+            let shows = alpha.iter().any(|a| *a > 0);
             let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), inks);
+            // The shown RGB pixels are used instead of the inks. Without a color mask the image is
+            // loaded again by itself, which reports the memory it lacks.
+            shown_instead = shows && hidden.is_some() && (r.no_memory || r.warning == Some(CMYK_KEPT_NO_MEMORY));
             for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
             r.image.map(|i| (i, written))
         });
+        if shown_instead {
+            // A colorized image is drawn from the shown pixels anyway.
+            let colorized = matches!(extras.colorize.as_deref(), Some(Paint::Solid { .. })) && hidden.is_some_and(|b| b.takes_colorize());
+            if !colorized {
+                self.lacks_inks |= self.image_left_out.is_none();
+                self.warn(CMYK_SHOWN_NO_MEMORY);
+            }
+            // Not cached until reported for the page: another object can show the image there in its
+            // own colors.
+            if colorized || self.image_left_out.is_some() {
+                return None;
+            }
+        }
         if retain_alpha && let Some((_, a)) = &img {
             self.mask_alphas.insert(cache.clone(), a.clone());
         }

@@ -3254,6 +3254,8 @@ destination and written without the source profile. A malformed profile or one t
 selected rendering intent leaves the values unchanged and produces a warning. If the PDF version cannot embed the
 source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
 cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
+When there isn't enough memory for the inks of an image with a color mask and an opacity mask on its pixel grid, the
+RGB pixels the color mask shows are used instead, and a warning says so.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 When `tagged` is true, the result includes `tagged: true` alongside `settings`, and the `changed` list has the entry
 `{"option": "tagged", "value": true}`.

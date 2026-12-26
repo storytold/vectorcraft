@@ -473,6 +473,10 @@ const CMYK_RGB: &str = "a CMYK image couldn't be decoded in CMYK: it is written 
 pub(crate) const CMYK_KEPT_NO_MEMORY: &str =
     "there isn't enough memory for the inks of a CMYK image: it is written as it is, not resampled or converted";
 pub(crate) const CMYK_RGB_NO_MEMORY: &str = "there isn't enough memory for the inks of a CMYK image: it is written in RGB";
+/// The note for a CMYK image with a color mask and an opacity mask, whose shown RGB pixels go through
+/// the Output settings when the cause is [`TooLarge`].
+pub(crate) const CMYK_SHOWN_NO_MEMORY: &str =
+    "there isn't enough memory for the inks of a CMYK image with a color mask: the RGB pixels it shows are used instead";
 pub(crate) const JPEG_TO_ZIP: &str =
     "an image was compressed with ZIP instead of JPEG because its color profile metadata could not be removed from the JPEG data";
 

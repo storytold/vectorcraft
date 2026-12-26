@@ -2469,6 +2469,50 @@ fn a_color_masked_cmyk_image_with_a_grid_mask_keeps_its_hidden_colors_hidden() {
     }
 }
 
+/// Without the memory for its inks, a color-masked CMYK image with a gray mask of its grid is made
+/// from the RGB pixels it shows. The export says so, for a TIFF and a JPEG, and an In-RIP page is
+/// refused, unless the image is colorized and so drawn from those pixels anyway.
+#[test]
+fn a_color_masked_cmyk_image_with_a_grid_mask_reports_the_memory_its_inks_lack() {
+    use crate::images::CMYK_SHOWN_NO_MEMORY;
+    use vectorcraft_doc::cmyk::with_image_room;
+    let ink = flat([0, 102, 255, 0], 4);
+    let tiff = ImageBlob::cmyk_tiff(&Inks::new(2, 2, ink.clone()).unwrap()).unwrap();
+    for (what, blob) in [("tiff", tiff), ("jpeg", ImageBlob::new("image/jpeg", cmyk_jpeg(&ink, 2, 2)))] {
+        let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+        d.images.insert("img".into(), blob);
+        let shown = image::RgbaImage::from_fn(2, 2, |x, _| image::Rgba([0, 90, 200, if x == 0 { 0 } else { 255 }]));
+        d.images.insert("shown".into(), ImageBlob::new("image/png", png(shown)));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().color_mask = Some(Box::new(vectorcraft_doc::color_mask::ColorMask {
+            key: "shown".into(),
+            from: "img".into(),
+            background: vectorcraft_doc::color_mask::MaskBackground::Colors,
+            colors: vec![[255, 255, 255]],
+            contiguous: false,
+            measure: vectorcraft_doc::color_mask::MaskMatch::Distance,
+            tolerance: 0.0,
+            softness: 0.0,
+        }));
+        // Whether the export says that the shown RGB pixels are used, and whether each image with
+        // clear pixels is written in CMYK.
+        let exported = |room| {
+            let out = with_image_room(room, || export_with_report(&d, &opts(json!({})))).unwrap();
+            let cmyk: Vec<bool> = written(&out.bytes).iter().filter(|w| w.smask).map(|w| w.space == "DeviceCMYK").collect();
+            (out.warnings.iter().any(|w| w == CMYK_SHOWN_NO_MEMORY), cmyk)
+        };
+        assert_eq!(exported(15), (true, vec![false]), "{what}");
+        assert_eq!(exported(usize::MAX), (false, vec![true]), "{what}");
+        let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "inRipSeparations"}})).unwrap();
+        let options = PrintOptions { settings, ..Default::default() };
+        let printed = |d: &Document, room| with_image_room(room, || print(d, &options).map(|r| r.pages));
+        assert!(matches!(printed(&d, 15), Err(PdfError::NoPlateMemory)), "{what}");
+        assert_eq!(printed(&d, usize::MAX).unwrap(), 1, "{what}");
+        d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+        assert_eq!(printed(&d, 15).unwrap(), 1, "{what}, colorized");
+    }
+}
+
 /// A grey mask image with a color mask masks the CMYK image with the pixels it shows: its hidden
 /// pixels are clear in the image's `/SMask`.
 #[test]
