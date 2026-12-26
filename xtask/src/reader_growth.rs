@@ -3,12 +3,12 @@
 //! The engine's `reader_growth` test holds a table of files made of repeated parts, for each reader
 //! (`crates/engine/tests/reader_growth/cases.rs`). This command builds it in release mode and reads
 //! each file with a number of parts and with four times as many, raising the number until the
-//! larger file takes [`ENOUGH_MS`] or the next one would be larger than [`MOST_BYTES`]. Each read
-//! runs in a process of its own, which makes the file first and has [`SET_UP`] for that, and is
-//! stopped [`STOP`] after the read starts. The time of the two sizes that count is the best of
-//! [`RUNS`] reads; a smaller size on the way there is read once unless it fails. It is the time the
-//! process spent on the processor, so other programs on the machine change it little. A case fails
-//! when
+//! larger file takes [`ENOUGH_MS`] after subtracting the time of a file of one part, or the next
+//! one would be larger than [`MOST_BYTES`]. Each read runs in a process of its own, which makes the
+//! file first and has [`SET_UP`] for that, and is stopped [`STOP`] after the read starts. The time
+//! of the two sizes that count is the best of [`RUNS`] reads; a smaller size on the way there is
+//! read once unless it fails. It is the time the process spent on the processor, so other programs
+//! on the machine change it little. A case fails when
 //!
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
 //!   left out: in proportion is 4, a square 16;
@@ -28,12 +28,12 @@
 //! table says why it failed before. Times depend on the machine, so this isn't part of
 //! `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on a schedule.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -44,8 +44,10 @@ use crate::cargo;
 const MOST_GROWTH: f64 = 8.0;
 /// The shortest time of the larger file whose growth counts.
 const FLOOR_MS: f64 = 100.0;
-/// The time of the larger file at which the number of parts isn't raised any more.
+/// The time that ends size increases after subtracting the time of a file of one part.
 const ENOUGH_MS: f64 = 1000.0;
+/// The most characters of standard error to show when a process times out or ends without a result.
+const ERROR_CHARS: usize = 2000;
 /// The largest file that is read. One that would be larger isn't made ([`Pair::next_bytes`]).
 const MOST_BYTES: u64 = 64 << 20;
 /// The error of a file that is larger than [`MOST_BYTES`] once it is made, which no reader is given.
@@ -84,8 +86,8 @@ struct Case {
 impl Case {
     /// Whether no larger pair is read after `pair`.
     fn ends_at(&self, pair: &Pair) -> bool {
-        let Pair { parts, large, .. } = pair;
-        large.ms >= ENOUGH_MS || parts * 16 > self.most || pair.next_bytes() > MOST_BYTES || large.error.is_some()
+        let Pair { parts, once, large, .. } = pair;
+        large.ms - once.ms >= ENOUGH_MS || parts * 16 > self.most || pair.next_bytes() > MOST_BYTES || large.error.is_some()
     }
 }
 
@@ -365,24 +367,65 @@ fn row(exe: &Path, env: &[(&str, &str)]) -> Result<Value, String> {
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start {}: {e}", exe.display()))?;
     let pipe = child.stdout.take();
     let (send, lines) = channel();
-    let output = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         for line in pipe.into_iter().flat_map(|pipe| BufReader::new(pipe).split(b'\n')).map_while(Result::ok) {
             if send.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
                 break;
             }
         }
     });
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&errors);
+    let (closed, drained) = channel::<()>();
+    let stderr = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = stderr {
+            let mut chunk = [0; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut bytes = captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        bytes.extend_from_slice(&chunk[..n]);
+                        let extra = bytes.len().saturating_sub(4 * ERROR_CHARS);
+                        bytes.drain(..extra);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(closed);
+    });
     let written = watch(&lines, SET_UP, STOP);
     // One that has closed its output is on its way out: its own status says why.
     let left = if matches!(written, Ok(None)) { LEAVE } else { Duration::ZERO };
+    let leaving = Instant::now();
     let status = end(&mut child, left).map_err(|e| format!("wait for the reading process: {e}"))?;
-    let _ = output.join();
-    written?.ok_or_else(|| format!("the reading process ended without a result ({status})"))
+    // The pipe may still be open in another process, so always bound the wait.
+    let (message, drain_wait) = match written {
+        Ok(Some(value)) => return Ok(value),
+        Ok(None) => (format!("the reading process ended without a result ({status})"), left.saturating_sub(leaving.elapsed())),
+        Err(message) => (message, Duration::from_secs(1)),
+    };
+    let _ = drained.recv_timeout(drain_wait);
+    let bytes = errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Err(with_error_tail(message, &String::from_utf8_lossy(&bytes)))
+}
+
+/// Adds the last characters of standard error on a new line when there is any.
+fn with_error_tail(mut message: String, stderr: &str) -> String {
+    if !stderr.is_empty() {
+        let start = stderr.char_indices().rev().nth(ERROR_CHARS - 1).map_or(0, |(start, _)| start);
+        message.push('\n');
+        message.push_str(&stderr[start..]);
+    }
+    message
 }
 
 /// Waits until `child` has ended, and stops it when it hasn't after `left`.
@@ -454,6 +497,21 @@ mod tests {
         let e = check(&case(), &mut reader(|n| 150.0 + n * n / 6000.0, 3)).unwrap_err();
         assert!(e.contains("16.0 times as long"), "{e}");
         assert_eq!(check(&case(), &mut reader(|n| 150.0 + n / 10.0, 3)).unwrap().growth().round(), 4.0);
+    }
+
+    #[test]
+    fn a_second_of_steady_cost_does_not_end_the_sizes() {
+        let e = check(&case(), &mut reader(|n| 1000.0 + n * n / 100.0, 3)).unwrap_err();
+        assert!(e.contains("16000 bytes took 1256 ms and 64000 bytes 5096 ms, 16.0 times as long"), "{e}");
+    }
+
+    #[test]
+    fn the_end_of_standard_error_keeps_whole_characters() {
+        let end = "é".repeat(1999) + "界";
+        let stderr = format!("earlier text🦀{end}");
+        assert_eq!(with_error_tail("failed".into(), &stderr), format!("failed\n{end}"));
+        assert_eq!(with_error_tail("failed".into(), "short message"), "failed\nshort message");
+        assert_eq!(with_error_tail("failed".into(), ""), "failed");
     }
 
     #[test]

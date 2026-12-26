@@ -103,7 +103,7 @@ pub fn native_rects(n: usize) -> Vec<u8> {
 }
 
 /// A layer for each part, with a rectangle.
-fn layered(n: usize) -> Document {
+pub(super) fn layered(n: usize) -> Document {
     let mut b = DocBuilder::new(64.0, 64.0);
     for i in 0..n {
         b.layer(&format!("Layer {i}"));

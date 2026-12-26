@@ -92,7 +92,12 @@ impl Reader {
 /// page of a `.ai` instead of its editing data, or the merged image of a PSD file instead of its
 /// layers.
 fn stands_in(l: &fileio::Loaded) -> bool {
-    l.preview_only || l.eps_preview || (l.format.id == "ai" && !l.editing_data) || l.warnings.iter().any(|w| w.contains("opened as its merged image"))
+    // The PSD fixture has a layer named "Layer 0" even when it has only one part.
+    l.preview_only
+        || l.eps_preview
+        || (l.format.id == "ai" && !l.editing_data)
+        || (l.format.id == "psd" && !l.doc.layers.iter().any(|layer| layer.name.as_deref() == Some("Layer 0")))
+        || l.warnings.iter().any(|w| w.contains("opened as its merged image"))
 }
 
 /// Whether a command's `result` says that it read only some of the file: a count of parts `skipped`,

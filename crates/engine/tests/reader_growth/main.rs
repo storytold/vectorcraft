@@ -168,6 +168,17 @@ fn an_ai_file_that_opens_as_its_page_counts_as_refused() {
     assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
 }
 
+/// A PSD file that opens as its merged image says nothing about the reader of its layers.
+#[test]
+fn a_psd_file_that_opens_as_its_merged_image_counts_as_refused() {
+    let _one = measuring();
+    let open = |file: Vec<u8>| Reader::Open("a.psd").prepare(file)().err();
+    assert_eq!(open(files::psd_layers(3)), None);
+    let flat = vectorcraft_engine::cmd::fileio::encode(&files::layered(3), "psd", &json!({"layers": false})).unwrap();
+    let refused = open(flat).unwrap();
+    assert!(refused.starts_with("a.psd opened from another part of the file"), "{refused}");
+}
+
 /// The counts show a reader that copies all it has read for each part.
 #[test]
 fn copying_what_was_read_for_each_part_shows_as_a_square() {
