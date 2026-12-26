@@ -4,7 +4,7 @@ use super::{
     JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
     latin, ps, stroke, with_selectors,
 };
-use crate::import::{HYPHENATION_LANGUAGES, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+use crate::import::{HYPHENATION_LANGUAGES, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
 use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Justify, LineCap, SingleWordJustify, StrokeAlign, TabAlign, TabStop};
 
@@ -209,11 +209,13 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
 
 /// Has a paragraph of type `t` attributes a text object can't hold: space after it, a list, a leading
 /// model, a setting [`para_settings`] leaves out, or, where it has a tab character, a distance between
-/// its default tab stops other than a half inch?
+/// its default tab stops other than a half inch? Or have the paragraphs more tab stops together than
+/// the reader keeps in a text object whose paragraphs differ ([`MAX_LEGACY_STORY_TABS`])?
 fn lost_paragraph_attributes(t: &TextObject) -> bool {
     // Each stored style once: every paragraph has `para` where there are none of their own.
     let styles = if t.paras.is_empty() { std::slice::from_ref(&t.para) } else { t.paras.as_slice() };
     styles.iter().any(|p| p.space_after != 0.0 || p.list.is_some() || p.leading_model != LeadingModel::default() || para_settings(p).1)
+        || styles.iter().map(|p| p.tabs.len()).sum::<usize>() > MAX_LEGACY_STORY_TABS
         || lost_tab_interval(t)
 }
 

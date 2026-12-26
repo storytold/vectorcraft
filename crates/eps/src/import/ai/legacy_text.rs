@@ -57,7 +57,7 @@ pub(crate) const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es",
 /// while it is read, and again, counted apart, into each of its paragraphs when it has more than one
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
-const MAX_STORY_TABS: usize = 1 << 20;
+pub(crate) const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.

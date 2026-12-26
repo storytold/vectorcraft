@@ -3936,6 +3936,28 @@ fn a_tab_definition_has_at_most_the_stops_the_reader_reads() {
     }
 }
 
+/// Paragraphs that differ and have more tab stops together than the reader keeps in one text object
+/// are saved with the warning: the last one opens with the default stops. Paragraphs that are the same
+/// share theirs and lose none.
+#[test]
+fn more_tab_stops_than_the_reader_keeps_in_a_text_object_are_saved_with_the_warning() {
+    use vectorcraft_doc::Justify;
+    let tabs: Vec<_> = (1..=1024).map(|i| tab(i as f64, vectorcraft_doc::TabAlign::Left)).collect();
+    let save = |count: usize, differ: bool| {
+        let para = |i: usize| {
+            let justify = if differ && i % 2 == 1 { Justify::Center } else { Justify::Left };
+            ParaStyle { tabs: tabs.clone(), justify, ..ParaStyle::default() }
+        };
+        write(&typed_in("Missingmincho", &vec!["a"; count].join("\n"), |t| t.set_paragraph_styles((0..count).map(para).collect())))
+    };
+    for (count, differ, last) in [(1024, true, 1024), (1025, true, 0), (1025, false, 1024)] {
+        let out = save(count, differ);
+        assert_eq!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), last == 0, "{count}, {differ}");
+        let read = texts(&crate::import(&out.bytes).unwrap().document);
+        assert_eq!(read[0].1.para_at(count - 1).tabs.len(), last, "{count}, {differ}");
+    }
+}
+
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
 /// character between ordinary ones (turned either way, shifted off the baseline and scaled) are
 /// written as their outlines, with the warning, and read back as paths where the laid-out glyphs

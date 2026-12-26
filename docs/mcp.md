@@ -3691,8 +3691,8 @@ with the word spacing it is drawn with, its word gap, in place of its paragraphs
 `warnings` says that Dynamic Text is lost. A paragraph's tab stops are written sorted by position, one at each position
 and at most 1,024, from 0 to 100,000 pt. `warnings` names what is left out or changed: tab
 leaders, a decimal tab's own character, a second tab stop at one position, tab stops stored out of order, outside
-that range or past the first 1,024, a distance between default tab stops other than a half inch in a paragraph with a
-tab, glyph scaling, single word justification, the other hyphenation options, other
+that range, past the first 1,024 by position or past 1,048,576 in a text object whose paragraphs differ, a distance
+between default tab stops other than a half inch in a paragraph with a tab, glyph scaling, single word justification, the other hyphenation options, other
 languages and values out of range. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
