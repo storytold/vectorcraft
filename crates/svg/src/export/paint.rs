@@ -1381,8 +1381,8 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
         return visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
     }
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
-            let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if let Some(clip) = n.clipping_path() => {
+            let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(clip), to, left);
             return craft_geom::union_opt(base, clip);
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),

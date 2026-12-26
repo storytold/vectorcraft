@@ -756,13 +756,14 @@ fn sole_member(n: &Node) -> Option<usize> {
     if n.appearance.items.iter().any(item_paints) || n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
-    let mut shown = children.iter().enumerate().skip(usize::from(clip)).filter(|(_, c)| !paints_nothing(c));
+    let clip_at = n.clipping_path_index();
+    let mut shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip_at && !paints_nothing(c));
     let (sole, _) = shown.next()?;
     if shown.next().is_some() {
         return None;
     }
     if clip {
-        let paint = children.first()?.clip_paint();
+        let paint = n.clipping_path()?.clip_paint();
         if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
             return None;
         }
@@ -2085,7 +2086,7 @@ impl Writer<'_> {
         // A filled clipping path paints first in the clipped group, where import would take its
         // fill for one more element.
         let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-            || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
+            || n.clipping_path().is_none_or(|clip| clip.clip_paint().fill.is_none());
         let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
         let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
@@ -2750,7 +2751,9 @@ impl Writer<'_> {
                 self.unclipped_group(n, children, isolated);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return };
+                let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+                // The clipped members, bottom to top, wherever the clipping path sits among them.
+                let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
                 let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
@@ -2805,7 +2808,7 @@ impl Writer<'_> {
                 }
                 let start = self.body.trim_end().len().saturating_sub(1);
                 self.wrapped = member_over_nothing(n, isolated);
-                self.group_children(n, rest, None);
+                self.group_children(n, &rest, None);
                 self.wrapped = false;
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
                 if let Some(at) = wrapper

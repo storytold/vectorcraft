@@ -290,7 +290,7 @@ impl Warper<'_> {
             AppearanceItem::Fill(f) => patterns && f.visible && matches!(f.paint, Paint::Pattern { .. }),
             AppearanceItem::Stroke(s) => strokes && s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none(),
         };
-        n.children().and_then(|c| c.first()).filter(|clip| clip.visible).is_some_and(|clip| match &clip.kind {
+        n.clipping_path().filter(|clip| clip.visible).is_some_and(|clip| match &clip.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => clip.appearance.items.iter().any(bends),
             NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces => {
                 let mut any = false;
@@ -343,8 +343,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its
-/// pieces ([`dress_pieces`]).
+/// transparency, opacity mask, marks of a graph's copy of a design and of a clipping path, and the
+/// effects that go on its pieces ([`dress_pieces`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -357,6 +357,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.extras_mut().design_mask_link = from.extras().design_mask_link;
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
+    }
+    if from.is_clipping_path() {
+        to.set_clipping_path(true);
     }
     dress_pieces(from, &mut to);
     to
@@ -495,8 +498,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // strokes, frame and inline art are kept apart from the region first. A clip group in a
     // clipping path gives only its region, which the separate art would widen.
     if !w.hooks.clipping
-        && n.clips()
-        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
+        && n.clipping_path().is_some_and(|clip| clip.visible && matches!(clip.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
         return w.map_separated(n, &separated);
@@ -627,17 +629,17 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let contours = Warper { hooks: Hooks { appearance: None, ..w.hooks }, ..*w };
             let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
-            let clips = n.clips();
-            let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
+            let clip_at = n.clipping_path_index();
+            let piece_clip = n.clipping_path().filter(|_| n.extras().warp_piece);
             // An effect on the clip, or on what it clips, can show the image outside the clip.
             let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
-            // In a clipping path, a clip group gives only its first member's region.
+            // In a clipping path, a clip group gives only its own clipping path's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
-                    w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let hooks = w.hooks.members_of(n).member(index == 0 && clips);
+                    w.hidden || (!geometry_children(index) && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
+                let hooks = w.hooks.members_of(n).member(Some(index) == clip_at);
                 let shown = shown.filter(|_| !has_effects(c));
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, ..*w })?);
             }
@@ -1474,8 +1476,8 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
 /// and opacity mask, marked as a graph's copy of a design
-/// ([`crate::NodeExtras::graph_design_art`]) when `n` is one. Its effects and other extras are left
-/// to the caller. A Repeater that expands
+/// ([`crate::NodeExtras::graph_design_art`]) and as a clipping path when `n` is one. Its effects and
+/// other extras are left to the caller. A Repeater that expands
 /// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
 /// the boundary's distortion effects it carries.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
@@ -1503,6 +1505,9 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     g.extras_mut().design_mask_link = n.extras().design_mask_link;
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
+    }
+    if n.is_clipping_path() {
+        g.set_clipping_path(true);
     }
     g
 }
@@ -1573,7 +1578,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         // A budget that counts anchors takes only what the expansion did not reserve itself.
         let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
         if !Generating::charge_after_placement(count, PlacementBudget::reserve(placed)) {
-            return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+            let mut empty = Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+            empty.extras_mut().clipping = n.is_clipping_path();
+            return empty;
         }
         if let Some(enclosing) = hooks.in_knockout {
             let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
@@ -1585,10 +1592,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     };
     let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
-    let clips = out.clips();
+    let clip_at = out.clipping_path_index();
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
-            if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
+            if hooks.reserve.is_some() && !geometry_children(index) && !c.visible {
                 continue;
             }
             if !hooks.reserve.is_none_or(|reserve| reserve(0)) {
@@ -1600,7 +1607,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.members_of(n).member(index == 0 && clips);
+                let hooks = hooks.members_of(n).member(Some(index) == clip_at);
                 let _hidden = hooks.enter_if_hidden(c);
                 // The group of a live object's art does not take the object's own effects, so an
                 // object with geometry effects gives its region instead.
@@ -1659,9 +1666,12 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
     Some(art)
 }
 
-/// Hidden contours and clipping paths still supply geometry to their containers.
-fn geometry_children(n: &Node) -> usize {
-    if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) }
+/// Whether the member of `n` at an index supplies geometry to `n` even when hidden: any contour of a
+/// compound path, and the clipping path of a clip.
+fn geometry_children(n: &Node) -> impl Fn(usize) -> bool + use<> {
+    let contours = matches!(n.kind, NodeKind::Compound { .. });
+    let clip_at = n.clipping_path_index();
+    move |index| contours || Some(index) == clip_at
 }
 
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything

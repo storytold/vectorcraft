@@ -27,7 +27,8 @@ thread_local! {
 /// overlap ([`crate::NodeExtras::clip_intersect`]). A nested clip group is asked for its own
 /// clipping path.
 fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
-    children.first().filter(|clip| matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect)
+    let (clip, _) = crate::split_clipping_path(children)?;
+    (matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect).then_some(clip)
 }
 
 /// The most wrap work ([`wrap_copy_units`], [`wrap_work`]) that one document, or one edit of it, is
@@ -319,7 +320,7 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
         NodeKind::Group { children, clip: true } => match overlapping(children) {
             Some(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
             None => {
-                for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                     clip_object_outline(c, budget, out);
                 }
             }
@@ -362,7 +363,7 @@ fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends
             }
         }
         NodeKind::Group { children, clip: true } if overlapping(children).is_none() => {
-            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+            for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                 if matches!(c.kind, NodeKind::Group { .. }) {
                     member_outline(c, budget, out, ends);
                 } else {
@@ -485,10 +486,10 @@ fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => out.push(Item::Text(n)),
         NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            // The clipping path is the first child.
-            let mut overlap = overlapping(children).filter(|_| *clip);
-            for c in children {
-                collect(c, overlap.take(), out);
+            let clip_at = n.clipping_path_index();
+            let overlap = overlapping(children).filter(|_| *clip);
+            for (i, c) in children.iter().enumerate() {
+                collect(c, overlap.filter(|_| Some(i) == clip_at), out);
             }
         }
         _ => {}
@@ -511,8 +512,8 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         NodeKind::Group { children, clip: true } => match overlapping(children) {
             Some(clip) => budget.size(clip),
-            None => children
-                .first()
+            None => n
+                .clipping_path()
                 .into_iter()
                 .flat_map(|c| c.clip_objects())
                 .map(|c| match c.clips_in_part() {

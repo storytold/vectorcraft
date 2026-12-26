@@ -279,10 +279,16 @@ fn is_marked(n: &Node) -> bool {
     crate::has_crop_marks(n) || crate::addons::halftone::has_halftone(n)
 }
 
-/// The members of `n` that its effects reshape: without its clipping path, and without the source art of
-/// a Shaper group.
-pub(crate) fn first_member(n: &Node) -> usize {
-    usize::from(n.clips() || n.extras().shaper.is_some())
+/// The index of the member of `n` that its effects do not reshape as art: its clipping path, or the source
+/// art of a Shaper group.
+pub(crate) fn source_member(n: &Node) -> Option<usize> {
+    n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0))
+}
+
+/// The members of `n` that its effects reshape: without its [`source_member`].
+pub(crate) fn art_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let source = source_member(n);
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
 }
 
 /// Does the linked opacity mask of `n` take the effects around `n` as its paths do?
@@ -317,7 +323,7 @@ fn holds_three_d_shown(n: &Node) -> bool {
     !stays_shown(n)
         && (has_three_d(n)
             || drawn_mask_follows(n) && n.extras().mask.as_deref().is_some_and(mask_holds_three_d)
-            || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)))
+            || reshapes_three_d_members(n) && art_members(n).any(|c| holds_three_d(c)))
 }
 
 /// [`holds_three_d`] for the art of `mask`. An enabled mask draws the root of its art whether that is shown
@@ -337,10 +343,10 @@ struct NoRoom;
 /// [`State::beside`] each member stays, in a group with its art ([`vectorcraft_doc::NodeExtras::measured_by_last`]).
 fn draw_members(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
     let faces = faces || crate::rendered::reshapes_paths_only(&n.appearance.effects);
-    let first = first_member(n);
+    let source = source_member(n);
     // The members' raster effects then follow the Transform effects of `n` as well.
     let _later = crate::raster::LaterGroups::enter(n);
-    for c in n.children_mut().into_iter().flatten().skip(first).filter(|c| holds_three_d(c)) {
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && holds_three_d(c)) {
         draw(doc, Arc::make_mut(c), faces)?;
     }
     Ok(())
@@ -481,7 +487,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
         s.paths_only |= crate::rendered::reshapes_paths_only(&n.appearance.effects);
     };
     with_state(scope, || {
-        if !n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)) {
+        if !art_members(n).any(|c| holds_three_d(c)) {
             return evaluate(n);
         }
         if STATE.get().dropped.is_some_and(|dropped| dropped.objects >= crate::SYMBOL_ART_MAX_NODES) {
@@ -550,7 +556,7 @@ fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
     if has_three_d(n) {
         return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
     }
-    let mut members = n.children().into_iter().flatten().skip(first_member(n)).filter(|c| c.visible);
+    let mut members = art_members(n).filter(|c| c.visible);
     mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
 }
 
@@ -566,7 +572,7 @@ fn reshaped_around(doc: &Document, n: &Node, reshapes: impl Fn(&Node) -> bool) -
     let up = doc.ancestry(n.id).unwrap_or_default();
     let (mut around, mut kept, mut inside) = (false, false, n.id);
     for p in up.iter().rev().skip(1).filter_map(|id| doc.node(*id)) {
-        let source = p.children().into_iter().flatten().take(first_member(p)).any(|c| c.id == inside);
+        let source = source_member(p).and_then(|i| p.children()?.get(i)).is_some_and(|c| c.id == inside);
         inside = p.id;
         kept |= source || !reshapes_three_d_members(p);
         // The effects of a group or layer whose members keep their 3D effects run before those.

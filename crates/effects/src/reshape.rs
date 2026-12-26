@@ -699,7 +699,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
     // type, so its effects reshape the bent region and the bent paint alike.
     let separate_type_clip = |node: &Node| {
-        let first = node.children()?.first()?;
+        let first = node.clipping_path()?;
         let mut reveals = false;
         outline(first, 0, true)?.walk(&mut |piece| {
             reveals |= match &piece.kind {
@@ -1015,11 +1015,11 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
     }
-    // A clip group's first member is its clipping path, whatever its kind.
-    let clips = n.clips();
+    // A clip group's clipping path takes none, whatever its kind.
+    let clip = n.clipping_path_index();
     let _later = later_effects_of(n);
     let child = RowTransfer { level: transfer.level + 1, ..transfer };
-    let added = n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
+    let added = n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip).all(|(_, c)| {
         let child = child.enter(c);
         (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, child)
     });
@@ -2049,9 +2049,11 @@ fn eager_symbol_depth<'a>(
 /// Does `art` contain a visible instance of a symbol outside `inside`, with no hidden ancestor in `art`?
 /// Instances in a clipping path draw nothing and do not count.
 fn has_visible_non_cycle_instance(art: &Node, inside: &[String]) -> bool {
+    let clip = art.clipping_path_index();
+    let mut members = art.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip);
     art.visible
         && (matches!(&art.kind, NodeKind::SymbolInstance { symbol, .. } if !inside.contains(symbol))
-            || art.children().into_iter().flatten().skip(usize::from(art.clips())).any(|c| has_visible_non_cycle_instance(c, inside)))
+            || members.any(|(_, c)| has_visible_non_cycle_instance(c, inside)))
 }
 
 /// Remove instances of symbols in `inside` under `art`. The canvas also leaves out these cycle
@@ -2061,11 +2063,15 @@ fn has_visible_non_cycle_instance(art: &Node, inside: &[String]) -> bool {
 /// clipping path. `visible` starts with the instance's visibility and tracks visibility through
 /// enclosing members.
 fn remove_unresolved_instances(art: &mut Node, inside: &[String], remove_all: bool, visible: bool) {
-    let clipping_path = usize::from(art.clips());
-    let mut first_clips = art.clips();
+    let clip = art.clipping_path_index();
     let Some(children) = art.children_mut() else { return };
+    for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.children().is_some()) {
+        let visible = visible && c.visible;
+        remove_unresolved_instances(Arc::make_mut(c), inside, remove_all, visible);
+    }
+    let mut at = 0..children.len();
     children.retain(|c| {
-        if std::mem::take(&mut first_clips) || c.is_clipping_path() {
+        if at.next() == clip && clip.is_some() || c.is_clipping_path() {
             return true;
         }
         let NodeKind::SymbolInstance { symbol, .. } = &c.kind else { return true };
@@ -2077,10 +2083,6 @@ fn remove_unresolved_instances(art: &mut Node, inside: &[String], remove_all: bo
         }
         !remove_all
     });
-    for c in children.iter_mut().skip(clipping_path).filter(|c| c.children().is_some()) {
-        let visible = visible && c.visible;
-        remove_unresolved_instances(Arc::make_mut(c), inside, remove_all, visible);
-    }
 }
 
 fn has_live_geometry_effects(n: &Node) -> bool {
@@ -2183,12 +2185,12 @@ fn live_effects_as_drawn(
         return true;
     }
     let _later = later_effects_of(n);
-    let clipping_path = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return true };
     children.iter_mut().enumerate().filter(|(_, c)| c.visible).all(|(i, c)| {
         let mut holds = false;
         c.walk(&mut |m| holds |= has_live_geometry_effects(m));
-        let region = nodes.region.get() || i < clipping_path;
+        let region = nodes.region.get() || Some(i) == clip;
         !holds || nodes.in_region(region, || live_effects_as_drawn(doc, Arc::make_mut(c), outline, nodes, frame, source_charged))
     })
 }
@@ -2545,7 +2547,8 @@ fn intertwines_as_groups(doc: Option<&Document>, n: &Node, left: &mut usize) -> 
     }
     let _later = later_effects_of(n);
     let mut out: Option<Node> = None;
-    for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())).filter(|(_, c)| c.visible) {
+    let clip = n.clipping_path_index();
+    for (i, c) in children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
         let Some(group) = intertwines_as_groups(doc, c, left) else { continue };
         if let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i)) {
             *slot = Arc::new(group);
@@ -3011,13 +3014,13 @@ fn resolved_with(
     };
     // What the type paints is laid out as its region is.
     let separate = |n: &Node| {
-        let first = n.children()?.first()?;
-        let NodeKind::Text(t) = &first.kind else { return None };
+        let clip = n.clipping_path()?;
+        let NodeKind::Text(t) = &clip.kind else { return None };
         if t.runs.iter().any(|r| r.inline.is_some())
             && let Some(Cow::Owned(t)) = doc.map(|d| d.inline_resolved(t))
         {
-            let mut n = n.clone();
-            *n.children_mut()?.first_mut()? = Arc::new(Node { kind: NodeKind::Text(Box::new(t)), ..(**first).clone() });
+            let (at, mut n) = (n.clipping_path_index()?, n.clone());
+            *n.children_mut()?.get_mut(at)? = Arc::new(Node { kind: NodeKind::Text(Box::new(t)), ..(**clip).clone() });
             return separate_type_paint(&n);
         }
         separate_type_paint(n)
@@ -3214,9 +3217,9 @@ fn instances_as_art(
     effects: InstanceEffects<'_>,
     finished: &FinishedInstances,
 ) {
-    let clipping_path = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
-    for c in ch.iter_mut().skip(clipping_path) {
+    for (_, c) in ch.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clip) {
         let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
         let effects = if c.visible { effects } else { InstanceEffects::InArt };
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
@@ -3262,7 +3265,9 @@ fn instances_as_art(
 /// Type `t` in a clipping path as the outlines used by container geometry effects, with glyphs
 /// and bars together in each run path and frame paint excluded, projected onto its plane when it
 /// has one, with `t`'s visibility. When the type's own geometry effects apply, the result is
-/// instead the path of the region they give it. `None` when `t` is not type or has no outlines.
+/// instead the path of the region they give it. When `t` is the clipping path itself, what takes
+/// its place stays the clipping path ([`Node::is_clipping_path`]), wherever it lies among the
+/// members. `None` when `t` is not type or has no outlines.
 pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
@@ -3270,6 +3275,9 @@ pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     let mut o = outline_text_with_frame(t, false)?;
     if let Some(h) = t.projection() {
         project_leaves(&mut o, &h, None);
+    }
+    if t.is_clipping_path() {
+        o.set_clipping_path(true);
     }
     Some(Node { visible: t.visible, ..o })
 }
@@ -3400,7 +3408,7 @@ pub fn try_separate_type_clip_reserving<E>(
 /// The painted pieces are ordinary art, without the mark of a clipping path, and keep their
 /// effects. `None` when `n` does not clip or is empty.
 pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
-    let id = n.children()?.first()?.id;
+    let id = n.clipping_path()?.id;
     separate_clip_with(n, None, |part| {
         if part.id == id && part.is_clipping_path() {
             Arc::make_mut(part).set_clipping_path(false);
@@ -3417,7 +3425,7 @@ fn separate_type_clip_with<E>(
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
     visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
-    if !n.children().and_then(|ch| ch.first()).is_some_and(|first| matches!(first.kind, NodeKind::Text(_))) {
+    if !n.clipping_path().is_some_and(|clip| matches!(clip.kind, NodeKind::Text(_))) {
         return Ok(None);
     }
     separate_clip_with(n, charge, visit)
@@ -3456,10 +3464,10 @@ fn separate_clip_with<E>(
     mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
     let reserve = |nodes| charge.map_or(Ok(()), |charge| charge(nodes));
-    let Some((first, rest)) = n.children().and_then(|children| children.split_first()) else { return Ok(None) };
-    if !n.clips() {
+    let Some((first, rest)) = n.children().filter(|_| n.clips()).and_then(|children| vectorcraft_doc::split_clipping_path(children)) else {
         return Ok(None);
-    }
+    };
+    let rest: Vec<Arc<Node>> = rest.cloned().collect();
     let paint = first.clip_paint();
     let mut background = paint.background.map(Arc::new);
     if let Some(frame) = &mut background {
@@ -3478,7 +3486,7 @@ fn separate_clip_with<E>(
     };
     let mut members = vec![Arc::new(clip)];
     members.extend(paint.fill.map(Arc::new));
-    members.extend(rest.iter().cloned());
+    members.extend(rest);
     for content in &mut members[1..] {
         visit(content)?;
     }
@@ -3551,8 +3559,10 @@ fn clipping_type_region(mut clip: Node) -> Node {
         }
     }
     let (id, name, visible) = (clip.id, clip.name.take(), std::mem::replace(&mut clip.visible, true));
+    let marked = clip.is_clipping_path();
     let mut region = Node::group(id, vec![Arc::new(clip)]);
     (region.name, region.visible) = (name, visible);
+    region.set_clipping_path(marked);
     region
 }
 
@@ -3560,8 +3570,9 @@ fn clipping_type_region(mut clip: Node) -> Node {
 /// With `paints` unset, for a clip group that is, or is in, a clipping path itself, the paint is
 /// dropped, as it is not drawn. The paint of hidden type is dropped too.
 pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
-    let mut members = n.children().filter(|_| n.clips())?.to_vec();
-    let first = Arc::make_mut(members.first_mut()?);
+    let at = n.clipping_path_index()?;
+    let mut members = n.children()?.to_vec();
+    let first = Arc::make_mut(members.get_mut(at)?);
     if !matches!(first.kind, NodeKind::Text(_)) {
         return None;
     }
@@ -3577,7 +3588,8 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
         part.set_clipping_path(false);
     }
     if let Some(fill) = paint.fill {
-        members.insert(1, Arc::new(fill));
+        // Below the members the type clips: above the type only when it is the bottom member.
+        members.insert(usize::from(at == 0), Arc::new(fill));
     }
     let mut m = n.clone();
     if paint.background.is_none() && paint.stroke.is_none() {
@@ -3630,8 +3642,8 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     }
     let children = n.children()?;
     children.iter().find_map(|inner| {
-        let clip = inner.children()?.first()?;
-        (inner.clips() && inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips())).then_some(&**inner)
+        let clip = inner.clipping_path()?;
+        (inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips())).then_some(&**inner)
     })
 }
 
@@ -3685,10 +3697,10 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
     if !clipping {
         paint_type_clip(doc, n);
     }
-    let clips = n.clips();
+    let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
     for (i, c) in ch.iter_mut().enumerate() {
-        let clipping = clipping || (clips && i == 0);
+        let clipping = clipping || Some(i) == clip;
         let art = match &c.kind {
             NodeKind::Text(_) if clipping => clipping_text_outline(c),
             NodeKind::Text(_) => as_art(doc, c, None),
@@ -3721,29 +3733,39 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
 /// clip group. The other members stay as they are. Hidden type paints nothing.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
-    let Some(first) = n.children().and_then(|ch| ch.first()).filter(|_| n.clips()) else { return };
-    if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
+    let Some(at) = n.clipping_path_index() else { return };
+    let Some(text) = n.children().and_then(|ch| ch.get(at)) else { return };
+    if !matches!(text.kind, NodeKind::Text(_)) || !text.visible {
         return;
     }
-    let mut paint = first.clip_paint();
+    let mut paint = text.clip_paint();
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return;
     }
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
-    let Some(clip) = clip_region_path(first) else {
+    let Some(clip) = clip_region_path(text) else {
         *n = without_clip_region(n.clone(), background, None);
         drop_clip_group_pathfinder(n);
         return;
     };
-    let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
+    // Art, not a clipping path: the type's copies would keep its mark, and clip in its place.
+    let art = |part: Option<Node>| {
+        part.and_then(|p| as_art(doc, &p, None)).map(|mut a| {
+            a.set_clipping_path(false);
+            Arc::new(a)
+        })
+    };
     let (fill, stroke) = (art(paint.fill), art(paint.stroke));
     let id = n.id;
     let Some(ch) = n.children_mut() else { return };
-    let Some(slot) = ch.first_mut() else { return };
+    let Some(slot) = ch.get_mut(at) else { return };
     *slot = Arc::new(clip);
     if let Some(fill) = fill {
-        ch.insert(1, fill);
+        // Below the members the clipping path clips: above the clipping path only when it is the
+        // bottom member.
+        let below = usize::from(at == 0);
+        ch.insert(below.min(ch.len()), fill);
     }
     if background.is_none() && stroke.is_none() {
         return;
@@ -4432,8 +4454,8 @@ fn push_measured_paths(n: &Node, out: &mut PathData) {
         NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
             return n.editing_children().iter().for_each(|c| push_measured_paths(c, out));
         }
-        NodeKind::Group { children, clip: true } if children.first().is_some_and(|c| leaf_geometry(c).is_some()) => {
-            children.first().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
+        NodeKind::Group { clip: true, .. } if n.clipping_path().is_some_and(|c| leaf_geometry(c).is_some()) => {
+            n.clipping_path().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path),
         NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)),
@@ -4912,8 +4934,9 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } if has_own_effects_art(n) => of_symbol(doc, symbol, counted, depth),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                let members = children.iter().skip(usize::from(n.clips()));
-                members.fold(0, |sum: u64, c| sum.saturating_add(added(doc, c, counted, depth)))
+                let clip = n.clipping_path_index();
+                let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip);
+                members.fold(0, |sum: u64, (_, c)| sum.saturating_add(added(doc, c, counted, depth)))
             }
             _ => 0,
         }
@@ -5038,7 +5061,11 @@ fn drawn_images(art: &Node, warp: bool) -> Vec<DrawnImage> {
             place.leaf += leaf_count(n);
             return;
         };
-        let clipping = children.first().filter(|_| warp && *clip).map(|c| place.leaf..place.leaf + leaf_count(c));
+        // The leaves of the clipping path come after those of the members below it.
+        let clipping = vectorcraft_doc::clipping_path_in(children).filter(|_| warp && *clip).map(|k| {
+            let start = place.leaf + children.iter().take(k).map(|c| leaves(c, warp)).sum::<usize>();
+            start..start + children.get(k).map_or(0, |c| leaf_count(c))
+        });
         let clips = place.clips.len();
         place.clips.extend(clipping);
         for (i, c) in children.iter().enumerate() {
@@ -6965,7 +6992,7 @@ fn transform_leaf(
 /// Does a Transform effect's copies of `art` copy it whole ([`copy_art`])? They do when `art` is a
 /// group or layer of several objects, at least one of which paints, with no type left in it and no
 /// fill or stroke of its own that paints. Type that stays type is copied in its place by the baking
-/// that keeps it, a clipping group's first member is its clip, and the art's own fills and strokes
+/// that keeps it, a clipping group's clip is among its members, and the art's own fills and strokes
 /// paint the shape of everything under it, copies included. A member that [`makes_art`] is copied
 /// in its place as well: each copy would make that art again, past what [`copy_art`] counts.
 fn copies_whole(art: &Node) -> bool {
@@ -8581,7 +8608,9 @@ fn group_marks_within(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImage
             // group: the strokes outside the clip do not widen it ([`clip_bounds`]).
             let inner = painted_clip_inner(n);
             let stored = n.clip_paint_bounds();
-            let clip_index = inner.and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner))).or((*clip).then_some(0));
+            let clip_index = inner
+                .and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner)))
+                .or_else(|| clip.then(|| vectorcraft_doc::clipping_path_in(children)).flatten());
             let skip = children.len().saturating_sub(n.editing_children().len());
             let (mut bounds, mut held) = (None, false);
             for (i, c) in children.iter().enumerate() {
@@ -8909,11 +8938,14 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
     let drawn = drawn || n.extras().drawn_object;
     let (NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. }) = &mut n.kind else { return };
     let mut held = held;
-    // A clip group's first member is its clipping art: when a path in it kept its shape, it and
-    // the members it clips keep theirs.
-    if *clip && let Some(first) = children.first() {
-        let start = *at;
-        held |= (start..start + leaf_count(first)).any(|p| kept.contains(&p));
+    // A clip group's clipping path is its clipping art: when a path in it kept its shape, it and
+    // the members it clips keep theirs. Its paths are counted after those of the members below it.
+    if *clip
+        && let Some(k) = vectorcraft_doc::clipping_path_in(children)
+        && let Some(path) = children.get(k)
+    {
+        let start = *at + children.iter().take(k).map(|c| leaf_count(c)).sum::<usize>();
+        held |= (start..start + leaf_count(path)).any(|p| kept.contains(&p));
     }
     for c in children.iter_mut() {
         match &c.kind {
@@ -9187,10 +9219,18 @@ pub(crate) fn outlined_members_with(
     art
 }
 
-/// Run `f` on every path and compound path under `n` (guides skipped).
+/// Run `f` on every path and compound path under `n` (guides skipped). What `f` makes of a clipping
+/// path in its place (a group of its copies or of the pieces a live effect paints, a compound
+/// path) stays the clipping path: it keeps the mark ([`Node::is_clipping_path`]).
 fn for_each_leaf(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
     match &mut n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => f(n),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+            let marked = n.is_clipping_path();
+            f(n);
+            if marked && !n.is_clipping_path() {
+                n.set_clipping_path(true);
+            }
+        }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
                 for_each_leaf(Arc::make_mut(c), f);
@@ -9234,8 +9274,10 @@ fn charging_members(make: impl FnOnce() -> Option<PathData>) -> Option<PathData>
     vectorcraft_doc::live::charging_unreserved(make, |out| out.as_ref().map_or(0, compound_members)).flatten()
 }
 
-/// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths).
+/// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths). A
+/// clipping path stays its clip's clipping path ([`Node::is_clipping_path`]) as either.
 fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
+    let marked = n.is_clipping_path();
     let clipping = matches!(n.kind, NodeKind::Path { clipping: true, .. });
     n.kind = if compound_members(&path) > 0 {
         let id = n.id;
@@ -9244,6 +9286,9 @@ fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
     } else {
         NodeKind::Path { path, rule, live: None, clipping, guide: false }
     };
+    if marked && !n.is_clipping_path() {
+        n.set_clipping_path(true);
+    }
 }
 
 #[cfg(test)]

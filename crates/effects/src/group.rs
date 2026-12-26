@@ -40,8 +40,8 @@ pub use three_d::{
     measuring_three_d_members, reshapes_three_d_members,
 };
 pub(crate) use three_d::{
-    drawn_mask_follows, draws_as_member, ends_paths_only, first_member, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
-    measured_bounds, measuring_beside_members, stays, take_measured_art, taken_from_around, with_three_d_members_drawn,
+    art_members, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
+    measured_bounds, measuring_beside_members, source_member, stays, take_measured_art, taken_from_around, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
@@ -289,22 +289,22 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         }
         // A compound shape takes part as its area, styled like it, or as a shape without area when its
         // own Pathfinder effects leave nothing of it.
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Ok(art) if art.path_data().is_some_and(|path| !path.is_empty() && effects_leave_nothing(n, path)) => out.push(empty_operand(n)),
             Ok(art) => out.push(art),
             // Past the budget its members take part, as those of a group do.
             Err(Some(members)) => out.extend(members),
             Err(None) => {
                 let region = |m: &Node| region_art(hook, m);
-                let clipping_path = usize::from(n.clips());
-                for c in children.iter().take(clipping_path) {
+                // The clipping path takes part below the members it clips, wherever it lies.
+                if let Some(c) = n.clipping_path() {
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
                 }
                 let first = out.len();
                 // The original shapes of a Shaper group are not drawn, so they take no part.
-                for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
+                for c in art_members(n) {
                     leaves(doc, c, hook, nodes, out);
                 }
                 // The art of a path or compound shape in a group with an effect, which its own effects
@@ -455,14 +455,15 @@ pub(crate) fn instance_on_plane(doc: Option<&Document>, n: &Node, hook: OutlineH
 /// clipping path stay: they add nothing to the region, which their art would widen.
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
-        let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips())).filter(|c| c.visible);
+        let clip = n.clipping_path_index();
+        let mut members = n.children().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible).map(|(_, c)| c);
         is_container(n) && members.any(|c| crate::reshape::has_instance_geometry(c) || holds_left(c))
     }
     if !is_container(n) {
         return;
     }
-    let clipping_path = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible) {
+    let clip = n.clipping_path_index();
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
         if is_container(c)
             && !c.is_compound_shape()
             && !crate::reshape::geometry_effects(c).is_empty()
@@ -567,14 +568,12 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
             // One that a limit leaves as it is has no paths.
             !matches!(art.kind, NodeKind::Mesh(_) | NodeKind::PlacedDocument(_)) && has_visible_geometry(doc, &art, None, nodes, true)
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
             let region = |m: &Node| region_art(hook, m);
             let supplies = |c: &Arc<Node>| has_visible_geometry(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, outlined);
             // The original shapes of a Shaper group are not drawn.
-            let skipped = usize::from(n.clips() || n.extras().shaper.is_some());
-            children.iter().take(usize::from(n.clips())).any(supplies)
-                || children.iter().skip(skipped).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+            n.clipping_path().is_some_and(supplies) || art_members(n).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
         }
         NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => {
             children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true))
@@ -603,10 +602,7 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
             let region = |m: &Node| region_art(hook, m);
             let holds = |c: &Arc<Node>| holds_operation(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes);
             // The original shapes of a Shaper group are not drawn.
-            let skipped = usize::from(n.clips() || n.extras().shaper.is_some());
-            n.children().is_some_and(|ch| {
-                ch.iter().take(usize::from(n.clips())).any(holds) || ch.iter().skip(skipped).any(|c| holds_operation(doc, c, hook, nodes))
-            })
+            n.clipping_path().is_some_and(holds) || art_members(n).any(|c| holds_operation(doc, c, hook, nodes))
         }
         NodeKind::SymbolInstance { .. } => {
             // The evaluation has counted this art in `nodes`: the count here only bounds the look at it.
@@ -1810,7 +1806,7 @@ fn pathfinder_pieces(
             None => return past_budget(vec![], None, &SymbolNodes::default(), taken_in),
         }
     } else {
-        group.children().cloned().unwrap_or_default()
+        group.children_over_clipping_path().cloned().collect()
     };
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
     let _marked = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::reshape::ShapeSources::mark);
@@ -2218,7 +2214,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
         // A clip group shows its members only inside its clipping path: its outline is that
         // region, not the clipped members' own shapes, which may reach far outside it (#7289).
         if n.clips() {
-            let clip = n.children().and_then(|ch| ch.first());
+            let clip = n.clipping_path();
             out.extend(clip.and_then(|c| crate::clip::clip_outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
@@ -2411,10 +2407,10 @@ fn clear_open_marks(n: &mut Node) {
 /// subpaths becomes a group of the two. A group that is a clipping path stays as it is: its members
 /// make one area together.
 fn mark_open_parts(n: &mut Node) {
-    let clip = n.clips();
+    let clip_at = n.clipping_path_index();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if is_container(c) {
-            if !c.is_compound_shape() && !(clip && i == 0) {
+            if !c.is_compound_shape() && Some(i) != clip_at {
                 mark_open_parts(Arc::make_mut(c));
             }
             continue;
@@ -2442,17 +2438,19 @@ fn mark_open_parts(n: &mut Node) {
         };
         let mut open = part(open);
         open.name = mark;
-        *c = Arc::new(Node::group(c.id, vec![Arc::new(open), Arc::new(part(closed))]));
+        let mut parted = Node::group(c.id, vec![Arc::new(open), Arc::new(part(closed))]);
+        parted.set_clipping_path(c.is_clipping_path());
+        *c = Arc::new(parted);
     }
 }
 
 /// Hide the paths in `n` that [`mark_open_parts`] marked, and the clip groups whose clipping path is
 /// one. False when that is the clipping path of `n` itself.
 fn hide_open_parts(n: &mut Node) -> bool {
-    let clip = n.clips();
+    let clip_at = n.clipping_path_index();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         let marked = c.name.as_deref() == Some(open_fills::OPEN_PARTS);
-        if marked && clip && i == 0 {
+        if marked && Some(i) == clip_at {
             return false;
         }
         if marked || (is_container(c) && !c.is_compound_shape() && !hide_open_parts(Arc::make_mut(c))) {
@@ -2644,13 +2642,15 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let (below, above) = (art(below), art(above));
         // Art below the contents takes the place of a Shaper group's original shapes.
         drop_shaper_sources(&mut m);
-        let at = usize::from(wrapped || m.clips());
         let inner_id = wrapped.then(|| crate::reshape::painted_clip_inner(&m).map(|inner| inner.id)).flatten();
         let target = if let Some(id) = inner_id {
             m.children_mut().and_then(|ch| ch.iter_mut().find(|c| c.clips() && c.id == id)).map(Arc::make_mut)
         } else {
             Some(&mut m)
         };
+        // Below the members the clipping path clips: above the clipping path only when it is the
+        // bottom member.
+        let at = target.as_deref().map_or(0, |t| usize::from(t.clipping_path_index() == Some(0)));
         if let Some(ch) = target.and_then(Node::children_mut) {
             let at = at.min(ch.len());
             ch.splice(at..at, below);
@@ -2882,7 +2882,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         three_d::note_members_left();
         return;
     };
-    let clip = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
     // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
     let replaced = |was: &Node, make: &dyn Fn() -> Option<Node>| {
@@ -2893,13 +2893,12 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         vectorcraft_doc::live::charging_unreserved(make, added).flatten()
     };
     // The clipping path's own geometry effects shape it before the effects around it do.
-    if clip == 1
-        && let Some(first) = ch.first_mut()
-        && let Some(applied) = replaced(first, &|| crate::clip::with_clip_effects_applied_while(first, DrawnFrame::take_member))
+    if let Some(path) = clip.and_then(|k| ch.get_mut(k))
+        && let Some(applied) = replaced(path, &|| crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
     {
-        *first = Arc::new(applied);
+        *path = Arc::new(applied);
     }
-    let mut members = ch.iter_mut().skip(clip).filter(|c| c.visible);
+    let mut members = ch.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible).map(|(_, c)| c);
     while let Some(c) = members.next() {
         if refused() || !DrawnFrame::take_member() {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
@@ -3145,8 +3144,9 @@ fn has_undrawn_mask(n: &Node) -> bool {
 /// Is `n` a live object, or does it hold one that is drawn or that gives a clipping path or compound
 /// path its shape, which hidden paths do too?
 fn holds_live(n: &Node) -> bool {
-    let shapes = if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) };
-    vectorcraft_doc::live::is_live(n) || n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.visible || i < shapes) && holds_live(c))
+    let (compound, clip) = (matches!(n.kind, NodeKind::Compound { .. }), n.clipping_path_index());
+    let shapes = |i: usize| compound || Some(i) == clip;
+    vectorcraft_doc::live::is_live(n) || n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.visible || shapes(i)) && holds_live(c))
 }
 
 /// What the art of linked opacity mask `mask` draws: type and live objects outlined and evaluated, with
@@ -3197,8 +3197,12 @@ fn is_undrawn_shown(n: &Node) -> bool {
 
 /// Does `n` have a member that [`members_as_drawn`] replaces, at any depth of its groups and layers?
 fn holds_undrawn(n: &Node) -> bool {
-    let mut members = n.children().into_iter().flatten();
-    members.by_ref().take(usize::from(n.clips())).any(|c| crate::clip::clip_takes_geometry(c, true)) || members.any(|c| is_undrawn(c))
+    let clip = n.clipping_path_index();
+    n.children()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .any(|(i, c)| if Some(i) == clip { crate::clip::clip_takes_geometry(c, true) } else { is_undrawn(c) })
 }
 
 thread_local! {

@@ -595,9 +595,7 @@ pub(crate) fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> 
             NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol.as_str()) => left.extend(symbols.symbol_art(symbol)),
             _ => {}
         }
-        if n.clips()
-            && let Some(mask) = n.children().and_then(|children| children.first())
-        {
+        if let Some(mask) = n.clipping_path() {
             for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
                 let size = c.evaluated_clip().map_or(crate::hit::LIVE_KEPT_SIZE, |shapes| shapes.size);
                 clips = clips.saturating_add(size as u64);
@@ -729,8 +727,8 @@ impl StandInSearch<'_> {
                 extent.fits(&whole, *rule)
             }
             NodeKind::Compound { children, rule } => children.iter().filter_map(|c| c.path_data()).any(|p| has(p, *rule)),
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                children.first().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => {
+                n.clipping_path().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().filter(|c| c.visible).any(|c| {
                 let changed = c.appearance.items.iter().any(|i| any_shown(i.effects()));
@@ -1679,7 +1677,7 @@ impl<'a> NestedCount<'a> {
                 return art.map_or(Some(()), |art| self.charge_placed_art(art, true, copies, depth + 1));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let clip = children.first();
+                let clip = crate::split_clipping_path(children).map(|(clip, _)| clip);
                 let overlap = clip.is_some_and(|clip| clip.extras().clip_intersect);
                 if !outside && !overlap {
                     // The shapes these clip by are evaluated, on top of the copy charged below.
@@ -2017,7 +2015,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             // A clipping group measures as the objects in its clipping path that clip. Hidden members
             // of other layers count, since visual bounds measure them.
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+                if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
             {
                 turned_grid_excess(&clip_objects_of(children), placing, count)
             }
@@ -2048,7 +2046,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
 /// The objects that a clip group or clipping layer with these `children` is measured by
 /// ([`Node::clip_objects`]).
 fn clip_objects_of(children: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    children.first().into_iter().flat_map(|c| c.clip_objects()).cloned().collect()
+    crate::split_clipping_path(children).into_iter().flat_map(|(c, _)| c.clip_objects()).cloned().collect()
 }
 
 /// How far the copy of `nodes` at each of `transforms` can draw past its placed box, across and down
@@ -2286,7 +2284,7 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
         }
         // A clipping group measures as the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             clamped_grid_reach(&clip_objects_of(children), least, most, count, memo)
         }
@@ -2640,10 +2638,10 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             })
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
-            let mask = children.first()?;
+            let (mask, _) = crate::split_clipping_path(children)?;
             if count.charge_layout.is_some() {
                 for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
                     // The evaluation stops at `LIVE_KEPT_SIZE`.
@@ -2738,7 +2736,7 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         // The Repeats in a clipping path, as [`measured_node_bounds`] finds them. Live art that clips
         // only in part ([`Node::clips_in_part`]) is measured there, by the shapes it clips by.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if drawn_repeats && children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if drawn_repeats && crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             clip_objects_of(children).iter().fold(None, |acc, c| {
                 let bounds = if c.clips_in_part() {
@@ -3636,9 +3634,7 @@ impl RepeatSpec {
                     zero_ids(&mut clip);
                 }
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
-                if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                    *clipping = true;
-                }
+                clip.set_clipping_path(true);
                 let children = std::iter::once(clip).chain(copies).map(Arc::new).collect();
                 vec![Node::new(NodeId(0), NodeKind::Group { children, clip: true })]
             }

@@ -2426,8 +2426,8 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some(c) = children.first() else { return b };
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+            let Some(c) = n.clipping_path() else { return b };
             let plain = effects::without_bars(c);
             let past = if drawn { letters_reach(symbols, &plain) } else { type_reach_past(symbols, &plain) };
             let b = b.inflate(past, past);

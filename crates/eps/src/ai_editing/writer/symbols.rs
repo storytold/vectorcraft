@@ -73,6 +73,14 @@ pub(super) struct OmissionFacts {
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
     /// regardless of its state.
     root_collapses: bool,
+    mask_order: MaskOrder,
+}
+
+#[derive(Clone, Copy)]
+enum MaskOrder {
+    Unchanged,
+    MoveFirst(usize),
+    Unsupported,
 }
 
 impl OmissionFacts {
@@ -94,7 +102,26 @@ impl OmissionFacts {
             }
         }
         let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
-        Self { first, root_collapses }
+        let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
+            && let Some(children) = n.children()
+        {
+            let mask = &children[index];
+            // Clip writing can emit painted siblings or several clipping paths. Only a simple,
+            // unpainted mask has a reliable one-child permutation on readback.
+            let simple = matches!(&mask.kind, NodeKind::Path { path, guide: false, live: None, .. }
+                if path.subpaths.len() == 1 && !path.subpaths[0].anchors.is_empty())
+                && mask.extras().mask.is_none()
+                && mask.appearance.effects.is_empty()
+                && mask.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty());
+            if simple && !children.iter().enumerate().any(|(i, c)| i != index && c.is_clipping_path()) {
+                MaskOrder::MoveFirst(index)
+            } else {
+                MaskOrder::Unsupported
+            }
+        } else {
+            MaskOrder::Unchanged
+        };
+        Self { first, root_collapses, mask_order }
     }
 }
 
@@ -129,16 +156,19 @@ pub(in crate::ai_editing) fn outlined_stroke(n: &Node, version: AiVersion) -> Op
     Some(if filled { symbol_guides::OutlinedStroke::WithFill } else { symbol_guides::OutlinedStroke::Alone })
 }
 
-/// Does child `i` of a clipping group of `count` children, the first one `first`, have another place
-/// or paint as the group is written ([`Writer::clipped`])? They all do when the art is cut to an
-/// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
-/// of their own: its fills come before the other children and move them, and its strokes come after
-/// them. The clipping path itself is then unpainted. A gradient written as art is one it can't
-/// paint, but under an opacity mask it is the average color, which the path can.
-fn moved_in_clip(first: &Node, i: usize, count: usize, version: AiVersion) -> bool {
-    let gradient_art = first.extras().mask.is_none() && holds_gradient_art(first, version);
-    let apart = gradient_art || super::splits(first) || outlines_a_stroke(first, version);
-    super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
+/// Does child `i` of clipping group `n` have another place or paint as the group is written
+/// ([`Writer::clipped`]), apart from the clipping path's move below the others ([`MaskOrder`])? They
+/// all do when the art is cut to an object that isn't a path. When the clipping path can't paint its
+/// fills and strokes, they are paths of their own: its fills come before the other children and move
+/// them, and its strokes come after them. The clipping path itself is then unpainted. A gradient
+/// written as art is one it can't paint, but under an opacity mask it is the average color, which the
+/// path can.
+fn moved_in_clip(n: &Node, i: usize, version: AiVersion) -> bool {
+    let Some(clip) = n.clipping_path() else { return false };
+    let own = n.clipping_path_index() == Some(i) || n.children().is_none_or(|c| i >= c.len());
+    let gradient_art = clip.extras().mask.is_none() && holds_gradient_art(clip, version);
+    let apart = gradient_art || super::splits(clip) || outlines_a_stroke(clip, version);
+    super::clip_path(clip).is_none() || (apart && (own || super::visible_items(clip).iter().any(|i| i.is_fill())))
 }
 
 /// `overrides` of the parts of symbol art `art` with their gradients placed on the art as its
@@ -214,18 +244,23 @@ fn serialized(overrides: &[SymbolOverride], most: usize) -> Option<Vec<u8>> {
     Some(json.bytes)
 }
 
-/// Whether the targets of the changes `overrides` to `art` remain safe after import. `held`: symbol
-/// space → the art as its definition holds it ([`symbol_guides::definition_xf`]). `version`: the
-/// data's.
+/// The paths of the changes `overrides` to `art` that name another place once a clipping path is
+/// written first, each with the index of its change, or `None` when the targets of the changes don't
+/// remain safe after import. `held`: symbol space → the art as its definition holds it
+/// ([`symbol_guides::definition_xf`]). `version`: the data's.
 fn changes_kept(
     art: &Node,
     overrides: &[SymbolOverride],
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
-) -> bool {
-    for o in overrides {
-        let Some(n) = kept_part(art, &o.path, !o.is_empty(), omissions, version) else { return false };
+) -> Option<Vec<(usize, Vec<u32>)>> {
+    let mut moved = vec![];
+    for (at, o) in overrides.iter().enumerate() {
+        let (n, path) = kept_part(art, &o.path, !o.is_empty(), omissions, version)?;
+        if let Cow::Owned(path) = path {
+            moved.push((at, path));
+        }
         // A part written as several objects is a group, and one with a stroke alone written as its
         // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
         // fill or stroke, and a path past the part names an object in the group. A single fill's or
@@ -239,7 +274,7 @@ fn changes_kept(
                 _ => true,
             };
             if !kept {
-                return false;
+                return None;
             }
         }
         // Type with fills, strokes or effects of its object's own is a group of its outlines, which a
@@ -252,7 +287,7 @@ fn changes_kept(
             let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
             let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
             if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
-                return false;
+                return None;
             }
         }
         // A part painted with such a gradient is a group in the definition, which a new fill or
@@ -261,10 +296,10 @@ fn changes_kept(
             && holds_gradient_art(n, version)
             && (o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none())
         {
-            return false;
+            return None;
         }
     }
-    true
+    Some(moved)
 }
 
 /// What the document's brushes and placed documents draw ([`Writer::resource_symbols`]).
@@ -372,16 +407,17 @@ pub(super) fn asked_symbols<'a: 'd, 'd>(
     asked
 }
 
-/// The object of `art` that `path` names, or the last one on the way to it; `None` when the path
-/// names another object once the editing data is read back. `used`: something is kept for the object,
-/// so its place in a clipping group counts ([`moved_in_clip`]). `version`: the data's.
-fn kept_part<'n>(
+/// The object of `art` that `path` names, or the last one on the way to it, and the path that names it
+/// once the editing data is read back, which is another where a clipping path is written below the
+/// members under it ([`MaskOrder`]); `None` when no path is sure to name it. `used`: something is kept
+/// for the object, so its place in a clipping group counts ([`moved_in_clip`]). `version`: the data's.
+fn kept_part<'n, 'p>(
     art: &'n Node,
-    path: &[u32],
+    path: &'p [u32],
     used: bool,
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     version: AiVersion,
-) -> Option<&'n Node> {
+) -> Option<(&'n Node, Cow<'p, [u32]>)> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
@@ -389,9 +425,10 @@ fn kept_part<'n>(
         return None;
     }
     let mut n = art;
-    for &i in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+    let mut written = Cow::Borrowed(path);
+    for (depth, &i) in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH).enumerate() {
         let Some(kids) = group_kids(n) else { break };
-        if n.clips() && used && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), version)) {
+        if used && moved_in_clip(n, i as usize, version) {
             return None;
         }
         let Some(c) = kids.get(i as usize) else { break };
@@ -399,9 +436,20 @@ fn kept_part<'n>(
         if facts.first.is_some_and(|f| f <= i as usize) {
             return None;
         }
+        let mapped = match facts.mask_order {
+            MaskOrder::Unchanged => i,
+            MaskOrder::MoveFirst(mask) => u32::try_from(vectorcraft_doc::child_index_after_move(i as usize, mask, 0)).ok()?,
+            MaskOrder::Unsupported => return None,
+        };
+        if mapped != i
+            && let Some(place) = written.to_mut().get_mut(depth)
+        {
+            *place = mapped;
+        }
+        // Traverse the source tree with the original index, including for omission checks.
         n = c;
     }
-    Some(n)
+    Some((n, written))
 }
 
 /// Does `xf` scale evenly, by quarter turns and mirrors at most? A freeform gradient mixes its
@@ -457,11 +505,17 @@ impl Writer<'_> {
             let mut json = serialized(overrides, most);
             if json.is_some() {
                 let to_held = self.definition_xf(&sym.name);
-                if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version) {
+                let Some(moved) = changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version) else {
                     return false;
-                }
+                };
                 // Changes past the limit aren't copied to place their gradients.
-                if let Cow::Owned(held) = changes_held(&sym.art, overrides, to_held) {
+                let mut held = changes_held(&sym.art, overrides, to_held);
+                for (at, path) in moved {
+                    if let Some(o) = held.to_mut().get_mut(at) {
+                        o.path = path;
+                    }
+                }
+                if let Cow::Owned(held) = held {
                     json = serialized(&held, most);
                 }
             }
@@ -530,7 +584,9 @@ impl Writer<'_> {
         let doc = self.symbol_doc;
         let mut v = doc.symbol_variant(name)?;
         let base = doc.symbols.iter().find(|s| s.name == v.of)?;
-        let kept = v.swaps.iter().all(|s| kept_part(&base.art, &s.path, true, &mut self.symbol_omissions, self.version).is_some());
+        let (omissions, version) = (&mut self.symbol_omissions, self.version);
+        let written = v.swaps.iter().map(|s| kept_part(&base.art, &s.path, true, omissions, version).map(|(_, path)| path.into_owned()));
+        let written: Vec<Vec<u32>> = written.collect::<Option<_>>()?;
         for swap in &mut v.swaps {
             let Some(NodeKind::SymbolInstance { symbol: old, .. }) = vectorcraft_doc::symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind)
             else {
@@ -540,8 +596,11 @@ impl Writer<'_> {
             let ([ow, _, _, oh, ..], [nw, _, _, nh, ..]) = (self.definition_xf(old).as_coeffs(), self.definition_xf(&swap.symbol).as_coeffs());
             swap.scale = [swap.scale[0] * (ow / nw), swap.scale[1] * (oh / nh)];
         }
+        for (swap, path) in v.swaps.iter_mut().zip(written) {
+            swap.path = path;
+        }
         let json = serde_json::to_vec(&v).ok()?;
-        (kept && json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
+        (json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the

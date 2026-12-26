@@ -1765,7 +1765,7 @@ fn on_layer(doc: &Document, id: NodeId, shown: &BTreeSet<NodeId>) -> Option<InMa
         shown: shown.contains(&id),
         depth: 0,
         place: holder.map(|(p, at)| (p.id, at)),
-        clips: holder.is_some_and(|(p, at)| at == 0 && p.clips()),
+        clips: holder.is_some_and(|(p, at)| p.clipping_path_index() == Some(at)),
         can_go: holder.is_some_and(|(p, at)| can_go(p, at)),
     })
 }
@@ -1783,8 +1783,8 @@ fn take_dashes(text: &mut Node, dashed: &DashedLook) {
 /// a compound shape or among objects on a path.
 pub(super) fn can_go(holder: &Node, at: usize) -> bool {
     match &holder.kind {
-        NodeKind::Layer { .. } => !holder.clips() || at > 0,
-        NodeKind::Group { .. } => (!holder.clips() || at > 0) && !holder.is_compound_shape() && holder.extras().objects_on_path.is_none(),
+        NodeKind::Layer { .. } => holder.clipping_path_index() != Some(at),
+        NodeKind::Group { .. } => holder.clipping_path_index() != Some(at) && !holder.is_compound_shape() && holder.extras().objects_on_path.is_none(),
         _ => false,
     }
 }
@@ -1794,7 +1794,7 @@ pub(super) fn can_go(holder: &Node, at: usize) -> bool {
 fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
     let (mut inner, mut left) = (id, bounds);
     while let Some((Some(outer), at, _)) = doc.position(inner) {
-        let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
+        let clip = doc.node(outer).filter(|n| n.clipping_path_index() != Some(at)).and_then(|n| n.clipping_path()?.geometric_bounds());
         left = clip.map_or(left, |c| left.intersect(c));
         inner = outer;
     }

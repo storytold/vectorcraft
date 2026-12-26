@@ -1252,9 +1252,10 @@ fn draws_copies(n: &Node) -> bool {
 }
 
 /// Does `art`, the drawn art of clip group or layer `n`, hold any of the objects `n` clips (its
-/// members after the clipping path), or does `n` clip none?
+/// members other than the clipping path), or does `n` clip none?
 fn holds_clipped_art(n: &Node, art: &[Node]) -> bool {
-    let clipped: HashSet<NodeId> = n.children().into_iter().flatten().skip(1).map(|c| c.id).collect();
+    let clipped: HashSet<NodeId> =
+        n.children().and_then(|c| crate::split_clipping_path(c)).into_iter().flat_map(|(_, rest)| rest).map(|c| c.id).collect();
     if clipped.is_empty() {
         return true;
     }
@@ -1434,8 +1435,7 @@ impl SourceAnchor<'_, '_> {
                 return art.iter().any(|part| self.in_drawn(part, rest, opt, owns_art));
             }
             if let Some(next) = rest.first()
-                && n.clips()
-                && let Some(mask) = n.children().and_then(|children| children.first())
+                && let Some(mask) = n.clipping_path()
                 && mask.id != next.id
                 && (!opt.outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get())
                 && !self.inside_clip(mask, mask_outline(opt.outline))
@@ -1480,6 +1480,7 @@ impl SourceAnchor<'_, '_> {
             }
         }
         let Some(children) = n.children() else { return false };
+        let clip_at = n.clipping_path_index();
         for (i, child) in children.iter().enumerate() {
             if *self.budget == 0 {
                 break;
@@ -1487,11 +1488,10 @@ impl SourceAnchor<'_, '_> {
             if self.in_drawn(child, source, opt, owns_art) {
                 // The mask itself is exempt. For clipped art, use this copy's region
                 // so effects on the clip group can move the boundary with its contents.
-                return i == 0
-                    || !n.clips()
+                return clip_at.is_none_or(|k| k == i)
                     || opt.outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get())
                     || opt.clip_outlines && edits_inside(n, opt.scope)
-                    || children.first().is_some_and(|mask| self.inside_clip(mask, mask_outline(opt.outline)));
+                    || clip_at.and_then(|k| children.get(k)).is_some_and(|mask| self.inside_clip(mask, mask_outline(opt.outline)));
             }
         }
         false
@@ -1698,6 +1698,7 @@ pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip
 /// no mask hides it: the canvas draws it whole there, and a click hits it
 /// ([`click_reaches_clipped`]).
 pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &[NodeId]) -> Option<NodeId> {
+    let mut clips = crate::ClippingPathCache::default();
     let _walk = ArtWalk::open();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
@@ -1728,7 +1729,7 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
         let below = start.scope.and_then(|s| chain.iter().position(|a| *a == s)).map_or(0, |i| i + 1);
         let masked = nodes.iter().enumerate().rev().skip(1).any(|(k, n)| {
             let outline = start.outline || !start.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
-            n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| clip.id != id && !click_reaches_clipped(clip, p, outline))
+            clips.child_of(n).is_some_and(|clip| clip.id != id && !click_reaches_clipped(clip, p, outline))
         });
         // Art no mask hides doesn't count, so how a click reaches it is not looked up.
         if !masked {
@@ -1838,19 +1839,28 @@ fn objects_at_layer(layer: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
     if draws_art(symbols, layer, opt.outline) {
         return false;
     }
-    if layer.clips()
-        && let Some(clip) = children.first()
+    let clip_at = layer.clipping_path_index();
+    if let Some(k) = clip_at
+        && let Some(clip) = children.get(k)
     {
         // As the hit test does: the clipping mask's outline first, then only inside the mask
         // ([`click_reaches_clipped`]).
-        if clip_outline_hit(layer, clip, p, opt, symbols, true).is_some() && seen.insert(clip.id) {
+        if clip_outline_hit(layer, k, clip, p, opt, symbols, true).is_some() && seen.insert(clip.id) {
             tops.push(clip.id);
         }
         if !click_reaches_clipped(clip, p, opt.outline) {
             return true;
         }
+        // Then its strokes, drawn over the art.
+        let editable = |c: &Node| opt.reaches_visible(c, true);
+        if may_hit(layer, k, clip, p, opt, symbols, true)
+            && clip_stroke_hit(clip, p, opt, symbols, &editable, &mut |_| true).is_some()
+            && seen.insert(clip.id)
+        {
+            tops.push(clip.id);
+        }
     }
-    for (i, c) in children.iter().enumerate().rev() {
+    for (i, c) in top_down(children, clip_at) {
         if !may_hit(layer, i, c, p, opt, symbols, true) || seen.contains(&c.id) {
             continue;
         }
@@ -1871,7 +1881,7 @@ fn objects_at_layer(layer: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         }
         let skip = |id| seen.contains(&id);
         let mut chain = Vec::new();
-        let hit = plain(i == 0 && layer.clips(), || match &c.kind {
+        let hit = plain(Some(i) == clip_at, || match &c.kind {
             NodeKind::Group { .. } | NodeKind::Intertwine { .. } => hit_children(c, p, opt, symbols, &skip, &mut chain, true).is_some(),
             NodeKind::Blend { .. } => {
                 let placed = moved_keys(symbols, c, opt);
@@ -2136,11 +2146,12 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         art.iter().rev().any(|a| art_hit(a, p, opt, symbols, &mut list));
         return;
     }
-    if parent.clips()
+    let clip_at = parent.clipping_path_index();
+    if let Some(k) = clip_at
         && !edits_inside(parent, opt.scope)
-        && let Some(clip) = children.first().filter(|clip| !click_reaches_clipped(clip, p, opt.outline))
+        && let Some(clip) = children.get(k).filter(|clip| !click_reaches_clipped(clip, p, opt.outline))
     {
-        if clip.locked && may_hit(parent, 0, clip, p, opt, symbols, false) && clip_background_hit(clip, p, opt, symbols, false).is_some() {
+        if clip.locked && may_hit(parent, k, clip, p, opt, symbols, false) && clip_background_hit(clip, p, opt, symbols, false).is_some() {
             out.push(clip.id);
         }
         return;
@@ -2148,7 +2159,17 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
     if compound_area(symbols, parent, opt).as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
         return;
     }
-    for i in hit_order(parent, children, p) {
+    // A locked clipping path where its strokes are drawn over the art it clips.
+    let shown = |c: &Node| opt.reaches_visible(c, false);
+    let clip_first = clip_at.filter(|&k| {
+        children.get(k).is_some_and(|c| {
+            c.locked && may_hit(parent, k, c, p, opt, symbols, false) && clip_stroke_hit(c, p, opt, symbols, &shown, &mut |_| true).is_some()
+        })
+    });
+    if let Some(clip) = clip_first.and_then(|k| children.get(k)) {
+        out.push(clip.id);
+    }
+    for i in hit_order(parent, children, p).filter(|i| clip_first != Some(*i)) {
         if out.len() >= MAX_LOCKED_AT {
             return;
         }
@@ -2157,7 +2178,7 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
             continue;
         }
         if c.locked {
-            if plain(i == 0 && parent.clips(), || locked_hit(c, p, opt, symbols)) {
+            if plain(Some(i) == clip_at, || locked_hit(c, p, opt, symbols)) {
                 out.push(c.id);
             }
             continue;
@@ -3055,8 +3076,8 @@ impl AncestorClips {
                 let parent = pair[0];
                 kept.0.push(MasksKept::enter(parent, opt.ignore_layer_preview));
                 let outline = opt.outline || !opt.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
-                let mask = parent.children()?.first()?;
-                (parent.clips() && mask.id != pair[1].id && counts(parent) && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
+                let mask = parent.clipping_path()?;
+                (mask.id != pair[1].id && counts(parent) && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
                     .then(|| PreparedClip::new(mask, mask_outline(outline)))
             })
             .collect();
@@ -3157,7 +3178,7 @@ fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
             return true;
         }
         match &n.kind {
-            NodeKind::Group { children, clip: true } => nodes.extend(children.first().map(|c| c.as_ref())),
+            NodeKind::Group { clip: true, .. } => nodes.extend(n.clipping_path().map(|c| c.as_ref())),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 nodes.extend(children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible).map(|c| c.as_ref()));
             }
@@ -3576,7 +3597,7 @@ fn guide_clip_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     fn in_art(n: &Node) -> Option<Rect> {
         let children = n.children()?;
         if n.clips() {
-            return children.first().filter(|c| matches!(c.kind, NodeKind::Path { guide: true, .. }))?.geometric_bounds();
+            return n.clipping_path().filter(|c| matches!(c.kind, NodeKind::Path { guide: true, .. }))?.geometric_bounds();
         }
         children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, in_art(c)))
     }
@@ -3721,14 +3742,14 @@ fn clip_outline(clip: &Node, p: Point, opt: HitOptions) -> Option<HitKind> {
 }
 
 /// A press on clipping text's painted frame, or for selection tools ([`HitOptions::clip_outlines`])
-/// on the outline of `clip`, the clipping path of `parent`, within the tolerance:
+/// on the outline of `clip`, the clipping path of `parent` and its child `k`, within the tolerance:
 /// it is hit before the art it clips. There Direct Selection takes its segments, and the
 /// Selection tool the clip group. The reference app reshapes a clipping path with Direct Selection
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-clipping-masks.html>);
 /// without this, art drawn over the path's edge is hit first and its segments can't be dragged.
 /// The clipping path must be one a click may hit ([`may_hit`]: visible, editable, within reach).
-fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if !may_hit(parent, 0, clip, p, opt, symbols, editable_only) {
+fn clip_outline_hit(parent: &Node, k: usize, clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
+    if !may_hit(parent, k, clip, p, opt, symbols, editable_only) {
         return None;
     }
     if let Some(hit) = clip_background_hit(clip, p, opt, symbols, editable_only) {
@@ -3751,6 +3772,86 @@ fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolB
     object_hit(&background, p, opt, symbols, editable_only).then_some(HitKind::Bounds)
 }
 
+/// A press on a stroke that `clip`, the clipping path of a clip group or clipping layer, paints. Its
+/// strokes are drawn over the art it clips ([`Node::clip_paint`]), so they are hit before that art,
+/// while its fill, drawn behind the art, is hit after it ([`top_down`]). For a path, a compound path
+/// or the pieces a clipping path's fills and strokes draw; type, whose glyphs this crate cannot
+/// outline, is hit after the art. The strokes are tested where the geometry effects of `clip` and of
+/// its strokes draw them ([`drawn_art`]). The caller checks that a click may hit `clip`.
+///
+/// Gives the way from `clip` down to the piece hit, the index and the id of each object on it: empty
+/// when `clip` itself is hit. `admits` says whether a click may hit an object inside `clip`, and
+/// `take` is given the id of each object hit, front first, until it takes one.
+fn clip_stroke_hit(
+    clip: &Node,
+    p: Point,
+    opt: HitOptions,
+    symbols: &SymbolBoxes,
+    admits: &dyn Fn(&Node) -> bool,
+    take: &mut dyn FnMut(NodeId) -> bool,
+) -> Option<Vec<(usize, NodeId)>> {
+    let paints = match &clip.kind {
+        NodeKind::Path { guide, .. } => !guide && clip.appearance.has_drawn_stroke(),
+        NodeKind::Compound { .. } => clip.appearance.has_drawn_stroke(),
+        NodeKind::Group { clip: false, .. } => clip.extras().clip_pieces,
+        _ => false,
+    };
+    if !paints || opt.fill_only || opt.outline {
+        return None;
+    }
+    let mut steps = vec![];
+    clip_stroke_in(clip, p, opt.tol, symbols, admits, take, &mut steps).then_some(steps)
+}
+
+/// [`clip_stroke_hit`] for `n`, the clipping path or an object in its pieces, reached by `steps`.
+fn clip_stroke_in(
+    n: &Node,
+    p: Point,
+    tol: f64,
+    symbols: &SymbolBoxes,
+    admits: &dyn Fn(&Node) -> bool,
+    take: &mut dyn FnMut(NodeId) -> bool,
+    steps: &mut Vec<(usize, NodeId)>,
+) -> bool {
+    if n.opacity <= 0.0 {
+        return false;
+    }
+    if let Some(art) = drawn_art(symbols, n, false) {
+        // The art keeps the lock of each object it is drawn from.
+        return art.iter().any(|a| paints_stroke_at(a, p, tol, admits)) && take(n.id);
+    }
+    if let NodeKind::Group { children, clip: false } = &n.kind {
+        return children.iter().enumerate().rev().any(|(i, c)| {
+            steps.push((i, c.id));
+            let hit = c.visible && admits(c) && clip_stroke_in(c, p, tol, symbols, admits, take, steps);
+            if !hit {
+                steps.pop();
+            }
+            hit
+        });
+    }
+    paints_stroke_at(n, p, tol, admits) && take(n.id)
+}
+
+/// Does path or compound path `n`, or one in plain group `n` that `admits` lets a click hit, paint a
+/// stroke within `tol` of `p`, one with an opacity above 0?
+fn paints_stroke_at(n: &Node, p: Point, tol: f64, admits: &dyn Fn(&Node) -> bool) -> bool {
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    let (bp, rule) = match &n.kind {
+        NodeKind::Group { children, clip: false } => return children.iter().any(|c| admits(c) && paints_stroke_at(c, p, tol, admits)),
+        NodeKind::Path { path, rule, guide: false, .. } if n.appearance.has_drawn_stroke() => (path.to_bezpath(), *rule),
+        NodeKind::Compound { rule, .. } if n.appearance.has_drawn_stroke() => match n.stroke_path() {
+            Some(bp) => (bp, *rule),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let mut strokes = n.appearance.painted_strokes().filter(|s| s.width > 0.0 && s.opacity > 0.0);
+    strokes.any(|s| painted_stroke_hit(s, &bp, rule, p, tol))
+}
+
 /// Does isolation mode (`scope`) edit what `parent` holds: is `parent` the isolated container, or
 /// the parent of the single object isolated? Then the selection tools hit the art that the
 /// clipping mask of `parent` hides, and the Unlock submenu lists it (#3748). The reference
@@ -3770,7 +3871,8 @@ fn hit_children(
     editable_only: bool,
 ) -> Option<Hit> {
     let children = parent.children()?;
-    let clip = children.first().filter(|_| parent.clips());
+    let clip_at = parent.clipping_path_index();
+    let clip = clip_at.and_then(|k| children.get(k).map(|c| (k, c)));
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
     let _kept = MasksKept::enter(parent, opt.ignore_layer_preview);
     // The selection tools in isolation mode within a clip group (or a layer with a clipping mask)
@@ -3780,15 +3882,15 @@ fn hit_children(
     // art is drawn.
     let near = |b: Rect| b.inflate(opt.tol, opt.tol).contains(p);
     let art = if edited || edits_sources(parent, opt.scope) { None } else { drawn_art_near(symbols, parent, opt.outline, near) };
-    if let Some(clip) = clip {
+    if let Some((k, clip)) = clip {
         // The clipping mask's outline first, where it is drawn.
-        let drawn_clip = art.as_deref().and_then(|a| a.first()).filter(|a| a.clips()).and_then(|a| a.children()?.first());
+        let drawn_clip = art.as_deref().and_then(|a| a.first()).and_then(|a| a.clipping_path());
         let kind = match drawn_clip {
             Some(drawn) => {
-                let takes = opt.clip_outlines && editable_only && may_reach(parent, 0, clip, opt, editable_only);
+                let takes = opt.clip_outlines && editable_only && may_reach(parent, k, clip, opt, editable_only);
                 takes.then(|| clip_outline(drawn, p, opt)).flatten()
             }
-            None => clip_outline_hit(parent, clip, p, opt, symbols, editable_only),
+            None => clip_outline_hit(parent, k, clip, p, opt, symbols, editable_only),
         };
         if let Some(kind) = kind.filter(|_| !skip(clip.id)) {
             chain.push(clip.id);
@@ -3800,11 +3902,23 @@ fn hit_children(
     }
     // Elsewhere a clip group (or a layer with a clipping mask) only hits inside it, except in
     // Outline view, which draws its art whole ([`click_reaches_clipped`]).
-    if let Some(clip) = clip
+    if let Some((_, clip)) = clip
         && !edited
         && !click_reaches_clipped(clip, p, opt.outline)
     {
         return None;
+    }
+    // The clipping mask's strokes, drawn over the art it clips.
+    let admits = |c: &Node| opt.reaches_visible(c, editable_only) && !skip(c.id);
+    if let Some((k, clip)) = clip
+        && !skip(clip.id)
+        && may_hit(parent, k, clip, p, opt, symbols, editable_only)
+        && let Some(steps) = clip_stroke_hit(clip, p, opt, symbols, &admits, &mut |_| true)
+    {
+        chain.push(clip.id);
+        chain.extend(steps.iter().map(|(_, id)| *id));
+        let leaf = steps.last().map_or(clip.id, |(_, id)| *id);
+        return Some(Hit { leaf, ancestry: chain.clone(), kind: HitKind::Stroke, contents_of: None, layers: 1 });
     }
     let area = compound_area(symbols, parent, opt);
     if area.as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
@@ -3818,7 +3932,7 @@ fn hit_children(
         chain.push(c.id);
         // A sublayer whose Preview is off is clicked in outline, like an outline view.
         let opt = opt.inside(c);
-        let hit = plain(i == 0 && clip.is_some(), || match &c.kind {
+        let hit = plain(Some(i) == clip_at, || match &c.kind {
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } => {
                 hit_children(c, p, opt, symbols, skip, chain, editable_only)
             }
@@ -3867,7 +3981,7 @@ fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> O
     let plain_hides = n.appearance.items.iter().any(|i| i.effects().is_empty() && opt.hides_with(i));
     let hides = |item: &AppearanceItem| if item.effects().is_empty() { plain_hides } else { opt.hides_with(item) };
     let painted = image_paint(Some(symbols.document()), n);
-    let shown = || n.children().and_then(|c| c.first()).filter(|_| n.clips()).is_none_or(|clip| click_reaches_clipped(clip, p, false));
+    let shown = || n.clipping_path().is_none_or(|clip| click_reaches_clipped(clip, p, false));
     (painted.iter().any(|(bp, rule, item)| hides(item) && fill_contains(bp, *rule, p)) && shown()).then_some(HitKind::Fill)
 }
 
@@ -4027,9 +4141,7 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
-            if n.clips()
-                && let Some(clip) = children.first()
-            {
+            if let Some(clip) = n.clipping_path() {
                 // The selection tools take a clipping path on its outline before the art it clips,
                 // as [`hit_children`] does.
                 if opt.clip_outlines
@@ -4047,9 +4159,16 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
                 if !click_reaches_clipped(clip, p, opt.outline) {
                     return false;
                 }
+                // A piece that effects made of the clipping path stands for that path.
+                let shown = |c: &Node| opt.reaches_visible(c, false);
+                let mut take = |id: NodeId| accept(id, HitKind::Stroke) || id != clip.id && accept(clip.id, HitKind::Stroke);
+                if shown(clip) && clip_stroke_hit(clip, p, opt, symbols, &shown, &mut take).is_some() {
+                    return true;
+                }
             }
+            let clip = n.clipping_path_index();
             hit_order(n, children, p).any(|i| {
-                let _mask = (i == 0 && n.clips()).then(InMask::set);
+                let _mask = (Some(i) == clip).then(InMask::set);
                 // A group with the id of the group or layer drawn holds one of its own fills, at that
                 // fill's opacity, which counts also where that of the group or layer does not.
                 let shows = |c: &Node| opt.hides_below && c.id == n.id && !opt.paints_over(c.opacity, c.blend);
@@ -4062,14 +4181,24 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
 
 /// The order a click at `p` tries the children of `parent` in, front first: their stacking order
 /// from the top, except that in an Intertwine group the members are tried in the order they are
-/// drawn at `p`, from the top ([`crate::intertwine::tier_at`]).
+/// drawn at `p`, from the top ([`crate::intertwine::tier_at`]), and that a clip group's or clipping
+/// layer's clipping path is tried last, wherever it sits, as its fill is drawn behind the art (its
+/// strokes, drawn over the art, are tried before: [`clip_stroke_hit`]).
 fn hit_order<'a>(parent: &Node, children: &'a [std::sync::Arc<Node>], p: Point) -> impl Iterator<Item = usize> + 'a {
-    let mut order: Vec<usize> = (0..children.len()).rev().collect();
+    let mut order: Vec<usize> = top_down(children, parent.clipping_path_index()).map(|(i, _)| i).collect();
     if matches!(parent.kind, NodeKind::Intertwine { .. }) {
         let tier = |i: usize| children.get(i).map_or(0, |c| crate::intertwine::tier_at(c, p));
         order.sort_by_cached_key(|i| std::cmp::Reverse((tier(*i), *i)));
     }
     order.into_iter()
+}
+
+/// `children` with their indices from the top, as clicks try them: `clip`, a clip group's or
+/// clipping layer's clipping path, last, wherever it sits, as its fill is drawn behind the art.
+/// Clicks try its strokes before `children` ([`clip_stroke_hit`]).
+fn top_down(children: &[std::sync::Arc<Node>], clip: Option<usize>) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
+    let clip = clip.and_then(|k| children.get(k).map(|c| (k, c)));
+    children.iter().enumerate().rev().filter(move |(i, _)| clip.is_none_or(|(k, _)| k != *i)).chain(clip)
 }
 
 /// A click on the strokes of a path or compound path `n` along `bp`: what any visible stroke
@@ -5034,15 +5163,20 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
         // A frame background paints outside its own glyph clip, as in hit_children.
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
-            if *clip && let Some(c) = children.first() {
+            let clip_at = if *clip { crate::clipping_path_in(children) } else { None };
+            if let Some(c) = clip_at.and_then(|k| children.get(k)) {
                 if let Some(kind) = clip_background_hit(c, p, opt, symbols, false) {
                     return Some(kind);
                 }
                 if !click_reaches_clipped(c, p, opt.outline) {
                     return None;
                 }
+                let shown = |c: &Node| opt.reaches_visible(c, false);
+                if shown(c) && clip_stroke_hit(c, p, opt, symbols, &shown, &mut |_| true).is_some() {
+                    return Some(HitKind::Stroke);
+                }
             }
-            let member = children.iter().enumerate().rev().find_map(|(i, c)| plain(i == 0 && *clip, || hit_any(c, p, opt, symbols)));
+            let member = top_down(children, clip_at).find_map(|(i, c)| plain(Some(i) == clip_at, || hit_any(c, p, opt, symbols)));
             member.or_else(|| own_fill_hit(n, p, opt, symbols))
         }
         // An intertwine group hits by its members, as on the canvas.
@@ -5141,9 +5275,15 @@ impl<'a> InstanceArt<'a> {
     /// placing it through the guides could make more than [`crate::MAX_SYMBOL_NODES`] objects, as
     /// [`Document::place_symbol_art`] refuses it.
     fn place(&self, n: &Node, whole: Option<craft_geom::Affine>) -> Option<Node> {
+        self.place_part(n, whole, false)
+    }
+
+    /// [`Self::place`] for object `n`, with `clips` when it is, or lies in, the clipping path of a
+    /// clip group or clipping layer of the art ([`crate::NineSliceMap::place_part`]).
+    fn place_part(&self, n: &Node, whole: Option<craft_geom::Affine>, clips: bool) -> Option<Node> {
         match (&self.map, whole) {
             (_, Some(a)) => Some(moved(n, a)),
-            (Some(m), None) => (m.most_placed_with(n, &self.boxes) <= crate::MAX_SYMBOL_NODES).then(|| m.place_with(n, &self.boxes)),
+            (Some(m), None) => (m.most_part(n, clips, &self.boxes) <= crate::MAX_SYMBOL_NODES).then(|| m.place_part(n, clips, &self.boxes)),
             (None, None) => Some(moved(n, self.xf)),
         }
     }
@@ -5195,7 +5335,7 @@ pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) ->
     let pick = |opt: HitOptions| {
         let mut path = vec![];
         let find = FindPart { art: &art, p, opt, symbols: &symbols, whole_instance: false, drawn: true };
-        find.find(&art.art, &mut path, None, outline).map(|_| path)
+        find.find(&art.art, &mut path, None, outline, false).map(|_| path)
     };
     // As [`hit_test`] does: inside an unfilled closed path only where nothing else is hit, and only
     // when the first walk passes one holding `p` ([`InteriorProbe`]).
@@ -5233,8 +5373,9 @@ impl FindPart<'_> {
     /// its art (its own, or those the outer instance passes on) only where its art is drawn with
     /// them ([`drawn_instance_hit`]); not anywhere in their bounds. With Type Object Selection by
     /// Path Only ([`HitOptions::type_path_only`]), type is still picked by its type path.
-    fn hit(&self, n: &Node, whole: Option<craft_geom::Affine>, opt: HitOptions) -> Option<HitKind> {
-        let placed = self.art.place(n, whole)?;
+    /// `clips`: `n` is, or lies in, a clipping path of the art.
+    fn hit(&self, n: &Node, whole: Option<craft_geom::Affine>, opt: HitOptions, clips: bool) -> Option<HitKind> {
+        let placed = self.art.place_part(n, whole, clips)?;
         let _charged = ArtWalk::charge();
         // Type Object Selection by Path Only picks type by its type path, whatever its effects draw.
         let type_path = opt.type_path_only && matches!(placed.kind, NodeKind::Text(_));
@@ -5257,15 +5398,16 @@ impl FindPart<'_> {
 
     /// What a click at `p` hits on object `n` of the art, with `path` the child indices that lead
     /// to what it hits. `outline`: the view is in Outline, or a layer around `n` has Preview off.
-    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool) -> Option<HitKind> {
+    /// `clips`: `n` is, or lies in, a clipping path of the art.
+    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool, clips: bool) -> Option<HitKind> {
         if !self.opt.reaches_visible(n, !self.whole_instance) || self.skips_guide(n) || ArtWalk::used_up() {
             return None;
         }
         let opt = HitOptions { outline, ..self.opt }.inside(n);
         let outline = opt.outline;
-        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt) };
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt, clips) };
         if path.len() >= crate::symbol_overrides::MAX_PATH_DEPTH {
-            return self.hit(n, whole, opt);
+            return self.hit(n, whole, opt, clips);
         }
         if !ArtWalk::take(1) {
             return None;
@@ -5273,39 +5415,51 @@ impl FindPart<'_> {
         // A template layer in the art keeps its masks in Outline view ([`MasksKept`]).
         let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
         let whole = self.art.whole(n, whole);
-        if n.clips()
-            && let Some(first) = children.first()
+        let clip_at = n.clipping_path_index();
+        if let Some(k) = clip_at
+            && let Some(mask) = children.get(k)
         {
-            let clip = self.art.place_unclipped(first, whole)?;
+            let clip = self.art.place_unclipped(mask, whole)?;
             if !self.whole_instance
                 && self.opt.clip_outlines
-                && first.visible
-                && !first.locked
-                && !self.skips_guide(first)
+                && mask.visible
+                && !mask.locked
+                && !self.skips_guide(mask)
+                && let Ok(at) = u32::try_from(k)
                 && let Some(kind) = clip_outline(&clip, self.p, opt)
             {
-                path.push(0);
+                path.push(at);
                 return Some(kind);
             }
-            if first.visible
-                && (self.whole_instance || !first.locked)
+            if mask.visible
+                && (self.whole_instance || !mask.locked)
+                && let Ok(at) = u32::try_from(k)
                 && let Some(kind) = clip_background_hit(&clip, self.p, opt, self.symbols, !self.whole_instance)
             {
-                path.push(0);
+                path.push(at);
                 return Some(kind);
             }
             if !click_reaches_clipped(&clip, self.p, outline) {
                 return None;
             }
+            let admits = |c: &Node| self.opt.reaches_visible(c, !self.whole_instance);
+            if admits(mask)
+                && !self.skips_guide(mask)
+                && let Some(steps) = clip_stroke_hit(&clip, self.p, opt, self.symbols, &admits, &mut |_| true)
+            {
+                path.extend(std::iter::once(k).chain(steps.iter().map(|(i, _)| *i)).filter_map(|i| u32::try_from(i).ok()));
+                return Some(HitKind::Stroke);
+            }
         }
-        for (i, c) in children.iter().enumerate().rev() {
+        for (i, c) in top_down(children, clip_at) {
             // A Shaper group's original shapes are not drawn; symbol art has no isolation scope.
             if shaper_hides(n, i, None) {
                 continue;
             }
+            let is_clip = Some(i) == clip_at;
             let Ok(i) = u32::try_from(i) else { continue };
             path.push(i);
-            if let Some(kind) = plain(i == 0 && n.clips(), || self.find(c, path, whole, outline)) {
+            if let Some(kind) = plain(is_clip, || self.find(c, path, whole, outline, clips || is_clip)) {
                 return Some(kind);
             }
             path.pop();
@@ -5361,7 +5515,7 @@ fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) 
     ARTS_WALKED.with(|c| c.set(c.get() + 1));
     let opt = HitOptions { clip_outlines: false, ..opt };
     let _art_only = ArtOnly::set();
-    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, opt.outline)
+    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, opt.outline, false)
 }
 
 /// Coverage keeps the symbol hierarchy so its members inherit opacity and visibility. The walk
@@ -5429,7 +5583,7 @@ fn drawn_instance_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes
     let art = InstanceArt::nested(symbols.document(), n)?;
     let opt = HitOptions { clip_outlines: false, ..opt };
     let _art_only = ArtOnly::set();
-    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: true }.find(&art.art, &mut vec![], None, false)
+    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: true }.find(&art.art, &mut vec![], None, false, false)
 }
 
 thread_local! {
@@ -5647,26 +5801,29 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
     let mut limit = None;
     let mut whole = None;
     let mut n = &art.art;
-    let mut mask = false;
+    // Whether the part is a clipping path, and whether it is or lies in one.
+    let (mut mask, mut clips) = (false, false);
     // A template layer in the art keeps its masks in Outline view, for the part and what it holds.
     let mut kept = MaskChain(Vec::new());
     for &i in path {
+        let i = usize::try_from(i).ok()?;
         let children = n.children()?;
         whole = art.whole(n, whole);
         outline |= !opt.ignore_layer_preview && previews_off(n);
         kept.0.push(MasksKept::enter(n, opt.ignore_layer_preview));
-        if i != 0
-            && n.clips()
-            && let Some(first) = children.first()
+        if let Some(k) = n.clipping_path_index()
+            && i != k
+            && let Some(clip) = children.get(k)
         {
-            let Some(within) = limit_within(&art.place_unclipped(first, whole)?, limit, outline) else { return Some(out) };
+            let Some(within) = limit_within(&art.place_unclipped(clip, whole)?, limit, outline) else { return Some(out) };
             limit = within;
         }
-        mask = i == 0 && n.clips();
-        n = children.get(usize::try_from(i).ok()?)?;
+        mask = n.clipping_path_index() == Some(i);
+        clips |= mask;
+        n = children.get(i)?;
     }
     // A clipping path is picked by its own geometry ([`FindPart::find`]), and outlined so.
-    let placed = art.place(part, whole)?;
+    let placed = art.place_part(part, whole, clips)?;
     plain(mask, || outline_within(&placed, &symbols, limit, outline, &mut out));
     Some(out)
 }
@@ -5752,10 +5909,10 @@ fn outline_within(n: &Node, symbols: &SymbolBoxes, limit: Option<Rect>, outline:
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
     let _kept = MasksKept::enter(n, false);
     if n.clips()
-        && let Some((first, rest)) = children.split_first()
+        && let Some((clip, rest)) = crate::split_clipping_path(children)
     {
-        let Some(inner) = limit_within(first, limit, outline) else { return };
-        rest.iter().for_each(|c| outline_within(c, symbols, inner, outline, out));
+        let Some(inner) = limit_within(clip, limit, outline) else { return };
+        rest.for_each(|c| outline_within(c, symbols, inner, outline, out));
         return;
     }
     children.iter().for_each(|c| outline_within(c, symbols, limit, outline, out));
@@ -6712,6 +6869,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         let outline = outline || previews_off(l);
         let drawn = drawn.or_else(|| touched_in_art(l, s, probe, rules, outline));
         let inner = probe_in_view_parent(l, probe, outline);
+        let clip_at = l.clipping_path_index();
         for (i, c) in l.children().into_iter().flatten().enumerate() {
             if c.is_layer() {
                 if let Some(inner) = if drawn.is_some() { Some(probe.clone()) } else { inner.clone() }
@@ -6724,7 +6882,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             } else if !c.is_ruler_guide() {
                 if drawn.is_some() {
                     out.push((c, Some(probe.clone()), outline, None, drawn.clone()));
-                } else if i == 0 && l.clips() {
+                } else if Some(i) == clip_at {
                     out.push((c, Some(probe.clone()), outline, Some(probe.clone()), None));
                 } else if inner.is_some() {
                     out.push((c, inner.clone(), outline, None, None));
@@ -6891,10 +7049,11 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let outline = outline || previews_off(n);
                 let inner = probe_in_view_parent(n, probe, outline);
+                let clip_at = n.clipping_path_index();
                 children.iter().enumerate().any(|(i, c)| {
                     c.visible
                         && !shaper_hides(n, i, scope)
-                        && if i == 0 && n.clips() {
+                        && if Some(i) == clip_at {
                             let mask_outline = outline || matches!(probe, Probe::Path { .. });
                             plain(true, || touches(c, s, probe, scope, rules, mask_outline)) || clip_edge_touches(c, probe, outline)
                         } else {
@@ -7110,10 +7269,11 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let _kept = MasksKept::enter(n, false);
                 let Some(inner) = probe_in_view_parent(n, probe, false) else { return false };
+                let clip_at = n.clipping_path_index();
                 children
                     .iter()
                     .enumerate()
-                    .skip(usize::from(n.clips()))
+                    .filter(|(i, _)| Some(*i) != clip_at)
                     .any(|(i, c)| c.visible && !shaper_hides(n, i, None) && outlined_touches(c, s, &inner, rules))
             }
             NodeKind::SymbolInstance { .. } => instance_art_touches(n, s, probe, rules, false),
@@ -7138,11 +7298,12 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     return;
                 }
                 let inner = probe_in_view_parent(n, probe, outline);
+                let clip_at = n.clipping_path_index();
                 for (i, c) in children.iter().enumerate() {
                     if !c.visible || c.locked || shaper_hides(n, i, scope) {
                         continue;
                     }
-                    if i == 0 && n.clips() {
+                    if Some(i) == clip_at {
                         let before = out.len();
                         let mask_outline = outline || matches!(probe, Probe::Path { .. });
                         // The mask's own contours remain editable under outer masks alone.
@@ -7235,9 +7396,9 @@ fn probe_in_view_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<P
 
 /// Geometric probe restriction, including the legacy plain-mask query.
 fn probe_in_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
-    match parent.children().and_then(|c| c.first()) {
-        Some(clip) if parent.clips() => probe_in_clip(clip, probe, outline),
-        _ => Some(probe.clone()),
+    match parent.clipping_path() {
+        Some(clip) => probe_in_clip(clip, probe, outline),
+        None => Some(probe.clone()),
     }
 }
 

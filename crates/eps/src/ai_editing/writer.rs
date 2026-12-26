@@ -1309,7 +1309,8 @@ impl<'a> Writer<'a> {
             self.warn(DEEP_MASKS);
             mask = None;
         }
-        let clips = *clip && mask.is_none() && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
+        let own_path = || clipping_object(children).is_some_and(|c| clip_path(c).is_some());
+        let clips = *clip && mask.is_none() && after.is_empty() && self.clip.is_none() && own_path();
         // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
         // has the layer's own Print and Dim Images settings beside the flag.
         let dimmed_template = *template && !self.template_settings;
@@ -1817,7 +1818,7 @@ impl<'a> Writer<'a> {
     fn kept_instances(&mut self, n: &Node, kept: &mut HashSet<NodeId>) {
         let NodeKind::Group { children, clip } = &n.kind else { return };
         // Members cut to a clipping object of another kind are written as their art ([`Self::clip_group`]).
-        if *clip && children.first().is_none_or(|c| clip_path(c).is_none()) {
+        if *clip && clipping_object(children).is_none_or(|c| clip_path(c).is_none()) {
             return;
         }
         for c in children.iter().filter(|c| c.extras().series_index.is_none()) {
@@ -2286,8 +2287,9 @@ impl<'a> Writer<'a> {
     /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
     /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
-        if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
-            self.warn_cut(children.first());
+        let clipping = clipping_object(children);
+        if self.clip.is_some() || clipping.is_none_or(|c| clip_path(c).is_none()) {
+            self.warn_cut(clipping);
             // Inside art cut to a clipping object, a clipping path cuts its art too.
             if self.clip.is_some() && !children.is_empty() {
                 self.warn(CLIPPING);
@@ -2308,13 +2310,13 @@ impl<'a> Writer<'a> {
         self.end_group("Q", xy);
     }
 
-    /// The members of a clipping group or layer, the first one clipping the others: the others,
-    /// then the first one as the clipping path (see [`Self::clip_group`]), its name after it. Fills
-    /// and strokes the clipping path can't paint itself are paths of their own, the fills under the
-    /// others and the strokes over them. Without room for the clipping path, nothing is written
+    /// The members of a clipping group or layer, its clipping path ([`clipping_object`]) clipping
+    /// the others: the others, then the clipping path (see [`Self::clip_group`]), its name after it.
+    /// Fills and strokes the clipping path can't paint itself are paths of their own, the fills under
+    /// the others and the strokes over them. Without room for the clipping path, nothing is written
     /// ([`Self::take_objects`]).
     fn clipped(&mut self, children: &[Arc<Node>]) {
-        let Some((first, rest)) = children.split_first() else { return };
+        let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         let Some((path, rule)) = clip_path(first) else {
             self.warn_cut(Some(first));
             return self.clip_contents(children);
@@ -2403,13 +2405,13 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A container's members, the first one's outline cutting the others: its fills painted
-    /// behind them (cut to the region outside too), its strokes over them, not cut by it. Its name,
-    /// variables and text wrap options are written once, under them all, with its opacity mask
-    /// ([`Self::object_carrier`]), and not with its fills or strokes, which may be cut or left out
-    /// and keep only the opacity mask they are drawn through.
+    /// A container's members, its clipping object's ([`clipping_object`]) outline cutting the
+    /// others: its fills painted behind them (cut to the region outside too), its strokes over them,
+    /// not cut by it. Its name, variables and text wrap options are written once, under them all,
+    /// with its opacity mask ([`Self::object_carrier`]), and not with its fills or strokes, which may
+    /// be cut or left out and keep only the opacity mask they are drawn through.
     fn clip_contents(&mut self, children: &[Arc<Node>]) {
-        let Some((first, rest)) = children.split_first() else { return };
+        let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         self.object_carrier(first);
         // Its fills and strokes have its id: an art style would write the whole object for each part.
         self.styled.remove(&first.id);
@@ -3476,8 +3478,14 @@ fn cut_to_clipping_object(doc: &Document, id: NodeId) -> bool {
     let above = ancestry.split_last().map(|(_, a)| a).unwrap_or_default();
     above.iter().filter_map(|a| doc.node(*a)).any(|p| {
         matches!(p.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-            && p.children().and_then(|c| c.first()).is_none_or(|c| clip_path(c).is_none())
+            && p.children().map(Vec::as_slice).and_then(clipping_object).is_none_or(|c| clip_path(c).is_none())
     })
+}
+
+/// The clipping object of a clipping group or clipping layer whose members are `children`: its
+/// marked member, else its first ([`vectorcraft_doc::clipping_path_in`]).
+fn clipping_object(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
+    children.get(vectorcraft_doc::clipping_path_in(children)?)
 }
 
 /// The outline and fill rule a clipping path or compound path `n` clips by; `None` for other
