@@ -691,15 +691,35 @@ pub(crate) fn selected_spines(cx: &ToolContext) -> Vec<(NodeId, PathData)> {
 /// The spine point under `p` that no mask hides ([`Masks`]): (blend, anchor, where it is). While one
 /// of a blend's key objects is selected, the canvas marks its whole spine, so each point of it counts;
 /// for a key that is itself a blend, the canvas marks that blend's spine instead.
+///
+/// The spine stays at the blend's own place, also where geometry effects draw the blend elsewhere
+/// ([`drawn_by_effects`]). The canvas shows only the spine of a blend that is selected or has a
+/// selected key, so any other blend that such effects draw takes the press only where its art is
+/// drawn frontmost under `p`, whatever the preferences for selecting objects are.
 fn hit_spine_point(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, Point)> {
     let masks = Masks::new(cx);
     let is_blend = |id: NodeId| cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
+    let under = std::cell::LazyCell::new(|| {
+        let drawn = vectorcraft_doc::hit::HitOptions { path_only: false, type_path_only: false, painted_live_art_only: true, ..cx.hit_options() };
+        hit_test(cx.doc, p, drawn)
+    });
+    let shows_spine = |id: NodeId| cx.selection.contains(id) || cx.selection.objects.iter().any(|key| cx.doc.parent_of(*key) == Some(id));
+    let takes =
+        |id: NodeId| shows_spine(id) || !drawn_by_effects(cx, id) || under.as_ref().is_some_and(|hit| hit.leaf == id || hit.ancestry.contains(&id));
     spines(cx).into_iter().find_map(|(id, path)| {
         let shows = masks.show(id);
         let marked = || cx.selection.objects.iter().any(|key| cx.doc.parent_of(*key) == Some(id) && !is_blend(*key));
         let (_, ai, a) = path.anchors().find(|(_, _, a)| a.p.distance(p) <= tol && (shows(drawn_transform(cx.doc, id) * a.p) || marked()))?;
-        Some((id, ai, a.p))
+        takes(id).then_some((id, ai, a.p))
     })
+}
+
+/// Do geometry effects of object `id`, or of a group or layer that holds it, reshape or move it on the
+/// canvas? Outline view draws no effects, nor does a layer whose Preview is off, on itself or inside it.
+fn drawn_by_effects(cx: &ToolContext, id: NodeId) -> bool {
+    let Some(chain) = cx.doc.ancestry(id).filter(|_| !cx.outline) else { return false };
+    let nodes = chain.iter().filter_map(|a| cx.doc.node(*a));
+    nodes.take_while(|n| !matches!(n.kind, NodeKind::Layer { preview: false, .. })).any(|n| vectorcraft_effects::has_geometry(&n.appearance.effects))
 }
 
 /// The segment of a selected blend's spine passing within `tol` of `p`: (blend, segment, t, whether
@@ -1558,8 +1578,7 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
 /// whole, each where it is drawn: as Use Preview Bounds says for where it goes, and their geometric
 /// bounds for its Smart Guides.
 fn partial_grid(cx: &ToolContext) -> MoveSnap {
-    let shown = drawn::shown_selection(cx.doc, cx.selection);
-    let bounds = |m| vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown, m);
+    let bounds = |m| vectorcraft_effects::preview::drawn_anchor_bounds_with(cx.selection, cx.doc, m);
     MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(cx.edges_measure()))
 }
 
@@ -1623,8 +1642,8 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     while len < segments && (sp.closed || start + len < segments) && meets(sp.segment((start + len - 1) % segments).p3) {
         len += 1;
     }
-    let at_start = start == 0 && meets(sp.segment(0).p0);
-    let at_end = !sp.closed && (at_start || start + len == segments && meets(sp.segment(segments - 1).p3));
+    // Which of the part's two ends are open ends of the subpath, with a cap of their own.
+    let open_ends = [!sp.closed && start == 0, !sp.closed && start + len == segments];
     let Some(n) = drawn_object(cx.doc, hit.leaf) else { return false };
     // The stroke runs along every path of a compound path, one after another.
     let (paths, rule): (Vec<(NodeId, &PathData)>, _) = match &n.kind {
@@ -1658,6 +1677,17 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     if painting.peek().is_none() {
         return true;
     }
+    // Does `s`, which is the stroke `of` the path as the part has it, paint `p` along the part?
+    let along_part = |s: &StrokeLayer, of: &StrokeLayer| {
+        // Two anchors in one place at an end give it no direction: the next segment does.
+        let drawn = |k: &usize| craft_geom::bez::has_length(&PathSeg::Cubic(sp.segment(*k % segments)));
+        let ends = [(start..start + len).find(drawn), (start..start + len).rfind(drawn)];
+        let capped = |((end, open), at_start): ((Option<usize>, bool), bool)| {
+            let line = end.filter(|_| open).and_then(|k| end_cap_line(s, of.cap, sp.segment(k % segments), at_start, p));
+            line.is_some_and(|(s, line)| paints(&s, &line))
+        };
+        paints(s, &own) || s.cap != of.cap && ends.into_iter().zip(open_ends).zip([true, false]).any(capped)
+    };
     painting.any(|s| {
         let mut alone = s.clone();
         if !round {
@@ -1667,7 +1697,8 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
         // Only the projecting caps of the dashes make a difference, so without them the stroke is solid.
         if s.cap == LineCap::Butt || !s.dash.as_ref().is_some_and(Dash::is_dashed) {
             alone.dash = None;
-            if !at_end {
+            // Where the part is cut from the rest of the path it has no cap, so a cap is tested by itself.
+            if open_ends != [true; 2] {
                 alone.cap = LineCap::Butt;
             }
         }
@@ -1678,15 +1709,36 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
             alone.end_arrow = None;
         }
         alone.end_arrow_subpath = None;
-        let mut on_own = paints(&alone, &own);
+        let mut on_own = along_part(&alone, s);
         if !on_own && s.brush.is_none() && s.body(closed || sp.closed).1.is_some() {
             // The body is drawn twice as wide and cut to one side by the fill of the whole path.
             (alone.start_arrow, alone.end_arrow) = (None, None);
             (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);
-            on_own = paints(&alone, &own);
+            on_own = along_part(&alone, s);
         }
         on_own
     })
+}
+
+/// Stroke `s` with the cap `cap` and the line to draw it along so that past the line's end it paints only
+/// the cap of an open path at one end: the start (`at_start`) or the end of its first or last segment
+/// `seg`. The cap is as wide as `s` is at that end. `None` where `p` is not past that end.
+fn end_cap_line(s: &StrokeLayer, cap: LineCap, seg: CubicBez, at_start: bool, p: Point) -> Option<(StrokeLayer, BezPath)> {
+    /// How long the line is (document units).
+    const LINE: f64 = 1e-3;
+    let (at, t) = if at_start { (seg.p0, 0.0) } else { (seg.p3, 1.0) };
+    let along = craft_geom::bez::tangent(&PathSeg::Cubic(seg), t);
+    let out = if at_start { -along } else { along };
+    if (p - at).dot(out) < 0.0 {
+        return None;
+    }
+    let inner = at - out * LINE;
+    let line = craft_geom::SubPath::polyline(&if at_start { [at, inner] } else { [inner, at] }, false);
+    let profile = s.profile.as_ref().map(|profile| {
+        let (l, r) = if at_start { profile.drawn_around(0.0).1 } else { profile.drawn_around(1.0).0 };
+        WidthProfile { points: vec![(0.0, l, r), (1.0, l, r)] }
+    });
+    Some((StrokeLayer { cap, profile, start_arrow: None, end_arrow: None, ..s.clone() }, PathData::single(line).to_bezpath()))
 }
 
 /// The width profile that draws an open path, which is the part of a subpath between the fractions

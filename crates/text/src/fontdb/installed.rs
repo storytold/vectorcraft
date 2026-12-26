@@ -40,7 +40,7 @@ impl FontDb {
             // The catalog first: the first scan takes the faces' lock, which a guard held here would block.
             // The bundled faces have no file to read. The catalog lists a bundled face ahead of an
             // installed file of the same face, so each face's file is its first installed version.
-            let catalog = self.catalog();
+            let catalog = self.lookup_catalog();
             let cataloged: Vec<(String, String, PathBuf, FaceInfo)> = catalog
                 .faces()
                 .iter()

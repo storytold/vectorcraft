@@ -102,6 +102,11 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if vectorcraft_engine::waits_for_plugin_loads(id) {
         app.session.finish_plugin_loads();
     }
+    // A dialog that writes the document out opens on type laid out in the installed fonts.
+    let _fonts = match app.finish_fonts_for(id) {
+        Ok(fonts) => fonts,
+        Err(e) => return app.status(e),
+    };
     // A filter plug-in needs an active document.
     if id == "plugin.dialog" && app.session.active().is_none() {
         return;

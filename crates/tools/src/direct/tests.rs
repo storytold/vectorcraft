@@ -399,12 +399,13 @@ fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)
 /// make the press take the end segment: only a projecting cap of the end does.
 #[test]
 fn a_press_past_a_hidden_end_of_a_dashed_or_profiled_line_needs_its_cap() {
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut StrokeLayer));
     let line = [(479.0, 400.0), (479.0, 490.0), (540.0, 490.0), (540.0, 450.0), (501.0, 450.0)].map(|(x, y)| Point::new(x, y));
     let mut back = line;
     back.reverse();
     let dashed = |s: &mut StrokeLayer| s.dash = Some(Dash { pattern: vec![12.0, 6.0], offset: 0.0, align_corners: false });
     let profiled = |s: &mut StrokeLayer| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
-    let edits: [(&str, &dyn Fn(&mut StrokeLayer)); 2] = [("dashed", &dashed), ("profiled", &profiled)];
+    let edits: [Edit; 2] = [("dashed", &dashed), ("profiled", &profiled)];
     for (name, edit) in edits {
         for (points, end) in [(line, 3), (back, 0)] {
             for (cap, taken) in [(LineCap::Butt, None), (LineCap::Round, Some(end))] {
@@ -431,6 +432,36 @@ fn a_press_beside_a_hidden_segment_needs_its_own_width() {
             let got = hidden_segment_taken(craft_geom::SubPath::polyline(&points, closed), |s| s.profile = profile.cloned());
             assert_eq!(got, taken, "closed: {closed}, {profile:?}");
         }
+    }
+}
+
+/// The wide round cap of an open end takes a press for the hidden curve that folds back past it, though the
+/// middle of the curve is nearer to the press and too narrow to reach it, also where the path runs on after
+/// the curve. Where the curve is cut from a wide segment before it, it has no cap, and that segment's stroke
+/// does not make the press take the curve.
+#[test]
+fn a_press_on_the_cap_of_a_hidden_hook_takes_it_only_at_an_open_end() {
+    // Beside the press, the hook comes nearest at x = 501, in its middle.
+    let hook = [
+        Anchor::with_handles(Point::new(510.0, 450.0), Point::new(510.0, 450.0), Point::new(560.0, 450.0)),
+        Anchor::with_handles(Point::new(560.0, 450.0), Point::new(432.0, 450.0), Point::new(560.0, 450.0)),
+    ];
+    let after = Anchor::corner(Point::new(560.0, 490.0));
+    let before = Anchor::corner(Point::new(505.0, 490.0));
+    let wide_start = vec![(0.0, 1.0, 1.0), (0.0001, 0.02, 0.02), (1.0, 0.02, 0.02)];
+    // The segment before the hook is 0.3038 of the length of the path.
+    let wide_before = vec![(0.0, 1.0, 1.0), (0.304, 1.0, 1.0), (0.3041, 0.02, 0.02), (1.0, 0.02, 0.02)];
+    let cases = [
+        ("the hook alone", hook.to_vec(), &wide_start, Some(0)),
+        ("a segment after the hook", vec![hook[0], hook[1], after], &wide_start, Some(0)),
+        ("a wide segment before the hook", vec![before, hook[0], hook[1]], &wide_before, None),
+    ];
+    for (name, anchors, points, taken) in cases {
+        let got = hidden_segment_taken(craft_geom::SubPath::new(anchors, false), |s| {
+            s.cap = LineCap::Round;
+            s.profile = Some(WidthProfile { points: points.clone() });
+        });
+        assert_eq!(got, taken, "{name}");
     }
 }
 
@@ -3561,6 +3592,22 @@ fn turned_bar() -> (vectorcraft_doc::Document, NodeId, Affine) {
     let path = polyline(&[(70.0, 90.0), (130.0, 90.0), (130.0, 110.0), (70.0, 110.0)], true);
     let m = add_turned_blend_key(&mut d, Node::path(id, path, vectorcraft_doc::Appearance::default_art()));
     (d, id, m)
+}
+
+/// With a blend and anchors of its turned key selected, Snap to Grid goes by the box round both where
+/// they are drawn, (-210, -110)–(110, 130), and not by the anchors' stored place, 20 pt to the right.
+#[test]
+fn a_blend_moved_with_anchors_of_its_turned_key_snaps_by_the_drawn_box() {
+    let (mut d, bar, _) = turned_bar();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 70.0, subdivisions: 1 };
+    let mut s = anchors_of(bar, &[(0, 1), (0, 2)]);
+    s.objects.insert(0, d.parent_of(bar).unwrap());
+    let p = paint();
+    let c = ToolContext { snap_to_grid: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let snap = PointSnap::moving(&c, || Targets::for_move(&c, &s.objects));
+    // The left side goes back to the gridline it is on, and the bottom goes on to y = 140.
+    let (moved, _) = partial_grid(&c).snap_grid_only(&c, &snap, Point::new(100.0, 130.0), Vec2::new(8.0, 0.0), false);
+    assert!((moved - Vec2::new(0.0, 10.0)).hypot() < 1e-6, "{moved:?}");
 }
 
 /// The offset on the canvas (`drawn`) a drag's last preview sends.
