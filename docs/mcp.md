@@ -13951,7 +13951,10 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
-colors exports as a DeviceN shading of the spot and process inks. RGB and Lab stops of such a gradient are written in
+colors exports as a DeviceN shading of the spot and process inks. The inks that a gradient draws with share one DeviceN
+space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
+draws with more is written in process colors, with a warning. Each slice of a gradient along or across a stroke has a
+space of its own. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
@@ -27644,8 +27647,9 @@ by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch th
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
 at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
-Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
-32 total colorants, including process inks, and writes RGB and Lab points in their CMYK amounts. A mesh that mixes a
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
+8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
+CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a
 spot ink with colors other than paper white is written in process colors in a PDF/A export, and so is one with a point
 other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. PDF export warns when inks cannot share that space or when expansion of a
 translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
