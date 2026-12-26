@@ -2019,6 +2019,43 @@ fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
     assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
 }
 
+#[test]
+fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+    for (view, split, shows_preview) in [
+        ("sourceImage", 0.5, true),
+        ("outlinesWithSourceImage", 0.5, true),
+        ("split", 0.5, true),
+        ("split", 0.0, false),
+        ("outlines", 0.5, false),
+        ("tracingResultWithOutlines", 0.5, false),
+        ("tracingResult", 0.5, false),
+    ] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": split})).unwrap();
+        for trace_views in [true, false] {
+            let r = h.call("ui.render", json!({"traceViews": trace_views})).unwrap();
+            let warns = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
+            assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {

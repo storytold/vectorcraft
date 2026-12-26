@@ -251,7 +251,7 @@ fn ai_editing_copy_warns_about_missing_placed_files() {
     std::fs::remove_file(&src).unwrap();
     open(&mut s, &parent);
     let doc = &s.doc().unwrap().doc;
-    let (_, missing) = cmd::place::document::full_documents(doc);
+    let (_, missing) = cmd::place::document::full_documents(doc, Default::default());
     assert!(!missing.is_empty());
     for compatible in [true, false] {
         let enc = cmd::fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap();
@@ -314,7 +314,7 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     write(&source, &bytes);
     write(&raster, &super::dcs::two_plates());
     let st = s.doc().unwrap();
-    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc);
+    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc, Default::default());
     assert!(!warnings.iter().any(|warning| warning.contains("output as its preview")), "{warnings:?}");
     let _reads = full.use_prepared_placed_reads();
     let child = read(&p, &full.images[&p.key].bytes).unwrap();

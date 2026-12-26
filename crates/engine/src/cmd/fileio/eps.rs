@@ -18,6 +18,7 @@ use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
     live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
+use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -345,15 +346,16 @@ fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> Vec<u8>
 /// Encode `doc` as EPS: one file of the visible art, or with Use Artboards one per chosen
 /// artboard (after a central file of the whole document when there are several and art shows).
 /// Transparency is flattened first (once for all of them); the previews show `doc` itself.
-pub(super) fn encode(doc: &Document, p: &Value) -> Result<Encoded> {
-    encode_document(doc, p, false)
+/// The document's links are looked for from `base`.
+pub(super) fn encode(doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    encode_document(doc, p, base, false)
 }
 
 /// Save writes the pages Export does (the visible art's bounds, or with Use Artboards the chosen
 /// artboards), with a smaller preview. A single file, the one the document becomes, carries all
 /// the native editing data; with no visible art its page is the first artboard.
-pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
-    encode_document(doc, p, true)
+pub(super) fn encode_save(doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    encode_document(doc, p, base, true)
 }
 
 pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
@@ -371,14 +373,14 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
     Ok(())
 }
 
-fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
 
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
+    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, base, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
@@ -393,14 +395,14 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
 }
 
 /// Prepare the printable art and write the requested EPS files.
-fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
     check_artwork_scope(doc, p, saving)?;
     let original = doc;
-    let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+    let (full, previews) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
     // Include available bytes while retaining missing, relinkable objects in the attachment.
@@ -428,6 +430,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let art = filled.without_template_sublayers();
     let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
+    // The editing copy holds all of the art, whatever the pages show.
+    let warnings = if set.editable {
+        previews
+    } else {
+        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::export::HiddenArtwork::Omitted)
+    };
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
     set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);

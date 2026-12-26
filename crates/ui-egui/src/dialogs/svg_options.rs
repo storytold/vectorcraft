@@ -15,6 +15,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trim_key, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
@@ -379,7 +380,7 @@ pub(crate) fn encode_page<'a>(
         (Cow::Borrowed(&*st.doc), false)
     };
     fileio::check_linked_images("document.export", "svg", st, &doc, &params).map_err(|e| e.to_string())?;
-    let mut enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    let mut enc = fileio::encode_all_with_base(&doc, "svg", &params, LinkBase::of(st)).map_err(|e| e.to_string())?;
     if crop_fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
     }

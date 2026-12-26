@@ -169,7 +169,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
     });
     let (t, name) = match picked {
         Some((a, b, len)) if a < b && b - a < len => {
-            let copied = Clipboard::of_type_in(doc, st.uid, first, Some(a..b)).ok_or_else(empty)?;
+            let copied = Clipboard::of_type_in(doc, Some(st), first, Some(a..b)).ok_or_else(empty)?;
             let mut t = only_text(copied.nodes).ok_or_else(empty)?;
             t.vertical = source.vertical;
             (t, None)
@@ -192,7 +192,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
 fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
     let mut t = text_in(doc, head).ok()??.clone();
     // Only the characters of the copy are taken, so it needs no source document.
-    let all = Clipboard::of_type_in(doc, 0, head, None)?.type_range?;
+    let all = Clipboard::of_type_in(doc, None, head, None)?.type_range?;
     let all = t.fragment_from_document((*all).clone());
     t.runs = all.runs;
     t.ruby = all.ruby;

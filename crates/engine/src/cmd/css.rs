@@ -8,8 +8,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_export_file,
-    write_file,
+    Note, ObjectCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, isolated, lossy_source, note_texts,
+    write_export_file, write_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -115,7 +115,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
     let mut sheet = sheet(s, p, ids, C)?;
-    let doc = &s.doc()?.doc;
+    let st = s.doc()?;
+    let (doc, base) = (&st.doc, super::links::LinkBase::of(st));
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
     // error when no other object has one. A path that paints nothing has a box, so it keeps its rule.
     let mut pictures = Vec::new();
@@ -124,7 +125,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     for r in std::mem::take(&mut sheet.rules) {
         if let Some(name) = &r.image {
             match isolated(doc, &[r.id], name) {
-                Some((d, _)) => pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?)),
+                Some((d, _)) => pictures.push((name.clone(), encode_with_notes_and_base(&d, "png", &json!({}), base)?)),
                 None => {
                     paints_nothing.get_or_insert(r.selector);
                     continue;

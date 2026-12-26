@@ -20,6 +20,7 @@ use vectorcraft_render::effects::stroke::{
     STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes, without_lobe_fallback,
 };
 
+use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, load_with, read_document_file,
@@ -690,8 +691,8 @@ pub struct SaveJob {
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
-    /// The original document's link bases, retained when the save runs in the background.
-    link_paths: (Option<String>, Option<String>),
+    /// Where the links of `doc` are looked for from, retained when the save runs in the background.
+    link_paths: LinkPaths,
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
@@ -992,7 +993,7 @@ pub const ART_PAGE_NEEDS_PDF: &str = "pdfCompatible: false needs the artboards t
 /// [`AI_EDITING_NEEDS_THE_ARTBOARDS`].
 /// `pdfCompatible: false` is refused, and so is an older version, which only the editing copy holds.
 /// `None` when `p` asks for the artboards or for a legacy version 7 `.ai` file.
-pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Option<Encoded>> {
+pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<Encoded>> {
     if super::encode::use_artboards(cmd, p)? != Some(false) || super::legacy_ai::wanted(cmd, f, p)? {
         return Ok(None);
     }
@@ -1003,7 +1004,7 @@ pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Valu
         return Err(bad(cmd, ART_PAGE_NEEDS_PDF));
     }
     let Some((art, q)) = super::pdf::art_page(cmd, doc, &ai_pdf_params(p, false))? else { return Ok(None) };
-    let mut enc = encode_ai_pages(cmd, f, &art, &q, false)?;
+    let mut enc = encode_ai_pages(cmd, f, &art, &q, base, false)?;
     enc.setting_notes.push(AI_EDITING_NEEDS_THE_ARTBOARDS.to_string());
     Ok(Some(enc))
 }
@@ -1011,12 +1012,13 @@ pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Valu
 /// The shared Save and Export encoder for `.ai` files (and `.ait` templates, the same file):
 /// PDF-compatible by default (with an older version's editing data for `aiVersion: "14"`, `"15"` or
 /// `"16"`), without PDF
-/// content (`pdfCompatible: false`), or legacy version 7 `.ai` files (`aiVersion: "7"`).
-pub(super) fn encode_ai(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+/// content (`pdfCompatible: false`), or legacy version 7 `.ai` files (`aiVersion: "7"`). The
+/// document's links are looked for from `base`.
+pub(super) fn encode_ai(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     if super::legacy_ai::wanted(cmd, f, p)? {
-        return super::legacy_ai::encode(cmd, f, doc, p);
+        return super::legacy_ai::encode(cmd, f, doc, p, base);
     }
-    encode_ai_pages(cmd, f, doc, p, true)
+    encode_ai_pages(cmd, f, doc, p, base, true)
 }
 
 /// `p` with the PDF options a `.ai` file is written with: Preserve Editing when `editing` is true,
@@ -1075,7 +1077,7 @@ fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Res
 
 /// [`encode_ai`] of a `.ai` file with or without PDF content, carrying the native document and
 /// the editing copy for other apps when `editing` is true, and neither otherwise.
-fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bool) -> Result<Encoded> {
+fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, editing: bool) -> Result<Encoded> {
     let params = ai_pdf_params(p, editing);
     let pdf_compatible = bool_or(&params, "pdfCompatible", true);
     let (native_options, editing_copy) = ai_page_options(cmd, f, doc, &params)?;
@@ -1083,12 +1085,12 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     // Resolve placed files only for the drawn pages. Missing files become preview images there;
     // the native attachment keeps the original placed objects and their relinkable metadata.
     let (pages, placed_warnings) = if pdf_compatible {
-        crate::cmd::place::document::full_documents(&edited)
+        crate::cmd::place::document::full_documents(&edited, base)
     } else {
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
     let _reads = pages.use_prepared_placed_reads();
-    let native = || super::native::ai_native(cmd, doc, &native_options);
+    let native = || super::native::ai_native(cmd, doc, &native_options, base);
     let carries_editing = std::cell::Cell::new(false);
     let private = || {
         let Some((version, embed_profiles)) = editing_copy else { return Ok(None) };
@@ -1097,7 +1099,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
         let (art, mut resolved_warnings): (&Document, Vec<String>) = if pdf_compatible {
             (&pages, Vec::new())
         } else {
-            let (d, w) = crate::cmd::place::document::full_documents(&edited);
+            let (d, w) = crate::cmd::place::document::full_documents(&edited, base);
             resolved = d;
             (&resolved, w)
         };
@@ -1112,7 +1114,12 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     };
     let (bytes, notes) = super::pdf::encode_carrying(cmd, &pages, &params, native, private)?;
     let mut enc = Encoded::one_with_notes(bytes, notes);
-    enc.warnings.extend(placed_warnings);
+    // The editing copy holds all of the art, whatever the pages show.
+    enc.warnings.extend(if carries_editing.get() {
+        placed_warnings
+    } else {
+        super::pdf::page_preview_warnings(cmd, &pages, &params, &placed_warnings)?
+    });
     // A note on the options: `pdfCompatible: false` writes blank pages.
     if !pdf_compatible {
         enc.setting_notes.push(if carries_editing.get() { NOT_PDF_COMPATIBLE_EDITING } else { NOT_PDF_COMPATIBLE }.to_string());
@@ -1169,8 +1176,10 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
         stamp_doc_dates(Arc::make_mut(&mut snapshot), at);
     }
     // A native file records its links' paths relative to where it is written.
-    let base = crate::cmd::links::LinkBase::of(st);
-    let relative = plan.path.as_deref().filter(|_| is_native(plan.format)).and_then(|p| crate::cmd::links::with_relative_paths(&own, base, p));
+    let base = LinkBase::of(st);
+    let native_dest = plan.path.as_deref().filter(|_| is_native(plan.format));
+    let link_paths = native_dest.map_or_else(|| LinkPaths::of(st), |p| LinkPaths::rebased(st, p));
+    let relative = native_dest.and_then(|p| crate::cmd::links::with_relative_paths(&own, base, p));
     let doc = relative.map_or(own, Arc::new);
     let mut params = params;
     if matches!(plan.format.id, "vectorcraft" | "template") {
@@ -1219,7 +1228,6 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
     })?;
     super::access::check_native_images(cmd, plan.format.id, source, base, &checked)?;
     let redact_paths = !plan.path_given;
-    let link_paths = (st.path.clone(), st.links_from.clone());
     Ok(SaveJob {
         plan,
         _document_fonts: st.document_fonts(),
@@ -1340,15 +1348,11 @@ impl SaveJob {
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+        let base = self.link_paths.base();
         let mut enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
-            "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
-            "eps" => super::eps::encode_save(doc, &self.params),
-            _ => super::encode::encode_all_with_base(
-                doc,
-                f.id,
-                &self.params,
-                crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
-            ),
+            "ai" | "ait" => encode_ai(cmd, f, doc, &self.params, base),
+            "eps" => super::eps::encode_save(doc, &self.params, base),
+            _ => super::encode::encode_all_with_base(doc, f.id, &self.params, base),
         })
         .map_err(|e| named_for_save(cmd, e))?;
         // Export gives the other formats this warning itself.
@@ -1514,7 +1518,9 @@ impl SaveJob {
         let mut fill = |w: &mut dyn std::io::Write| {
             let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
             let (r, kept_lobes) = with_lobe_fallback(|| {
-                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &doc, &self.params, &mut out))
+                with_trim_inner_lobes(self.trim_inner_lobes, || {
+                    super::native::encode_to(cmd, f, &doc, &self.params, self.link_paths.base(), &mut out)
+                })
             });
             fallback = kept_lobes;
             written = out.n;

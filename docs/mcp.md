@@ -1362,7 +1362,7 @@ the suite) keep the agent to the folders you give it:
   their images are not checked. An object whose effect SVG has no filter for is checked as the image the file
   draws of it. `selectedOnly` and `document.exportSelection` check the
   selected objects only, and `clipboard.exportSvg` checks the copied objects, following a relative path from
-  the document they came from while it is open; in a frame a request drives, Copy then puts no SVG on the
+  where the document they came from was when they were copied; in a frame a request drives, Copy then puts no SVG on the
   system clipboard. An image whose pixels the document holds exports embedded, and a URL is not checked.
 - The same error refuses, before any file or folder is written, every output of these commands and
   `document.exportPdf` that carries the native document (the native file or template, EPS, `.ai`, `.ait` and
@@ -20101,7 +20101,8 @@ both. The web build has no folder search.
 Placed documents (a `.vectorcraft` file, a PDF or `.ai` page, or an EPS or PostScript file, placed linked)
 work the same way: the document keeps the file's bytes and a preview (JPEG or PNG, 1 px per point, at most 1024 px
 a side), and a save writes the preview (Include Linked Files: the file); output reads the file again, or uses the
-preview with a warning when it is gone or changed.
+preview with a warning when it is gone or changed. The warnings count the previews that the output draws, not those of
+hidden objects or of art outside the artboards it writes.
 `links.list` and `links.info` give them `document: true`, the file's `format` (`VectorCraft`, `PDF`,
 `PDF-compatible .ai`, `EPS`, `PostScript`) and the artboard's or page's `pageWidth` and `pageHeight` (pt). A relinked
 PDF shows the same page and box of the new file. File › Package copies a placed PDF, `.ai` or EPS file as it is. For a `.ai` file read from
@@ -20540,7 +20541,9 @@ preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on b
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
 looks), `image/png` (whatever the preferences, up to the size above; PDF, EMF and PNG need objects with an area) and
 `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most
-1 MiB, so a paste never reads a photo back as text, #2213). When one of them fails to be made, Copy leaves it out and
+1 MiB, so a paste never reads a photo back as text, #2213). Linked files that the clipboard holds only as previews
+are read again for the SVG, the PDF, the EMF and the PNG, when the caller that copied may read them; when that takes the SVG's images past 1 MiB, Copy leaves out the
+markup as text, which the list still names. When one of them fails to be made, Copy leaves it out and
 the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
@@ -20553,13 +20556,16 @@ the largest canvas, the PDF, the PNG and the EMF are the size of the objects' vi
 when art, such as brush art or effects, lies outside those bounds. The PNG that Copy offers is scaled
 down to at most 4096 pixels a side. Art too large for that at 0.01 pixels a point gets no PNG, and the notes say so.
 When only its brush art or effects make it that large, `clipboard.flavours` still lists `image/png`.
-As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
-(type written in the fallback font…; the PNG's also say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
+As in `document.export`, the SVG's, the PDF's and the PNG's replies list their notes in `warnings`
+(type that doesn't fit its frame; the PDF's and the PNG's also name type written in the fallback font, the SVG's say what
+SVG can't hold, such as conic gradients, and the PNG's say when an image couldn't be decoded). After Copy or Cut the app
+shows the first note of the SVG, PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
 lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
-notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
-replies still list every note of their own format.
+notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
+`clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
+A linked file that the clipboard holds only as a preview is looked for at its path, then at its relative path and by
+name from where the document was when the objects were copied, also after that document is closed.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every
