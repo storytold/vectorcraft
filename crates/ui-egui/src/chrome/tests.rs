@@ -3670,6 +3670,79 @@ fn the_control_bar_label_follows_every_selected_object() {
     assert!(has(&control_frame(&mut app, &ctx, vec![]), "Layer"), "the targeted layer");
 }
 
+/// With `showSelectionCountInControlBar` enabled (off by default), the Control bar prefixes its
+/// object label with the selection count in parentheses when two or more objects are selected,
+/// counting a group as one object, and omits the count for zero/one object or a targeted layer
+/// (#15375).
+#[test]
+fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_objects() {
+    use crate::tests_removeanchors::{control_frame, has};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let polys: Vec<_> =
+        (0..5).map(|i| id(app.run("shape.polygon", json!({"cx": 30 + i * 40, "cy": 40, "radius": 15, "sides": 6})).unwrap())).collect();
+    let t = id(app.run("text.create", json!({"x": 10, "y": 120, "text": "Hi"})).unwrap());
+    let ctx = crate::testing::ui_context();
+
+    // Off by default: multiple polygons show plain "Polygon".
+    assert!(!app.session.prefs.show_selection_count_in_control_bar);
+    app.run("select.set", json!({ "ids": polys })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Polygon") && !has(&bar, "(5) Polygon"), "{bar:?}");
+
+    // Turn preference on.
+    app.run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+
+    // No selection: no count.
+    app.run("select.set", json!({ "ids": [] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "No Selection"), "{bar:?}");
+
+    // Single polygon: plain kind label without count.
+    app.run("select.set", json!({ "ids": [polys[0]] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Polygon") && !has(&bar, "(1) Polygon"), "{bar:?}");
+
+    // Five polygons: "(5) Polygon".
+    app.run("select.set", json!({ "ids": polys })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(5) Polygon"), "{bar:?}");
+
+    // Two mixed objects: "(2) Mixed Objects".
+    app.run("select.set", json!({ "ids": [polys[0], t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
+
+    // Targeted layer with multiple objects selected: plain "Layer" without count.
+    let layer = app.session.active().unwrap().doc.default_layer().unwrap();
+    app.session.active_mut().unwrap().selection.target = Some(layer);
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Layer") && !has(&bar, "(2) Layer"), "{bar:?}");
+    app.session.active_mut().unwrap().selection.target = None;
+
+    // A group counts as one object (no count), even if one of its own children is also in the
+    // selection; a group + another separate object counts as two.
+    app.run("select.set", json!({ "ids": [polys[0], polys[1]] })).unwrap();
+    let group_id = id(app.run("object.group", json!({})).unwrap());
+    app.run("select.set", json!({ "ids": [group_id] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Group") && !has(&bar, "(1) Group") && !has(&bar, "(2) Group"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, polys[0]] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Group") && !has(&bar, "(2) Group"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, polys[0], t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects") && !has(&bar, "(3) Mixed Objects"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
+}
+
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity
 /// and Graphic Style off, or Transform off, the Align buttons fit a narrower window, and the panel
 /// menu button still shows there.
@@ -3761,6 +3834,70 @@ fn the_artboard_tool_s_control_bar_follows_its_two_groups() {
     bar.settle();
     assert!(!bar.shows("Transform") && !bar.shows(BAR_FIELDS[0]), "{:?}", bar.names());
     assert!(bar.shows("Name:") && bar.shows("Move Artwork with Artboard"), "{:?}", bar.names());
+}
+
+/// While the Artboard tool is in use, the Control bar has Include Locked and Hidden between Move and Scale Artwork
+/// with Artboard. A click sets the preference, and the box follows a change made elsewhere. It works while either
+/// of the two is on. While both are off it is dimmed, a click leaves the preference as it is, and the tooltip gives
+/// the reason.
+#[test]
+fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Include Locked and Hidden";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    assert!(bar.find(name).is_none(), "the Selection tool does not have it");
+    bar.app().select_tool("artboard");
+    bar.settle();
+    let [before, own, after] = ["Move Artwork with Artboard", name, "Scale Artwork with Artboard"].map(|n| bar.named(n).rect);
+    assert!(before.right() <= own.left() && own.right() <= after.left(), "{before:?} {own:?} {after:?}");
+    let on = |bar: &Shown| bar.app().session.prefs.move_locked_with_artboard;
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(on(&bar), want, "a click sets the preference");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "the box shows it");
+    }
+    bar.app().run("prefs.set", json!({"key": "moveLockedWithArtboard", "value": true})).unwrap();
+    let target = bar.settle().named(name);
+    assert!(bar.checked(&target), "the box follows a change made elsewhere");
+    assert!(!bar.tree().is_disabled_key(target.node));
+
+    bar.click("Scale Artwork with Artboard").settle();
+    bar.click("Move Artwork with Artboard").settle();
+    bar.click(name).settle();
+    assert!(!on(&bar), "a click sets the preference with Scale Artwork with Artboard alone");
+
+    bar.click("Scale Artwork with Artboard").settle();
+    let target = bar.named(name);
+    assert!(bar.tree().is_disabled_key(target.node), "dimmed while neither option is on");
+    bar.click_on(&target).settle();
+    assert!(!on(&bar), "a click on the dimmed box changes nothing");
+    bar.frame(vec![egui::Event::PointerGone]).settle();
+    bar.frame(vec![egui::Event::PointerMoved(target.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let reason = "Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option.";
+    assert!(bar.texts().iter().any(|t| t.text == reason), "the tooltip gives the reason: {:?}", bar.texts());
+}
+
+/// A Control bar that runs out of room leaves Include Locked and Hidden out before the Snapping menu and before Move and
+/// Scale Artwork with Artboard, which show or go together.
+#[test]
+fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("artboard");
+    let mut bar = control_shown(app);
+    let names = ["Include Locked and Hidden", "Snapping", "Move Artwork with Artboard", "Scale Artwork with Artboard"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
+    assert!(seen.iter().all(|s| !s[0] || (s[1] && s[2])), "it never shows without Snapping and its neighbors");
+    assert!(seen.iter().any(|s| s[1] && s[2] && !s[0]), "some width shows them without it");
+    assert!(seen.iter().all(|s| s[2] == s[3]), "its neighbors show or go together");
 }
 
 /// Whether the Control bar shows each of `names`, at each width from 2400 down to 150 points in 10-point steps.

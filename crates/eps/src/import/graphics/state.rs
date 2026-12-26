@@ -1,7 +1,7 @@
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
-    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node,
-    NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY,
+    FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES,
+    Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
 /// A colour space.
@@ -12,13 +12,13 @@ pub(crate) enum Space {
     Cmyk,
     /// Separation and DeviceN: the ink names, the alternate space and the tint transform.
     Inks {
-        names: Vec<Rc<str>>,
+        names: Rc<Counted<Vec<Rc<str>>>>,
         alt: Rc<Space>,
         tint: Obj,
     },
     Indexed {
         base: Rc<Space>,
-        table: Table,
+        table: Rc<Counted<Table>>,
     },
     /// Patterns; an uncoloured one paints in a colour of the underlying space.
     Pattern(Option<Rc<Space>>),
