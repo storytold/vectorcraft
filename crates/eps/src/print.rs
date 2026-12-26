@@ -4,6 +4,7 @@
 //! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
@@ -287,8 +288,15 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         s.push_str(&art.body);
         s.push_str("Q\n");
     }
+    // The request names every ink of an in-RIP page; any other page has the inks of its art and marks.
+    let mut spots: Vec<&str> = inks.iter().filter(|i| i.spot).map(|i| i.name.as_str()).collect();
+    if !in_rip {
+        let mut listed = HashSet::new();
+        spots.extend(std::iter::once(&art).chain(marks.as_ref()).flat_map(|page| &page.spots).map(String::as_str).filter(|n| listed.insert(*n)));
+    }
+    let shortened = colorants.shortened_warnings(spots.into_iter());
     let mut art = art;
-    art.warnings.extend(colorants.shortened_warnings(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
+    art.warnings.extend(shortened);
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.

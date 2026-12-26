@@ -1289,6 +1289,28 @@ fn spot_inks_with_long_names_have_one_shortened_name_each_on_an_in_rip_page() {
     assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{numbered}`")), "{shortened:?}");
 }
 
+/// A sheet's art and marks share one list of shortened ink names: an ink of both has one warning,
+/// and the inks past the listed ones are counted together.
+#[test]
+fn the_art_and_marks_of_a_sheet_list_their_shortened_ink_names_together() {
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let long: Vec<String> = (0..21).map(|i| format!("{i:02}{}", "v".repeat(126))).collect();
+    let filled = |name: &String| {
+        let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some(name.clone()), tint: 1.0 };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let mut d = over(None, &[filled(&long[20])]);
+    d.swatches.clear();
+    d.swatches.extend(long.iter().map(|name| Swatch { name: name.clone(), paint: paint.clone(), global: true, spot: true }));
+    let bars = Node::group(NodeId(9999), long.iter().map(|name| filled(name).into()).collect());
+    let out = print(&[page(&d, Some(&bars))], &[0], &PrintJob::default()).unwrap();
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes")).collect();
+    assert_eq!(shortened.len(), 21, "20 inks and a count: {shortened:?}");
+    let of = |name: &String| shortened.iter().filter(|w| w.contains(&format!("`{}`", &name[..127]))).count();
+    assert_eq!(long.iter().map(of).collect::<Vec<_>>(), [vec![1; 19], vec![0, 1]].concat(), "the art's ink first, then the marks'");
+    assert!(shortened[20].starts_with("1 more spot inks"), "{shortened:?}");
+}
+
 #[test]
 fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
     let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));

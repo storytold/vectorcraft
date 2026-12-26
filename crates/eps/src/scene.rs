@@ -194,6 +194,9 @@ pub(crate) struct Page {
     pub setup: String,
     pub body: String,
     pub custom: Vec<(String, [f32; 4])>,
+    /// The names of the spot swatches whose inks it uses. The caller warns of the shortened ones
+    /// ([`Colorants::shortened_warnings`]), once for all that a sheet draws.
+    pub spots: Vec<String>,
     pub warnings: Vec<String>,
     /// The setup contains Level 2 ASCII85 arrays for reused images.
     pub has_image_arrays: bool,
@@ -719,14 +722,9 @@ impl<'a> Scene<'a> {
                 has_image_arrays |= level == Level::Two;
             }
         }
-        // A page that the output device separates names every ink in its request, which warns of them.
-        if !self.in_rip {
-            for w in self.colorants.shortened_warnings(self.spots.iter().map(|s| s.name.as_str())) {
-                self.warn(&w);
-            }
-        }
         let custom = self.spots.iter().filter(|s| s.name != vectorcraft_color::swatch::REGISTRATION).map(|s| (s.colorant.clone(), s.cmyk)).collect();
-        Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, has_image_arrays, fonts: self.used }
+        let spots = self.spots.into_iter().map(|s| s.name).collect();
+        Page { setup: self.setup, body: self.body, custom, spots, warnings: self.warnings, has_image_arrays, fonts: self.used }
     }
 
     fn warn(&mut self, w: &str) {
