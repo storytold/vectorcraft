@@ -1914,8 +1914,106 @@ fn text_in_a_placed_image_becomes_type_above_it() {
     assert!(d.node(NodeId(id)).is_none() && d.node(NodeId(img)).is_some());
 }
 
+/// `words` in Source Sans 3 Regular at 36 points on one baseline, each one reaching 0.36 points into
+/// the ink of the one before it: the ink, its outlines hidden.
+fn touching_ink(s: &mut Session, words: &[&str]) -> kurbo::BezPath {
+    use kurbo::Shape;
+    let mut ink = kurbo::BezPath::new();
+    for word in words {
+        let g = outlined(s, json!({"x": 40, "y": 100, "text": word, "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let next = outline_of(s, g);
+        s.execute("select.set", &json!({"ids": [g]})).unwrap();
+        s.execute("object.hide", &json!({})).unwrap();
+        let x = if ink.elements().is_empty() { 0.0 } else { ink.bounding_box().x1 - next.bounding_box().x0 - 0.36 };
+        ink.extend((kurbo::Affine::translate((x, 0.0)) * next).iter());
+    }
+    ink
+}
+
+/// The texts `type.retype` sets, joined in their order, and how many letters stay in the image.
+fn retyped_text(s: &mut Session) -> (String, u64) {
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    let texts: Vec<&str> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    (texts.concat(), r["imageLettersUnmatched"].as_u64().unwrap())
+}
+
 #[test]
-fn letters_that_touch_stay_in_the_image() {
+fn letters_that_touch_in_a_placed_image_become_type() {
+    for (words, text) in [(&["d", "o"][..], "do"), (&["b", "o", "d"][..], "bod"), (&["Hand", "o"][..], "Hando")] {
+        let mut s = session();
+        let ink = touching_ink(&mut s, words);
+        let (png, to_pixels) = drawn(&ink, 4.0, 12.0);
+        let (img, img_xf) = placed_image(&mut s, &png);
+        assert_eq!(retyped_text(&mut s), (text.to_string(), 0), "{words:?}");
+        // Each piece of type has the size and the baseline the image shows, above the image.
+        let xf = img_xf * to_pixels;
+        let (size, y) = (36.0 * xf.as_coeffs()[0], (xf * kurbo::Point::new(40.0, 100.0)).y);
+        let made = s.doc().unwrap().selection.objects.to_vec();
+        assert!(!made.is_empty() && !made.contains(&NodeId(img)));
+        for id in made {
+            let t = text_of(&s, id.0);
+            assert!(near(t.first_style().size, size, size * 0.03), "size {} for {size}", t.first_style().size);
+            assert!(near(t.xf.translation().y, y, size * 0.03), "baseline {:?} for {y}", t.xf.translation());
+        }
+    }
+}
+
+#[test]
+fn light_letters_that_touch_on_a_dark_background_become_type() {
+    let mut s = session();
+    let ink = touching_ink(&mut s, &["d", "o"]);
+    let (png, _) = drawn(&ink, 4.0, 12.0);
+    let r = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
+    // Wide dark margins, so most of the image is dark.
+    let margin = 40;
+    let light = vectorcraft_trace::Raster::from_fn(r.width + 2 * margin, r.height + 2 * margin, |x, y| {
+        let inside = x >= margin && y >= margin && x < r.width + margin && y < r.height + margin;
+        let v = if inside { 255 - r.pixel(x - margin, y - margin)[0] } else { 0 };
+        [v, v, v, 255]
+    });
+    placed_image(&mut s, &light.encode_png());
+    assert_eq!(retyped_text(&mut s), ("do".to_string(), 0));
+}
+
+#[test]
+fn a_drawn_shape_beside_letters_that_is_no_letter_stays_in_the_image() {
+    use kurbo::Shape;
+    let mut s = session();
+    let mut ink = touching_ink(&mut s, &["Han"]);
+    // Two squares of different sizes on the baseline, joined by a thin bar.
+    let x = ink.bounding_box().x1 + 8.0;
+    for r in [
+        kurbo::Rect::new(x, 88.0, x + 12.0, 100.0),
+        kurbo::Rect::new(x + 11.0, 95.0, x + 23.0, 97.0),
+        kurbo::Rect::new(x + 22.0, 92.0, x + 30.0, 100.0),
+    ] {
+        ink.extend(r.to_path(0.1).iter());
+    }
+    let (png, _) = drawn(&ink, 4.0, 12.0);
+    placed_image(&mut s, &png);
+    assert_eq!(retyped_text(&mut s), ("Han".to_string(), 1));
+}
+
+#[test]
+fn the_font_list_and_the_scan_count_each_letter_that_touches() {
+    let mut s = session();
+    let ink = touching_ink(&mut s, &["Hand", "o"]);
+    let (png, _) = drawn(&ink, 4.0, 12.0);
+    placed_image(&mut s, &png);
+    let before = s.doc().unwrap().doc.clone();
+    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!(r["shapes"], json!(5), "H, a, n, d and o: {r}");
+    assert!(r["fonts"].as_array().unwrap().contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 5})), "{r}");
+    let r = s.execute("type.retypeScan", &json!({"installed": false})).unwrap();
+    assert_eq!(r["shapes"], json!(5), "{r}");
+    // One word. The image traces d and o as one part, which keeps one number.
+    assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!((&r["groups"][0]["shapes"], &r["groups"][0]["members"]), (&json!(5), &json!([0, 1, 2, 3])), "{r}");
+    assert_eq!(s.doc().unwrap().doc, before, "nothing changes");
+}
+
+#[test]
+fn letters_that_overlap_deeply_stay_in_the_image() {
     use kurbo::Shape;
     let mut s = session();
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "o", "size": 36, "font": "Source Sans 3", "style": "Regular"}));

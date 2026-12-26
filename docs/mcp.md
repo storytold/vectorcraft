@@ -23462,7 +23462,30 @@ The image stays. The matched letters become point type just above it, one object
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
 for white letters), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image.
+when any of its text became type.
+
+Letters that touch trace as one shape. When that shape is no glyph itself, it is cut from top to bottom at the narrow
+places of its ink and read as letters. Every piece between two cuts must be a glyph within `tolerance`, all of one font,
+size, turn and baseline: those of up to three matched letters in its row that lie no farther from it than its height, when there are any.
+For an image with matched letters, each shape tries up to four fonts. Fonts that fit the letters beside the shape come
+first, ranked by how many of those letters they fit, then by the least summed leftover distance. The image's fonts fill
+any remaining slots in the same vote order across all its matched letters, with each font tried once. If no letter in
+the image matched, the loaded fonts are tried. A shape that fits a whole glyph in the fonts tried for it is read as one
+letter. Otherwise, the closest split reading is taken. A shape that fits only combining marks stays whole and does
+not count as a neighboring letter. A font only gets a vote for a shape if it fits a glyph other than a combining mark.
+A shape that needs cuts stays in the image when it reads about as well with other cuts, when every glyph it reads as
+is a plain bar, when the letters overlap deeply, and when they lean over each other. A command cuts at most 64 shapes,
+each at its 8 narrowest places, into at most 2,048 pieces in all. Each piece is one near-match lookup, with the limits of
+those lookups given above. The result sets `truncated` when a processing limit
+leaves shapes or cuts out, when the glyph comparison budget runs out, when a shape with more than 8 narrow places yields no
+reading, or when an intersection fails while cutting a shape. A shape that needs cuts stays in the image if the search
+cannot finish checking its cuts or if an intersection fails while cutting it. These rules are VectorCraft's own.
+Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
+closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
+As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
+The letters on either side can still become type.
+The search for similar fonts to download compares letters that touch as one shape.
+
 An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
@@ -25089,9 +25112,12 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape compared has a number, from 0 in paint order.
+first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order. Letters of an image
+that touch count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
-`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area. The part
+`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
+Of letters that touch, each counts only when its own middle lies in the area too, and none is read when the middle of the
+shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
 ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side

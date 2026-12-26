@@ -638,6 +638,11 @@ impl RetypeIndex {
         self.near_matches_among(shape, tolerance, None)
     }
 
+    /// Whether the index has no comparison budget left for near matches.
+    pub fn near_work_is_spent(&self) -> bool {
+        self.near_work.load(Ordering::Acquire) == 0
+    }
+
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
     /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
     /// crowd out. Empty when the index does not hold that face.
@@ -2779,6 +2784,14 @@ mod tests {
         let mut aside = a.clone();
         aside.extend(apart.iter());
         assert!(parts_paint_alike(&aside, &[a, apart], false, 0.0));
+    }
+
+    #[test]
+    fn near_work_is_spent_only_at_zero() {
+        let index = RetypeIndex { near_work: AtomicU64::new(1), ..RetypeIndex::default() };
+        assert!(!index.near_work_is_spent());
+        index.near_work.store(0, Ordering::Release);
+        assert!(index.near_work_is_spent());
     }
 
     #[test]
