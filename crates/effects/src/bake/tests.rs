@@ -1791,6 +1791,13 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
     for id in [900, 903, 911, 921, 931] {
         assert!(is_instance(&out, id), "{id} stays as it is");
     }
+    // An export that writes the hidden layer with the hidden objects in it, and no other hidden art,
+    // places the instance in that layer and the visible one.
+    let by_layer = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..WrittenLayers::default() };
+    let out = bake_document_placing_symbols_by_layer(&d, true, &by_layer).unwrap();
+    for (id, stays) in [(900, false), (901, true), (903, true), (911, true), (921, true), (931, false)] {
+        assert_eq!(is_instance(&out, id), stays, "{id}, by layer");
+    }
 }
 
 /// `leaf` in `levels` groups, with ids from `id` up.

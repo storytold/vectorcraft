@@ -214,7 +214,14 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let source = full.into_owned();
         // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
         let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
+        let (lost, omitted) = vectorcraft_eps::keep_hidden_members(&mut d, hidden);
         let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
+        if lost {
+            note(&mut enc.warnings, vectorcraft_eps::HIDDEN);
+        }
+        if omitted {
+            enc.add_setting_notes([vectorcraft_eps::HIDDEN.to_string()]);
+        }
         // The expanded art is where the effects drew it.
         if let Some(page) = d.artboards.first().map(|a| a.rect) {
             let drawn = super::save::DrawnBoxes::of(&d);
