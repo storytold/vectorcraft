@@ -1693,6 +1693,32 @@ fn scissors_highlight_reaches_the_mask_edge_beside_an_open_end() {
     assert!(mark.distance(Point::new(500.0, 450.0)) < 1e-3, "{mark:?}");
 }
 
+/// Where a mask hides a short stretch beside an open end, the end still takes the clicks on the start
+/// of the next part that shows. The highlight goes just past the end's reach, whichever way the line
+/// runs, and no farther along that part.
+#[test]
+fn scissors_highlight_past_a_hidden_stretch_starts_at_the_open_ends_reach() {
+    use craft_geom::{PathData, Rect, shapes};
+    let (end, other) = (Point::new(450.0, 450.0), Point::new(560.0, 450.0));
+    for (from, to) in [(end, other), (other, end)] {
+        let (mut d, clip, _) = masked_line(from, to);
+        // The mask hides the line from 2 pt to 3 pt past its end.
+        let mut mask: PathData = shapes::rectangle(Rect::new(400.0, 400.0, 452.0, 500.0));
+        mask.subpaths.extend(shapes::rectangle(Rect::new(453.0, 400.0, 500.0, 500.0)).subpaths);
+        let node = d.node_mut(clip).unwrap();
+        *node.path_data_mut().unwrap() = mask;
+        node.locked = true;
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 440.0, 470.0));
+        let marks = scissors_nearest_marks(&tool, &c);
+        let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+        let past = mark.distance(end) - c.point_tol();
+        assert!(past > 0.0 && past < c.tol(1.0), "{past} past the reach of the end, from {from:?}");
+    }
+}
+
 /// The highlight is searched again when stroke trimming changes what a mask made from a stroke shows,
 /// with the pointer, the view and the document as they were.
 #[test]

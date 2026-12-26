@@ -221,14 +221,23 @@ fn freehand_clipboard_data_pastes_in_its_own_order() {
     }
 }
 
-/// What the read of the art left out shows in the status bar, all of it in the message's hover.
+/// What the read of the art left out shows in the status bar: one note as it is, and the first of
+/// several with their count and all of them in the message's hover.
 #[test]
 fn a_paste_of_art_shows_what_was_left_out() {
+    let laid_out_again = "FreeHand: text on a path was laid out again";
     for way in WAYS {
         let p = paste(vec![(FREEHAND_9, vectorcraft_freehand::synth::text_on_path("words", 9))], way);
-        assert!(p.said.starts_with("Pasted with "), "{way:?}: {}", p.said);
-        let (_, notes) = p.app.ui.status_notes.as_ref().expect("the notes are kept");
-        assert!(notes.iter().any(|n| n.contains("text on a path")), "{way:?}: {notes:?}");
+        assert!(p.said.starts_with(laid_out_again), "{way:?}: {}", p.said);
+
+        // FreeHand stores a line break as a vertical tab.
+        let p = paste(vec![(FREEHAND_9, vectorcraft_freehand::synth::text_on_path("two\u{b}lines", 9))], way);
+        assert!(p.said.starts_with(&format!("Pasted with 2 notes: {laid_out_again}")), "{way:?}: {}", p.said);
+        let (status, notes) = p.app.ui.status_notes.as_ref().expect("the notes are kept");
+        assert_eq!(*status, p.said, "{way:?}");
+        for left_out in ["laid out again", "joined into one line"] {
+            assert!(notes.iter().any(|note| note.contains(left_out)), "{way:?}: {notes:?}");
+        }
     }
 }
 
