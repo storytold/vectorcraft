@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -290,6 +291,16 @@ pub fn art(doc: &Document, n: &Node) -> Option<Node> {
     drafted_art(doc, n, false)
 }
 
+/// Mixes the reads of placed files and their ended pauses into `found`'s key, on the canvas and for
+/// art that shows a placed file: a pattern the dots are sampled from can show a file's preview.
+pub(crate) fn hash_placed_reads(found: &mut Found) {
+    if !found.2.is_empty() && crate::placed_document::reads_later() {
+        let mut hash = DefaultHasher::new();
+        (found.0, vectorcraft_doc::placed_document::reads_revision(), crate::placed_document::pauses_ended()).hash(&mut hash);
+        found.0 = hash.finish();
+    }
+}
+
 /// [`art`], with the 3D effects of `n` sampled at Low quality when `draft` is set, as the canvas
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
@@ -299,7 +310,8 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     if vectorcraft_effects::requires_complete_outlines() {
         return make(doc, n, &ht, draft);
     }
-    let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
+    let mut found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
+    hash_placed_reads(&mut found);
     let trim = trim_key();
     // The library, whether its open paths draw without their fills, and whether those of the object
     // do: an object of a document made ready to draw has the marks for them already.
@@ -335,7 +347,12 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let uncut_before = uncut_strokes();
+    let previews = crate::placed_document::stand_ins();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
+    if crate::placed_document::stand_ins() != previews {
+        // Sampled from the preview of a file that is being read: made again once it is.
+        return art;
+    }
     let uncut = uncut_strokes() != uncut_before;
     let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
     with_cache(|cache| {

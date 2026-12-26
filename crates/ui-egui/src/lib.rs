@@ -337,6 +337,8 @@ pub struct VectorcraftApp {
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The placed files being read off the UI thread for Separations Preview ([`panels::separations::reads`]).
+    pub(crate) plate_reads: panels::separations::reads::PlateReads,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.

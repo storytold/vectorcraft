@@ -1387,6 +1387,7 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2, m.3)
         });
+        let previews = crate::placed_document::stand_ins();
         let (art, warnings) = match measured {
             Some((art, was, warnings)) => {
                 let now = match &found {
@@ -1402,7 +1403,8 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
         };
-        if cache {
+        // Art sampled from the preview of a file that is being read is made again once it is.
+        if cache && crate::placed_document::stand_ins() == previews {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1433,14 +1435,16 @@ impl Renderer {
             warnings.replay();
             return art.clone();
         }
+        let previews = crate::placed_document::stand_ins();
         let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it.
-        if self.measured_bytes + bytes <= self.measured_budget {
+        // Within a budget: past it, what is measured is made again to draw it. So is art sampled from
+        // the preview of a file that is being read.
+        if self.measured_bytes + bytes <= self.measured_budget && crate::placed_document::stand_ins() == previews {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
         }
@@ -1566,6 +1570,7 @@ impl Renderer {
     fn fx_art_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> crate::live::Found {
         let mut found = self.live_found(symbols, a);
         if effects::addons::halftone::has_halftone(a) {
+            crate::addons::halftone::hash_placed_reads(&mut found);
             let brushes = self.brushes.library_key(symbols.document(), self.stamp);
             let mut hash = DefaultHasher::new();
             (found.0, brushes).hash(&mut hash);

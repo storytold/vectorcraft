@@ -937,6 +937,63 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// Writes a file `title` at `path` that is filled with the spot ink `Label Red`.
+fn label_source(path: &str, title: &str) {
+    let mut d = Document::new(100.0, 50.0);
+    d.title = title.into();
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Label Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let paint = Paint::Solid { color: red, swatch: Some("Label Red".into()), tint: 1.0 };
+    let look = Appearance::basic(paint, Paint::None, 0.0);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look)).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// The names of the plates in a `color.plates` or `view.separationsPreview` reply.
+fn plate_names(r: &Value) -> Vec<&str> {
+    r["plates"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect()
+}
+
+/// `readFiles: false` lists the inks of the files read already, reads none and refuses a plate it does
+/// not know; the command without it reads the file. An ink found that way shows while every plate does.
+#[test]
+fn separations_preview_reads_no_placed_file_with_read_files_false() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _view = crate::tests_colormgmt::DefaultView::new();
+    let dir = Folder::new("placed-preview-unread");
+    let (src, saved) = (dir.file("label.vectorcraft"), dir.file("parent.vectorcraft"));
+    label_source(&src, "placed-preview-unread");
+    let mut s = session();
+    let id = place(&mut s, &src);
+    save(&mut s, &saved);
+    // The file is away while the document opens, so nothing has read it.
+    let bytes = std::fs::read(&src).unwrap();
+    std::fs::remove_file(&src).unwrap();
+    open(&mut s, &saved);
+    let key = placed(&s, id).key;
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+    write(&src, &bytes);
+
+    let process = ["Cyan", "Magenta", "Yellow", "Black"];
+    let mut run = |p: Value| s.execute("view.separationsPreview", &p);
+    let r = run(json!({"on": true, "readFiles": false})).unwrap();
+    assert_eq!(plate_names(&r), process);
+    assert_eq!((&r["incomplete"], &r["allPlates"]), (&json!(true), &json!(true)), "{r}");
+    let err = run(json!({"only": "Label Red", "readFiles": false})).unwrap_err().to_string();
+    assert!(err.contains("unknown plate `Label Red` (a placed file has not been read, and `readFiles` is false)"), "{err}");
+    let r = run(json!({"colorSinglePlate": false, "readFiles": false})).unwrap();
+    assert_eq!(plate_names(&r), process, "neither command read the file");
+
+    let r = run(json!({"on": true})).unwrap();
+    assert_eq!(plate_names(&r), ["Cyan", "Magenta", "Yellow", "Black", "Label Red"]);
+    assert_eq!(r.get("incomplete"), None, "{r}");
+    assert_eq!(r["plates"][4]["visible"], true, "every plate shows, the one found now included");
+    let r = run(json!({"toggle": "Label Red", "readFiles": false})).unwrap();
+    assert_eq!(r["plates"][4]["visible"], false, "the plate of a file read already is known: {r}");
+}
+
 /// Separations Preview lists a spot ink that only a placed file has, shows it on its own plate and
 /// samples it there.
 #[test]
@@ -945,21 +1002,12 @@ fn separations_preview_lists_a_spot_ink_only_a_placed_file_has() {
     let _view = crate::tests_colormgmt::DefaultView::new();
     let dir = Folder::new("placed-preview-spot");
     let src = dir.file("label.vectorcraft");
-    let mut d = Document::new(100.0, 50.0);
-    d.title = "placed-preview-spot".into();
-    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
-    d.swatches.push(vectorcraft_color::Swatch { name: "Label Red".into(), paint: Paint::solid(red), global: true, spot: true });
-    let layer = d.layers[0].id;
-    let id = d.alloc_id();
-    let paint = Paint::Solid { color: red, swatch: Some("Label Red".into()), tint: 1.0 };
-    let look = Appearance::basic(paint, Paint::None, 0.0);
-    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look)).unwrap();
-    write(&src, &vectorcraft_format::save_file(&d));
+    label_source(&src, "placed-preview-spot");
     let mut s = session();
     place(&mut s, &src);
     assert!(s.doc().unwrap().doc.swatch("Label Red").is_none(), "the placing document has no swatch of that name");
 
-    let names = |r: &Value| -> Vec<String> { r["plates"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect() };
+    let names = |r: &Value| -> Vec<String> { plate_names(r).into_iter().map(str::to_string).collect() };
     let all = ["Cyan", "Magenta", "Yellow", "Black", "Label Red"];
     assert_eq!(names(&s.execute("color.plates", &json!({})).unwrap()), all);
     s.execute("view.separationsPreview", &json!({"on": true})).unwrap();

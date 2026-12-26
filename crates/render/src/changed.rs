@@ -110,6 +110,7 @@ impl crate::Renderer {
     /// drawn at the stroke's own weight in every view.
     pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
@@ -306,6 +307,7 @@ impl crate::Renderer {
         self.check_plugins(doc);
         self.check_symbols(doc);
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         self.measuring = true;
         let symbols = doc.symbol_boxes();

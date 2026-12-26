@@ -129,8 +129,11 @@ struct TileEntry {
     /// `None` for art that shows only itself.
     deps: Option<Deps>,
     /// The placed files that the tile shows without having them read
-    /// ([`crate::placed_document::with_unread`]): it is drawn again once one is read.
+    /// ([`crate::placed_document::with_unread`]): it is drawn again once one is read, or can be tried
+    /// again ([`crate::placed_document::out_of_date`]).
     unread: crate::placed_document::Unread,
+    /// [`crate::placed_document::tile_reads`] when the draw of the tile began.
+    reads: crate::placed_document::TileReads,
     /// The color settings the tile was drawn through, held weakly as [`Deps`] holds its values.
     cms: Weak<Cms>,
     params: (Rect, TileType, Overlap),
@@ -680,6 +683,12 @@ pub(crate) fn draw_blank_tile(r: &mut Renderer, doc: &Document) {
     rasterize_as(r, doc, &PatternDef::new("Blank", Vec::new()), at, TileDraw::default(), (false, false, false, false), |_, _| ());
 }
 
+/// How many tiles this thread has drawn, nested ones included.
+#[cfg(test)]
+pub(crate) fn tiles_drawn() -> u64 {
+    DRAWN.get()
+}
+
 /// How many pattern tiles this thread is drawing, one inside another.
 pub(crate) fn tile_depth() -> u32 {
     CACHE.with(|c| c.borrow().depth)
@@ -846,7 +855,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
             && e.nesting.serves(depth)
             && e.deps.as_ref().is_none_or(|d| d.current(doc))
-            && !crate::placed_document::any_read(&e.unread)
+            && !crate::placed_document::out_of_date(&e.unread, e.reads)
             && !e.failed.has_more_room()
     };
     // The band pixels of a kept tile, whether or not the pass has room for them.
@@ -959,6 +968,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
+            let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
             let view_sensitive = view_can_change(doc, &def.art);
             let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
@@ -1011,9 +1021,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let deps = crate::fx::Reads::of_all(def.art.iter().map(|a| &**a)).any().then(|| Deps::of(doc));
             // A cancelled export drew part of the tile, which is not kept for later frames. A tile
             // whose Rasterize images depended on the band work left in the frame is kept only until
-            // this render ends.
+            // this render ends. A tile that shows a preview while its file is read is not kept.
+            let previewed = crate::placed_document::stand_ins() != previews;
             CACHE.with(|c| {
-                if !keep || vectorcraft_doc::cancel::is_cancelled() {
+                if !keep || previewed || vectorcraft_doc::cancel::is_cancelled() {
                     return;
                 }
                 let mut c = c.borrow_mut();
@@ -1029,6 +1040,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     art: def.art.clone(),
                     deps,
                     unread,
+                    reads,
                     cms: Arc::downgrade(&cms),
                     params,
                     sx,

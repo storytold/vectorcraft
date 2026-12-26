@@ -39,7 +39,7 @@ use vectorcraft_brush::serde_json::{Map, Value};
 use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
 use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
-pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
+pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plate_names, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
@@ -59,10 +59,23 @@ pub(crate) fn overprints(opts: &RenderOptions) -> bool {
     opts.overprint_preview || opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
 }
 
-/// Remove spot plates carried over from a document that defined them. The preview panel and the
-/// renderer then count the same visible plates when deciding whether one plate is soloed.
+/// The options with the visible plates that `doc`, the document drawn, has: each of its plates when
+/// every plate shows ([`ProofSetup::every_plate`]), else those listed, without the spot plates carried
+/// over from a document that defined them. The preview panel and the renderer then count the same
+/// visible plates when deciding whether one plate is soloed. `None` when `opts` lists them already.
 pub(crate) fn document_separations(doc: &Document, opts: &RenderOptions) -> Option<RenderOptions> {
-    let visible = opts.proof.as_ref()?.separations.as_ref()?;
+    let proof = opts.proof.as_ref()?;
+    let visible = proof.separations.as_ref()?;
+    if proof.every_plate {
+        if plate_names(doc).eq(visible.iter().map(String::as_str)) {
+            return None;
+        }
+        let mut adjusted = opts.clone();
+        if let Some(visible) = adjusted.proof.as_mut().and_then(|proof| proof.separations.as_mut()) {
+            *visible = plate_names(doc).map(str::to_string).collect();
+        }
+        return Some(adjusted);
+    }
     let available = |name: &str| PROCESS_PLATES.contains(&name) || spot_color(doc, name).is_some();
     if visible.iter().all(|name| available(name)) {
         return None;
@@ -79,22 +92,28 @@ pub struct PlacedPlates {
     pub plates: Vec<Plate>,
     /// False if a placed file could not be read or was past the limits on nested files.
     pub complete: bool,
-    /// The placed files that could not be read.
-    unread: Vec<String>,
+    /// A number for each file placed in the document that was not read in full
+    /// ([`vectorcraft_doc::placed_document::PlacedSwatches::unread`]).
+    pub unread: Vec<u64>,
     reads: u64,
     sources: PlacedSources,
 }
 
 impl PlacedPlates {
+    /// The document's own plates, with no placed file looked in.
+    fn own(doc: &Document, complete: bool, reads: u64) -> Self {
+        Self { plates: plates(doc), complete, unread: Vec::new(), reads, sources: PlacedSources::default() }
+    }
+
     /// Whether every preview-only source had its full bytes available at the end of the scan.
     pub fn has_full_bytes(&self) -> bool {
         self.sources.has_full_bytes()
     }
 
-    /// Which placed files could not be read, and which preview-only sources had their full bytes
+    /// Which placed files were not read in full, and which preview-only sources had their full bytes
     /// available: it changes when a file read later draws in place of its preview, also when it adds
     /// no plate.
-    pub fn read_state(&self) -> (Vec<String>, Vec<bool>) {
+    pub fn read_state(&self) -> (Vec<u64>, Vec<bool>) {
         (self.unread.clone(), self.sources.cached())
     }
 
@@ -115,10 +134,10 @@ fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -
 pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
     let reads = reads_revision();
     if doc.images.is_empty() {
-        return PlacedPlates { plates: plates(doc), complete: true, unread: Vec::new(), reads, sources: PlacedSources::default() };
+        return PlacedPlates::own(doc, true, reads);
     }
     if files == PlacedFiles::Read && !doc.may_show_placed_reads() {
-        return PlacedPlates { plates: plates(doc), complete: false, unread: Vec::new(), reads, sources: PlacedSources::default() };
+        return PlacedPlates::own(doc, false, reads);
     }
     let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
     let plates = if found.swatches.is_empty() {
@@ -131,6 +150,12 @@ pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
     PlacedPlates { plates, complete: found.complete, unread: found.unread, reads, sources: found.sources }
 }
 
+/// Read the `files` placed in `doc` that [`PlacedPlates::unread`] names, with the files placed in them.
+/// Call `each` after scanning each named file with its number and whether it and its nested files were read in full.
+pub fn read_placed_files(doc: &Document, files: &[u64], each: &mut dyn FnMut(u64, bool)) {
+    vectorcraft_brush::with_placed_brushes(doc).read_placed_files(files, each);
+}
+
 /// The swatches of a document drawn with Separations Preview joined with those of its placed files
 /// ([`Document::placed_swatches`]), kept from frame to frame with what they were made from.
 pub(crate) struct PlacedInks {
@@ -139,6 +164,8 @@ pub(crate) struct PlacedInks {
     library: Shared<Map<String, Value>>,
     own: Shared<Vec<Swatch>>,
     groups: Shared<Vec<SwatchGroup>>,
+    /// Which placed files the scan looked in.
+    files: PlacedFiles,
     /// The images and kept reads the placed files came from.
     inputs: PlacedInputs,
     /// The placed-file cache revision before the swatch scan.
@@ -150,8 +177,9 @@ pub(crate) struct PlacedInks {
 }
 
 impl PlacedInks {
-    fn is_of(&self, doc: &Document) -> bool {
-        Shared::ptr_eq(&self.own, &doc.swatches)
+    fn is_of(&self, doc: &Document, files: PlacedFiles) -> bool {
+        self.files == files
+            && Shared::ptr_eq(&self.own, &doc.swatches)
             && Shared::ptr_eq(&self.groups, &doc.swatch_groups)
             && Shared::ptr_eq(&self.library, &doc.unknown)
             && self.roots.iter().map(Arc::as_ptr).eq(doc.art_roots().map(Arc::as_ptr))
@@ -161,16 +189,18 @@ impl PlacedInks {
 }
 
 /// `doc` as Separations Preview draws it, with the swatches of its placed files after its own
-/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files are read as
-/// the canvas reads them to draw them.
+/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files looked in are
+/// those that a frame with `opts` draws: a canvas frame ([`RenderOptions::progressive_placed`]) reads
+/// none from disk, and its next frames take the inks of the files read in the background.
 pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut Option<PlacedInks>) -> Option<Document> {
     if doc.images.is_empty() || opts.proof.as_ref().is_none_or(|proof| proof.separations.is_none()) {
         *kept = None;
         return None;
     }
-    if kept.as_ref().is_none_or(|k| !k.is_of(doc)) {
+    let files = if opts.progressive_placed && !cfg!(target_arch = "wasm32") { PlacedFiles::Held } else { PlacedFiles::Drawn };
+    if kept.as_ref().is_none_or(|k| !k.is_of(doc, files)) {
         let reads = reads_revision();
-        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Drawn);
+        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
         let joined = (!found.swatches.is_empty()).then(|| {
             let mut all = doc.swatches.clone();
             all.extend(found.swatches);
@@ -183,6 +213,7 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
             library: doc.unknown.clone(),
             own: doc.swatches.clone(),
             groups: doc.swatch_groups.clone(),
+            files,
             inputs: doc.placed_inputs(),
             reads,
             complete: found.complete,
@@ -196,11 +227,14 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
     Some(joined)
 }
 
-/// Whether Separations Preview draws `new` with other swatches of placed files than `old`, the
-/// document before an edit of its art: a file placed or removed can redefine an ink that the other
-/// placed files use too.
+/// Whether `new` and `old` differ in placed-file swatches or in the list of files that have not
+/// been read in full, in scan order. Adding, removing, or reordering an unread file counts as a
+/// change even when no swatch is known. The comparison reads no files and runs only in Separations Preview.
 pub(crate) fn placed_inks_changed(old: &Document, new: &Document, opts: &RenderOptions) -> bool {
-    let swatches = |doc: &Document| vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Drawn).swatches;
+    let swatches = |doc: &Document| {
+        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Held);
+        (found.unread, found.swatches)
+    };
     opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some())
         && (!old.images.is_empty() || !new.images.is_empty())
         && swatches(old) != swatches(new)
@@ -1213,7 +1247,7 @@ pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &Proo
         background: Some([255; 4]),
         artboards: false,
         skip_templates: true,
-        proof: Some(ProofSetup { separations: Some(vec![plate.to_string()]), ..setup.clone() }),
+        proof: Some(ProofSetup { separations: Some(vec![plate.to_string()]), every_plate: false, ..setup.clone() }),
         ..Default::default()
     };
     let sample = renderer.render_region_with(doc, region, 1.0, &opts);
@@ -1313,8 +1347,30 @@ pub struct ProofView {
     pub overprint: bool,
     /// Separations Preview: `Some(visible plates)` when on.
     pub separations: Option<Vec<String>>,
+    /// Separations Preview shows every plate, those found after it was turned on included:
+    /// `separations` then holds the plates there were when this was set.
+    pub every_plate: bool,
     /// Whether a single visible plate shows in its ink color.
     pub color_single_plate: bool,
+}
+
+impl ProofView {
+    /// Whether the plate `name` shows. Every plate does while Separations Preview is off.
+    pub fn shows_plate(&self, name: &str) -> bool {
+        self.every_plate || self.separations.as_ref().is_none_or(|shown| shown.iter().any(|plate| plate == name))
+    }
+
+    /// Turns Separations Preview on with every plate shown, `plates` being those there are now.
+    pub fn show_every_plate(&mut self, plates: &[String]) {
+        self.separations = Some(plates.to_vec());
+        self.every_plate = true;
+    }
+
+    /// Turns Separations Preview on with only the plates named shown.
+    pub fn show_plates(&mut self, plates: Vec<String>) {
+        self.separations = Some(plates);
+        self.every_plate = false;
+    }
 }
 
 static VIEW: RwLock<Option<ProofView>> = RwLock::new(None);
@@ -1334,8 +1390,8 @@ pub fn active_proof() -> Option<ProofSetup> {
 
 fn proof_from_view(v: ProofView) -> Option<ProofSetup> {
     match v.separations {
-        Some(s) => Some(ProofSetup { separations: Some(s), ..v.setup }),
-        None if v.proof_colors => Some(ProofSetup { separations: None, ..v.setup }),
+        Some(s) => Some(ProofSetup { separations: Some(s), every_plate: v.every_plate, ..v.setup }),
+        None if v.proof_colors => Some(ProofSetup { separations: None, every_plate: false, ..v.setup }),
         None => None,
     }
 }

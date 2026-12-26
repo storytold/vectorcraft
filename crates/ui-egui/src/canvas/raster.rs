@@ -1121,12 +1121,9 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
     let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
     let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
+    let made = vectorcraft_render::placed_document::generation();
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
-    // Placed documents' bitmaps are being made: draw again when they are ready.
-    if vectorcraft_render::placed_document::busy() {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
-    }
     poll_worker(app, ui, key.doc);
     // A frame kept from before isolation mode of another document than the one shown is dropped,
     // with its texture and document, also when the worker's frame for this document is shown
@@ -1163,6 +1160,11 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         let (fw, fh, frame) = frame_view(pixel, (w, h), &view, ppp);
         let opts = frame_options(app, &key, mask_view, smooth_images);
         draw_frame(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel });
+    }
+    // Placed documents' bitmaps are being made, or files placed in them read, also those that a frame
+    // drawn here asked for: draw again when they are ready, or now when some are since `key` was made.
+    if vectorcraft_render::placed_document::busy() || vectorcraft_render::placed_document::generation() != made {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
     report_deferred(app, &effects);
     // The status bar reports each image that a renderer (this thread's or the worker's) could not
@@ -1223,6 +1225,7 @@ pub(super) fn cache_key(
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
         trim_inner_stroke_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes(),
         placed,
+        placed_inks: if !st.doc.images.is_empty() && vectorcraft_render::proof::view().separations.is_some() { app.plate_reads.redraws } else { 0 },
         plugins,
         fonts,
         pixel,

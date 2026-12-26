@@ -1792,6 +1792,10 @@ pub struct ProofSetup {
     /// spot swatch names). `None` = normal composite proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separations: Option<Vec<String>>,
+    /// Separations Preview shows every plate of the document drawn, whatever names `separations`
+    /// lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_plate: bool,
 }
 
 /// Process plate names in order.
