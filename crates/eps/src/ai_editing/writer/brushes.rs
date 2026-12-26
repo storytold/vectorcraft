@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, SubPath};
+use craft_geom::{Affine, PathData, Point, SubPath, Vec2};
+use vectorcraft_brush::track::seed_of;
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Calligraphic, Colorization, Direction, Scatter, Variation};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, StrokeLayer};
@@ -539,6 +540,39 @@ impl Writer<'_> {
     /// The written brush named `name` that a path can be written with live.
     pub(super) fn live_brush(&self, name: &str) -> Option<&BrushOut> {
         self.brush_set.written.iter().find(|b| b.live && b.brush.name == name)
+    }
+
+    /// Do the path points written at the large canvas's scale preserve each random nib's seed?
+    pub(super) fn brush_seeds_fit(&self, n: &Node) -> bool {
+        let scale = self.mask_canvas_scale;
+        if scale == 1.0 || self.in_symbol || !self.defining.is_empty() || self.pattern_mask_art {
+            return true;
+        }
+        let mut random = n.appearance.items.iter().filter_map(|item| {
+            let AppearanceItem::Stroke(st) = item else { return None };
+            let name = st.brush.as_deref()?;
+            let BrushKind::Calligraphic(c) = &self.live_brush(name)?.brush.kind else { return None };
+            c.modes().into_iter().zip(c.variation).any(|(mode, amount)| mode == Variation::Random && amount != 0.0).then_some(name)
+        });
+        let Some(first) = random.next() else { return true };
+        let path = match &n.kind {
+            NodeKind::Path { path, .. } => std::borrow::Cow::Borrowed(path),
+            NodeKind::Compound { .. } => std::borrow::Cow::Owned(super::compound_path(n)),
+            _ => return true,
+        };
+        let mut source = path.to_bezpath();
+        source.apply_affine(Affine::scale(scale));
+        let mut reopened = path.into_owned();
+        // The first artboard starts at zero in art space. The reader flips y and scales up the written points.
+        let read = |p: Point| {
+            let p = self.to_art * p;
+            Point::new(ps::written(p.x) * scale, -ps::written(p.y) * scale)
+        };
+        for a in reopened.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+            (a.p, a.h_in, a.h_out) = (read(a.p), read(a.h_in), read(a.h_out));
+        }
+        let reopened = reopened.to_bezpath();
+        std::iter::once(first).chain(random).all(|name| seed_of(&source, name, Vec2::ZERO) == seed_of(&reopened, name, Vec2::ZERO))
     }
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,

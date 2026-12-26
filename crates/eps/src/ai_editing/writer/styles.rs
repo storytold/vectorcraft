@@ -1281,6 +1281,7 @@ impl Writer<'_> {
         let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
+            .filter(|_| !brushed || self.brush_seeds_fit(orig))
             .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)))
             .filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
         let Some(text) = text else {

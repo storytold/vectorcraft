@@ -23012,6 +23012,31 @@ fn a_brushed_path_too_thin_for_the_written_decimals_is_drawn_on_a_large_canvas()
     }
 }
 
+#[test]
+fn a_random_nib_stays_live_when_the_written_path_preserves_its_seed() {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    let nib = Brush { name: "Random nib".into(), kind: BrushKind::Calligraphic(Calligraphic { variation: [0.0, 0.0, 2.0], ..Default::default() }) };
+    for (large, x, drawn) in [(false, 20.0077, false), (true, 20.0077, true), (true, 20.007, false)] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, std::slice::from_ref(&nib));
+        brushed(&mut doc, &nib.name, (x, 50.0), (280.0, 60.0), 1.0);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let what = format!("large canvas: {large}, x: {x}");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), drawn, "{what}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        if drawn {
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{what}: {n:#?}");
+            let (got, want) = (n.visual_bounds().unwrap(), brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]));
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+            assert!(off.into_iter().fold(0.0, f64::max) < 0.01, "{what}: {got:?} for {want:?}");
+        } else {
+            assert_eq!(n.appearance.stroke().unwrap().brush.as_deref(), Some(nib.name.as_str()), "{what}");
+        }
+    }
+}
+
 /// A brush used on a layer and in a symbol's art of a large canvas is written once, at its own size: the
 /// path on the layer keeps it, and the symbol's art, written as the brush draws it, is as large as it was.
 #[test]
