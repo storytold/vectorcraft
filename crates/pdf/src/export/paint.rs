@@ -431,12 +431,8 @@ impl Exporter<'_> {
     fn one_ink_stops<'g>(&self, g: &'g vectorcraft_color::Gradient, most: usize) -> Option<(&'g str, InkStops<f32>)> {
         let ink = self.one_spot_ink(g)?;
         // Paper white, and a stop that colors nothing that draws, is 0% of the ink.
-        let tints: Vec<f32> = g
-            .stops
-            .iter()
-            .zip(g.drawn_stops())
-            .map(|(s, d)| if d && s.swatch.as_deref() == Some(ink) { clamp_tint(s.tint) } else { 0.0 })
-            .collect();
+        let tints: Vec<f32> =
+            g.stops.iter().zip(g.drawn_stops()).map(|(s, d)| if d && s.swatch.as_deref() == Some(ink) { clamp_tint(s.tint) } else { 0.0 }).collect();
         if g.method == vectorcraft_color::GradientMethod::Perceptual {
             let full = self.doc.linked_color(self.doc.swatch(ink)?.paint.color()?, true);
             if let Some(stops) = g.ink_tints_within(&full, &tints, most) {
