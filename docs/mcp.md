@@ -8601,8 +8601,10 @@ objects overlap by the bounds they are drawn in. The 3D effects of paths, type a
 opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
-in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
-Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
+Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, Crop
+Marks, Vector Halftone or a live-effect plug-in that paints, or a visible Rasterize effect also listed before that
+Transform effect. The overlap areas are found before the group's own effects, so `at` and `area`, and the
 Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
 and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the

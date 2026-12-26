@@ -539,6 +539,28 @@ fn each_copy_of_solids_is_measured_with_its_own_shadow() {
     }
 }
 
+/// Each copy that a Transform effect makes of a live object is measured with the shadow listed before
+/// that effect, scaled with the copy: the box is that of the plain group the object expands to and of
+/// the art written for export, on the canvas, with Use Preview Bounds and in what a change draws again.
+#[test]
+fn each_copy_of_a_live_object_is_measured_with_its_own_shadow() {
+    let fx = [shadow(40.0, 0.0), effect("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 100, "copies": 1}))];
+    for what in ["blend", "grid", "envelope", "intertwine"] {
+        let mut d = doc();
+        let n = if what == "intertwine" { intertwine(&mut d, 0.0, &fx) } else { with(live_object(&mut d, what, &member_square(&[])), &fx) };
+        let mut alone = d.clone();
+        let id = insert(&mut alone, n.clone());
+        let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
+        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        let plain = with(effects::expanded_live_group(None, &with(n.clone(), &[])), &fx);
+        let of_group = assert_measured_as_painted(d.clone(), plain, 1.5, &format!("the group of the {what}"));
+        let measured = assert_measured_as_painted(d, n, 1.5, what);
+        assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
+        assert!(near(measured, of_group, 1.5), "{what}: measured {measured:?}, and its group {of_group:?}");
+    }
+}
+
 /// The outline of an image on white around copied solids holds the shadow of each copy once.
 #[test]
 fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {

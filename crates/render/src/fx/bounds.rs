@@ -1031,7 +1031,12 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             let reshaped = effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
             let art = match &reshaped {
                 Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r, true),
-                Some(r) if matches!(n.kind, NodeKind::Text(_)) || (matches!(n.kind, NodeKind::Image(_)) && !r.clips()) => {
+                // Each copy of a live object that carries its raster effects is measured with them too.
+                Some(r)
+                    if matches!(n.kind, NodeKind::Text(_))
+                        || (matches!(n.kind, NodeKind::Image(_)) && !r.clips())
+                        || (vectorcraft_doc::live::is_live(n) && effects::copies_carry_raster(n)) =>
+                {
                     r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
                 }
                 Some(r) => r.visual_bounds_with(symbols),
@@ -1332,8 +1337,9 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran), piece)?;
-    // The copies of a group or layer that carry its raster effects are measured with them in `b`.
-    let own = if is_container(n) { effects::outer_effects(n) } else { &ran.appearance.effects };
+    // The copies of a group, layer or live object that carry its raster effects are measured with them
+    // in `b`.
+    let own = if is_container(n) || vectorcraft_doc::live::is_live(n) { effects::outer_effects(n) } else { &ran.appearance.effects };
     Some(spread(symbols, &effects::raster_effects_of(own, n.id.0), b))
 }
 

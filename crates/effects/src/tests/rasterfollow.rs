@@ -3961,6 +3961,201 @@ fn baked_type_whose_transform_moves_its_copies_keeps_a_shadow_on_each() {
     assert!(near(&shadows_in(&drawn), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}", shadows_in(&drawn));
 }
 
+/// A repeat of one copy of `member`, which draws as `member` alone.
+fn repeated_once(member: Node) -> NodeKind {
+    let mut spec = RepeatSpec::grid(vec![Arc::new(member)], 5.0, 5.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    NodeKind::Repeat(spec)
+}
+
+/// One of each kind of live object with the own effects `effects`: a blend, an envelope that bends
+/// nothing, a gradient mesh, a repeat, an Intertwine group and a placed document, whose file is kept
+/// under `key`, which each test chooses for itself.
+fn live_objects(key: &str, effects: &[Effect]) -> Vec<(&'static str, Node)> {
+    let page = Rect::new(0.0, 0.0, 50.0, 50.0);
+    let pair = || overlapping(401).into_iter().map(Arc::new).collect::<Vec<_>>();
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square(403, vec![]))],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let flat = vectorcraft_doc::live::MeshAppearance::Flat;
+    let mesh = vectorcraft_doc::live::GradientMesh::for_path(&shapes::rectangle(page), 1, 1, Color::BLACK, flat, 0.0).unwrap();
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/copied.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 50.0,
+        height: 50.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(50.0, 50.0), Node::group(NodeId(0), vec![Arc::new(square(404, vec![]))]), page);
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    let kinds = [
+        ("blend", NodeKind::Blend { children: pair(), spec: Default::default() }),
+        ("envelope", envelope),
+        ("mesh", NodeKind::Mesh(mesh)),
+        ("repeat", repeated_once(square(405, vec![]))),
+        ("intertwine", NodeKind::Intertwine { children: pair() }),
+        ("placed document", NodeKind::PlacedDocument(Box::new(placed))),
+    ];
+    kinds
+        .into_iter()
+        .map(|(kind, k)| {
+            let mut n = Node::new(NodeId(400), k);
+            n.appearance.effects = effects.to_vec();
+            (kind, n)
+        })
+        .collect()
+}
+
+/// The plain group that Object › Expand makes of live object `n`, with the effects of `n`.
+fn expanded(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    let mut g = crate::expanded_live_group(None, &plain);
+    g.appearance.effects = n.appearance.effects.clone();
+    g
+}
+
+/// Each copy that a Transform effect makes of a live object carries the shadow listed before it,
+/// turned, reflected and scaled with that copy, the last copy lowest: drawn, expanded and baked. The
+/// copies and their shadows are those of the plain group the object expands to, the art paints no
+/// shadow around all of them, and a shadow listed after the Transform effect still paints once around
+/// them.
+#[test]
+fn each_copy_of_a_live_object_carries_the_shadow_listed_before_it() {
+    for (params, offsets, blurs) in copying_cases() {
+        let want: Vec<(f64, f64, f64)> = offsets.iter().zip(&blurs).map(|(o, b)| (o.0, o.1, *b)).collect();
+        for (kind, n) in live_objects("each-copy-carries", &[shadow(10.0, 0.0, 4.0), transform(params.clone())]) {
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{kind} {params}: the shadow does not paint around all the copies");
+            let of_group = crate::evaluate_container(None, &expanded(&n)).unwrap();
+            assert!(close_all(&copy_shadows(&of_group), &want), "{kind} {params}: the group {:?}", copy_shadows(&of_group));
+            for (how, art) in [("drawn", crate::reshape(None, &n, None)), ("expanded", expand_outlined(None, &n, None))] {
+                let art = art.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                assert_eq!(shadows_in(&art).len(), want.len(), "{kind} {params}: {how} {:?}", shadows_in(&art));
+                assert!(raster_effects(&art.appearance.effects).is_empty(), "{kind} {params}: {how} {:?}", art.appearance.effects);
+                assert!(close_all(&copy_shadows(&art), &want), "{kind} {params}: {how} {:?}", copy_shadows(&art));
+                let (got, same) = (copy_bounds(&art), copy_bounds(&of_group));
+                assert!(rects_close(&got, &same), "{kind} {params}: {how} {got:?}, the group {same:?}");
+            }
+            let b = baked(n);
+            assert!(near(&shadows_in(&b), &offsets), "{kind} {params}: baked {:?}", shadows_in(&b));
+        }
+    }
+    let effects = [shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90, "copies": 1})), shadow(0.0, 5.0, 0.0)];
+    for (kind, n) in live_objects("each-copy-carries", &effects) {
+        assert_eq!(crate::outer_effects(&n).len(), 2, "{kind}");
+        let art = crate::reshape(None, &n, None).unwrap();
+        assert!(near(&shadows_in(&art), &[(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]), "{kind}: {:?}", shadows_in(&art));
+    }
+}
+
+/// Copies of copies of a live object each carry the shadows listed before the Transform effects that
+/// made them, as those of the plain group it expands to do.
+#[test]
+fn copies_of_copies_of_a_live_object_carry_the_shadows_of_its_expanded_group() {
+    let effects = [
+        shadow(10.0, 0.0, 0.0),
+        transform(json!({"rotate": 90, "copies": 1})),
+        shadow(0.0, 4.0, 0.0),
+        transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 300, "copies": 1})),
+    ];
+    for (kind, n) in live_objects("copies-of-copies", &effects) {
+        let of_group = shadows_in(&crate::evaluate_container(None, &expanded(&n)).unwrap());
+        assert_eq!(of_group.len(), 6, "{kind}: a shadow around each pair of copies and one on each copy: {of_group:?}");
+        let drawn = shadows_in(&crate::reshape(None, &n, None).unwrap());
+        assert!(near(&drawn, &of_group), "{kind}: {drawn:?}, the group {of_group:?}");
+    }
+}
+
+/// The shadow of an object in a live object stays as it is on each copy, as a copying Transform effect
+/// of the plain group leaves it, while the live object's own shadow turns with the copy.
+#[test]
+fn a_live_objects_copying_transform_leaves_its_members_shadows() {
+    let member = |id| square(id, vec![shadow(5.0, 5.0, 0.0)]);
+    let pair = vec![Arc::new(member(411)), Arc::new(square(412, vec![]))];
+    for (kind, k) in [("intertwine", NodeKind::Intertwine { children: pair }), ("repeat", repeated_once(member(413)))] {
+        let mut n = Node::new(NodeId(410), k);
+        n.appearance.effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90, "copies": 1}))];
+        let of_group = shadows_in(&crate::evaluate_container(None, &expanded(&n)).unwrap());
+        let drawn = shadows_in(&crate::reshape(None, &n, None).unwrap());
+        assert!(near(&drawn, &of_group), "{kind}: {drawn:?}, the group {of_group:?}");
+        assert!(near(&drawn, &[(0.0, -10.0), (5.0, 5.0), (10.0, 0.0), (5.0, 5.0)]), "{kind}: {drawn:?}");
+    }
+}
+
+/// The own Transform effect of a fill in a live object moves the fill after the object's copies are
+/// made, with or without a shadow listed before them: the fill of the copy turned by 90° moves 20 pt to
+/// the right, as that of the object does.
+#[test]
+fn the_fills_in_a_live_objects_copies_move_as_they_do_without_its_shadow() {
+    let paths = |effects: Vec<Effect>| {
+        let member = fill_square(415, vec![transform(json!({"moveH": 20, "strokes": true}))]);
+        let mut n = Node::new(NodeId(414), repeated_once(member));
+        n.appearance.effects = effects;
+        let mut out = vec![];
+        crate::reshape(None, &n, None).unwrap().walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                out.extend(m.geometric_bounds());
+            }
+        });
+        out
+    };
+    let copied = || transform(json!({"rotate": 90, "copies": 1}));
+    let moved = [Rect::new(20.0, 0.0, 70.0, 50.0); 2];
+    let plain = paths(vec![copied()]);
+    assert!(rects_close(&plain, &moved), "without a shadow: {plain:?}");
+    let shadowed = paths(vec![shadow(0.0, 0.0, 0.0), copied()]);
+    assert!(rects_close(&shadowed, &moved), "with a shadow: {shadowed:?}");
+}
+
+/// Copies of a live object that stop at the effect budget each keep their shadow: no copy goes without
+/// one, and no shadow is left without its copy.
+#[test]
+fn a_live_objects_copies_past_the_budget_each_keep_their_shadow() {
+    let mut n = Node::new(NodeId(420), repeated_once(path_node(421, wavy(30_000), vec![])));
+    n.appearance.effects = vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 50, "copies": 1000}))];
+    let art = crate::reshape(None, &n, None).unwrap();
+    let paths = paths_in(&art);
+    assert!(paths > 1 && paths < 1001, "{paths}");
+    assert_eq!(shadows_in(&art).len(), paths);
+}
+
+/// A live object without a raster effect before its copies draws them as the plain group does, with a
+/// shadow listed after the Transform effect once around them. One whose Transform effect makes no
+/// copies, or that has a linked opacity mask or a Rasterize effect before the copies, keeps its shadow
+/// around all of its art.
+#[test]
+fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_around_them() {
+    let copied = || transform(json!({"moveH": 100, "copies": 1}));
+    for (kind, n) in live_objects("without-raster-effects", &[copied(), shadow(10.0, 0.0, 0.0)]) {
+        assert!(!crate::copies_carry_raster(&n), "{kind}");
+        let art = crate::reshape(None, &n, None).unwrap();
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0)]), "{kind}: {:?}", shadows_in(&art));
+        let (got, want) = (art.geometric_bounds().unwrap(), crate::evaluate_container(None, &expanded(&n)).unwrap().geometric_bounds().unwrap());
+        assert!(rects_close(&[got], &[want]), "{kind}: {got:?}, the group {want:?}");
+    }
+    let image = fx("rasterize", json!({}));
+    for effects in [vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100}))], vec![shadow(10.0, 0.0, 0.0), image, copied()]] {
+        for (kind, n) in live_objects("without-raster-effects", &effects) {
+            assert!(!crate::copies_carry_raster(&n), "{kind} {effects:?}");
+        }
+    }
+    for (kind, mut n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), copied()]) {
+        assert!(crate::copies_carry_raster(&n), "{kind}");
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(430, vec![]), true)));
+        assert!(!crate::copies_carry_raster(&n), "{kind} with a linked mask");
+    }
+}
+
 /// `n`, type or a symbol instance, in perspective: drawn smaller the farther right it is.
 fn in_perspective(mut n: Node) -> Node {
     let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);

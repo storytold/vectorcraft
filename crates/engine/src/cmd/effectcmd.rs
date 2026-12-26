@@ -2058,9 +2058,10 @@ fn expanded_clip_alone(
     Some(m)
 }
 
-/// Replace `n`, a group or layer whose Transform effect's copies each carry the raster effects
-/// listed before it or those of its own fills and strokes
-/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_container`]):
+/// Replace `n`, a group, layer or live object whose Transform effect's copies each carry the raster
+/// effects listed before it, or those of a group's or layer's own fills and strokes
+/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_container`], and for a live
+/// object [`effects::expand_outlined`]):
 /// the copies become groups of their own with those effects, and they and what they hold get ids
 /// of their own, so they expand as its members do; the raster effects after the Transform effect
 /// stay on `n`. A copy that repeats an id ([`repeats_an_id`]) and holds a random Transform effect
@@ -2082,7 +2083,13 @@ fn copies_carrying_raster(
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
     let art = effects::drawing_three_d_members(false, || {
-        if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) }
+        if !carries_copies(n) {
+            effects::expand_carrying_solids(d, n)
+        } else if is_container(n) {
+            effects::evaluate_container(Some(&*d), n)
+        } else {
+            effects::expand_outlined(Some(&*d), n, None)
+        }
     });
     let Some(mut m) = art else { return Ok(false) };
     let mut seen = std::collections::HashSet::from([n.id]);
@@ -2106,10 +2113,11 @@ fn copies_carrying_raster(
     Ok(true)
 }
 
-/// Is `n` a group or layer whose Transform effect's copies each carry the raster effects listed
-/// before it or those of its own fills and strokes ([`copies_carrying_raster`])?
+/// Is `n` a group, layer or live object whose Transform effect's copies each carry the raster effects
+/// listed before it, or those of a group's or layer's own fills and strokes
+/// ([`copies_carrying_raster`])?
 fn carries_copies(n: &Node) -> bool {
-    is_container(n) && effects::copies_carry_raster(n)
+    (is_container(n) || vectorcraft_doc::live::is_live(n)) && effects::copies_carry_raster(n)
 }
 
 /// Does `n`, something in it, or the art of the symbol it places when a color adjustment makes it
@@ -2453,8 +2461,8 @@ fn expanded_art(
         leave(d, out, raster);
         return None;
     };
-    // A symbol instance with a color adjustment has become its art, and an object whose solids have
-    // copies that carry its raster effects the group of those copies.
+    // A symbol instance with a color adjustment has become its art, and a live object or an object
+    // with solids whose copies carry its raster effects the group of those copies.
     let container = is_container(&n);
     let mut v = n.clone();
     rasterfx::strip_raster_below(&mut v, row);

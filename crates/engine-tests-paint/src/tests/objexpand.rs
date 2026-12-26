@@ -596,6 +596,48 @@ fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// Each copy of the Transform effect of a blend, repeat or Intertwine group draws the drop shadow
+/// listed before the effect under itself, and Expand Appearance keeps those shadows: the red squares'
+/// green shadow falls 20 pt to their right on the copy, 10 pt to the right and 5 pt down. The expanded
+/// art has no effects left, and each object in it an id of its own.
+#[test]
+fn each_copys_shadow_on_a_live_object_expands_as_the_canvas_draws_it() {
+    let grid = json!({"rows": 2, "cols": 1, "vSpacing": 60});
+    for (command, params) in [("object.blend.make", json!({})), ("object.repeat.grid", grid), ("object.intertwine.make", json!({}))] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 30] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        run(&mut s, command, params);
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10, "moveV": 5, "copies": 1}}));
+        let before = render(&s);
+        // The squares end at 60 pt and their copy at 70 pt: between them the squares' shadow is on
+        // the copy, and below the shadow the copy shows.
+        assert_eq!(before.pixel(40, 35), [255, 0, 0, 255], "{command}: the squares");
+        assert_eq!(before.pixel(65, 35), [0, 255, 0, 255], "{command}: their shadow, on the copy");
+        assert_eq!(before.pixel(65, 52), [255, 0, 0, 255], "{command}: the copy, below that shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let diff = differing(&before, &render(&s), 64);
+        assert_eq!(diff, 0, "{command}: {diff} pixels differ");
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
+        assert_eq!(effects, 0, "{command}: no effects are left");
+    }
+}
+
 /// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on
 /// the canvas: the 100 pt square offset to 120 pt and scaled by half expands 60 pt wide.
 #[test]

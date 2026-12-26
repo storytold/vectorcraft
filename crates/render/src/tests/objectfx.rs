@@ -2362,6 +2362,33 @@ fn each_copy_of_an_images_transform_effect_draws_its_own_shadow() {
     assert_eq!(img.pixel(52, 75), [255, 255, 255, 255], "past the copy's shadow");
 }
 
+/// Each copy of the Transform effect of a blend, envelope, repeat, Intertwine group or gradient mesh
+/// draws the drop shadow listed before the effect under itself, as in the plain group the object
+/// expands to: the green shadow of the black square (20..40 across) falls 10 pt to its right on the
+/// copy 15 pt to the right (35..55), whose own shadow shows past the copy.
+#[test]
+fn each_copy_of_a_live_objects_transform_effect_draws_its_own_shadow() {
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+    let shadow = fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = fx("distort.transform", json!({"moveH": 15, "copies": 1}));
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+    let mesh = GradientMesh::for_path(&square, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+    let mesh = Node::new(NodeId(500), NodeKind::Mesh(mesh));
+    for (name, live) in live_squares().into_iter().chain([("mesh", mesh)]) {
+        let group = effects::expanded_live_group(None, &live);
+        for (what, mut n) in [("live", live), ("expanded", group)] {
+            n.appearance.effects = vec![shadow.clone(), copies.clone()];
+            let d = doc_with(Document::new(100.0, 100.0), n);
+            let img = render(&d);
+            assert_eq!(img.pixel(30, 30), [0, 0, 0, 255], "{name}, {what}: the object");
+            assert_eq!(img.pixel(45, 30), [0, 255, 0, 255], "{name}, {what}: the object's shadow, on the copy");
+            assert_eq!(img.pixel(50, 30), [0, 0, 0, 255], "{name}, {what}: the copy, past that shadow");
+            assert_eq!(img.pixel(60, 30), [0, 255, 0, 255], "{name}, {what}: the copy's shadow");
+            assert_eq!(img.pixel(70, 30), [255, 255, 255, 255], "{name}, {what}: past the copy's shadow");
+        }
+    }
+}
+
 /// Each copy of a symbol instance's Transform effect draws the drop shadow listed before the effect
 /// under itself, scaled with it: the black square (40..60) has its green shadow 10 pt to its right,
 /// and its copy scaled 150 % about the center of the square with its shadow and moved 30 pt down
