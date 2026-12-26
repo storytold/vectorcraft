@@ -2187,10 +2187,13 @@ impl Interp<'_> {
             }
             let at = self.user_point()?;
             let w = self.composite_glyph(g, at, Draw::Fill)?;
-            // `widthshow` and `awidthshow` match a composite font's character by its font number
-            // times 256 plus its code (PLRM 3rd ed., `widthshow` in chapter 8), one with a CID by
-            // the value of its code, as type in a CIDFont only named is.
-            let code = if g.cid.is_some() { i64::from(g.value) } else { i64::from(g.pick) * 256 + i64::from(g.code) };
+            // `widthshow` and `awidthshow` use the string's code value for CIDs and named `.notdef` glyphs.
+            // Other composite glyphs use the font number times 256 plus the code (PLRM 3rd ed., chapter 8).
+            let code = if g.cid.is_some() || g.name.as_deref() == Some(".notdef") {
+                i64::from(g.value)
+            } else {
+                i64::from(g.pick) * 256 + i64::from(g.code)
+            };
             let d = spacing.advance(i, code, w);
             self.g.cur = Some(self.xf() * (at + d));
             // `kshow`'s procedure runs between each two characters with the values of their codes.

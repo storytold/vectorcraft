@@ -1763,6 +1763,13 @@ fn notdef_mappings_can_select_base_fonts() {
          (B) stringwidth pop notdefWidth sub abs 0.01 lt and\n\
          (C) stringwidth pop 30 sub abs 0.01 lt and"
     ));
+    for (character, code, extra) in [("B", 66, 7), ("A", 65, 7), ("B", 0, 0)] {
+        check(&format!(
+            "{primary}{base}{cmap}/X /Coded-H [/TestCID /Plain42] composefont 50 scalefont setfont\n\
+             gsave nulldevice 10 20 moveto ({character}) show currentpoint pop\n\
+             10 20 moveto 7 0 {code} ({character}) widthshow currentpoint pop sub {extra} add abs 0.01 lt grestore"
+        ));
+    }
 }
 
 /// A named base font warns and leaves the point in place when asked for its notdef glyph.
