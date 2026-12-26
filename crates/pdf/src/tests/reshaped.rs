@@ -349,9 +349,82 @@ fn outlined_translucent_glyphs_composite_only_with_text_knockout_off() {
     }
 }
 
+/// Glyphs that show through each other where they overlap (`TK` false, ISO 32000-1, 9.3.8) come in as
+/// outlines, with the note, where type of them would stay type: one object draws its glyphs as one.
+/// Those with text knockout on, with nothing below them showing or side by side stay type.
+#[test]
+fn overlapping_type_with_text_knockout_off_shows_through_as_outlines() {
+    let open_as = |set: &str, state: &str, kern: u32| {
+        let ops = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg {set} /G gs {BEGIN} [{} {kern} {}] TJ", id(KA), id(KA));
+        open(&page_with(ops, &format!("/ExtGState << /G << {state} >> >>"), &[], None))
+    };
+    // The second Ka starts 12 pt back, over the first.
+    for (state, kern, shows) in [
+        ("/ca 0.5 /TK false", 300, true),
+        ("/BM /Multiply /TK false", 300, true),
+        ("/ca 0.5", 300, false),
+        ("/ca 0.5 /TK true", 300, false),
+        ("/TK false", 300, false),
+        ("/ca 0.5 /TK false", 0, false),
+    ] {
+        let report = open_as("", state, kern);
+        let d = &report.document;
+        let type_set = if shows { vec![] } else { vec![format!("{KA}{KA}")] };
+        assert_eq!((texts(d), outlines(d)), (type_set, if shows { 2 } else { 0 }), "{state} {kern}");
+        assert_eq!(report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), shows, "{state} {kern}: {:?}", report.warnings);
+        if state.contains("/ca") {
+            assert_eq!(twice_covered(d) > 0, shows, "{state} {kern}: darker where they overlap");
+        }
+    }
+    // Filled and stroked, each glyph's stroke replaces its own fill only, also when one of them is opaque.
+    for state in ["/ca 0.5 /CA 0.5", "/ca 0.5 /CA 1", "/ca 1 /CA 0.5"] {
+        let report = open_as("0 0 1 RG 4 w 2 Tr", &format!("{state} /TK false"), 300);
+        let d = &report.document;
+        assert_eq!((texts(d), outlines(d)), (vec![], 4), "{state}");
+        assert_eq!(knockout_groups(d), [(BlendMode::Normal, false, 2); 2], "{state}: the fill and the stroke of each glyph");
+    }
+}
+
+/// Opaque glyphs stay live type where they overlap, even when the same run contains see-through
+/// text that fills and strokes with text knockout off.
+#[test]
+fn overlapping_opaque_type_stays_type_after_see_through_fill_and_stroke() {
+    let ops = |id: &dyn Fn(char) -> String| {
+        let ka = id(KA);
+        format!("ET q 0 0 1 RG 4 w 2 Tr /G gs {BEGIN} [{ka} -500 {ka} -500 {ka}] TJ ET Q BT /F1 40 Tf 20 40 Td [{ka} 300 {ka}] TJ")
+    };
+    let report = open(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 0.5 /TK false >> >>", &[], None));
+    assert!(texts(&report.document).contains(&format!("{KA}{KA}")));
+    assert!(!report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
+/// Each opaque stroke stays with its see-through fill when opaque text shares the run.
+#[test]
+fn opaque_strokes_stay_with_see_through_fills_before_opaque_type() {
+    let ops = |id: &dyn Fn(char) -> String| {
+        let ka = id(KA);
+        format!("ET q 0 0 1 RG 4 w 2 Tr /G gs {BEGIN} [{ka} 300 {ka}] TJ ET Q BT /F1 40 Tf 20 40 Td [{ka} 300 {ka}] TJ")
+    };
+    let d = open(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 1 /TK false >> >>", &[], None)).document;
+    assert_eq!((texts(&d), outlines(&d)), (vec![format!("{KA}{KA}")], 4));
+    assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 2); 2]);
+}
+
+/// Where only the strokes of glyphs side by side overlap, the text of an operator that fills and
+/// strokes stays type, and a warning tells that the strokes do not show through each other.
+#[test]
+fn type_whose_strokes_alone_overlap_with_text_knockout_off_stays_type_with_a_warning() {
+    let ops = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg 0 0 1 RG 10 w 2 Tr /G gs {BEGIN} [{}{}] TJ", id(KA), id(KA));
+    for (tk, warns) in [("/TK false", true), ("", false)] {
+        let report = open(&page_with(ops, &format!("/ExtGState << /G << /ca 0.5 /CA 0.5 {tk} >> >>"), &[], None));
+        assert_eq!((texts(&report.document), outlines(&report.document)), (vec![format!("{KA}{KA}")], 0), "{tk}");
+        assert_eq!(report.warnings.iter().any(|w| w.contains("only the stroke of a letter")), warns, "{tk}: {:?}", report.warnings);
+    }
+}
+
 /// The strokes of see-through glyphs replace the fills below them (`Tr` 2), which the reader draws
-/// first: both are in one knockout group for each text object. With knockout off each fill and each
-/// stroke is a path of its own.
+/// first: both are in one knockout group for each text object. With knockout off the fill and the
+/// stroke of each glyph are a group of their own (ISO 32000-1, 11.7.4.4).
 #[test]
 fn outlined_translucent_glyphs_filled_and_stroked_do_not_show_the_fill_through_the_stroke() {
     let set = "1 0 0 rg 0 0 1 RG 4 w 2 Tr /G gs";
@@ -369,8 +442,7 @@ fn outlined_translucent_glyphs_filled_and_stroked_do_not_show_the_fill_through_t
             }
         }
         for d in both_ways(&page_with(one, &state("/TK false"), &[], None)) {
-            assert_eq!((outlines(&d), knockout_groups(&d)), (6, vec![]), "{stroke}");
-            assert!(twice_covered(&d) > 0, "{stroke}");
+            assert_eq!((outlines(&d), knockout_groups(&d)), (6, vec![(BlendMode::Normal, false, 2); 3]), "{stroke}");
         }
     }
 }
@@ -883,13 +955,15 @@ fn the_mask_copies_of_glyph_outlines_in_a_knockout_group_stay_within_the_objects
 
 /// See-through glyphs filled or stroked with a tiling pattern, whose cell is read for each glyph, are
 /// one element as those in a plain color are: the fills share a path, and the strokes of an operator go
-/// in the group of the glyphs it filled. With text knockout off each fill and stroke stays apart.
+/// in the group of the glyphs it filled. With text knockout off each glyph stays apart, its stroke in one
+/// group with its fill.
 #[test]
 fn outlined_translucent_glyphs_painted_with_a_tiling_pattern_are_one_element() {
     let cell = stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 0 1 rg 0 0 10 10 re f");
-    let filled = ("/Pattern cs /P0 scn", 1, vec![], 3);
-    let stroked = ("1 0 0 rg /Pattern CS /P0 SCN 4 w 2 Tr", 2, vec![(BlendMode::Normal, false, 2)], 6);
-    for (set, paths, groups, apart) in [filled, stroked] {
+    let group = (BlendMode::Normal, false, 2);
+    let filled = ("/Pattern cs /P0 scn", (1, vec![]), (3, vec![]));
+    let stroked = ("1 0 0 rg /Pattern CS /P0 SCN 4 w 2 Tr", (2, vec![group]), (6, vec![group; 3]));
+    for (set, together, apart) in [filled, stroked] {
         let ops = |id: &dyn Fn(char) -> String| format!("ET {set} /G gs {BEGIN} [{} 300 {}{}] TJ", id(KA), id(KA), id(SIGN_I));
         let page = |tk: &str| {
             let extra = format!("/Pattern << /P0 {} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.5 {tk} >> >>", first_extra(1) + 4);
@@ -897,10 +971,10 @@ fn outlined_translucent_glyphs_painted_with_a_tiling_pattern_are_one_element() {
         };
         for d in both_ways(&page("")) {
             assert_eq!(texts(&d), [""; 0], "{set}");
-            assert_eq!((outlines(&d), knockout_groups(&d)), (paths, groups.clone()), "{set}");
+            assert_eq!((outlines(&d), knockout_groups(&d)), together, "{set}");
         }
         for d in both_ways(&page("/TK false")) {
-            assert_eq!((outlines(&d), knockout_groups(&d)), (apart, vec![]), "{set}");
+            assert_eq!((outlines(&d), knockout_groups(&d)), apart, "{set}");
         }
     }
 }

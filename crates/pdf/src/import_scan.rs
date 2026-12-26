@@ -755,13 +755,18 @@ impl Scan<'_> {
         self.missing = missing;
         // Text before a path in doubt or right after it may be shown with opaque text of another
         // text object, filled or not, on the other side of that path.
+        let page_has_opaque = self.page_see_through_text.has_opaque;
         for d in &self.doubtful {
             let last = d.last.saturating_add(1);
             let shown = self.texts.get(d.first..=last).unwrap_or_default().iter().filter(|t| **t != TextOverprint::None).count();
             if shown > 1 {
                 let from = self.see_through_text.partition_point(|r| r.before < d.first);
                 let near = self.see_through_text.iter_mut().skip(from).take_while(|r| r.before <= last);
-                near.for_each(|r| (r.text.with_opaque, r.text.filled) = (false, true));
+                near.for_each(|r| {
+                    r.text.with_opaque = false;
+                    r.text.has_opaque |= page_has_opaque;
+                    r.text.filled = true;
+                });
             }
         }
     }
@@ -890,6 +895,8 @@ pub(crate) struct SeeThroughText {
     pub one_object: bool,
     /// So is the opaque text shown with it.
     pub with_opaque: bool,
+    /// Fully opaque text is or may be shown with it.
+    pub has_opaque: bool,
     /// Some of it is both filled and stroked (`Tr` 2 or 6).
     pub fill_stroke: bool,
     /// Some of it is stroked and not filled (`Tr` 1 or 5).
@@ -906,6 +913,7 @@ impl SeeThroughText {
             knockout: if self.knockout == next.knockout { next.knockout } else { TextKnockout::Mixed },
             one_object: self.one_object && next.one_object && same_object,
             with_opaque: self.with_opaque && next.with_opaque,
+            has_opaque: self.has_opaque || next.has_opaque,
             fill_stroke: self.fill_stroke || next.fill_stroke,
             stroke_only: self.stroke_only || next.stroke_only,
             filled: self.filled || next.filled,
@@ -921,6 +929,7 @@ impl SeeThroughText {
             knockout: if self.knockout == other.knockout { other.knockout } else { TextKnockout::Mixed },
             one_object: self.one_object && other.one_object,
             with_opaque: self.with_opaque && other.with_opaque,
+            has_opaque: self.has_opaque || other.has_opaque,
             fill_stroke: self.fill_stroke || other.fill_stroke,
             stroke_only: mixed(self) || mixed(other) || (self.stroke_only && other.stroke_only),
             filled: self.filled || other.filled,
@@ -1493,12 +1502,12 @@ pub(crate) struct Walker<'w, 'p> {
     /// ([`Self::text_object`]) of the last of it (`None`: there is none).
     see_through_text: Option<(SeeThroughText, usize)>,
     /// The text object of the last text painted since the last painted path, whether all of that
-    /// text is of it, and whether some of it is filled (`None`: there is none).
-    painted_text: Option<(usize, bool, bool)>,
+    /// text is of it, whether some is fully opaque, and whether some is filled (`None`: there is none).
+    painted_text: Option<(usize, bool, bool, bool)>,
     /// [`Self::see_through_text`] of all the page's text so far.
     page_see_through_text: Option<(SeeThroughText, usize)>,
     /// [`Self::painted_text`] of all the page's text so far.
-    page_painted_text: Option<(usize, bool, bool)>,
+    page_painted_text: Option<(usize, bool, bool, bool)>,
     /// See-through text is shown before more than [`MAX_SEE_THROUGH_RUNS`] paths.
     see_through_text_cut: bool,
     /// How many of the visible forms being walked the interpreter may skip.
@@ -2046,14 +2055,14 @@ impl<'p> Walker<'_, 'p> {
 
     /// Keep what the text before the `k`-th path is ([`Scan::see_through_text`]).
     fn end_text_run(&mut self, k: usize) {
-        let (_, with_opaque, filled) = self.painted_text.take().unwrap_or_default();
+        let (_, with_opaque, has_opaque, filled) = self.painted_text.take().unwrap_or_default();
         let Some((text, object)) = self.see_through_text.take() else { return };
         self.see_through_text_cut |= self.out.see_through_text.len() >= max_see_through_runs();
         if self.see_through_text_cut {
             self.out.see_through_text = Vec::new();
             return;
         }
-        self.out.see_through_text.push(SeeThroughRun { before: k, text: SeeThroughText { with_opaque, filled, ..text }, object });
+        self.out.see_through_text.push(SeeThroughRun { before: k, text: SeeThroughText { with_opaque, has_opaque, filled, ..text }, object });
     }
 
     /// The interpreter shows text. An operator without a glyph (`() Tj`) draws nothing: its graphics
@@ -2083,19 +2092,23 @@ impl<'p> Walker<'_, 'p> {
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
         self.text = if self.text == TextOverprint::None || self.text == now { now } else { TextOverprint::Mixed };
         let (fills, strokes) = s.text_paints();
+        let composites = s.text_composites();
         if fills || strokes {
             let object = self.text_object;
             for seen in [&mut self.painted_text, &mut self.page_painted_text] {
-                let filled = fills || seen.is_some_and(|(_, _, filled)| filled);
-                *seen = Some((object, seen.is_none_or(|(of, one, _)| one && of == object), filled));
+                let one = seen.is_none_or(|(of, one, ..)| one && of == object);
+                let has_opaque = !composites || seen.is_some_and(|(_, _, opaque, _)| opaque);
+                let filled = fills || seen.is_some_and(|(_, _, _, filled)| filled);
+                *seen = Some((object, one, has_opaque, filled));
             }
         }
         // Only text that shows what is below it can composite with itself.
-        if s.text_composites() {
+        if composites {
             let now = SeeThroughText {
                 knockout: s.text_knockout,
                 one_object: true,
                 with_opaque: true,
+                has_opaque: false,
                 fill_stroke: fills && strokes,
                 stroke_only: strokes && !fills,
                 filled: fills,
@@ -3493,8 +3506,8 @@ pub(crate) fn walk_page<'w, 'p>(
     }
     w.out.texts.push(w.text);
     w.end_text_run(w.out.paints.len());
-    if let (Some((text, _)), Some((_, with_opaque, filled))) = (w.page_see_through_text, w.page_painted_text) {
-        w.out.page_see_through_text = SeeThroughText { with_opaque, filled, ..text };
+    if let (Some((text, _)), Some((_, with_opaque, has_opaque, filled))) = (w.page_see_through_text, w.page_painted_text) {
+        w.out.page_see_through_text = SeeThroughText { with_opaque, has_opaque, filled, ..text };
     }
     w
 }

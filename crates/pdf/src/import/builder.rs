@@ -1,10 +1,11 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OVERPRINT_UNREAD,
-    OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OVERLAPPING_GLYPHS_NOTE,
+    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
+use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
@@ -158,6 +159,7 @@ impl<'p> Builder<'p> {
             mask_points_left: MAX_MASK_COPY_POINTS,
             cover_corners_left: MAX_COVER_CORNERS,
             below_frames_left: MAX_BELOW_FRAMES,
+            overlap_work_left: MAX_OVERLAP_WORK,
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
@@ -1339,11 +1341,14 @@ impl<'p> Builder<'p> {
             return GlyphText { fill_stroke: true, ..GlyphText::default() };
         }
         let text = self.scan.see_through_text(self.paint_at);
-        if !self.composites(opacity) {
+        let fill_stroke = text.fill_stroke && !text.stroke_only;
+        // With text knockout off a see-through glyph's fill and stroke are one element. An opaque pass
+        // can be part of that element when no fully opaque text is shown in the run.
+        if !self.composites(opacity) && !(fill_stroke && text.knockout == TextKnockout::Off && !text.has_opaque) {
             // A see-through glyph of its text object can replace it.
             return GlyphText { object: text.with_opaque.then_some(self.paint_at), ..GlyphText::default() };
         }
-        GlyphText { knockout: text.knockout, object: text.one_object.then_some(self.paint_at), fill_stroke: text.fill_stroke && !text.stroke_only }
+        GlyphText { knockout: text.knockout, object: text.one_object.then_some(self.paint_at), fill_stroke }
     }
 
     /// Does a glyph kept as an outline with `knockout` composite with those it overlaps? One whose
@@ -1653,11 +1658,15 @@ impl<'p> Builder<'p> {
 
     /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
     /// be kept as ([`Self::end_text`]).
-    fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
+    fn end_line(&mut self, mut line: TextLine, mut glyphs: Vec<GlyphRun>) {
+        for g in &mut glyphs {
+            self.glyphs.match_fill_text(g);
+        }
         let held = std::mem::take(&mut line.held);
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let over_fill = line.over_fill;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = can_outline && line.mapped();
@@ -1684,6 +1693,7 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
+            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill) } else { None });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -1709,6 +1719,58 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// The warning that the `glyphs` of a line of type (`over_fill`: strokes over glyphs filled on another
+    /// line, [`TextLine::over_fill`]) are kept as outlines because they show through each other where they
+    /// overlap, which one type object can't draw. With text knockout off each composites with those below it
+    /// (ISO 32000-1, 9.3.8), but not straight in a knockout group of the file, where each replaces them. The
+    /// strokes of an operator that fills too go with its fills: as outlines when those are kept so, else as
+    /// type, with a warning when they overlap or that can't be told, because each would show the fill of its
+    /// own glyph if they came in as outlines alone. The fills were compared when their own line ended.
+    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool) -> Option<&'static str> {
+        let text = glyphs.iter().map(|g| g.text).find(|t| t.knockout != TextKnockout::On)?;
+        if self.open_groups.draws_elements() {
+            return None;
+        }
+        let with_fills = over_fill && text.fill_stroke && text.knockout == TextKnockout::Off;
+        if with_fills && glyphs.iter().any(|g| self.glyphs.filled_apart(g).is_some()) {
+            return Some(OVERLAPPING_GLYPHS_NOTE);
+        }
+        let note = match paint_over_each_other(glyphs, with_fills, &mut self.overlap_work_left) {
+            Some(false) => return None,
+            Some(true) => OVERLAPPING_GLYPHS_NOTE,
+            None => UNTOLD_OVERLAPS_NOTE,
+        };
+        if !self.composites_apart(text.knockout) {
+            return None;
+        }
+        if with_fills {
+            self.warn(STROKES_KNOCK_OUT);
+            return None;
+        }
+        Some(note)
+    }
+
+    /// Keep glyph `g`, drawn now with text knockout off, as an outline of its own, which no glyph after it
+    /// joins. The stroke of an operator that fills too goes in one element with the fill of its glyph: the
+    /// two are a knockout group whatever the text knockout (ISO 32000-1, 11.7.4.4).
+    fn outline_apart(&mut self, g: GlyphRun) {
+        if !g.text.fill_stroke {
+            self.push_apart(g);
+            return;
+        }
+        let has_room = self.glyphs.has_room(&g, true, self.objects_left);
+        match self.glyphs.filled_apart(&g) {
+            Some(at) if has_room => self.glyphs.stroke_apart(at, g),
+            _ => {
+                if !has_room && self.objects_left > 0 {
+                    self.warn(GLYPHS_PARTED);
+                }
+                self.start_glyphs(g, true);
+            }
+        }
+        self.glyphs.close();
+    }
+
     /// Write glyph outline `g` as a path that no other glyph joins, under a soft mask of its own.
     fn push_apart(&mut self, g: GlyphRun) {
         self.write_glyphs();
@@ -1722,12 +1784,13 @@ impl<'p> Builder<'p> {
     /// Keep glyph `g`, drawn now, as an outline. It goes in one element with the glyphs kept before
     /// it when it is drawn as the last of them is, when it is of their text object, or when it
     /// strokes one of them.
-    pub(super) fn outline_glyph(&mut self, g: GlyphRun) {
+    pub(super) fn outline_glyph(&mut self, mut g: GlyphRun) {
+        self.glyphs.match_fill_text(&mut g);
         if g.path.elements().is_empty() {
             return;
         }
         if self.composites_apart(g.text.knockout) {
-            self.push_apart(g);
+            self.outline_apart(g);
             return;
         }
         let composites = self.composites(g.opacity);
@@ -1783,7 +1846,7 @@ impl<'p> Builder<'p> {
         let mut started = false;
         for g in glyphs {
             if self.composites_apart(g.text.knockout) {
-                self.push_apart(g);
+                self.outline_apart(g);
                 started = false;
                 continue;
             }
