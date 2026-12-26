@@ -17295,6 +17295,28 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
             assert_eq!((!warned(writer::BLENDS), blends_in(&back).len() == 1), (live, live), "blend from {from:?} in {mode:?}: {:?}", out.warnings);
             assert_eq!((!warned(writer::MESHES), holds_a_mesh(&back)), (live, live), "mesh from {from:?} in {mode:?}: {:?}", out.warnings);
         }
+        // Two such blends as the key objects of another, or in groups that are: the steps of the outer
+        // one hold the inner ones' steps, whose colors decide.
+        for grouped in [false, true] {
+            let mut doc = Document::new(400.0, 400.0);
+            let steps = |n: u32| BlendSpec { spacing: BlendSpacing::Steps(n), ..BlendSpec::default() };
+            let mut keys: Vec<Arc<Node>> = vec![];
+            for x in [20.0, 220.0] {
+                let squares = vec![key_square(&mut doc, x, 20.0, 10.0, from), key_square(&mut doc, x + 60.0, 20.0, 10.0, to)];
+                let inner = Arc::new(blend_of(&mut doc, squares, steps(3)));
+                keys.push(if grouped { Arc::new(Node::group(doc.alloc_id(), vec![inner])) } else { inner });
+            }
+            let blend = blend_of(&mut doc, keys, steps(1));
+            put(&mut doc, blend);
+            for (mode, live) in [(ColorMode::Rgb, true), (ColorMode::Cmyk, live)] {
+                doc.color_mode = mode;
+                let out = export_ai_editing(&doc, &opts()).unwrap();
+                let warned = out.warnings.iter().any(|w| w == writer::BLENDS);
+                let mut blends = 0;
+                read_back(&doc).walk(|n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+                assert_eq!((!warned, blends), (live, if live { 3 } else { 0 }), "grouped: {grouped}, from {from:?} in {mode:?}: {:?}", out.warnings);
+            }
+        }
     }
 
     let mut spec = sample::spec(GraphKind::Line);

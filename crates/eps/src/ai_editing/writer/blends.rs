@@ -156,8 +156,8 @@ impl Writer<'_> {
         let given = keys;
         let mut inner = HashMap::new();
         let mut keys: Vec<Arc<Node>> = given.iter().map(|k| self.colors_as_written(type_as_read(k))).collect();
-        for k in keys.iter_mut().filter(|k| holds_blend(k)) {
-            self.plan_inner_blends(k, &mut inner)?;
+        for (k, given) in keys.iter_mut().zip(given).filter(|(k, _)| holds_blend(k)) {
+            self.plan_inner_blends(k, given, &mut inner)?;
         }
         let nested = !inner.is_empty();
         let keys = &keys;
@@ -212,17 +212,27 @@ impl Writer<'_> {
         }
         // Each step holds a copy of the blends in the key it is nearer to, moved and scaled. The
         // copies are counted against the budget before they are made, and their steps, by what is in
-        // them as the reader counts them, once per orientation, before any is laid out. Every copy is
-        // to come back with as many steps.
+        // them as the reader counts them, in each orientation, before any is laid out: a turned copy
+        // can have another number of steps. Every copy is to come back with as many steps as it is drawn
+        // with.
         if nested {
-            let cost = laid_cost(keys, objects, 0, self.blend_budget)?;
-            let laid = blend_expand(given, spec);
-            let inner = nested_cost(&laid, self.blend_budget.saturating_sub(cost))?;
-            if cost.saturating_add(inner.saturating_mul(2)) > self.blend_budget {
-                return None;
+            let mut cost = laid_cost(keys, objects, 0, self.blend_budget)?;
+            for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+                let read = blend_expand(keys, &BlendSpec { orientation, ..written.clone() });
+                cost = cost.saturating_add(nested_cost(&read, self.blend_budget.saturating_sub(cost))?);
             }
             let by = growth(given);
-            if !laid.iter().all(|s| copies_read_back(s, by)) {
+            let settled = |orientation| blend_expand(given, &BlendSpec { orientation, ..spec.clone() }).iter().all(|s| copies_read_back(s, by));
+            if !settled(spec.orientation) {
+                return None;
+            }
+            // The reader only counts the steps in the other orientation. Rounding can add one to a blend
+            // there, which matters when the budget has less than twice the room.
+            let other = match spec.orientation {
+                BlendOrientation::AlignToPage => BlendOrientation::AlignToPath,
+                BlendOrientation::AlignToPath => BlendOrientation::AlignToPage,
+            };
+            if cost.saturating_mul(2) > self.blend_budget && !settled(other) {
                 return None;
             }
         }
@@ -276,17 +286,22 @@ impl Writer<'_> {
     /// the reader makes of it. `None` when one can't be written live, or holds type: the reader keeps
     /// the drawn steps of a blend that waits for its type in another blend's key object. `None` too
     /// when two have the same id, as the plans are kept by it.
-    fn plan_inner_blends(&mut self, k: &mut Arc<Node>, inner: &mut HashMap<NodeId, LiveBlend>) -> Option<()> {
+    ///
+    /// `given` is the key object in the document, whose colors the drawn steps are mixed from. The
+    /// blends in it are planned, not those in `k`, whose colors are in the document's color model
+    /// already and can mix to other steps.
+    fn plan_inner_blends(&mut self, k: &mut Arc<Node>, given: &Node, inner: &mut HashMap<NodeId, LiveBlend>) -> Option<()> {
         if matches!(k.kind, NodeKind::Blend { .. }) {
             if holds_type(k) {
                 return None;
             }
-            let plan = self.plan_blend(k)?;
+            let plan = self.plan_blend(given)?;
             Arc::make_mut(k).kind = plan.read.clone();
             return inner.insert(k.id, plan).is_none().then_some(());
         }
-        for c in Arc::make_mut(k).children_mut().into_iter().flatten().filter(|c| holds_blend(c)) {
-            self.plan_inner_blends(c, inner)?;
+        let members = Arc::make_mut(k).children_mut().into_iter().flatten().zip(given.children().into_iter().flatten());
+        for (c, given) in members.filter(|(c, _)| holds_blend(c)) {
+            self.plan_inner_blends(c, given, inner)?;
         }
         Some(())
     }
@@ -664,6 +679,8 @@ fn plain_key(k: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Point, SubPath};
+
     use super::*;
     use crate::import::blend_work;
 
@@ -687,6 +704,36 @@ mod tests {
         });
         let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: steps(3) });
         for (room, live, left, laid) in [(319, true, 0, 2 * 2 * 6 + 2 * (5 + 5 * 4)), (318, false, 318, 2 * 2 * 6)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::FLIP_Y, (0.0, 0.0));
+            w.unbaked_blends.insert(blend.id);
+            w.blend_budget = room;
+            let before = blend_work().0;
+            assert_eq!(w.live_blend(&blend).is_some(), live, "room for {room}");
+            assert_eq!((w.blend_budget, blend_work().0 - before), (left, laid), "room for {room}");
+        }
+    }
+
+    /// The inner steps count as many in each orientation as the reader lays out in it. The key objects
+    /// are Smooth Color blends of two squares above each other, three inner steps each, and one where the
+    /// spine's bend turns them 45 degrees: 15 inner steps aligned to the page and nine aligned to the
+    /// path, after ten objects for the two inner blends' layouts each and ten for the outer one's. Twice
+    /// the 15 would not fit in the room for 54. With room for one fewer it isn't written live.
+    #[test]
+    fn the_inner_steps_of_each_orientation_count_as_the_reader_lays_them_out() {
+        let mut doc = Document::new(400.0, 300.0);
+        let centers = [Point::new(60.0, 80.0), Point::new(260.0, 180.0)];
+        let keys = centers.map(|at| {
+            let squares = [-40.0, 40.0].map(|by| {
+                let path = craft_geom::shapes::rectangle(kurbo::Rect::from_center_size(at + (0.0, by), (20.0, 20.0)));
+                Arc::new(Node::path(doc.alloc_id(), path, Default::default()))
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() });
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Blend { children: squares.to_vec(), spec }))
+        });
+        let spine = PathData::single(SubPath::polyline(&[centers[0], Point::new(160.0, 80.0), centers[1]], false));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), spine: Some(spine), key_anchors: vec![0, 2], ..BlendSpec::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        for (room, live, left, laid) in [(54, true, 0, 54), (53, false, 53, 20)] {
             let mut w = Writer::new(&doc, kurbo::Affine::FLIP_Y, (0.0, 0.0));
             w.unbaked_blends.insert(blend.id);
             w.blend_budget = room;

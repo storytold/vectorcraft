@@ -265,18 +265,13 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // for both layouts before any of them is laid out, as a turned step can hold another number of
     // them. A blend without room for those of both takes nothing for them.
     let mut inner = 0;
-    for (orientation, times) in [(BlendOrientation::AlignToPage, 2), (BlendOrientation::AlignToPath, 1)] {
+    for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
         let spec = BlendSpec { orientation, ..spec.clone() };
         let mut laid = blend_expand(&keys, &spec);
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
         if nested {
-            let left = budget.saturating_sub(inner);
-            let cost = nested_cost(&laid, left)?;
-            if cost.saturating_mul(times) > left {
-                return None;
-            }
-            inner += cost;
+            inner += nested_cost(&laid, budget.saturating_sub(inner))?;
         }
         layouts.push((spec, laid));
     }
@@ -2161,15 +2156,15 @@ mod tests {
 
     /// The steps of the blends in each step of a blend count against the budget before any is laid
     /// out: five objects with four steps in each, in two layouts, take 50. With less, the blend isn't
-    /// made live: with room for fewer than the ten objects nothing is laid out, and with room for fewer
-    /// than the 40 inner steps of both layouts only the five objects of the first are, and no inner
-    /// step is taken from the budget.
+    /// made live: with room for fewer than the ten objects nothing is laid out, with room for fewer than
+    /// the 40 inner steps of both layouts only the five objects of each are, and with room for fewer than
+    /// the 20 of the first only its five are. No inner step is taken from the budget.
     #[test]
     fn the_steps_of_nested_blends_count_before_they_are_laid_out() {
         let (edit, drawn, roles) = two_blend_keys(None);
         assert_eq!(drawn.children().unwrap().iter().map(|c| c.children().map(Vec::len)).collect::<Vec<_>>(), [Some(6); 5]);
         let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-        for (room, live, left, laid) in [(50, true, 0, 50), (49, false, 39, 5), (29, false, 19, 5), (9, false, 9, 0)] {
+        for (room, live, left, laid) in [(50, true, 0, 50), (49, false, 39, 10), (29, false, 19, 5), (9, false, 9, 0)] {
             let (mut budget, before) = (room, blend_work().0);
             let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
             assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
@@ -2178,52 +2173,57 @@ mod tests {
     }
 
     /// The inner steps of both layouts are counted before any is taken from the budget, also where a
-    /// turned step holds more of them. The key objects are Smooth Color blends of two diamonds a
-    /// diagonal apart: one inner step each, and three when the spine's bend turns them 45 degrees into
-    /// squares above each other. Aligned to the page the five objects hold five inner steps, and
-    /// aligned to the path, which turns three of them, eleven. With room for one fewer, no inner step is
-    /// laid out or taken from the budget.
+    /// turned step holds more or fewer of them. The key objects are Smooth Color blends of two diamonds
+    /// a diagonal apart: one inner step each, and three when they are turned 45 degrees into squares above
+    /// each other. The spine's bend turns three of the five objects aligned to the path by that much. From
+    /// level key objects, the layout aligned to the page holds five inner steps and the other eleven; from
+    /// turned ones, 15 and nine. With room for one fewer, no inner step is laid out or taken from the
+    /// budget.
     #[test]
     fn the_inner_steps_of_both_orientations_count_before_any_is_taken() {
         let centers = [Point::new(40.0, 50.0), Point::new(240.0, 150.0)];
-        let inner = |id: u64, at: Point| {
-            let keys = [(0, -30.0), (1, 30.0)].map(|(i, by)| {
-                let c = at + kurbo::Vec2::new(by, by);
-                let corners = [(14.0, 0.0), (0.0, 14.0), (-14.0, 0.0), (0.0, -14.0)].map(|(x, y)| c + kurbo::Vec2::new(x, y));
-                let path = PathData::single(SubPath::polyline(&corners, true));
-                Arc::new(Node::path(NodeId(id * 100 + i), path, Default::default()))
-            });
-            let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
-            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
-        };
-        let keys = vec![inner(1, centers[0]), inner(2, centers[1])];
-        let spine = PathData::single(SubPath::polyline(&[centers[0], Point::new(140.0, 50.0), centers[1]], false));
-        let laid = |orientation: BlendOrientation| {
-            let spec = BlendSpec {
-                spacing: BlendSpacing::Steps(3),
-                orientation,
-                spine: Some(spine.clone()),
-                key_anchors: vec![0, 2],
-                ..BlendSpec::default()
+        for (degrees, counts, room) in [(0.0_f64, [5, 11], 26), (45.0, [15, 9], 34)] {
+            let turn = kurbo::Affine::rotate(degrees.to_radians());
+            let inner = |id: u64, at: Point| {
+                let keys = [(0, -30.0), (1, 30.0)].map(|(i, by)| {
+                    let corners = [(14.0, 0.0), (0.0, 14.0), (-14.0, 0.0), (0.0, -14.0)];
+                    let corners = corners.map(|(x, y)| at + (turn * Point::new(by + x, by + y)).to_vec2());
+                    let path = PathData::single(SubPath::polyline(&corners, true));
+                    Arc::new(Node::path(NodeId(id * 100 + i), path, Default::default()))
+                });
+                let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+                Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
             };
-            blend_expand(&keys, &spec)
-        };
-        let mut steps = laid(BlendOrientation::AlignToPage);
-        let counts = [&steps, &laid(BlendOrientation::AlignToPath)].map(|l| nested_cost(l, usize::MAX));
-        assert_eq!(counts, [Some(5), Some(11)]);
-        steps.iter_mut().for_each(draw_blends);
-        let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps.into_iter().map(Arc::new).collect(), clip: false });
-        let mut parts = keys;
-        parts.push(Arc::new(Node::path(NodeId(3), spine, Default::default())));
-        let edit = Node::new(NodeId(10), NodeKind::Group { children: parts, clip: false });
-        let (_, _, roles) = two_keys();
-        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-        // Ten objects for the two layouts of five, then the inner steps.
-        for (room, live, left, laid) in [(26, true, 0, 26), (25, false, 15, 10)] {
-            let (mut budget, before) = (room, blend_work().0);
-            let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
-            assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
-            assert_eq!((budget, blend_work().0 - before), (left, laid), "room for {room}");
+            let keys = vec![inner(1, centers[0]), inner(2, centers[1])];
+            let spine = PathData::single(SubPath::polyline(&[centers[0], Point::new(140.0, 50.0), centers[1]], false));
+            let laid = |orientation: BlendOrientation| {
+                let spec = BlendSpec {
+                    spacing: BlendSpacing::Steps(3),
+                    orientation,
+                    spine: Some(spine.clone()),
+                    key_anchors: vec![0, 2],
+                    ..BlendSpec::default()
+                };
+                blend_expand(&keys, &spec)
+            };
+            let mut steps = laid(BlendOrientation::AlignToPage);
+            let counted = [&steps, &laid(BlendOrientation::AlignToPath)].map(|l| nested_cost(l, usize::MAX));
+            assert_eq!(counted, counts.map(Some), "{degrees} degrees");
+            steps.iter_mut().for_each(draw_blends);
+            let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps.into_iter().map(Arc::new).collect(), clip: false });
+            let mut parts = keys;
+            parts.push(Arc::new(Node::path(NodeId(3), spine, Default::default())));
+            let edit = Node::new(NodeId(10), NodeKind::Group { children: parts, clip: false });
+            let (_, _, roles) = two_keys();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            // Ten objects for the two layouts of five, then the inner steps.
+            for (room, live, left, laid) in [(room, true, 0, room), (room - 1, false, room - 11, 10)] {
+                let what = format!("{degrees} degrees, room for {room}");
+                let (mut budget, before) = (room, blend_work().0);
+                let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
+                assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "{what}");
+                assert_eq!((budget, blend_work().0 - before), (left, laid), "{what}");
+            }
         }
     }
 
@@ -2236,7 +2236,7 @@ mod tests {
     fn the_steps_of_nested_blends_count_by_what_is_in_them() {
         let (edit, drawn, roles) = two_blend_keys(Some(40));
         let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-        for (room, live, left, laid) in [(295, true, 0, 50), (294, false, 195, 5), (196, false, 97, 5), (98, false, 98, 0)] {
+        for (room, live, left, laid) in [(295, true, 0, 50), (294, false, 195, 10), (196, false, 97, 5), (98, false, 98, 0)] {
             let (mut budget, before) = (room, blend_work().0);
             let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
             assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
@@ -3355,7 +3355,7 @@ mod tests {
             Node::new(NodeId(901), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() })
         }
         type Change = fn(&mut Node);
-        let cases: [(&str, bool, Change); 17] = [
+        let cases: [(&str, bool, Change); _] = [
             ("in solid colors", true, |_| {}),
             ("a gradient fill", false, |n| style(n).fill = many_stops(2, 0.0, false)),
             ("a pattern fill", false, |n| style(n).fill = pattern()),
