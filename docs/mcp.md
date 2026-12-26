@@ -10225,7 +10225,8 @@ already walks Image Trace. Short agent entry points:
   `file.package`, and of an Export for Screens that was prepared before it. A save that gives the document a file
   leaves out the step of a waiting Export for Screens, `assets.export`, `assets.export3D` or `file.package`, and of
   a PDF export with the page information mark (`pageInfo`). An asset export that writes both 3D and picture files
-  records its `assets.export3D` and `assets.export` steps together: when one of them is left out, so is the other.
+  records its `assets.export3D` and `assets.export` (`document.exportForScreens` from Export for Screens) steps
+  together: when one of them is left out, for a PDF password too, so is the other.
   While an action records, Background Save and Background Export do not apply. With the destination and options
   chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
   in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
@@ -22011,8 +22012,10 @@ in One Folder. Its `openLocation: true|false`
 is Open Location after Export, kept in `document.exportSettings` (not in presets). The panel menu's Create Sub-folders and
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
-settings. `document.exportForScreens {assets: [id…]}` does the same with its own params
-(the dialog's Assets tab). An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
+settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the
+same with its own params, for picture assets: it refuses the id of a 3D asset. The dialog's Assets tab runs it for the
+checked picture assets and `assets.export3D` for the checked 3D assets, so a caller that exports both kinds runs both
+commands. An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
 renderer measures for what the art draws, its effects included. In the panel, Export Settings takes at most half the
 panel's height and scrolls on its own, so every format row can be reached in a short panel while Export and the footer
 bar stay in place.
@@ -22039,6 +22042,14 @@ left. A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default
 when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
 `assets.set3DFormat {assets, format}` sets it (an undo step only when the format changes). `assets.list` gives each
 asset's `format3D` (null for a picture asset).
+
+The Assets tab of Export for Screens lists the 3D assets with the others, marked 3D with their mesh format. Its OK
+writes the checked ones as mesh files, and its file total counts them. On the desktop they go into the export folder
+itself, beside the pictures. On the web the mesh files download first and then the pictures, each group as one ZIP when
+it holds several files (the pictures' ZIP gets a `Pictures-` prefix when both would have one name); when either group
+cannot be made, nothing downloads. The prefix, filename pattern, sub-folders and format rows apply to the pictures. While only 3D assets are checked, these settings and Format Settings are off, and
+OK runs `assets.export3D` alone; on the desktop `document.exportSettings` then remembers the folder and Open Location
+and keeps its other settings. `document.exportForScreens` refuses a 3D asset in its `assets`.
 
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:
 `.usda`, `.usdz`, `.gltf` (glTF 2.0, its buffer embedded) or `.obj` with its `.mtl` (whitespace and `#` in an OBJ's

@@ -130,7 +130,8 @@ pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
 pub(crate) use mesh3d::{
-    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures,
+    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget, TextureReads, image_maps, may_match_larger, mesh_file_names, mesh_files_in,
+    textures,
 };
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]

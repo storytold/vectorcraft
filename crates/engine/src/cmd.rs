@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names};
+pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
