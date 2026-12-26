@@ -1574,7 +1574,7 @@ fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     if hidden && shown.is_none() && !stroke_paints(cx, id, p, (&pd, si, seg, at)) {
         return None;
     }
-    let (si, seg, t) = shown.unwrap_or((si, seg, t));
+    let (si, seg, t) = shown.map_or((si, seg, t), |(si, seg, t, _)| (si, seg, t));
     let sp = pd.subpaths.get(si)?;
     let n = sp.anchors.len();
     let (i0, i1) = (seg.checked_rem(n)?, (seg + 1).checked_rem(n)?);
