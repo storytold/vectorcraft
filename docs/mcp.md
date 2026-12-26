@@ -18624,7 +18624,7 @@ with the defaults.
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
   [Normal Character Style] take the new definitions. Linked objects whose look differs from the old definition keep
-  their look and lose the link. Text in the other character styles takes profile attributes that its character style
+  their look, and lose the link only when the profile changes the Default Graphic Style. Text in the other character styles takes profile attributes that its character style
   and its paragraph's style leave unset, where the text's own value matches the value given by its old styles. Text in
   [Normal Character Style] likewise keeps, as its overrides, the values that differ from what its old styles gave. Text
   whose font changes does not keep its own font version, PostScript name or `fontAxes`. If the old styles set no
