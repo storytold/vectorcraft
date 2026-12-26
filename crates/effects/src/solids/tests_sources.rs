@@ -1558,6 +1558,30 @@ fn flat_art_on_planes_shares_one_limit() {
     assert_eq!(none, [1, 1, 1]);
 }
 
+/// The linked opacity mask of a symbol instance in flat art goes on the plane with the instance. An
+/// unlinked one stays on the page.
+#[test]
+fn the_linked_mask_of_an_instance_goes_on_the_plane_with_it() {
+    let d = document();
+    let mask_box = |linked: bool| {
+        let mut nested = instance(51, "Box", Affine::IDENTITY);
+        nested.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(rect(52, 0.0, 0.0, 100.0, 100.0, 0.0), true) }));
+        let mut n = Node::group(NodeId(50), vec![Arc::new(nested)]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]])));
+        let art = crate::reshape::flat_art_drawn(Some(&d), &Node::group(NodeId(49), vec![Arc::new(n)])).unwrap();
+        let mut boxes = vec![];
+        art.walk(&mut |c| boxes.extend(c.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds())));
+        let [mask] = boxes[..] else { panic!("one mask: {boxes:?}") };
+        mask
+    };
+    // The plane divides 100 by 1.5.
+    let linked = mask_box(true);
+    assert!((linked.x1 - 100.0 / 1.5).abs() < 0.05, "{linked:?}");
+    let unlinked = mask_box(false);
+    assert!((unlinked.x1 - 100.0).abs() < 1e-6, "{unlinked:?}");
+}
+
 /// The characters of type in a linked opacity mask, also in a mask of that mask and in the copies of a
 /// Repeat, are counted before the plane outlines them: without room for them, they take nothing from the
 /// limit. Type in an unlinked mask stays type.

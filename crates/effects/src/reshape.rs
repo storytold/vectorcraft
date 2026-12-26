@@ -3255,7 +3255,7 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
         let room = |typed: usize| live::reserve_placement_work(|| typed);
         let outlined = |m: &Node| if fits() { as_mask_art(|| outlined_unreserved(doc, m, Some(&room))) } else { m.clone() };
         linking_design_masks(n, Some(&h), &outlined, |art| project_art(art, &h, false, None));
-        project_instances(n, &h, &|_| {});
+        project_instances_with_masks(n, &h, &outlined);
         Some(n.count_with_masks())
     };
     let drawn = live::charging_unreserved(draw, |made| made.map_or(0, |made| made.saturating_sub(before)));
@@ -4744,7 +4744,7 @@ pub(crate) fn transform_items_on_plane(art: &mut Node, n: &Node, doc: Option<&Do
 pub(crate) fn project_onto_plane(art: &mut Node, n: &Node, doc: Option<&Document>) {
     if let Some(h) = n.projection() {
         project_leaves(art, &h, doc);
-        project_instances(art, &h, &|_| {});
+        project_instances_with_masks(art, &h, &|m| outlined_mask_art(doc, m, None));
     }
 }
 
@@ -5759,6 +5759,17 @@ fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn F
             project_instances(Arc::make_mut(c), h, projected);
         }
     }
+}
+
+/// [`project_instances`], with the linked opacity mask of each instance that moves drawn through `h` as
+/// well, its art as `outlined` gives it. An unlinked mask stays where it is.
+fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlined: &dyn Fn(&Node) -> Node) {
+    project_instances(n, h, &|symbol| {
+        if let Some(m) = symbol.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+            m.art = Arc::new(outlined(&m.art));
+            project_placed_mask(symbol, h, None);
+        }
+    });
 }
 
 /// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches
