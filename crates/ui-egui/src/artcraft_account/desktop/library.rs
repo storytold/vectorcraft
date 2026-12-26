@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
 use vectorcraft_engine::cmd::place::PlaceRead;
 
-use super::{News, Runtime, Who, ask_sign_in, by_person, host, open_website, read_anew, read_if_due, start_reading};
+use super::{News, Runtime, Who, act_from_panel, by_person, host, read_anew, read_if_due, start_reading};
 use crate::artcraft_account::PAGE;
 use crate::panels::ARTCRAFT_LIBRARY_ID;
 use crate::placing::{Insertion, Placed};
@@ -604,7 +604,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let back = focused && !std::mem::replace(&mut shelf.focused, focused);
     read_if_due(app, &ctx, opened || back);
     load_first(app, &ctx);
-    let document_open = app.session.active().is_some();
+    let (document_open, can_generate) = (app.session.active().is_some(), crate::artcraft_generate::listed(app));
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
         let unread = runtime.unread;
@@ -614,7 +614,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let shelf = &mut runtime.library;
-    shelf.view.document_open = document_open;
+    (shelf.view.document_open, shelf.view.can_generate) = (document_open, can_generate);
     let action = LibraryPanel::new(crate::os_window::name(), account, &shelf.view, &mut shelf.state, &mut runtime.notices).show(ui);
     if !by_person(app) {
         return;
@@ -824,7 +824,11 @@ fn act(app: &mut VectorcraftApp, ctx: &Context, action: LibraryAction) {
             runtime.library.view.placing = LibraryPlacing::No;
         }
         LibraryAction::OpenLibrary => app.open_url(Address::Library.address()),
-        // The panel offers it only in an app that can make pictures.
+        LibraryAction::OpenGenerate => {
+            if let Err(error) = crate::panel_docking::reveal_tool_panel(app, crate::artcraft_generate::ID) {
+                app.status(error);
+            }
+        }
         _ => {}
     }
 }
@@ -832,12 +836,9 @@ fn act(app: &mut VectorcraftApp, ctx: &Context, action: LibraryAction) {
 /// Does what the person asked for about the account. The page in Preferences has the dialogs for it.
 fn act_on_account(app: &mut VectorcraftApp, ctx: &Context, action: AccountAction) {
     match action {
-        AccountAction::SignIn => ask_sign_in(app),
-        AccountAction::Refresh | AccountAction::TryAgain if app.artcraft_account.sign_in.is_none() => start_reading(app, ctx, true),
-        AccountAction::Open(page) => open_website(app, page),
-        _ => {
-            prefs_dialog::open(app, Some(PAGE));
-        }
+        // A sign-in is under way, and the page shows how far it is.
+        AccountAction::Refresh | AccountAction::TryAgain if app.artcraft_account.sign_in.is_some() => prefs_dialog::go_to(app, PAGE),
+        action => act_from_panel(app, ctx, action),
     }
 }
 

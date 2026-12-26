@@ -220,6 +220,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::unsaved::pump,
         super::safe_mode::pump,
         crate::updates_ui::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::artcraft_generate::pump,
         super::profile_mismatch::pump,
         crate::recovery::pump,
         super::missing_links::pump,

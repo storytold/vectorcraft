@@ -101,10 +101,12 @@ tempfile = "3"
 # The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
 # The user's font library, read only (`font-marks`, `src/font_library.rs`).
 # The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
+# Pictures made at ArtCraft, with their records on this computer (`src/artcraft_generate/desktop.rs`).
 craft = { workspace = true, features = [
     "dialogs",
     "update",
     "artcraft-account",
+    "artcraft-account-generate",
     "automation-agents",
     "control-agents",
     "font-store-bundled-index",

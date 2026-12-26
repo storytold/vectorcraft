@@ -60,10 +60,13 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 /// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid; Fonts for its tabs, search,
-/// sample controls and the scrolling list; ArtCraft Library for its folder list, footer and the scrolling pictures.
+/// sample controls and the scrolling list; ArtCraft Library for its folder list, footer and the scrolling pictures;
+/// Generate Image for its scrolling settings and its footer.
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
-/// The initial Glyphs, Fonts or ArtCraft Library group and icon flyout height, before the user resizes it.
+/// The initial height of a [`BROWSERS`] group and icon flyout, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
+/// The panels with a scrolling list or form between fixed parts, which need [`GLYPHS_MIN_HEIGHT`].
+const BROWSERS: [&str; 4] = ["glyphs", crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID, crate::artcraft_generate::ID];
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -923,6 +926,9 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
     if let Some(id) = crate::panels::plugin_panel::parse(panel) {
         crate::panels::plugin_panel::check_panel_plugin(id)?;
     }
+    if panel == crate::artcraft_generate::ID && !crate::artcraft_generate::listed(app) {
+        return Err("Generate Image needs Use ArtCraft in This App, on Preferences › ArtCraft Account".into());
+    }
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
     }
@@ -1542,8 +1548,12 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     run(app, actions, reveal)
 }
 
+/// The panels of the ArtCraft account, which open as tabs of one group. They are in no [`ICON_PANEL_GROUPS`] row, so the
+/// column of icons does not start with them.
+const ARTCRAFT_PANELS: &[&str] = &[crate::panels::ARTCRAFT_LIBRARY_ID, crate::artcraft_generate::ID];
+
 /// The actions that show `panel`, which is not in the layout: back where it was when it is hidden,
-/// else beside the first of its [`ICON_PANEL_GROUPS`] row that is placed, else where the dock
+/// else beside the first of its [`ICON_PANEL_GROUPS`] row or of [`ARTCRAFT_PANELS`] that is placed, else where the dock
 /// opens a panel when the command `docks` it, else floating: at `remembered`, where it last floated, when given, else
 /// a cascade step from the window floated last.
 fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str, docks: bool, remembered: Option<egui::Rect>) -> Vec<Action<String>> {
@@ -1556,6 +1566,7 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
     }
     let mate = ICON_PANEL_GROUPS
         .iter()
+        .chain(&[ARTCRAFT_PANELS])
         .find(|row| row.contains(&panel))
         .and_then(|row| row.iter().find(|p| **p != panel && layout.contains(&(**p).to_owned())));
     match (mate, docks) {
@@ -1785,6 +1796,8 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // object's Object page, whose longer sliders sit under their labels at this width, down to the Export 3D Object
         // button. A shorter dock area caps the window at its height, and the panel scrolls.
         crate::panels::three_d::ID => egui::vec2(310.0, 900.0),
+        // Tall enough to show the settings, a few recent pictures and Generate, which stays at the panel's end.
+        crate::artcraft_generate::ID => egui::vec2(300.0, 640.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
@@ -1923,7 +1936,7 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let browser = ["glyphs", crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID].contains(&panel.as_str());
+        let browser = BROWSERS.contains(&panel.as_str());
         let height = if browser {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {
@@ -1938,8 +1951,9 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
-        // The Fonts and ArtCraft Library panels pad their own parts and draw their rules to the group's edges.
-        let pads_itself = [crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID].contains(&panel.as_str());
+        // The Fonts, ArtCraft Library and Generate Image panels pad their own parts and draw their rules to the group's
+        // edges.
+        let pads_itself = browser && panel != "glyphs";
         let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
