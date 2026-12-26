@@ -153,7 +153,7 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
         let named = !r.name.trim().is_empty();
         let name = match named {
             true => r.name.clone(),
-            false if nodes.iter().any(|id| doc.node(*id).is_some()) => doc.next_asset_name(),
+            false if nodes.iter().any(|id| there.contains_key(id)) => doc.next_asset_name(),
             false => {
                 unnamed.push(doc.assets.len());
                 String::new()
@@ -222,7 +222,8 @@ mod tests {
     }
 
     /// The assets' objects are looked up in one walk of the document, however many of their ids name
-    /// objects that aren't on its layers. An object that waits for its envelope is still held.
+    /// objects that aren't on its layers. An object that waits for its envelope is still held, in an
+    /// unnamed asset too.
     #[test]
     fn asset_ids_that_are_not_on_the_layers_take_one_walk() {
         let mut doc = Document::new(100.0, 100.0);
@@ -236,8 +237,9 @@ mod tests {
         let gone: Vec<NodeId> = (0..20).map(|_| doc.alloc_id()).collect();
         let waiting = doc.alloc_id();
         let record = |key: &str, arts: &[u64]| Record { key: key.into(), name: key.into(), arts: arts.to_vec() };
+        let unnamed = Record { name: String::new(), ..record("4", &[2, 3]) };
         let found = Assets {
-            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1])],
+            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1]), unnamed],
             listed: HashSet::from([1, 2, 3]),
             ids: HashMap::from([(1, there.clone()), (2, gone), (3, vec![waiting])]),
             tagged: 24,
@@ -248,6 +250,6 @@ mod tests {
         assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
         let members: Vec<(&str, &[NodeId])> = doc.assets.iter().map(|a| (a.name.as_str(), a.nodes.as_slice())).collect();
         let (all, turned) = ([&there[..], &[waiting][..]].concat(), [&[waiting][..], &there[..]].concat());
-        assert_eq!(members, [("1", &all[..]), ("3", &turned[..])]);
+        assert_eq!(members, [("1", &all[..]), ("3", &turned[..]), ("Asset 1", &[waiting][..])]);
     }
 }
