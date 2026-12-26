@@ -440,6 +440,20 @@ fn an_object_on_a_path_is_refused() {
     assert!(s.execute(ADD, &json!({"characters": "A", "ids": [group["id"]]})).is_ok(), "the whole group is loose art");
 }
 
+/// Global Edit would move the similar objects as well.
+#[test]
+fn global_edit_is_stopped_first() {
+    let mut s = session(600., 400.);
+    let square = rectangle(&mut s, 0., 0., 100., 100.);
+    rectangle(&mut s, 300., 0., 100., 100.);
+    select(&mut s, &[square]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["active"], json!(true));
+    let p = json!({"characters": "A", "ids": [square]});
+    refused(&mut s, &p, "Stop Global Edit first.");
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    s.execute(ADD, &p).unwrap();
+}
+
 /// The new characters are checked with the saved font features, and features that can't be read leave a warning.
 #[test]
 fn the_new_characters_are_checked_with_the_saved_font_features() {
@@ -449,6 +463,7 @@ fn the_new_characters_are_checked_with_the_saved_font_features() {
         (json!({"weightMasters": 1}), None, Some("weightMasters must be text.")),
         // Z has no artboard, so the weight masters are not compared.
         (json!({"weightMasters": "A=Z"}), None, Some("Z")),
+        (json!({"variationSequences": [{"base": "A", "selector": "\u{FE00}", "glyph": "A.alt"}]}), None, Some("A.alt")),
     ] {
         let mut s = session(600., 400.);
         s.edit("Font settings", |d, _| {

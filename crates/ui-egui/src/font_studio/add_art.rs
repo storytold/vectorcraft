@@ -445,9 +445,9 @@ fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
     let count = characters.len().to_string();
     let mut unfinished: Vec<&str> = made["issues"].as_array().into_iter().flatten().filter_map(|issue| issue["character"].as_str()).collect();
     unfinished.dedup();
-    // Issues say that the characters were checked, though a check of the font settings may not have run.
+    let warning = made["warning"].as_str();
     if unfinished.is_empty()
-        && let Some(warning) = made["warning"].as_str()
+        && let Some(warning) = warning
     {
         return Ok(crate::i18n::fmt(
             tl!("Characters added: {count}. They could not be checked: {reason}"),
@@ -459,7 +459,9 @@ fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
     }
     let unfinished = unfinished.join(" ");
     let said = tl!("Characters added: {count}. Check their outlines before you export: {characters}");
-    Ok(crate::i18n::fmt(said, &[("count", &count), ("characters", &unfinished)]))
+    let said = crate::i18n::fmt(said, &[("count", &count), ("characters", &unfinished)]);
+    // Characters with issues were checked, though an error in the font settings can keep a part of the check from running.
+    Ok(warning.map_or_else(|| said.clone(), |warning| format!("{said}. {warning}")))
 }
 
 #[cfg(test)]

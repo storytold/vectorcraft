@@ -49,7 +49,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Add Selection as Characters",
             [],
             None,
-            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, or the font uses a saved character sequence → {characters: [{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
+            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, Global Edit is active, or the font uses a saved character sequence → {characters:[{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
             has_doc,
             add_command
         ),
@@ -137,8 +137,8 @@ fn add_command(session: &mut Session, p: &Value) -> Result<Value> {
         Ok(audit) => {
             let new = |issue: &&Value| issue["character"].as_str().and_then(|ch| ch.parse::<char>().ok()).is_some_and(|ch| characters.contains(&ch));
             result["issues"] = audit["issues"].as_array().into_iter().flatten().filter(new).cloned().collect();
-            // Weight master or component settings that can't be read keep a part of the check from running.
-            if let Some(error) = ["weightError", "componentError"].iter().find_map(|key| audit[*key].as_str()) {
+            // Errors of the saved font features themselves, which keep a part of the check from running.
+            if let Some(error) = ["weightError", "componentError", "variationError"].iter().find_map(|key| audit[*key].as_str()) {
                 result["warning"] = json!(error.replace('\n', " "));
             }
         }
@@ -314,9 +314,14 @@ fn art(session: &Session, p: &Value, cmd: &str) -> Result<Vec<ArtItem>> {
 
 /// The objects `ids`, none inside another one, in reading order. Every one can become a character.
 fn characters_of(session: &Session, ids: Vec<NodeId>, cmd: &str) -> Result<Vec<ArtItem>> {
-    let doc = &session.doc()?.doc;
+    let state = session.doc()?;
+    let doc = &state.doc;
     if ids.is_empty() {
         return Err(bad(cmd, "Select the art to add."));
+    }
+    if state.global_edit.is_some() {
+        // It would move the similar objects as well.
+        return Err(bad(cmd, "Stop Global Edit first."));
     }
     if ids.len() > MAX_ADDED_GLYPH_ARTBOARDS {
         return Err(bad(cmd, "Add at most 1,000 characters at a time."));
