@@ -18,7 +18,7 @@ use vectorcraft_text::{FontDb, FontFace};
 use vectorcraft_trace as tr;
 
 use super::super::Result;
-use super::image::{Ink, InkEdges, MAX_ANCHORS, MAX_PARTS, grouped, kept_parts, other_parts, outlines, reading_order, without_specks};
+use super::image::{Ink, InkEdges, MAX_ANCHORS, MAX_PARTS, Sampled, grouped, kept_parts, other_parts, outlines, reading_order, without_specks};
 use super::{MAX_PIECES, Piece, face_votes, shared_face_matches, touching, traced_painted};
 
 /// The share of its convex hull that a solid shape fills, at least. A bar, a disc and the counters of
@@ -40,7 +40,7 @@ pub(super) struct Groups {
     pub(super) limited: bool,
     /// Whether a part that may be a letter goes on past a crop edge inside the image.
     pub(super) goes_on: bool,
-    /// Whether the area scan assigns this ink the lighter tone in the source image.
+    /// Whether the area scan assigns this ink the lighter tone in the source image, if it separates two tones.
     pub(super) light: Option<bool>,
 }
 
@@ -84,6 +84,11 @@ impl Part {
         let outer = outer.flatten().map(|contour| BezPath::from_vec(contour.to_vec()));
         Self { bounds: path.bounding_box(), outer, path }
     }
+
+    /// Whether it is as high as a letter, at least, and more than a solid shape.
+    fn may_be_letter(&self) -> bool {
+        self.bounds.height() >= LEAST_HEIGHT && !is_solid_shape(&self.path)
+    }
 }
 
 /// Whether `path` has more than one contour.
@@ -93,7 +98,7 @@ fn holed(path: &BezPath) -> bool {
 
 /// A point in the ink of `path`: the middle of its widest stretch halfway down it, or halfway down
 /// its first contour when `path` has no ink there, as between the dots of a colon.
-fn ink_point(path: &BezPath) -> Option<Point> {
+pub(super) fn ink_point(path: &BezPath) -> Option<Point> {
     let halfway = |path: &BezPath| {
         let y = path.bounding_box().center().y;
         let mut xs: Vec<f64> = InkEdges::new(path).crossings(y).collect();
@@ -170,10 +175,39 @@ fn around(parts: &[Part], holders: &[Part], work: &mut usize) -> Result<Option<V
     Ok(Some(out))
 }
 
+/// Whether two or more letters made of `parts` lie directly in one of the parts `grounds`: one that is more
+/// than a solid shape, and another at least half as high, which may be a bar, as an I is. `None` when a
+/// limit leaves that open.
+pub(super) fn has_lettered_ground(parts: Vec<BezPath>, grounds: Vec<BezPath>) -> Result<Option<bool>> {
+    let parts: Vec<Part> = parts.into_iter().map(Part::new).collect();
+    let grounds: Vec<Part> = grounds.into_iter().map(Part::new).collect();
+    let mut work = AROUND_WORK;
+    let Some(held) = around(&parts, &grounds, &mut work)? else { return Ok(None) };
+    let mut by_ground: BTreeMap<usize, Vec<BezPath>> = BTreeMap::new();
+    for (part, ground) in parts.into_iter().zip(held) {
+        if let Some(ground) = ground {
+            by_ground.entry(ground).or_default().push(part.path);
+        }
+    }
+    let (mut room, mut limited) = (MAX_PARTS, false);
+    for parts in by_ground.into_values().filter(|parts| parts.len() > 1) {
+        vectorcraft_doc::cancel::check()?;
+        let (parts, cut) = kept_parts(parts, room)?;
+        limited |= cut;
+        room -= parts.len();
+        let letters: Vec<Part> = without_specks(grouped(parts)).into_iter().map(Part::new).collect();
+        let highest = letters.iter().filter(|part| part.may_be_letter()).map(|part| part.bounds.height()).fold(0.0, f64::max);
+        if highest > 0.0 && letters.iter().filter(|part| part.bounds.height() * 2.0 >= highest).count() > 1 {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!limited).then_some(false))
+}
+
 /// The parts of `raster` in the ink that `ink` is not, with `first` those in `ink`: none when an
 /// opaque image shows no part of `ink` with a hole they could lie in. Both inks together have at
 /// most [`MAX_ANCHORS`] anchors; `None` when the other ink has more.
-fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath]) -> Result<Option<Vec<BezPath>>> {
+fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: Option<Vec<BezPath>>) -> Result<Option<Vec<BezPath>>> {
     let clear = || raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
     if ink.threshold == 0 || !(first.iter().any(holed) || clear()) {
         return Ok(Some(vec![]));
@@ -181,7 +215,10 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath]) -> Resul
     let taken: usize = first.iter().map(|p| p.elements().len()).sum();
     match MAX_ANCHORS.checked_sub(taken) {
         None | Some(0) => Ok(None),
-        Some(left) => Ok(other_parts(raster, ink, left)?.map(outlines)),
+        Some(left) => match traced {
+            Some(parts) => Ok((parts.iter().map(|p| p.elements().len()).sum::<usize>() <= left).then_some(parts)),
+            None => Ok(other_parts(raster, ink, left)?.map(outlines)),
+        },
     }
 }
 
@@ -201,20 +238,41 @@ pub(super) fn letters_within(
     ink: Ink,
     first: &[BezPath],
     keep: impl Fn(Rect) -> (bool, bool),
+    work: usize,
+) -> Result<Groups> {
+    letters_inner(raster, ink, first, None, keep, work)
+}
+
+/// [`letters`] with the other ink already traced in the pixels of `raster`.
+pub(super) fn letters_from_outlines(
+    raster: &tr::Raster,
+    ink: Ink,
+    first: &[BezPath],
+    traced: Vec<BezPath>,
+    keep: impl Fn(Rect) -> (bool, bool),
+) -> Result<Groups> {
+    letters_inner(raster, ink, first, Some(traced), keep, AROUND_WORK)
+}
+
+fn letters_inner(
+    raster: &tr::Raster,
+    ink: Ink,
+    first: &[BezPath],
+    traced: Option<Vec<BezPath>>,
+    keep: impl Fn(Rect) -> (bool, bool),
     mut work: usize,
 ) -> Result<Groups> {
     let limited = || Ok(Groups { limited: true, ..Groups::default() });
-    let Some(others) = parts_in_other_ink(raster, ink, first)? else { return limited() };
+    let Some(others) = parts_in_other_ink(raster, ink, first, traced)? else { return limited() };
     if others.is_empty() {
         return Ok(Groups::default());
     }
     let others: Vec<Part> = others.into_iter().map(Part::new).collect();
     let first: Vec<Part> = first.iter().cloned().map(Part::new).collect();
     let (Some(held), Some(grounds)) = (around(&first, &others, &mut work)?, around(&others, &first, &mut work)?) else { return limited() };
-    let lettered = |part: &Part| part.bounds.height() >= LEAST_HEIGHT && !is_solid_shape(&part.path);
     // One such shape may be an uneven counter: whether the part around it is a glyph tells.
     let (mut lettered_once, mut paper) = (HashSet::new(), HashSet::new());
-    for i in first.iter().zip(held).filter_map(|(part, held)| held.filter(|_| lettered(part))) {
+    for i in first.iter().zip(held).filter_map(|(part, held)| held.filter(|_| part.may_be_letter())) {
         if !lettered_once.insert(i) {
             paper.insert(i);
         }
@@ -282,16 +340,44 @@ pub(super) fn pieces_of(
             keeps_outline: false,
             image: Some(n.id),
             other: Some(group),
+            sampled: None,
         })
         .collect()
 }
 
-/// Puts the letters in the other ink, `others`, after `pieces`, their ids from `next` on. `true` when
-/// [`MAX_PIECES`] left some out.
-pub(super) fn add(pieces: &mut Vec<Piece>, others: Vec<Piece>, next: u64) -> bool {
-    let room = MAX_PIECES.saturating_sub(pieces.len());
-    let cut = others.len() > room;
-    pieces.extend(others.into_iter().take(room).enumerate().map(|(k, pc)| Piece { id: NodeId(next.saturating_add(k as u64)), ..pc }));
+/// The first `room` of `others`, letters in the other ink, and whether that leaves some out. The letters
+/// kept of a group that loses some are painted with the color of their own pixels.
+pub(super) fn first_of(mut others: Vec<Piece>, room: usize) -> (Vec<Piece>, bool) {
+    let of = |pc: &Piece| -> Group { (pc.image, pc.other) };
+    let Some(group) = others.get(room).map(of) else { return (others, false) };
+    others.truncate(room);
+    let start = others.iter().rposition(|pc| of(pc) != group).map_or(0, |last| last + 1);
+    let kept = others.get_mut(start..).unwrap_or_default();
+    if let Some(appearance) = Sampled::appearance(kept.iter().filter_map(|pc| pc.sampled.as_ref())) {
+        for pc in kept {
+            pc.appearance = appearance.clone();
+        }
+    }
+    (others, true)
+}
+
+/// Puts the letters in the other ink, `others`, into `pieces`, their ids from `next` on. `places` holds,
+/// for each image, how many of the pieces in the first ink come before its letters, and how many of
+/// `others` those are; any more come last. `true` when [`MAX_PIECES`] left some out.
+pub(super) fn add(pieces: &mut Vec<Piece>, others: Vec<Piece>, places: &[(usize, usize)], next: u64) -> bool {
+    let (others, cut) = first_of(others, MAX_PIECES.saturating_sub(pieces.len()));
+    let mut all = Vec::with_capacity(pieces.len() + others.len());
+    let mut others = others.into_iter().enumerate().map(|(k, pc)| Piece { id: NodeId(next.saturating_add(k as u64)), ..pc });
+    let mut first = std::mem::take(pieces).into_iter();
+    let mut before = 0;
+    for (at, count) in places {
+        all.extend(first.by_ref().take(at.saturating_sub(before)));
+        all.extend(others.by_ref().take(*count));
+        before = *at;
+    }
+    all.extend(first);
+    all.extend(others);
+    *pieces = all;
     cut
 }
 
@@ -381,14 +467,13 @@ pub(super) fn read(
     #[cfg(test)]
     super::reading_starts();
     let (all, mut cuts) = (others.len(), cuts);
-    let room = cuts.take(all);
-    let cut = room < all;
-    if room == 0 {
+    let (others, cut) = first_of(others, cuts.take(all));
+    if others.is_empty() {
         return Ok(OtherInk { limited: cut, ..OtherInk::default() });
     }
     // Their ids go past those of the letters cut from the parts of the first ink.
     let last = s.first.iter().chain(&others).filter(|pc| pc.image.is_some()).map(|pc| pc.id.0).max().unwrap_or(0);
-    let numbered = others.into_iter().take(room).enumerate().map(|(k, pc)| Piece { id: NodeId(last.saturating_add(1 + k as u64)), ..pc });
+    let numbered = others.into_iter().enumerate().map(|(k, pc)| Piece { id: NodeId(last.saturating_add(1 + k as u64)), ..pc });
     let others: Vec<Piece> = numbered.collect();
     let faces = faces();
     let (indexes, mut found, admitted, share, mut limited) = matched(s, &others, &mut near, &faces)?;

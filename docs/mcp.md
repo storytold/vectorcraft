@@ -25152,14 +25152,16 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order. Letters of an image
+first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+image's other ink right after those in its first. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
 Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
 shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
-ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled
+ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
+light one in the same area, when each holds two or more letters of the other tone. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does

@@ -47,6 +47,7 @@ pub(in super::super) fn piece(n: u64, path: BezPath) -> Piece {
         keeps_outline: false,
         image: Some(NodeId(999)),
         other: None,
+        sampled: None,
     }
 }
 

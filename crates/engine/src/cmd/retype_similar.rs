@@ -99,7 +99,7 @@ impl SimilarSearch {
             // Whether a shape in an image's other ink is a letter shows only by the fonts here.
             return Ok((super::inks::split(pieces).0, truncated));
         }
-        // The scan numbers the shapes in this order too.
+        // The scan numbers the shapes in this order too ([`super::fonts::RankedPieces::from`]).
         let members = pieces.into_iter().enumerate().filter(|(i, _)| self.members.contains(i)).map(|(_, pc)| pc).collect();
         Ok((members, truncated))
     }

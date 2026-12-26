@@ -8,7 +8,7 @@ use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
 use vectorcraft_trace::Raster;
 
-use super::super::image::{DEFAULT_TOLERANCE, Ink, MAX_ANCHORS, ink_parts, outlines};
+use super::super::image::{DEFAULT_TOLERANCE, Ink, MAX_ANCHORS, MAX_PARTS, ink_parts, other_parts, outlines};
 use super::super::{MAX_PIECES, inks, retype_pieces, retype_pieces_in, touching};
 use super::{drawn, lettering, light_lettering, outline_of, outlined, placed_image, session};
 use crate::Session;
@@ -145,8 +145,144 @@ fn the_other_ink_takes_its_color_from_the_letters_with_room() {
     assert_eq!(pieces.iter().filter(|pc| pc.image == Some(first) && pc.other.is_some()).count(), 2);
     let light: Vec<_> = pieces.iter().filter(|pc| pc.image == Some(second) && pc.other.is_some()).collect();
     assert_eq!(light.len(), 1);
-    let fill = light[0].appearance.fill_paint().color().unwrap().to_rgb();
+    assert_white(light[0]);
+    // The shapes painted after the image take the room of its second letter.
+    let mut roots = vec![NodeId(outline); MAX_PIECES - 4];
+    roots.extend([first, NodeId(outline), NodeId(outline)]);
+    let (pieces, truncated, _) = retype_pieces(&s.doc().unwrap().doc, &roots, Some(128)).unwrap();
+    assert!(truncated);
+    assert_eq!(pieces.len(), MAX_PIECES);
+    let light: Vec<usize> = (0..pieces.len()).filter(|i| pieces[*i].other.is_some()).collect();
+    assert_eq!(light, [MAX_PIECES - 3], "the letter with room comes before the shapes after the image");
+    assert_white(&pieces[light[0]]);
+}
+
+/// Checks that the fill of `pc` is white, and no mix with the yellow of the letter beside it.
+fn assert_white(pc: &super::super::Piece) {
+    let fill = pc.appearance.fill_paint().color().unwrap().to_rgb();
     assert!(fill[2] >= 0.95, "{fill:?}");
+}
+
+#[test]
+fn a_letter_the_command_has_no_room_to_read_gives_the_other_ink_no_color() {
+    let mut s = session();
+    let mut page = Raster::from_fn(500, 240, |_, _| WHITE);
+    paint(&mut page, BLACK, within(60..440, 40..200));
+    write(&mut s, &mut page, "T", (110, 72), WHITE);
+    write(&mut s, &mut page, "T", (300, 72), [255, 230, 0, 255]);
+    let (img, _) = placed_image(&mut s, &page.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let (first, others) = inks::split(retype_pieces(d, &[NodeId(img)], Some(128)).unwrap().0);
+    assert_eq!((first.len(), others.len()), (1, 2), "the banner and two letters");
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &first, read: &[false], script: None, tolerance: DEFAULT_TOLERANCE, area: None };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(MAX_PIECES - 1), faces).unwrap();
+    assert_eq!((read.pieces.len(), read.limited), (1, true));
+    assert_white(&read.pieces[0]);
+}
+
+/// How many shapes of a font list Source Sans 3 Regular matches.
+fn sans_matched(fonts: &Value) -> u64 {
+    let regular = fonts.as_array().unwrap().iter().find(|f| f["family"] == json!("Source Sans 3") && f["style"] == json!("Regular"));
+    regular.map_or(0, |f| f["matched"].as_u64().unwrap())
+}
+
+#[test]
+fn the_letters_in_the_other_ink_are_numbered_before_the_outlines_above_the_image() {
+    let mut s = session();
+    let page = banner(&mut s);
+    let (img, _) = placed_image(&mut s, &page.encode_png());
+    let word = outlined(&mut s, json!({"x": 40, "y": 900, "text": "Wxy", "size": 36, "font": "Source Serif 4", "style": "Regular"}));
+    let (pieces, ..) = retype_pieces(&s.doc().unwrap().doc, &[NodeId(img), NodeId(word)], Some(128)).unwrap();
+    let mut kinds: Vec<_> = pieces.iter().map(|pc| (pc.image.is_some(), pc.other.is_some())).collect();
+    kinds.dedup();
+    assert_eq!(kinds, [(true, false), (true, true), (false, false)], "the image's inks, then the outlines");
+    s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
+    let r = s.execute("type.retypeScan", &json!({"count": 96, "installed": false})).unwrap();
+    let members = |g: &Value| -> Vec<usize> { g["members"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect() };
+    let groups: Vec<Vec<usize>> = r["groups"].as_array().unwrap().iter().map(members).collect();
+    let outlines: Vec<usize> = (pieces.len() - 3..pieces.len()).collect();
+    assert!(groups.contains(&outlines), "W, x and y have the last numbers: {r}");
+    // The search for similar fonts takes the shapes the numbers are given to.
+    let light: Vec<usize> = (0..pieces.len()).filter(|i| pieces[*i].other.is_some()).collect();
+    let both = groups.iter().find(|members| members.contains(&light[0])).unwrap_or_else(|| panic!("{r}"));
+    assert!(light.len() == 4 && light.iter().all(|i| both.contains(i)), "{light:?}: {r}");
+    for numbers in [&outlines, both] {
+        let search = super::super::similar::SimilarSearch::prepare_in(&s, None, numbers).unwrap();
+        let compared: Vec<NodeId> = search.pieces().unwrap().0.iter().map(|pc| pc.id).collect();
+        assert_eq!(compared, numbers.iter().map(|i| pieces[*i].id).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_ground_is_lettered_by_a_letter_and_a_bar_but_not_by_a_letter_and_its_dot() {
+    let bar = |x: f64, height: f64| Rect::new(x, 50.0 - height, x + 6.0, 50.0).to_path(0.1);
+    let mut bent = bar(20.0, 40.0);
+    bent.extend(Rect::new(26.0, 44.0, 40.0, 50.0).to_path(0.1));
+    let mut ground = Rect::new(0.0, 0.0, 100.0, 60.0).to_path(0.1);
+    ground.extend(Rect::new(10.0, 5.0, 90.0, 55.0).to_path(0.1));
+    let lettered = |parts: Vec<BezPath>| inks::has_lettered_ground(parts, vec![ground.clone()]).unwrap();
+    // One path with two contours is more than a solid shape.
+    assert_eq!(lettered(vec![bent.clone(), bar(60.0, 40.0)]), Some(true));
+    assert_eq!(lettered(vec![bent.clone(), bar(60.0, 12.0)]), Some(false), "a dot");
+    assert_eq!(lettered(vec![bent]), Some(false), "one letter in its outline");
+    assert_eq!(lettered(vec![bar(60.0, 40.0), bar(75.0, 40.0)]), Some(false), "bars alone");
+    // The stems and dots of two letters are parts of their own.
+    let mut s = session();
+    let word = outlined(&mut s, json!({"x": 40, "y": 100, "text": "ii", "size": 36}));
+    let word = outline_of(&s, word);
+    let parts: Vec<BezPath> = word.subpaths().map(|contour| BezPath::from_vec(contour.to_vec())).collect();
+    assert_eq!(parts.len(), 4);
+    let around = word.bounding_box().inflate(10.0, 10.0);
+    let mut ground = around.inflate(5.0, 5.0).to_path(0.1);
+    ground.extend(around.to_path(0.1));
+    assert_eq!(inks::has_lettered_ground(parts, vec![ground]).unwrap(), Some(true));
+    // A row of more parts than are looked at leaves it open.
+    let row: Vec<BezPath> = (0..=MAX_PARTS).map(|i| Affine::translate((10.0 * i as f64, 0.0)) * bar(20.0, 20.0)).collect();
+    let around = Rect::new(10.0, 10.0, 10.0 * MAX_PARTS as f64 + 40.0, 70.0);
+    let mut ground = around.inflate(5.0, 5.0).to_path(0.1);
+    ground.extend(around.to_path(0.1));
+    assert_eq!(inks::has_lettered_ground(row, vec![ground]).unwrap(), None);
+}
+
+fn stacked_badges(s: &mut Session) -> Raster {
+    // The clear space makes up most of the edge of a vertical strip through both badges.
+    let mut page = Raster::from_fn(500, 700, |_, _| CLEAR);
+    paint(&mut page, BLACK, within(60..440, 30..190));
+    paint(&mut page, WHITE, within(60..440, 230..390));
+    write(s, &mut page, "type", (110, 62), WHITE);
+    write(s, &mut page, "Type", (110, 262), BLACK);
+    page
+}
+
+#[test]
+fn an_area_over_a_dark_and_a_light_badge_reads_the_lettering_of_both() {
+    let mut s = session();
+    let page = stacked_badges(&mut s);
+    let (_, xf) = placed_image(&mut s, &page.encode_png());
+    let b = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
+    for params in [json!({"count": 96, "installed": false}), json!({"count": 96, "installed": false, "area": [b.x0, b.y0, b.x1, b.y1]})] {
+        let r = s.execute("type.retypeScan", &params).unwrap();
+        let of_groups: u64 = r["groups"].as_array().unwrap().iter().map(|g| sans_matched(&g["fonts"])).sum();
+        assert_eq!(of_groups, 8, "{params}: {r}");
+    }
+}
+
+#[test]
+fn a_narrow_area_through_two_badges_reads_both_inks() {
+    let mut s = session();
+    let page = stacked_badges(&mut s);
+    let (img, xf) = placed_image(&mut s, &page.encode_png());
+    // The strip crosses the t and T. The rest of each word lies in the crop margin.
+    let strip = xf.transform_rect_bbox(Rect::new(115.0, 0.0, 140.0, f64::from(page.height)));
+    let (pieces, ..) = retype_pieces_in(&s.doc().unwrap().doc, &[NodeId(img)], Some(128), Some(strip)).unwrap();
+    let in_badge = |top, bottom, other| {
+        let badge = xf.transform_rect_bbox(Rect::new(60.0, top, 440.0, bottom));
+        pieces.iter().filter(|p| p.other.is_some() == other && badge.contains(p.path.bounding_box().center())).count()
+    };
+    assert_eq!(in_badge(30.0, 190.0, true), 1, "the light t");
+    assert_eq!(in_badge(230.0, 390.0, false), 1, "the dark T");
 }
 
 #[test]
@@ -154,16 +290,12 @@ fn fonts_and_scans_match_the_letters_in_both_inks() {
     let mut s = session();
     let page = banner(&mut s);
     let (_, xf) = placed_image(&mut s, &page.encode_png());
-    let matched = |fonts: &Value| {
-        let regular = fonts.as_array().unwrap().iter().find(|f| f["family"] == json!("Source Sans 3") && f["style"] == json!("Regular"));
-        regular.map_or(0, |f| f["matched"].as_u64().unwrap())
-    };
     let r = s.execute("type.retypeFonts", &json!({"count": 96, "installed": false})).unwrap();
-    assert_eq!(matched(&r["fonts"]), 8, "{r}");
+    assert_eq!(sans_matched(&r["fonts"]), 8, "{r}");
     let b = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
     for params in [json!({"count": 96, "installed": false}), json!({"count": 96, "installed": false, "area": [b.x0, b.y0, b.x1, b.y1]})] {
         let r = s.execute("type.retypeScan", &params).unwrap();
-        let of_groups: u64 = r["groups"].as_array().unwrap().iter().map(|g| matched(&g["fonts"])).sum();
+        let of_groups: u64 = r["groups"].as_array().unwrap().iter().map(|g| sans_matched(&g["fonts"])).sum();
         assert_eq!(of_groups, 8, "{params}: {r}");
     }
 }
@@ -235,9 +367,15 @@ fn a_heavy_letter_is_a_letter_in_either_ink_and_its_counters_are_none() {
         // So much light ink is taken for the ground, and the dark ink is read first.
         let (parts, first) = ink_parts(&raster, 128, true).unwrap();
         assert_eq!(first, Ink::dark(128));
-        let found = inks::letters(&raster, first, &outlines(parts), |_| (true, false)).unwrap();
+        let parts = outlines(parts);
+        let keep = |_| (true, false);
+        let found = inks::letters(&raster, first, &parts, keep).unwrap();
+        let traced = outlines(other_parts(&raster, first, MAX_ANCHORS).unwrap().unwrap());
+        let reused = inks::letters_from_outlines(&raster, first, &parts, traced, keep).unwrap();
         assert_eq!(found.groups.iter().map(Vec::len).collect::<Vec<_>>(), others, "{ink:?} on {ground:?}");
         assert!(!found.limited);
+        assert_eq!(reused.groups, found.groups);
+        assert_eq!((reused.limited, reused.goes_on), (found.limited, found.goes_on));
     }
 }
 
@@ -370,6 +508,25 @@ fn both_inks_share_the_anchors_of_one_image() {
 }
 
 #[test]
+fn already_traced_ink_obeys_the_shared_anchor_limit_and_skip_rule() {
+    let first = Rect::new(2.0, 2.0, 6.0, 6.0).to_path(0.1);
+    let mut other = BezPath::new();
+    other.move_to((10.0, 10.0));
+    for k in 1..MAX_ANCHORS {
+        other.line_to((10.0 + (k % 7) as f64, 10.0));
+    }
+    let ink = Ink::dark(128);
+    let keep = |_| (true, false);
+    let opaque = Raster::from_fn(40, 40, |_, _| WHITE);
+    let clear = Raster::from_fn(40, 40, |_, _| CLEAR);
+    let first = [first];
+    let skipped = inks::letters_from_outlines(&opaque, ink, &first, vec![other.clone()], keep).unwrap();
+    assert!(skipped.groups.is_empty() && !skipped.limited);
+    let limited = inks::letters_from_outlines(&clear, ink, &first, vec![other], keep).unwrap();
+    assert!(limited.groups.is_empty() && limited.limited);
+}
+
+#[test]
 fn a_wider_crop_that_hits_the_other_ink_limit_keeps_the_earlier_groups() {
     let letter = Rect::new(2.0, 2.0, 6.0, 6.0).to_path(0.1);
     let limited = || inks::Groups { limited: true, ..inks::Groups::default() };
@@ -424,7 +581,7 @@ fn both_inks_share_the_letters_and_the_comparisons_of_one_command() {
     let pieces = |count: usize| inks::pieces_of(n, None, 0, std::iter::repeat_n(letter.clone(), count), &Appearance::default());
     for (count, cut) in [(1, false), (2, true)] {
         let mut all = pieces(MAX_PIECES - 1);
-        assert_eq!(inks::add(&mut all, pieces(count), 5000), cut);
+        assert_eq!(inks::add(&mut all, pieces(count), &[], 5000), cut);
         assert_eq!(all.len(), MAX_PIECES);
         assert_eq!(all[MAX_PIECES - 1].id, NodeId(5000));
     }

@@ -205,6 +205,7 @@ fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)
             // The ink of one shape is read together, as the letters of one image are.
             image: Some(pc.id),
             other: None,
+            sampled: None,
         }));
         if all.len() > from {
             out.push(Joined { piece, ink: from..all.len() });

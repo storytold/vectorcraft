@@ -355,8 +355,8 @@ pub(super) fn rank_paths(pieces: &[Piece]) -> (Vec<&BezPath>, Vec<&BezPath>) {
 /// The pieces compared and the fonts that match them.
 pub(super) struct RankedPieces {
     pub(super) pieces: Vec<Piece>,
-    /// Which of the pieces given each one is, or, for letters that touch in an image or are united in an
-    /// outline, is a letter of.
+    /// Which of the pieces given, from 0 in paint order, each one is, or, for letters that touch in an
+    /// image or are united in an outline, is a letter of.
     pub(super) from: Vec<usize>,
     /// The fonts, unranked.
     pub(super) ranked: Vec<Ranked>,
@@ -379,6 +379,9 @@ pub(super) fn rank_pieces(
     area: Option<Rect>,
 ) -> Result<RankedPieces> {
     let faces = listed_faces(db, d, script);
+    // The numbers the pieces have in paint order, in the order they are compared: those in the other ink last.
+    let mut numbers: Vec<usize> = (0..pieces.len()).collect();
+    numbers.sort_by_key(|i| pieces.get(*i).is_some_and(|pc| pc.other.is_some()));
     let (pieces, others) = inks::split(pieces);
     let count = pieces.len();
     let (shapes, letters) = rank_paths(&pieces);
@@ -447,6 +450,7 @@ pub(super) fn rank_pieces(
     let of: HashMap<usize, &Vec<GlyphMatch>> = apart.iter().map(|(path, ms)| (Hit::address(path), *ms)).collect();
     let letters: Vec<&BezPath> = apart.iter().map(|(path, _)| *path).collect();
     let _ = rank(&letters, &mut ranked, |path| of.get(&Hit::address(path)).map(|ms| ms.to_vec()).unwrap_or_default());
+    let from = from.into_iter().map(|i| numbers.get(i).copied().unwrap_or(i)).collect();
     Ok(RankedPieces { pieces, from, ranked, installed, limited })
 }
 

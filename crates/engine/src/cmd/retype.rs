@@ -115,6 +115,9 @@ struct Piece {
     /// For a letter in the other ink of its image ([`inks`]): the number of the group it is in, among
     /// that image's groups.
     other: Option<usize>,
+    /// For such a letter: what it adds to the color of its group, which only the letters that the limits
+    /// keep have a part in ([`inks::first_of`]).
+    sampled: Option<image::Sampled>,
 }
 
 /// The shapes in `n` (held by `parent`), in paint order. `barrier` is set when art that is not a
@@ -156,6 +159,7 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
         keeps_outline: n.extras().mask.is_some() || !type_can_paint(&n.appearance),
         image: None,
         other: None,
+        sampled: None,
     };
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
@@ -2203,10 +2207,10 @@ fn image_readable(d: &Document, n: &Node) -> bool {
 
 /// The shapes `type.retype` compares for the selected `roots` of `d`, in paint order: the outlined
 /// shapes, and the letters traced at `threshold` from the selected placed images (with `None`, the
-/// images that are read are not traced and give no shape), and after all of them the letters in the
-/// other ink of those images ([`inks`]); whether shapes past the limits were
-/// left out; and the selected images that are not read. An error when the selection holds no
-/// shape and no image that is read.
+/// images that are read are not traced and give no shape), those of each image followed by its letters
+/// in the other ink ([`inks`]); whether shapes past the limits were
+/// left out, the letters in the other ink first; and the selected images that are not read. An error
+/// when the selection holds no shape and no image that is read.
 fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
     retype_pieces_in(d, roots, threshold, None)
 }
@@ -2217,6 +2221,8 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
 fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area: Option<Rect>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
     let mut pieces = vec![];
     let mut others = vec![];
+    // For each image traced, where its letters in the other ink go in `pieces`, and how many they are.
+    let mut places = vec![];
     let mut truncated = false;
     let mut last: Option<(Option<NodeId>, usize)> = None;
     // Carried across roots: a selected root that yields no shape (live type, an open path) still
@@ -2260,7 +2266,9 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                         };
                         pieces.extend(first);
                         // One past the limit tells that it left some out.
-                        others.extend(other.into_iter().take((MAX_PIECES + 1).saturating_sub(others.len())));
+                        let before = others.len();
+                        others.extend(other.into_iter().take((MAX_PIECES + 1).saturating_sub(before)));
+                        places.push((pieces.len(), others.len() - before));
                     }
                 }
             } else {
@@ -2278,7 +2286,7 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
             "Retype: images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read".into()
         }));
     }
-    truncated |= inks::add(&mut pieces, others, next_letter);
+    truncated |= inks::add(&mut pieces, others, &places, next_letter);
     Ok((pieces, truncated, not_read))
 }
 

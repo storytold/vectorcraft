@@ -1112,6 +1112,7 @@ fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
         keeps_outline: false,
         image: None,
         other: None,
+        sampled: None,
     };
     let tolerance = super::image::DEFAULT_TOLERANCE;
     let mut pieces: Vec<_> = (0..=limit).map(piece).collect();

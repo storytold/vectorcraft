@@ -400,6 +400,38 @@ fn an_area_of_an_image_reads_lettering_on_a_plate_and_letters_alone_on_a_transpa
     }
 }
 
+/// A row of dark L shapes in light surroundings over a row of light ones in dark surroundings, on a
+/// transparent ground. Surroundings two pixels wide are the outline of each shape, and ten pixels wide they
+/// join into a plate for each row.
+#[test]
+fn letters_with_outlines_of_both_tones_are_one_ink_and_two_plates_keep_their_tones() {
+    use super::super::image::{Ink, ink_apart};
+    let shape = |x: u32, y: u32| {
+        let (left, row) = (x.checked_sub(20).filter(|x| *x < 120)? % 40, usize::from(y >= 80));
+        let down = y.checked_sub([20, 100][row]).filter(|y| *y < 40)?;
+        (left < 8 || (left < 24 && down >= 32)).then_some(row)
+    };
+    let tones = [20, 230];
+    for (around, plates) in [(2, false), (10, true)] {
+        let page = vectorcraft_trace::Raster::from_fn(160, 160, |x, y| {
+            let mut near = (x.saturating_sub(around)..=x + around).flat_map(|x| (y.saturating_sub(around)..=y + around).map(move |y| (x, y)));
+            let own = shape(x, y).map(|row| tones[row]);
+            let tone = own.or_else(|| near.find_map(|(x, y)| shape(x, y)).map(|row| tones[1 - row]));
+            tone.map_or([0; 4], |v| [v, v, v, 255])
+        });
+        let mut read = page.clone();
+        let mut limited = false;
+        let area_ink = ink_apart(&mut read, Rect::new(0.0, 0.0, 160.0, 160.0), &mut limited).unwrap().unwrap();
+        let ink = area_ink.ink;
+        assert!(!limited);
+        assert_eq!(area_ink.silhouettes, !plates);
+        assert_eq!(area_ink.plates.is_some(), plates);
+        assert_eq!(read.rgba == page.rgba, plates, "{around} pixels around each shape");
+        assert_eq!(ink == Ink::dark(128), !plates, "{around} pixels around each shape: {ink:?}");
+        assert_eq!(read.pixel(100, 100)[0] < ink.threshold, !plates, "a light shape is ink only without plates");
+    }
+}
+
 /// How many shapes `area`, in pixels, of an opaque gray image shows.
 fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> Value {
     let mut s = session();
@@ -541,7 +573,7 @@ fn a_canceled_search_stops_in_each_pass_over_the_pixels() {
     token.cancel();
     vectorcraft_doc::cancel::scope(&token, None, || {
         assert!(matches!(part_of(&two_bars(0), all, 1000), Err(EngineError::Cancelled)));
-        assert!(matches!(ink_apart(&mut two_bars(0), all), Err(EngineError::Cancelled)));
+        assert!(matches!(ink_apart(&mut two_bars(0), all, &mut false), Err(EngineError::Cancelled)));
         assert!(matches!(clear_rim(&mut two_bars(20), [0, 0, 400, 300], 128, false), Err(EngineError::Cancelled)));
     });
 }
