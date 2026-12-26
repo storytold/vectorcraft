@@ -2254,7 +2254,7 @@ impl Writer<'_> {
             }
             for (i, c) in elements.iter().enumerate() {
                 self.hidden_up_to(&mut hidden, i);
-                self.knockout_element(c, over_fill && c.knockout_shape);
+                self.knockout_element(c, (over_fill || i > 0) && c.knockout_shape);
             }
             self.hidden_up_to(&mut hidden, elements.len());
             return;
@@ -2726,9 +2726,11 @@ impl Writer<'_> {
     /// (their triangles, [`vectorcraft_effects::knockout_silhouette`], black over white):
     /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask. When `over_fill` is true, a piece that paints as its knockout
-    /// shape is isolated from the fill by its mask or by [`Self::knockout_element`]. The `hidden`
-    /// pieces ([`Self::kept_hidden`]) are written in their place.
+    /// is left out of its mask, and so is one that knocks out by its own alpha
+    /// ([`Node::knocked_out_outline`]). A piece that paints as its knockout shape is isolated from
+    /// the pieces below it, and from the fill when `over_fill` is true, by its mask or by
+    /// [`Self::knockout_element`]. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
+    /// place.
     fn warp_pieces(&mut self, elements: &[&Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, over_fill: bool) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
@@ -2747,11 +2749,12 @@ impl Writer<'_> {
                 .iter()
                 .enumerate()
                 .skip(i + 1)
+                .filter(|&(j, _)| pieces[j].knocked_out_outline().is_some())
                 .filter_map(|(j, s)| s.as_ref().filter(|(_, b)| overlaps(b) && seams.shows_through(i, j)))
                 .map(|(n, _)| n)
                 .collect();
             if above.is_empty() {
-                self.knockout_element(c, over_fill && c.knockout_shape);
+                self.knockout_element(c, (over_fill || i > 0) && c.knockout_shape);
                 continue;
             }
             let region = self.region_attrs(&[own]);

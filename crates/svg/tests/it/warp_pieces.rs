@@ -566,6 +566,69 @@ fn warp_pieces_knock_out_the_fill_of_their_clipping_path() {
     }
 }
 
+/// One triangle of a 100 × 100 pt image in `rgba` cut into two (with `masked`, by an opacity mask): the
+/// one below the diagonal from the top left, or with `mirrored` the one above the other diagonal.
+fn half_piece(d: &mut Document, key: &str, rgba: [u8; 4], masked: bool, mirrored: bool) -> Node {
+    let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba.repeat(16))
+        .unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert(key.into(), ImageBlob::png(png));
+    let xf = Affine::scale(25.0);
+    let im = ImageObject { key: key.into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let place = |p: Point| if mirrored { Point::new(100.0 - p.x, p.y) } else { p };
+    let pieces = mesh_warp_image(&n, &im, &place, 1, false, masked);
+    (*pieces.children().unwrap()[usize::from(!mirrored)]).clone()
+}
+
+/// Where two pieces of mesh-warped images overlap, the lower one shows through the upper one's own
+/// transparency when the upper one's opacity and mask define its knockout shape, and doesn't blend
+/// with it. Otherwise the upper piece hides it over its whole triangle. The canvas and the file agree,
+/// also with another object in the group.
+#[test]
+fn a_warp_piece_whose_opacity_defines_its_shape_knocks_out_by_its_own_alpha() {
+    // The upper piece's alpha, whether its opacity and mask define its shape, its blend mode, and the
+    // color where the pieces overlap.
+    for (alpha, as_shape, blend, want) in [
+        (0, false, BlendMode::Normal, [255, 255, 255]),
+        (0, true, BlendMode::Normal, [0, 0, 200]),
+        (128, false, BlendMode::Normal, [255, 127, 127]),
+        (128, true, BlendMode::Normal, [128, 0, 100]),
+        (128, true, BlendMode::Multiply, [128, 0, 100]),
+        (255, true, BlendMode::Multiply, [255, 0, 0]),
+    ] {
+        for (masked, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut d = Document::new(100.0, 100.0);
+            let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [255, 0, 0, alpha], masked, true);
+            (upper.knockout_shape, upper.blend) = (as_shape, blend);
+            let mut children = vec![lower.into(), upper.into()];
+            if beside {
+                let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
+                children.push(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(90.0, 40.0, 98.0, 48.0)), green).into());
+            }
+            let mut group = Node::group(d.alloc_id(), children);
+            group.knockout = Knockout::On;
+            d.insert(d.default_layer(), 0, group).unwrap();
+            let svg = export_full(&d, &ExportOptions::default(), None).svg;
+            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+            pixmap.fill(resvg::tiny_skia::Color::WHITE);
+            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+            let file = Image { width: 100, height: 100, rgba: pixmap.data().to_vec() };
+            for (what, image) in [("file", &file), ("canvas", &render_artboard(&d))] {
+                // Where the pieces overlap, and the lower piece alone.
+                for (x, y, want) in [(15, 50, want), (50, 85, [0, 0, 200])] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    let case = format!("alpha {alpha}, shape {as_shape}, blend {blend:?}, masked {masked}, beside {beside}");
+                    assert!(off <= Some(3), "{case}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+                }
+            }
+        }
+    }
+}
+
 /// Pieces of an opaque image are drawn one over another without knockout masks; a colorize paint
 /// draws a gray image's light pixels partly transparent, so its pieces take them.
 #[test]

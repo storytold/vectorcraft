@@ -1657,6 +1657,11 @@ mod tests {
                 let outline = c.knockout_outline().unwrap_or_else(|| panic!("masked {masked}: an outline"));
                 let NodeKind::Path { path, .. } = &outline.kind else { panic!("a path") };
                 assert_eq!(path.anchor_count(), 3);
+                assert!(c.knocked_out_outline().is_some_and(|o| Arc::ptr_eq(o, outline)), "masked {masked}");
+                // A piece whose opacity and mask define its knockout shape knocks out by its own alpha.
+                let mut shaped = (**c).clone();
+                shaped.knockout_shape = true;
+                assert!(shaped.knockout_outline().is_some() && shaped.knocked_out_outline().is_none(), "masked {masked}");
             }
         }
         // A clip group or masked image that is not a piece knocks out by what it paints.

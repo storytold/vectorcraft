@@ -87,12 +87,13 @@ struct KnockoutShape<'a> {
 
 impl KnockoutShape<'_> {
     /// The shape with how opaque the element is inside it. The level is 0 for a piece of a
-    /// mesh-warped image, whose shape is not what it paints. `None` when the opacity mask would
-    /// draw a brushed stroke or holds more objects than `search` may still visit.
+    /// mesh-warped image that knocks out its whole outline ([`Node::knocked_out_outline`]), which is
+    /// not what it paints. `None` when the opacity mask would draw a brushed stroke or holds more
+    /// objects than `search` may still visit.
     fn shown(self, search: &mut BrushSearch) -> Option<Self> {
         let node = self.node;
         let whole = paints_as_shape(node);
-        let opacity = match node.knockout_outline() {
+        let opacity = match node.knocked_out_outline() {
             Some(_) => 0.0,
             None if whole => 1.0,
             None => node.opacity,
@@ -185,6 +186,19 @@ pub(super) fn generation_limit() -> usize {
 #[cfg(not(test))]
 pub(super) fn generation_limit() -> usize {
     vectorcraft_doc::live::MAX_GENERATED
+}
+
+impl<'a> Exporter<'a> {
+    /// A search through art drawn where the exporter is now.
+    fn brush_search(&self) -> BrushSearch<'_, 'a> {
+        BrushSearch {
+            overprints: self.overprint || self.darken_overprints,
+            ungrouped: !self.groups_overprints(),
+            plate: self.brush_plate.is_some(),
+            pattern_depth: self.pattern_depth,
+            ..BrushSearch::new(&self.symbols, &self.brushes)
+        }
+    }
 }
 
 impl Exporter<'_> {
@@ -371,25 +385,27 @@ impl Exporter<'_> {
         vectorcraft_effects::warp_pieces_translucent_under(self.doc, &pieces, under.as_ref())
     }
 
+    /// Whether piece `c` of a mesh-warped image, whose opacity and mask define its knockout shape, can
+    /// blend with or overprint the pieces below it.
+    fn shape_mixes(&self, c: &Node) -> bool {
+        c.knockout_shape && {
+            let mut search = self.brush_search();
+            search.node(c, false, 0) || search.mixes
+        }
+    }
+
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
     #[inline(never)]
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<ElementMasks> {
-        let search = || BrushSearch {
-            overprints: self.overprint || self.darken_overprints,
-            ungrouped: !self.groups_overprints(),
-            plate: self.brush_plate.is_some(),
-            pattern_depth: self.pattern_depth,
-            ..BrushSearch::new(&self.symbols, &self.brushes)
-        };
-        let MaskedElements { above, mixes, mut objects } = match knockout_masks(search(), elements) {
+        let MaskedElements { above, mixes, mut objects } = match knockout_masks(self.brush_search(), elements) {
             Ok(masks) => masks,
             Err(warning) => {
                 self.warn(warning);
                 return None;
             }
         };
-        let mut search = search();
+        let mut search = self.brush_search();
         let mut held: Vec<Option<KnockoutShape>> = vec![None; elements.len()];
         let mut mask_art = vec![0; elements.len()];
         let mut hides = false;
@@ -473,7 +489,10 @@ impl Exporter<'_> {
     /// is drawn through one soft mask of where the pieces above it that reach its box don't cover
     /// ([`vectorcraft_effects::knockout_silhouette`]): only neighbors overlap, so each mask holds a
     /// few triangles and no mask nests in another. A piece above that overlaps it only over opaque
-    /// pixels ([`vectorcraft_effects::WarpSeams`]) is left out of its mask.
+    /// pixels ([`vectorcraft_effects::WarpSeams`]) is left out of its mask, and so is one that knocks
+    /// out by its own alpha ([`Node::knocked_out_outline`]), unless it can blend with or overprint
+    /// the pieces below it ([`Self::shape_mixes`]). That one hides them under its whole triangle,
+    /// with a warning.
     #[inline(never)]
     fn warp_pieces(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
@@ -485,19 +504,28 @@ impl Exporter<'_> {
         let pieces: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
         let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
         let seams = vectorcraft_effects::WarpSeams::under(self.doc, &pieces, under.as_ref());
+        let mixes: Vec<bool> = pieces.iter().map(|c| self.shape_mixes(c)).collect();
         for (i, (c, measured)) in elements.iter().enumerate() {
             let Some((_, reach)) = &silhouettes[i] else { continue };
             let reach = reach.inflate(1.0, 1.0);
-            let shapes: Vec<(&Node, Option<&Measured>)> = silhouettes
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .filter_map(|(j, s)| s.as_ref().filter(|(_, b)| rects_overlap(*b, reach) && seams.shows_through(i, j)))
-                .map(|(n, _)| (n, None))
-                .collect();
+            let mut shapes: Vec<(&Node, Option<&Measured>)> = vec![];
+            let mut hides = false;
+            for (j, silhouette) in silhouettes.iter().enumerate().skip(i + 1) {
+                if let Some((shape, b)) = silhouette
+                    && (mixes[j] || pieces[j].knocked_out_outline().is_some())
+                    && rects_overlap(*b, reach)
+                    && seams.shows_through(i, j)
+                {
+                    shapes.push((shape, None));
+                    hides |= mixes[j];
+                }
+            }
             if shapes.is_empty() {
                 self.measured_node(s, c, page, false, Some(measured));
                 continue;
+            }
+            if hides {
+                self.warn(KNOCKOUT_HIDES);
             }
             let mask = self.shapes_mask(s, &shapes, page);
             s.push_mask(mask);
@@ -2566,7 +2594,7 @@ fn one_paint(n: &Node) -> bool {
 /// full opacity without an opacity mask, or with both defining its shape. Drawn over the elements
 /// below it, it leaves as much of them as its shape does.
 fn paints_as_shape(c: &Node) -> bool {
-    c.knockout_outline().is_none() && (c.knockout_shape || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled)))
+    c.knocked_out_outline().is_none() && (c.knockout_shape || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled)))
 }
 
 /// Whether element `c` of a knockout group knocks out all of the area it paints, as an element of
