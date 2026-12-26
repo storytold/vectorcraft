@@ -56,10 +56,13 @@ impl MarkColor {
 
 /// The pixels of a PNG (one transparent pixel if it couldn't be decoded, which tests rule out).
 fn decode(png: &[u8]) -> ColorImage {
-    match craft_image_codecs::decode_as(craft_image_codecs::Format::Png, png) {
-        Ok(img) => ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img.to_rgba8()),
-        Err(_) => ColorImage::filled([1, 1], Color32::TRANSPARENT),
-    }
+    decoded(png).unwrap_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT))
+}
+
+/// The pixels of a PNG; `None` for a file that is not one.
+pub(crate) fn decoded(png: &[u8]) -> Option<ColorImage> {
+    let img = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, png).ok()?;
+    Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img.to_rgba8()))
 }
 
 /// The brand mark's image, decoded on first use.

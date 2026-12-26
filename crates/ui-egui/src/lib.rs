@@ -123,6 +123,7 @@ mod type_editing;
 mod ui_fonts;
 pub mod unsaved;
 pub mod updates_ui;
+mod whats_new;
 pub mod workspaces;
 
 #[cfg(test)]
@@ -238,6 +239,8 @@ pub struct VectorcraftApp {
     ui_ctx: Option<egui::Context>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The What's New list.
+    whats_new: whats_new::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.

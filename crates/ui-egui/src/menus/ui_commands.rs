@@ -1287,6 +1287,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("help.about", "About VectorCraft", "", "{}"),
     ("help.checkForUpdates", "Check for Updates…", "", "{}"),
     ("help.commandPalette", "Search Commands…", "Cmd+Shift+/", "{}"),
+    ("help.whatsNew", "What's New…", "", "{} Opens the list of this version's main new features."),
     (
         "help.clearRecentCommands",
         "Clear Recent Commands",

@@ -5,6 +5,7 @@ use craft::ui::contract::{Bind, Gap, Pad, Props as _, Show as _, ShowContainer a
 use craft::ui::display::Text;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Stack};
+use craft::ui::patterns::whats_new::WhatsNewButton;
 use craft::ui::runtime::env::{Env, Overrides, WordRows, WordsOverride, with_env};
 use craft::ui::sections::Section;
 use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLayout, StartLink, StartPlace, StartScreen, Template};
@@ -73,6 +74,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
             overrides.words = Some(WordsOverride::Overlay(words));
         }
     };
+    let news = crate::whats_new::listed(app).clone();
     // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
     let start = StartScreen::new(Bind::bound(&mut app.ui.home_view), Bind::bound(&mut app.ui.home_sort), &recent)
         .layout(StartLayout::Column)
@@ -85,6 +87,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .templates_title(tl!("Quickly start a new file"))
         .links(&links)
         .links_title(tl!("Community"))
+        .section(StartPlace::BeforeRecent, |ui, _| WhatsNewButton::new(&news).labelled().show(ui))
         .section(StartPlace::AfterSections, |ui, _| learn(ui, &mut pressed));
     let out = with_env(&mut child, set_env, |ui| start.show(ui));
     for action in out.actions {

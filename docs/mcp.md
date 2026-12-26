@@ -9074,6 +9074,21 @@ active tool operation. The panel uses the existing tool-location marks; command 
 menu path. Articles, Quick Actions, personalized recommendations, and Discover preferences are
 not included.
 
+## What's New
+
+`help.whatsNew {}` opens What's New, a list of the main new features of the version that runs, and
+returns `{open: true}`. Help › What's New…, the bell in the application bar and the button on the
+Home screen run it. Each entry has a picture, a name and one line about the feature. Show Me closes
+the list and opens the feature: its panel, its dialog, or Preferences at its setting. The entry of a
+setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
+On mark.
+
+The bell has a dot while there are entries the list has not shown. Opening the list removes it. The
+list's "Show a dot when there is something new" check box turns the dot off for later versions. The
+first start with no saved interface state has nothing unread. The web build saves none, so there the
+list opens from the menu, the bell and Home, and the bell has no dot. The entries and their pictures are
+part of the app, so the list needs no network; its Release Notes link opens a web page.
+
 ## Learn panel
 
 Window › Learn shows and hides the Learn panel. Its For you tab holds a Get started section with a Quick skill guide card; choosing the card opens

@@ -835,6 +835,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     // Help
     ("help.commandPalette", "search"),
     ("help.discover", "dc-help"),
+    ("help.whatsNew", "bell"),
     ("help.checkForUpdates", "refresh"),
     // Command Palette commands: Variables, Data Sets, add-ons, plug-ins, scripts, keyboard shortcuts, the Tools
     // panel, tools, preferences and Learn
