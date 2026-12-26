@@ -156,16 +156,31 @@ fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
 /// end of a field that begins in no such place, and would have none. That one gets the first such end after
 /// its `begin`, so the fields after it stay whole, and those that begin between it and the one that had the
 /// end are forgotten too.
+///
+/// Then the same for the fields that begin in a merged cell, which get the ends that fields of deleted rows
+/// and cells still have.
 fn to_forget(steps: &[Step<'_>]) -> Vec<usize> {
-    let (open, mut ended) = pair(steps, &[]);
+    let deleted = |step: usize| matches!(steps.get(step), Some(Step::Char(_, true)));
+    let mut forgotten = give_back(steps, &[], |field| field.left_out.is_none(), |_| true);
+    let more = give_back(steps, &forgotten, |field| field.left_out.is_some() && !deleted(field.step), deleted);
+    forgotten.extend(more);
+    forgotten.sort_unstable();
+    forgotten.dedup();
+    forgotten
+}
+
+/// [`to_forget`] for the fields that `gets` holds for, with the ends of those that `gives` holds for, after
+/// the fields `forgotten` are.
+fn give_back(steps: &[Step<'_>], forgotten: &[usize], gets: impl Fn(&Begun) -> bool, gives: impl Fn(usize) -> bool) -> Vec<usize> {
+    let (open, mut ended) = pair(steps, forgotten);
     // The fields that may be forgotten, in the order they begin.
     let mut left_out: Vec<usize> = ended.iter().copied().chain(open.iter().filter(|f| f.left_out.is_some()).map(|f| f.step)).collect();
     left_out.sort_unstable();
     // The fields that get an end back, the last one first, each with the field that had it; and those that
     // end after the field and had the end of none in it, the first one last.
     let (mut recovered, mut after) = (vec![], vec![]);
-    for field in open.iter().rev().filter(|f| f.left_out.is_none()) {
-        after.extend(ended.drain(field.ended..).rev());
+    for field in open.iter().rev().filter(|f| gets(f)) {
+        after.extend(ended.drain(field.ended..).rev().filter(|step| gives(*step)));
         if let Some(had) = after.pop() {
             recovered.push((field.step, had));
         }
@@ -307,6 +322,9 @@ impl<'a> Reader<'a> {
     /// The field characters of the `content` of a table at `depth` that is left out. A cell that is placed is
     /// not read here.
     pub(super) fn left_out(&mut self, content: Content<'_>, depth: usize) {
+        if matches!(content, Content::Placed(_)) {
+            return;
+        }
         let mut steps = vec![Step::Out];
         left_out(content, depth, false, &mut steps);
         steps.push(Step::In);

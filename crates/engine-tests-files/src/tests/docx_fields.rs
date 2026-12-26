@@ -184,6 +184,16 @@ fn a_field_that_gets_its_end_back_leaves_the_next_field_whole() {
     assert_places(&[first, second].concat(), "a\ntext\nb\nresult more");
 }
 
+/// A field that begins in a merged cell keeps its end when a field begins in a deleted row after it.
+#[test]
+fn a_field_of_a_merged_cell_keeps_its_end_after_a_deleted_row() {
+    let left = paragraph(&begin());
+    let merged = row("", &[(r#"<w:hMerge w:val="restart"/>"#, &paragraph(&words("a"))), ("<w:hMerge/>", &left)]);
+    let gone = row(r#"<w:del w:id="1" w:author="A"/>"#, &[("", &left)]);
+    let after = paragraph(&[words("code"), result("result"), words(" after")].concat());
+    assert_places(&[table(&[merged, gone]), after].concat(), "a\nresult after");
+}
+
 /// The fields that begin in deleted rows don't count for how deep a field is nested.
 #[test]
 fn a_field_in_many_fields_of_a_deleted_row_has_its_result() {
