@@ -281,23 +281,27 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
     }
 }
 
-fn repeat_with_a_see_through_pattern_tile() -> vectorcraft_doc::Document {
-    use std::sync::Arc;
-    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
-
+fn with_a_see_through_pattern_tile(shape: &str) -> vectorcraft_doc::Document {
     let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
     let svg = format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200">"#,
             r#"<defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32">"#,
             r#"<image width="32" height="32" xlink:href="data:image/png;base64,{}"/></pattern></defs>"#,
-            r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##,
+            "{}</svg>",
         ),
-        tile
+        tile, shape
     );
     let mut s = Session::new();
-    s.execute("document.open", &json!({"name": "repeat.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
-    let mut doc = (*s.doc().unwrap().doc).clone();
+    s.execute("document.open", &json!({"name": "pattern.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    (*s.doc().unwrap().doc).clone()
+}
+
+fn repeat_with_a_see_through_pattern_tile() -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
+
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/>"##);
     let mut shape = None;
     doc.walk(|n| {
         if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
@@ -313,6 +317,22 @@ fn repeat_with_a_see_through_pattern_tile() -> vectorcraft_doc::Document {
     }
     *doc.node_mut(id).unwrap() = Node::new(id, NodeKind::Repeat(repeat));
     doc
+}
+
+#[test]
+fn postscript_pattern_fill_only_warns_where_the_triangle_prints() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<path d="M32 32H160L32 128Z" fill="url(#p)"/>"##);
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    for (sheet, expected) in [(Rect::new(44.0, 44.0, 60.0, 60.0), true), (Rect::new(124.0, 96.0, 144.0, 116.0), false)] {
+        doc.artboards[0].rect = sheet;
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.transparency_flattened, expected, "{sheet:?}");
+    }
 }
 
 #[test]

@@ -2609,15 +2609,15 @@ pub(crate) fn flatten_document_noting_undecoded(
     let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages, art.as_deref_mut())?;
     if let Some(expanded) = &expanded {
         if let Some(art) = art {
-            expanded_on(doc, expanded, &mut |bounds| {
+            expanded_on(doc, expanded, &mut |shape| {
                 notes.flattened = true;
-                notes.flattened_on_pages |= bounds_show_on(bounds, pages);
-                art.0.push(OpaqueArt::Bounds(bounds));
+                notes.flattened_on_pages |= shape.shows_on(pages);
+                art.0.push(shape.into_owned());
                 false // Visit every changed object.
             });
         } else {
             notes.flattened |= expanded_on(doc, expanded, &mut |_| true);
-            notes.flattened_on_pages |= expanded_on(doc, expanded, &mut |bounds| bounds_show_on(bounds, pages));
+            notes.flattened_on_pages |= expanded_on(doc, expanded, &mut |shape| shape.shows_on(pages));
         }
     }
     Ok((flat.or(expanded), notes))
@@ -3641,11 +3641,15 @@ pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, reg
 
 /// Whether `path` covers part of one of `regions` (`None`: anywhere).
 fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
+    path_shows_on(path, FillRule::NonZero, regions)
+}
+
+fn path_shows_on(path: &PathData, rule: FillRule, regions: Option<&[Rect]>) -> bool {
     regions.is_none_or(|rs| {
         rs.iter().any(|r| {
             path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
                 && po::area(
-                    &po::boolean(path, FillRule::NonZero, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
+                    &po::boolean(path, rule, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
                     FillRule::NonZero,
                 ) > 1e-6
         })
@@ -3656,9 +3660,9 @@ fn bounds_show_on(bounds: Rect, pages: Option<&[Rect]>) -> bool {
     pages.is_none_or(|pages| pages.iter().any(|page| bounds.intersect(*page).area() > 1e-6))
 }
 
-/// Whether changed, visible art in `expanded` meets the bounds test.
-fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Rect) -> bool) -> bool {
-    fn differs(before: &Node, after: &Node, clip: Option<Rect>, test: &mut impl FnMut(Rect) -> bool) -> bool {
+/// Whether changed, visible art in `expanded` meets the geometry test.
+fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(OpaqueArt<'_>) -> bool) -> bool {
+    fn differs(before: &Node, after: &Node, clip: Option<Rect>, test: &mut impl FnMut(OpaqueArt<'_>) -> bool) -> bool {
         if !after.visible || after.opacity <= 0.0 || after.is_guide() || before == after {
             return false;
         }
@@ -3676,7 +3680,22 @@ fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Rect) 
                 };
                 a.iter().zip(b).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, clip, test))
             }
-            _ => painted(after).map(clipped).is_some_and(|bounds| clip.is_none_or(|_| bounds.area() > 0.0) && test(bounds)),
+            _ => {
+                let Some(bounds) = painted(after).map(clipped).filter(|bounds| clip.is_none_or(|_| bounds.area() > 0.0)) else {
+                    return false;
+                };
+                if let NodeKind::Group { children, clip: true } = &after.kind
+                    && let Some((outline, rule)) = children.first().and_then(|mask| effects::clip_outline(mask))
+                {
+                    let path = PathData::from_bezpath(&outline);
+                    if let Some(clip) = clip.filter(|clip| path.bounds().is_some_and(|bounds| !clip.contains_rect(bounds))) {
+                        let path = po::boolean(&path, rule, &shapes::rectangle(clip), FillRule::NonZero, po::BoolOp::Intersect);
+                        return !path.is_empty() && test(OpaqueArt::Path(Cow::Owned(path), FillRule::NonZero));
+                    }
+                    return test(OpaqueArt::Path(Cow::Owned(path), rule));
+                }
+                test(OpaqueArt::Bounds(bounds))
+            }
         }
     }
     doc.layers.iter().zip(&expanded.layers).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, None, test))
@@ -3694,7 +3713,7 @@ impl FlattenedArt {
 
 enum OpaqueArt<'a> {
     Bounds(Rect),
-    Path(Cow<'a, PathData>),
+    Path(Cow<'a, PathData>, FillRule),
     Raster { pixels: Rect, clips: [Option<Cow<'a, PathData>>; 2] },
 }
 
@@ -3702,7 +3721,7 @@ impl OpaqueArt<'_> {
     fn shows_on(&self, pages: Option<&[Rect]>) -> bool {
         match self {
             Self::Bounds(bounds) => bounds_show_on(*bounds, pages),
-            Self::Path(path) => shows_on(path, pages),
+            Self::Path(path, rule) => path_shows_on(path, *rule, pages),
             Self::Raster { pixels, clips } => pages.is_none_or(|pages| {
                 pages.iter().any(|page| {
                     let part = pixels.intersect(*page);
@@ -3715,7 +3734,7 @@ impl OpaqueArt<'_> {
     fn into_owned(self) -> OpaqueArt<'static> {
         match self {
             Self::Bounds(bounds) => OpaqueArt::Bounds(bounds),
-            Self::Path(path) => OpaqueArt::Path(Cow::Owned(path.into_owned())),
+            Self::Path(path, rule) => OpaqueArt::Path(Cow::Owned(path.into_owned()), rule),
             Self::Raster { pixels, clips } => OpaqueArt::Raster { pixels, clips: clips.map(|clip| clip.map(|c| Cow::Owned(c.into_owned()))) },
         }
     }
@@ -3723,7 +3742,7 @@ impl OpaqueArt<'_> {
 
 fn opaque_art<'a>(plan: &'a Plan, d: &'a Document) -> impl Iterator<Item = OpaqueArt<'a>> {
     let replaced = plan.flat.iter().flat_map(|f| {
-        let paths = f.regions.iter().map(|(path, _)| OpaqueArt::Path(Cow::Borrowed(path)));
+        let paths = f.regions.iter().map(|(path, _)| OpaqueArt::Path(Cow::Borrowed(path), FillRule::NonZero));
         let raster = f.raster.iter().map(|r| OpaqueArt::Raster {
             pixels: r.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(r.width), f64::from(r.height))),
             clips: [&r.clip, &r.painted].map(|clip| clip.as_ref().map(Cow::Borrowed)),

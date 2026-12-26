@@ -138,12 +138,11 @@ pub(crate) fn prepare_noting(
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
-    // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image, and the art a PostScript job flattens, are
-    // then checked again on the new sheets.
+    // Ignoring artboards or skipping blank ones makes the sheets depend on the art. When flattening
+    // changes the sheets, check damaged images and flattened PostScript art on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let postscript = format.level().is_some();
-    let follows_art = matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+    let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
     let mut art = (postscript && follows_art).then(FlattenedArt::default);
     let (flat, mut output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
     if follows_art && (output_notes.undecoded_anywhere || art.is_some() && output_notes.flattened) {
