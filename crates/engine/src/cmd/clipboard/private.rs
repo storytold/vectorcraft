@@ -108,12 +108,15 @@ impl Clipboard {
         self.private_with_limit(process, usize::MAX).unwrap_or_default()
     }
 
-    /// Encodes the private clipboard flavour up to the system clipboard's byte limit.
+    /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` over that
+    /// limit, and when the copy would hold the opacity masks that the objects share too many times
+    /// ([`Self::check_mask_copies`]).
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
 
     fn private_with_limit(&self, process: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        self.check_mask_copies(1).ok()?;
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {

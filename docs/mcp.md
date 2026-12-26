@@ -19302,6 +19302,10 @@ one copy of the objects is over the limit. Cut also fails when one paste would e
 the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
 `copy: true`. Artboard copies count the artwork from all artboards in the command together. A mask that only one of
 the objects has does not count.
+Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
+status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
+`clipboard.exportPdf` are errors. A library graphic has a mask for each object, so `library.add` and the `document.save`
+of a graphic that `library.editGraphic` opened have the same limit.
 
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them

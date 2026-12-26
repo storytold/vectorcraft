@@ -1528,20 +1528,34 @@ impl VectorcraftApp {
         // Ruler guides copied alone stay in VectorCraft, but the Copy still replaces what the
         // system clipboard held: it is emptied, so the next Paste takes the guides rather than
         // what another app copied before, and what another app copies after still wins (#3226).
-        if !self.session.clipboard.has_art() {
+        // Objects that share too large an opacity mask have no formats either, but for the text of
+        // type, and the status bar says why.
+        let masks = self.session.clipboard.mask_note();
+        if !self.session.clipboard.has_art() || (masks.is_some() && self.session.clipboard.text().is_none()) {
+            self.clipboard_publishing.ran_with_status(&self.ui);
             self.clear_system_clipboard();
             // Guides have no formats, so this Copy or Cut has no notes.
-            show_copy_notes(self, cut, vec![]);
+            if masks.is_none() || self.clipboard_publishing.shows_status(&self.ui) {
+                show_copy_notes(self, cut, masks.into_iter().collect());
+            }
             return;
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
         if !self.clipboard.readable_any_time() {
-            if self.session.prefs.copy_as_svg
-                && !svg_refused
-                && let Some(svg) = snapshot.svg()
-            {
+            let text = if masks.is_some() {
+                snapshot.text()
+            } else if self.session.prefs.copy_as_svg && !svg_refused {
+                snapshot.svg()
+            } else {
+                None
+            };
+            if let Some(text) = text {
                 // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
-                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));
+                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&text).into()]).local(snapshot));
+            }
+            self.clipboard_publishing.ran_with_status(&self.ui);
+            if masks.is_some() && self.clipboard_publishing.shows_status(&self.ui) {
+                show_copy_notes(self, cut, masks.into_iter().collect());
             }
             return;
         }

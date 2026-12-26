@@ -955,14 +955,17 @@ impl Session {
 
     /// Measure the clipboard's type measured before the fonts last changed, in the fonts now, so
     /// it pastes with the bounds the same type of an open document has. When a panic (a bug)
-    /// stops that, the clipboard stays as it was, counted as measured.
+    /// stops that, the clipboard stays as it was, counted as measured. So does one that no paste
+    /// takes ([`Clipboard::check_mask_copies`]): measuring copies the opacity mask of each object.
     fn measure_clipboard_type(&mut self) {
         // Read before measuring: a change made meanwhile is measured by the next call.
         let now = cmd::fonts::generation();
         if type_is_measured(&self.clipboard, now) {
             return;
         }
-        if let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard)) {
+        if self.clipboard.check_mask_copies(1).is_ok()
+            && let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard))
+        {
             self.clipboard = measured;
         }
         self.clipboard.type_measured.set(now);

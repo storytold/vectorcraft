@@ -1096,6 +1096,61 @@ fn copy_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     }
 }
 
+/// Objects that share too large an opacity mask get no formats: a Copy of them empties the system
+/// clipboard, so Paste does not take what another app copied before, and the status bar says why.
+/// Type still offers its text.
+#[test]
+fn a_copy_that_shares_too_large_an_opacity_mask_offers_only_the_text_of_type() {
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    app.session.clipboard.shared_mask_objects = 250_001;
+    let note = app.session.clipboard.mask_note().unwrap();
+    app.publish_clipboard(false);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), Vec::<&str>::new());
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
+    let refused = app.run("edit.paste", json!({})).unwrap_err();
+    assert!(refused.contains("would hold too many objects"), "{refused}");
+
+    let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [words]}));
+    run(&mut app, "edit.copy", json!({}));
+    app.session.clipboard.shared_mask_objects = 250_001;
+    app.status("Ready");
+    app.publish_clipboard(false);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [TEXT]);
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
+}
+
+/// Where the clipboard is read only inside a paste event, type that shares too large an opacity mask
+/// offers its text in place of the SVG, and the status bar says why.
+#[test]
+fn on_the_web_type_that_shares_too_large_an_opacity_mask_offers_its_text() {
+    let sent = Arc::new(Mutex::new(Vec::<Flavor>::new()));
+    let out = sent.clone();
+    let clipboard = EventClipboard::new(
+        || 0,
+        move |flavors| {
+            out.lock().unwrap().extend_from_slice(flavors);
+            Ok(0)
+        },
+    );
+    let mut app = VectorcraftApp::new(Session::new(), Services { clipboard: Some(Box::new(clipboard)), ..Default::default() });
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [words]}));
+    run(&mut app, "edit.copy", json!({}));
+    app.session.clipboard.shared_mask_objects = 250_001;
+    let note = app.session.clipboard.mask_note().unwrap();
+    sent.lock().unwrap().clear();
+    app.publish_clipboard(false);
+    let sent: Vec<(String, Vec<u8>)> = sent.lock().unwrap().iter().map(|f| (f.mime.to_string(), f.data.clone())).collect();
+    assert_eq!(sent, [(TEXT.to_string(), b"Words".to_vec())]);
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
+}
+
 /// The status bar names how many notes a Copy's or Cut's formats have and the first of them, and
 /// keeps them all, in order, for the message's hover. Without notes it keeps its message.
 #[test]

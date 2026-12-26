@@ -217,7 +217,7 @@ fn mask_objects(n: &Node) -> usize {
 pub(crate) fn check_mask_objects(objects: usize) -> Result<()> {
     if objects > MAX_COPIED_MASK_OBJECTS {
         return Err(EngineError::Other(format!(
-            "the copies of the opacity mask for these paths would hold too many objects (at most {MAX_COPIED_MASK_OBJECTS})"
+            "the copies of the opacity mask for these objects would hold too many objects (at most {MAX_COPIED_MASK_OBJECTS})"
         )));
     }
     Ok(())
@@ -697,6 +697,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    use crate::cmd::clipboard::DOCUMENTS_MADE;
     use crate::cmd::{can_collect_in_new, rows_taken};
 
     /// A document with a compound path of `paths` paths in its layer, whose opacity mask holds `art`
@@ -752,7 +753,7 @@ mod tests {
         let steps = s.doc().unwrap().history.undo.len();
         for (command, p) in commands_that_copy_masks(layer, compound, &paths) {
             let error = s.execute(command, &p).unwrap_err().to_string();
-            assert!(error.contains("opacity mask for these paths would hold too many objects (at most 250000)"), "{command}: {error}");
+            assert!(error.contains("opacity mask for these objects would hold too many objects (at most 250000)"), "{command}: {error}");
             assert_eq!(MASKS_COPIED.get(), 0, "{command}");
             assert_eq!(s.doc().unwrap().doc, before, "{command}");
             assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
@@ -868,25 +869,138 @@ mod tests {
         assert_eq!(s.clipboard, clip);
     }
 
+    /// Make the first object in the opacity mask of `compound` measured type in the default font → the
+    /// font's family and style.
+    fn put_type_in_mask(d: &mut Document, compound: NodeId) -> (String, String) {
+        let style = vectorcraft_doc::CharStyle::default();
+        let font = (style.font_family.clone(), style.font_style.clone());
+        let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Mask", style);
+        text.cached_bounds = Some(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mask = d.node_mut(compound).unwrap().extras_if_any().and_then(|e| e.mask.as_mut()).unwrap();
+        let child = &mut Arc::make_mut(&mut mask.art).children_mut().unwrap()[0];
+        *child = Arc::new(Node::new(child.id, NodeKind::Text(Box::new(text))));
+        font
+    }
+
+    /// The clipboard of `s` is over the limit and its objects share the art of one opacity mask.
+    fn assert_shares_one_large_mask(s: &Session) {
+        assert!(s.clipboard.check_mask_copies(1).is_err());
+        let art = &s.clipboard.nodes[0].extras().mask.as_ref().unwrap().art;
+        for node in &s.clipboard.nodes[1..] {
+            assert!(Arc::ptr_eq(art, &node.extras().mask.as_ref().unwrap().art));
+        }
+    }
+
     /// Copying paths keeps their large opacity mask shared even when it contains text with
     /// an unresolved font.
     #[test]
     fn copied_paths_with_unresolved_fonts_keep_sharing_a_large_opacity_mask() {
         let (mut s, _, compound, paths) = masked_compound(253, 1000);
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let style = vectorcraft_doc::CharStyle::default();
-        d.unresolved_fonts.insert((style.font_family.clone(), style.font_style.clone()));
-        let mask = d.node_mut(compound).unwrap().extras_if_any().and_then(|e| e.mask.as_mut()).unwrap();
-        let child = &mut Arc::make_mut(&mut mask.art).children_mut().unwrap()[0];
-        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Mask", style);
-        *child = Arc::new(Node::new(child.id, NodeKind::Text(Box::new(text))));
+        let font = put_type_in_mask(d, compound);
+        d.unresolved_fonts.insert(font);
 
         copy_paths(&mut s, &paths[..252]);
-        assert!(s.clipboard.check_mask_copies(1).is_err());
-        let art = &s.clipboard.nodes[0].extras().mask.as_ref().unwrap().art;
-        for node in &s.clipboard.nodes[1..] {
-            assert!(Arc::ptr_eq(art, &node.extras().mask.as_ref().unwrap().art));
+        assert_shares_one_large_mask(&s);
+    }
+
+    /// A change of the fonts counts a clipboard over the limit as measured without copying its opacity
+    /// mask, type in the mask or not.
+    #[test]
+    fn a_change_of_the_fonts_keeps_a_large_opacity_mask_on_the_clipboard_shared() {
+        for with_type in [false, true] {
+            let (mut s, _, compound, paths) = masked_compound(253, 1000);
+            if with_type {
+                put_type_in_mask(Arc::make_mut(&mut s.doc_mut().unwrap().doc), compound);
+            }
+            copy_paths(&mut s, &paths[..252]);
+            let measured = s.clipboard.type_measured.get();
+            DOCUMENTS_MADE.set(0);
+            crate::cmd::fonts::fonts_changed();
+            s.poll_fonts();
+            assert_eq!(DOCUMENTS_MADE.get(), 0, "type: {with_type}");
+            assert_ne!(s.clipboard.type_measured.get(), measured, "type: {with_type}");
+            assert_shares_one_large_mask(&s);
         }
+    }
+
+    /// Copy of paths whose copies of an opacity mask would be over the limit makes no format of them,
+    /// and says so. The commands that give one are errors. No document that holds the copies is made.
+    #[test]
+    fn no_clipboard_format_copies_a_large_shared_opacity_mask() {
+        use crate::cmd::clipboard::{AICB, EMF, PDF, PNG, SVG, TEXT};
+        let (mut s, _, _, paths) = masked_compound(253, 1000);
+        DOCUMENTS_MADE.set(0);
+        copy_paths(&mut s, &paths[..252]);
+        for command in ["clipboard.exportSvg", "clipboard.exportPng", "clipboard.exportPdf"] {
+            let error = s.execute(command, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("would hold too many objects (at most 250000)"), "{command}: {error}");
+        }
+        s.clipboard_metafile = true;
+        assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([]));
+        assert!(s.clipboard_svg_refused());
+        let clip = &s.clipboard;
+        assert_eq!(clip.svg(), None);
+        assert_eq!(clip.to_private_bounded(usize::MAX), None);
+        #[cfg(feature = "craft-objects")]
+        assert_eq!(clip.to_objects_bundle(), None);
+        for mime in [SVG, PDF, AICB, EMF, PNG, TEXT] {
+            assert_eq!(clip.flavour_data(mime, || clip.svg()).data, None, "{mime}");
+        }
+        let note = clip.copy_note().unwrap();
+        assert!(note.contains("share an opacity mask"), "{note}");
+        assert_eq!(DOCUMENTS_MADE.get(), 0);
+
+        copy_paths(&mut s, &paths[..3]);
+        assert_eq!(s.clipboard.shared_mask_objects, 2000);
+        assert_eq!(s.clipboard.mask_note(), None);
+        assert!(s.clipboard.svg().is_some());
+        assert!(s.clipboard.to_private_bounded(usize::MAX).is_some());
+        assert_ne!(DOCUMENTS_MADE.get(), 0);
+    }
+
+    /// Add `count` paths that share the opacity mask of the first object in the first layer, as the
+    /// pieces of a cut path do → their ids.
+    fn add_paths_with_the_first_mask(s: &mut Session, count: usize) -> Vec<u64> {
+        s.edit("Paths", |d, _| {
+            let layer = d.layers[0].id;
+            let mask = d.layers[0].children().unwrap()[0].extras().mask.clone();
+            assert!(mask.is_some());
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+            let mut ids = vec![];
+            for _ in 0..count {
+                let n = Node::path(d.alloc_id(), square.clone(), Appearance::default()).with_mask(mask.clone());
+                ids.push(d.insert(Some(layer), usize::MAX, n)?.0);
+            }
+            Ok(ids)
+        })
+        .unwrap()
+    }
+
+    /// A library graphic keeps a mask for each object, so Add to Library and the save of an edited
+    /// graphic are errors over the limit, and the library stays as it was.
+    #[test]
+    fn a_library_graphic_does_not_copy_a_large_shared_opacity_mask() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let ids = add_paths_with_the_first_mask(&mut s, 252);
+        DOCUMENTS_MADE.set(0);
+        let error = s.execute("library.add", &json!({"kind": "graphic", "ids": ids})).unwrap_err().to_string();
+        assert!(error.contains("would hold too many objects (at most 250000)"), "{error}");
+        assert_eq!(DOCUMENTS_MADE.get(), 0);
+        assert!(s.libraries.current().is_none(), "no library is made for it");
+
+        let added = s.execute("library.add", &json!({"kind": "graphic", "ids": [ids[0]]})).unwrap();
+        s.execute("library.editGraphic", &json!({"item": added["id"]})).unwrap();
+        // Finding the font of the type in the mask copies no mask either.
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let first = d.layers[0].children().unwrap()[0].id;
+        let font = put_type_in_mask(d, first);
+        d.unresolved_fonts.insert(font);
+        add_paths_with_the_first_mask(&mut s, 251);
+        DOCUMENTS_MADE.set(0);
+        let error = s.execute("document.save", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("would hold too many objects (at most 250000)"), "{error}");
+        assert_eq!(DOCUMENTS_MADE.get(), 0);
     }
 
     /// The art of the opacity masks of the objects that a command's reply `out` names.
