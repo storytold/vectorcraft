@@ -28,9 +28,15 @@ impl<'a> DepthOutliner<'a> {
 }
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
-/// `region` (see [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for
-/// a fill that needs too many tiles, which stays a pattern fill.
-pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
+/// `region`, made of its art as the last argument evaluates it (see
+/// [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for a fill that
+/// needs too many tiles, which stays a pattern fill.
+pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect, TileArt) -> Option<Vec<Node>>;
+
+/// Evaluates an object of a pattern's tile where the pattern stores it: its strokes and geometry
+/// effects baked into plain art, which the tile's placement then scales as the canvas does. `None`
+/// when the evaluation's budget refuses the art.
+pub type TileArt<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
@@ -77,8 +83,8 @@ pub struct Hooks<'a> {
     pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
-    /// In a clipping path, the `appearance`, `pattern` and `outline_clip` hooks of painted art, which
-    /// the linked opacity masks in it bend with.
+    /// In a clipping path and in type's glyph outlines, the `appearance`, `pattern` and `outline_clip`
+    /// hooks of painted art, which the linked opacity masks and the pattern tiles in them bend with.
     #[doc(hidden)]
     pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>, Outliner<'a>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
@@ -265,9 +271,62 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// What the art being mapped has to do with the tiles of a pattern fill.
+    pub(super) tiles: Tiles,
+}
+
+/// How far Distort Pattern Fills is with the art being mapped: it evaluates a tile's art where the
+/// pattern stores it, places the tiles and bends them.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tiles {
+    /// The art is not in a tile, or bends as it is evaluated.
+    None,
+    /// Art of a tile that this places: it is evaluated and not bent ([`Warper::tile_art`]).
+    Evaluate(Affine),
+    /// The group of [`pattern_art`], whose clip groups hold the tiles.
+    Around,
+    /// Art of a placed tile, which bends. What its evaluation left live, past [`MAX_HOOK_DEPTH`],
+    /// stays live.
+    Bend,
+}
+
+impl Tiles {
+    /// What places the tile whose art is evaluated.
+    fn evaluated(self) -> Option<Affine> {
+        if let Self::Evaluate(placed) = self { Some(placed) } else { None }
+    }
+
+    /// For the opacity mask of an object this is for.
+    fn mask(self) -> Self {
+        if self == Self::Around { Self::None } else { self }
+    }
+
+    /// For member `n` of a container this is for.
+    fn member(self, n: &Node) -> Self {
+        match self {
+            Self::Around if matches!(n.kind, NodeKind::Group { .. }) => Self::Bend,
+            Self::Around => Self::None,
+            tiles => tiles,
+        }
+    }
 }
 
 impl Warper<'_> {
+    /// Object `art` of a pattern's tile evaluated where the pattern stores it, for tiles placed by
+    /// `placed` ([`TileArt`]). Its opacity masks are evaluated with it, unlinked ones included, as
+    /// the tile's placement moves them all. Type keeps its strokes as strokes, whose weight the
+    /// placement scales, unless it stretches or slants them. In a bounded expansion, and in one of
+    /// only what shows ([`Hooks::skips`]), a hidden `art` isn't evaluated, as the hidden members of a
+    /// group aren't.
+    fn tile_art(&self, art: &Node, placed: Affine) -> Option<Node> {
+        let appearance = self.hooks.painted_hooks.map_or(self.hooks.appearance, |(appearance, _, _)| appearance);
+        let options = EnvelopeOptions { distort_linear_gradients: false, distort_pattern_fills: false, ..self.options };
+        let hooks = Hooks { appearance, ..self.hooks };
+        let (scope, tiles) = (MaskScope::TILE, Tiles::Evaluate(placed));
+        let hidden = self.hidden || hooks.skips(art) || (hooks.reserve.is_some() && !art.visible);
+        map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, hidden, scope, tiles, ..*self })
+    }
+
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
@@ -502,9 +561,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     let deeper = w.deeper();
-    // Distort Appearance: strokes and geometry effects bend with the art.
+    // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
+    // baked when it was evaluated.
     let before = PlacementBudget::left();
     if w.options.distort_appearance
+        && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
         && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
     {
@@ -517,9 +578,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.patterns()
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles))
+        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles, &|art, placed| d.tile_art(art, placed)))
     {
-        let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
+        let options = EnvelopeOptions { distort_pattern_fills: false, ..d.options };
+        let inner = Warper { options, tiles: Tiles::Around, ..*d };
         return inner.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -527,6 +589,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     let before = PlacementBudget::left();
     match &n.kind {
+        _ if w.tiles == Tiles::Bend => {}
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = deeper {
                 // Type outlined while expanding this artwork stays type under the outer warp.
@@ -557,8 +620,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
 /// `n` itself through the warp of `w`, whose scope is that of `n`'s own mask and children.
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A warped vector node takes work even if another member later refuses the expansion.
-    // Images reserve their mesh pieces separately.
-    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve(1)) {
+    // Images reserve their mesh pieces separately, and are not cut where nothing bends.
+    let in_tile = w.tiles.evaluated();
+    if PlacementBudget::refused() || ((in_tile.is_some() || !matches!(&n.kind, NodeKind::Image(_))) && !w.reserve(1)) {
         return None;
     }
     let reserve = |nodes| w.hooks.reserve.is_none_or(|reserve| reserve(nodes));
@@ -588,7 +652,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         extras.mask = None;
     }
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
-    // masks; another unlinked one stays where it is.
+    // masks; another unlinked one stays where it is, except in a pattern's tile being evaluated.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
         let hooks = w.hooks.mask_art();
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
@@ -598,14 +662,19 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, ..*w })? });
+        let mapped = map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, tiles: w.tiles.mask(), ..*w })?;
+        m.art = Arc::new(Node { visible, ..mapped });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
-            if placement_counts_anchors() && !w.reserve(mapped_anchors(path, w.piece)) {
+            if placement_counts_anchors() && !w.reserve(if in_tile.is_some() { path.anchor_count() } else { mapped_anchors(path, w.piece) }) {
                 return None;
             }
-            *path = map_nonlinear(path, w.piece, w.f);
+            if in_tile.is_none() {
+                *path = map_nonlinear(path, w.piece, w.f);
+            }
+            // Placing the tile stretches the corners of a live shape too, which stay round while
+            // the shape is live.
             *live = None;
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
@@ -613,8 +682,12 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // bent outlines at their own weight, as `.ai` files draw them (#6644). Their pieces are
             // baked by `type_appearance`, which keeps strokes as strokes; their geometry effects,
             // gradients and pattern fills follow the options as a path's do. The group's opacity
-            // mask, mapped above, bends as other art does.
-            let typed = Warper { hooks: Hooks { appearance: w.hooks.type_appearance, ..w.hooks }, ..*w };
+            // mask, mapped above, bends as other art does. In a pattern's tile that is stretched or
+            // slanted, where no weight fits them, the strokes are baked as a path's are.
+            let stretched = in_tile.is_some_and(|placed| crate::stroke_geometry::placed_width_scale(placed).is_none());
+            let appearance = if stretched { w.hooks.appearance } else { w.hooks.type_appearance };
+            let painted_hooks = w.hooks.painted_hooks.or(Some((w.hooks.appearance, w.hooks.pattern, w.hooks.outline_clip)));
+            let typed = Warper { hooks: Hooks { appearance, painted_hooks, ..w.hooks }, ..*w };
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
             // The contours of a compound clipping path stay paths: baking the compound path applied
             // their effects, and those on their own fills and strokes do not reshape the region.
@@ -633,16 +706,22 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.members_of(n).member(index == 0 && clips);
                 let shown = shown.filter(|_| !has_effects(c));
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, ..*w })?);
+                let tiles = w.tiles.member(c);
+                // The strokes left in the type outlines of a placed tile are type's: evaluating the
+                // tile baked the strokes of outlines that are plain art.
+                let type_outlines = w.type_outlines || tiles == Tiles::Bend;
+                // The masks in a tile, unlinked ones too, were placed with it and bend with it.
+                let scope = if tiles == Tiles::Bend { MaskScope::TILE } else { w.scope };
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, scope, ..*w })?);
             }
         }
-        NodeKind::Mesh(m) => {
+        NodeKind::Mesh(m) if in_tile.is_none() => {
             m.map(w.f);
             if let Some(extras) = out.extras_if_any() {
                 extras.mesh_grid = None;
             }
         }
-        NodeKind::Image(im) if !w.hidden => {
+        NodeKind::Image(im) if !w.hidden && in_tile.is_none() => {
             let im = im.clone();
             let art = warp_image(&out, &im, w);
             return (!PlacementBudget::refused() && reserve(0)).then_some(art);
@@ -1006,8 +1085,9 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
 /// of `n` that go on its pieces ([`dress_pieces`]). `None` without a pattern fill that `tiles`
 /// gives tiles for. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
-/// those of an outlined text stroke as such too.
-fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
+/// those of an outlined text stroke as such too. `tile_art` evaluates an object of a tile that the
+/// pattern places as given ([`Warper::tile_art`]).
+fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool, tile_art: &dyn Fn(&Node, Affine) -> Option<Node>) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
     if !n.appearance.items.iter().any(pattern_fill) {
@@ -1016,7 +1096,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     let bounds = path.bounds()?;
     let def = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) if f.visible => match &f.paint {
-            Paint::Pattern { pattern: name, xf } => tiles(name, *xf, bounds).map(|t| (t, f.opacity, f.blend)),
+            Paint::Pattern { pattern: name, xf } => tiles(name, *xf, bounds, &|art| tile_art(art, *xf)).map(|t| (t, f.opacity, f.blend)),
             _ => None,
         },
         _ => None,
@@ -2014,6 +2094,15 @@ impl RepeaterCharges {
             REPEATER_WORK.set(Some(RepeaterWork { left, ..work }));
         }
     }
+
+    /// Charge what was charged since `more` times more, for copies of the art made since. False when
+    /// that does not fit, which refuses the Repeaters in it.
+    fn repeat(self, more: usize) -> bool {
+        let (Some(before), Some(work)) = (self.0, REPEATER_WORK.get()) else { return true };
+        let left = work.left.checked_sub(before.saturating_sub(work.left).saturating_mul(more)).filter(|_| !work.refused);
+        REPEATER_WORK.set(Some(RepeaterWork { left: left.unwrap_or(work.left), refused: left.is_none(), ..work }));
+        left.is_some()
+    }
 }
 
 /// What the placement limit running here ([`with_placement_work`]) had left when this was made
@@ -2040,6 +2129,49 @@ impl PlacementCharges {
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
+/// What was left of the budgets before a pattern's art was evaluated for the tiles of a fill.
+pub(crate) struct TileWork {
+    placement: usize,
+    generated: Option<usize>,
+    repeaters: RepeaterCharges,
+}
+
+impl TileWork {
+    /// Before evaluating art of `size` objects for `copies` tiles. `None` when a bounded placement
+    /// has no room for them: it is refused with what is left of its allowance.
+    pub(crate) fn start(size: impl FnOnce() -> usize, copies: usize) -> Option<Self> {
+        if PlacementBudget::active() && !fits_placement_work(size().saturating_mul(copies)) {
+            return None;
+        }
+        Some(Self { placement: PlacementBudget::left(), generated: generation_left(), repeaters: RepeaterCharges::now() })
+    }
+
+    /// Reserve `copies` (at least one) of the evaluated art, `size` objects each, before cloning
+    /// them. Evaluating the art paid for the first. The live art in the others, distorted Repeaters
+    /// ([`with_distorted_repeater_work`]) included, is charged as if each were evaluated. The
+    /// `objects` of each copy ([`Node::count`]) are charged with the finished art, so they are not
+    /// charged here, and there must be room for them. That leaves out opacity masks, so the `masked`
+    /// objects that evaluating added to the masks of each copy are charged.
+    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: usize, masked: usize, copies: usize) -> bool {
+        if let (Some(before), Some(left)) = (self.generated, generation_left()) {
+            let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1)).saturating_add(masked.saturating_mul(copies));
+            if more.saturating_add(objects.saturating_mul(copies)) > left {
+                PlacementBudget::refuse();
+                GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+                return false;
+            }
+            GENERATED_LEFT.set(Some(left - more));
+        }
+        if !self.repeaters.repeat(copies.saturating_sub(1)) {
+            return false;
+        }
+        reserve_placement_work(|| {
+            let spent = self.placement.saturating_sub(PlacementBudget::left());
+            size().saturating_mul(copies) - spent.min(size())
+        })
+    }
 }
 
 /// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
@@ -2364,7 +2496,7 @@ mod placement_tests {
         assert!(with_inner_placement_work(&mut 10, || (build(11), 0)).is_none(), "the refusal stays");
     }
 
-    fn image_envelope() -> Node {
+    pub(super) fn image_envelope() -> Node {
         let image = Node::new(
             NodeId(1),
             NodeKind::Image(Box::new(ImageObject {
@@ -2900,6 +3032,16 @@ mod tests {
                 assert_eq!(cost(&|| drop(expand_live(&pair))), alone, "beside {what} in a mask, linked: {linked}");
             }
         }
+        // Each tile of a pattern that an envelope bends costs what its Repeater does, though the
+        // tile's art is evaluated once.
+        let mut pattern = crate::PatternDef::new("Tile", vec![Arc::new(repeater.clone())]);
+        pattern.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let place = || pattern.instances_in_for_warp(Affine::IDENTITY, Rect::new(10.0, 10.0, 290.0, 90.0), true, &|art| Some(expand_deep(art, None)));
+        let tiles = place().unwrap().len();
+        assert!(tiles > 1, "{tiles} tiles");
+        assert_eq!(cost(&|| drop(place())), alone * tiles);
+        let mut left = alone * tiles - 1;
+        assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, false, place).is_none(), "one object short");
     }
 
     /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.
@@ -3118,7 +3260,8 @@ mod tests {
             let look = Appearance::basic(fill, Paint::None, 0.0);
             Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
         };
-        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![square(1, Paint::solid(Color::BLACK))]);
+        let tiles = |_: &str, _: Affine, _: Rect, _: TileArt| Some(vec![square(1, Paint::solid(Color::BLACK))]);
+        let as_stored = |art: &Node, _: Affine| Some(art.clone());
         for (mark, stroke) in [(false, false), (true, false), (true, true)] {
             let mut n = square(2, crate::pattern::pattern_paint("Tiles"));
             n.extras_mut().outlined_text_stroke = stroke;
@@ -3128,17 +3271,67 @@ mod tests {
                 let mut n = n.clone();
                 let fill = n.appearance.fill_mut().unwrap();
                 (fill.blend, fill.overprint) = (blend, overprint);
-                pattern_art(&n, &tiles, mark).unwrap().children().unwrap()[0].blend
+                pattern_art(&n, &tiles, mark, &as_stored).unwrap().children().unwrap()[0].blend
             };
             assert_eq!(blend(BlendMode::Normal, true, mark), if mark { BlendMode::Darken } else { BlendMode::Normal });
             assert_eq!(blend(BlendMode::Normal, false, mark), BlendMode::Normal);
             assert_eq!(blend(BlendMode::Screen, true, mark), BlendMode::Screen);
-            let art = pattern_art(&n, &tiles, mark).unwrap();
+            let art = pattern_art(&n, &tiles, mark, &as_stored).unwrap();
             let group = &art.children().unwrap()[0];
             assert!(group.clips() && group.children().unwrap().len() == 2, "the shape and its tile: {group:?}");
             assert_eq!(group.appearance.effects, [shadow], "the fill's shadow falls from its tiles together");
             assert_eq!((group.extras().pattern_tiles, group.extras().outlined_text_stroke), (mark, stroke));
         }
+    }
+
+    fn tile_square(id: u64, fill: Paint) -> Node {
+        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(id), rect, Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    /// An envelope with Distort Appearance and Distort Pattern Fills around a square with a pattern.
+    fn patterned_envelope() -> Node {
+        let NodeKind::Envelope { kind, frame, .. } = placement_tests::image_envelope().kind else { panic!("expected an envelope") };
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..EnvelopeOptions::NEW };
+        let content = vec![Arc::new(tile_square(3, crate::pattern::pattern_paint("Tiles")))];
+        Node::new(NodeId(4), NodeKind::Envelope { content, kind, fidelity: 100.0, options, frame, editing: false })
+    }
+
+    /// The appearance of a tile's art is baked when the tile is evaluated, and not again when it bends.
+    #[test]
+    fn an_envelope_bakes_the_appearance_of_a_tile_once() {
+        let square = tile_square(5, Paint::solid(Color::BLACK));
+        let tiles = |_: &str, _: Affine, _: Rect, art: TileArt| Some(vec![art(&square)?]);
+        let baked = std::cell::Cell::new(0);
+        let appearance = |n: &Node| {
+            baked.set(baked.get() + u32::from(n.id == NodeId(5)));
+            None
+        };
+        expand_live_hooks(&patterned_envelope(), Hooks { pattern: Some(&tiles), appearance: Some(&appearance), ..Default::default() });
+        assert_eq!(baked.get(), 1);
+    }
+
+    /// A bounded expansion, and one of only what shows, evaluate the shown art of a pattern's tile and
+    /// not the hidden art, which spends nothing.
+    #[test]
+    fn a_bounded_envelope_does_not_evaluate_the_hidden_art_of_a_tile() {
+        let copied = Arc::new(tile_square(1, Paint::solid(Color::BLACK)));
+        let repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![copied], 2.0, 2.0)));
+        let hidden = Node { visible: false, ..repeat.clone() };
+        let live = std::cell::RefCell::new(vec![]);
+        let tiles = |_: &str, _: Affine, _: Rect, art: TileArt| {
+            let art = [art(&repeat)?, art(&hidden)?];
+            live.borrow_mut().extend(art.iter().map(is_live));
+            Some(vec![])
+        };
+        let patterned = patterned_envelope();
+        let hooks = Hooks { pattern: Some(&tiles), ..Default::default() };
+        expand_live_hooks(&patterned, Hooks { reserve: Some(&|_| true), ..hooks });
+        assert_eq!(live.take(), [false, true], "bounded");
+        expand_live_hooks(&patterned, Hooks { visible_appearance_only: true, ..hooks });
+        assert_eq!(live.take(), [false, true], "only what shows");
+        expand_live_hooks(&patterned, hooks);
+        assert_eq!(live.take(), [false, false], "unbounded");
     }
 
     #[test]
@@ -3147,7 +3340,7 @@ mod tests {
             Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
         };
         let tile = square(1, Paint::solid(Color::WHITE));
-        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![tile.clone()]);
+        let tiles = |_: &str, _: Affine, _: Rect, _: TileArt| Some(vec![tile.clone()]);
         let mut mask = square(2, crate::pattern::pattern_paint("Tiles"));
         mask.appearance.fill_mut().unwrap().overprint = true;
         let content = square(3, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(crate::OpacityMask::new(mask, true))));

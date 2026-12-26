@@ -466,7 +466,8 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), |_| true).unwrap_or_default()
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
+        self.place_tiles(&self.art, &offsets, paint_xf, scaling.into())
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -522,39 +523,57 @@ impl PatternDef {
         self.art.iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
     }
 
-    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
-    /// `None` when the expansion refuses them, and when [`Self::offsets_covering`] places nothing
-    /// because the region takes too many tiles, so the caller keeps the pattern fill.
-    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |count| crate::live::reserve_placement_work(count))
+    /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
+    /// pattern stores it, with `scaling`. A bounded expansion reserves the tiles' artwork before
+    /// cloning it. `None` when the expansion has no room for the art or the tiles, and for a fill that
+    /// needs too many tiles ([`Self::exceeds_tile_limit`]), so the caller keeps the pattern fill.
+    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>, art: crate::live::TileArt) -> Option<Vec<Node>> {
+        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| true)
     }
 
-    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
-    /// them is cloned; `None` also when it refuses.
-    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |count| reserve(count()))
-    }
-
-    /// The instances covering `region`, once `reserve` takes the number of their objects. `None` when
-    /// it refuses, and when the region takes too many tiles ([`Self::exceeds_tile_limit`]). A
-    /// placement that can't be inverted gives no instances.
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, reserve: impl FnOnce(&dyn Fn() -> usize) -> bool) -> Option<Vec<Node>> {
+    /// [`Self::instances_in_for_warp`] with `reserve` also charged for the tiles' objects: those of the
+    /// art as it is stored before it is evaluated, and what evaluating adds to them before any tile
+    /// is cloned. `None` also when it refuses.
+    pub fn instances_in_for_warp_reserving(
+        &self,
+        paint_xf: Affine,
+        region: Rect,
+        scaling: impl Into<Scaling>,
+        art: crate::live::TileArt,
+        reserve: impl Fn(usize) -> bool,
+    ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        let count = || {
-            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-            offsets.len().saturating_mul(tile_size)
-        };
-        if !reserve(&count) {
+        if offsets.is_empty() {
+            return Some(vec![]);
+        }
+        let size = |art: &[Arc<Node>], of: fn(&Node) -> usize| art.iter().map(|a| of(a)).fold(0usize, usize::saturating_add);
+        // Evaluating the art spends its work an object at a time, which is lost where the tiles then
+        // do not fit: look for room for the tiles first.
+        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), offsets.len())?;
+        let stored = size(&self.art, Node::count_with_masks);
+        if !reserve(stored.saturating_mul(offsets.len())) {
             return None;
         }
-        let instance = |o: Vec2| {
+        let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
+        let evaluated = size(&art, Node::count_with_masks);
+        let added = evaluated.saturating_sub(stored);
+        let objects = size(&art, Node::count);
+        let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
+        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
+        fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
+    }
+
+    /// `art` placed at each of `offsets` ([`Self::instance_xf`]) under `paint_xf`.
+    fn place_tiles(&self, art: &[Arc<Node>], offsets: &[Vec2], paint_xf: Affine, scaling: Scaling) -> Vec<Node> {
+        let instance = |&o: &Vec2| {
             let m = paint_xf * self.instance_xf(o);
-            self.art.iter().map(move |a| placed_copy(a, m, scaling))
+            art.iter().map(move |a| placed_copy(a, m, scaling))
         };
-        Some(offsets.into_iter().flat_map(instance).collect())
+        offsets.iter().flat_map(instance).collect()
     }
 }
 
@@ -978,13 +997,17 @@ pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scali
 pub struct MaskScope {
     /// The objects around are in a graph.
     graph: bool,
-    /// The objects around are in a graph's copy of a design.
+    /// The objects around are in a graph's copy of a design, or in a pattern's tile.
     design: bool,
 }
 
 impl MaskScope {
     /// The scope of a graph's children.
     pub const GRAPH: Self = Self { graph: true, design: false };
+
+    /// The scope of the art of a pattern's tile, which its placement moves with all its masks
+    /// ([`place_art`]).
+    pub const TILE: Self = Self { graph: false, design: true };
 
     /// The scope of `n`'s own mask and children, where `self` is the scope around `n`.
     pub fn at(self, n: &Node) -> Self {
@@ -6859,12 +6882,39 @@ mod tests {
     fn tiles_past_the_position_cap_leave_the_pattern_fill_to_the_envelope() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, past).is_none());
-        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, |_| true).is_none());
+        let as_stored = |a: &Node| Some(a.clone());
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, past, false, &as_stored).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| true).is_none());
         let near = Rect::new(1.0, 1.0, 9.0, 9.0);
-        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near).map(|tiles| tiles.len()), Some(1));
-        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, |_| true).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near, false, &as_stored).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| true).map(|tiles| tiles.len()), Some(1));
         assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
+    }
+
+    /// A caller is charged for the tiles' objects as the art is stored before it is evaluated, and
+    /// then for what evaluating adds to every tile. When it refuses the first, nothing is evaluated.
+    #[test]
+    fn a_warp_asks_its_caller_for_the_objects_of_the_tiles() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let evaluated = std::cell::Cell::new(0);
+        // The object in a group: two objects for the one stored.
+        let grouped = |a: &Node| {
+            evaluated.set(evaluated.get() + 1);
+            Some(Node::group(NodeId(0), vec![Arc::new(a.clone())]))
+        };
+        let placed = |room: usize| {
+            let charged = std::cell::RefCell::new(vec![]);
+            let reserve = |count: usize| {
+                charged.borrow_mut().push(count);
+                charged.borrow().iter().sum::<usize>() <= room
+            };
+            evaluated.set(0);
+            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, reserve);
+            (tiles.map(|tiles| tiles.len()), charged.into_inner(), evaluated.get())
+        };
+        assert_eq!(placed(8), (Some(4), vec![4, 4], 1));
+        assert_eq!(placed(7), (None, vec![4, 4], 1));
+        assert_eq!(placed(3), (None, vec![4], 0));
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts
@@ -6978,14 +7028,67 @@ mod tests {
         assert!(!PatternDef::new("empty", vec![]).exceeds_tile_limit(Affine::scale(1e-3), region));
     }
 
-    /// An envelope is told that a fill needs too many tiles, apart from one that lays none.
+    /// An envelope is told that a fill needs too many tiles, apart from one that lays none. The art is
+    /// evaluated once for all the tiles, and not for a fill that lays none.
     #[test]
     fn a_warp_gets_no_tiles_for_a_fill_of_too_many() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let region = Rect::new(0.0, 0.0, 100.0, 100.0);
-        assert_eq!(def.instances_in_for_warp(Affine::scale(1e-3), region), None);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, region).is_some_and(|tiles| tiles.len() >= 100));
-        assert_eq!(def.instances_in_for_warp(Affine::scale(0.0), region), Some(vec![]));
+        let evaluated = std::cell::Cell::new(0);
+        let tiles = |xf: Affine| {
+            evaluated.set(0);
+            let art = |a: &Node| {
+                evaluated.set(evaluated.get() + 1);
+                Some(a.clone())
+            };
+            (def.instances_in_for_warp(xf, region, false, &art), evaluated.get())
+        };
+        assert_eq!(tiles(Affine::scale(1e-3)), (None, 0));
+        let (placed, times) = tiles(Affine::IDENTITY);
+        assert!(placed.is_some_and(|tiles| tiles.len() >= 100));
+        assert_eq!(times, 1, "the art is evaluated once for all the tiles");
+        assert_eq!(tiles(Affine::scale(0.0)), (Some(vec![]), 0));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, region, false, &|_| None), None, "art that the budget refuses");
+    }
+
+    /// The tiles of a warp have the work of evaluating their art counted for the first of them, and
+    /// the live art in every one of them, without spending what is left when they do not fit.
+    #[test]
+    fn a_warp_charges_the_tiles_it_places() {
+        use crate::live::{charge_generated, generation_left, reserve_placement_work, with_generation_budget, with_placement_work};
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        // Four tiles of one object each.
+        let place = |art: crate::live::TileArt| def.instances_in_for_warp(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, art);
+        let bounded = |mut left: usize| {
+            let evaluate = |a: &Node| reserve_placement_work(|| 1).then(|| a.clone());
+            let placed = with_placement_work(&mut left, || (place(&evaluate).map_or(0, |tiles| tiles.len()), 0));
+            (placed.map(|(tiles, _)| tiles), left)
+        };
+        assert_eq!((bounded(4), bounded(3)), ((Some(4), 0), (None, 3)));
+        // Evaluating the art generates 10 objects, and each tile is an object of the finished art.
+        let generated = |budget: usize| {
+            let evaluate = |a: &Node| charge_generated(10).then(|| a.clone());
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((generated(44), generated(43)), ((Some(4), Some(4)), (None, Some(33))));
+        // Evaluating the art gives 3 objects that nothing is charged for.
+        let uncharged = |budget: usize| {
+            let evaluate = |a: &Node| Some(Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]));
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((uncharged(12), uncharged(11)), ((Some(4), Some(12)), (None, Some(11))));
+        // Evaluating the art gives it a mask of 3 objects, which the finished art's charge leaves out:
+        // each tile is one object and those 3.
+        let masked = |budget: usize| {
+            let evaluate = |a: &Node| {
+                let mask = Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]);
+                let mut n = a.clone();
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(mask, true)));
+                Some(n)
+            };
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((masked(16), masked(15)), ((Some(4), Some(4)), (None, Some(15))));
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints

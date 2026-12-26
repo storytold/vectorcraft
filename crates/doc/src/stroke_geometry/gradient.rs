@@ -776,16 +776,27 @@ fn mesh_marks(g: &Gradient) -> Vec<f64> {
 /// [`MAX_MESH_STOPS`], and a subpath whose mesh would hold more than [`MAX_MESH_POINTS`] points is
 /// split into meshes of fewer ribs ([`rib_pieces`]).
 pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient) -> Vec<GradientMesh> {
-    gradient_meshes_reserving(bp, rule, st, g, || true)
+    meshes_reserving(bp, rule, st, g, || true)
 }
 
+/// [`gradient_meshes`] for a stroke that `placed` places: the meshes are as close to the stroke
+/// there as others are, however much `placed` enlarges it. `reserve` is asked for each mesh, and the
+/// meshes end where it refuses one.
 pub fn gradient_meshes_reserving(
     bp: &BezPath,
     rule: FillRule,
     st: &StrokeLayer,
     g: &Gradient,
-    mut reserve: impl FnMut() -> bool,
+    placed: Affine,
+    reserve: impl FnMut() -> bool,
 ) -> Vec<GradientMesh> {
+    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return meshes_reserving(bp, rule, st, g, reserve) };
+    let mut meshes = meshes_reserving(&path, rule, &large, g, reserve);
+    meshes.iter_mut().for_each(|mesh| mesh.transform(back));
+    meshes
+}
+
+fn meshes_reserving(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient, mut reserve: impl FnMut() -> bool) -> Vec<GradientMesh> {
     let fitted = g.fitted(MAX_MESH_STOPS);
     let across = st.gradient_mode == StrokeGradientMode::Across;
     // Along: a column at each stop (colours are linear between columns), close enough to look smooth.

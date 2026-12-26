@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_doc::live::{DepthOutliner, Hooks};
+use vectorcraft_doc::live::{DepthOutliner, Hooks, TileArt};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
@@ -711,11 +711,11 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
     // tiles of a fill are marked, so that they take the instance's effects as one fill. Art whose
     // shapes something else takes keeps its pattern fills.
-    let tiles = |name: &str, xf: Affine, region: Rect| {
+    let tiles = |name: &str, xf: Affine, region: Rect, art: TileArt| {
         if PathShapes::on() {
             return None;
         }
-        transfer.doc?.pattern(name)?.instances_in_for_warp_reserving(xf, region, charge)
+        crate::live::warp_tiles(transfer.doc, name, xf, region, art, charge)
     };
     // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
     // envelope charges each baked or separated node before it maps it.

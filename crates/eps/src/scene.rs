@@ -2131,7 +2131,7 @@ impl<'a> Scene<'a> {
                 self.diamond_quadrants(geom, area, space, stops, smooth);
             }
             GradientKind::Radial => {
-                let r = geom.length().max(1e-6 / max_stretch(self.placed).max(1.0));
+                let r = geom.length().max(1e-6);
                 let squash = geom.radial_squash();
                 let inv = squash.inverse();
                 let (f, c) = (inv * geom.focal_point(), geom.start);
@@ -2152,7 +2152,8 @@ impl<'a> Scene<'a> {
             }
             _ => {
                 let (s, mut e) = (geom.start, geom.end);
-                if s.distance(e) * max_stretch(self.placed).max(1.0) < 1e-9 {
+                // The canvas gives a shorter one this length too, in the tile's own space.
+                if s.distance(e) < 1e-9 {
                     e = s + Vec2::new(1.0, 0.0);
                 }
                 if let Some(spans) = &spans {

@@ -200,6 +200,35 @@ fn an_effect_on_an_envelope_keeps_its_pattern_fills_bent() {
     assert!(painted(&art).len() > 1, "the tiles are drawn");
 }
 
+/// The strokes in a scaled pattern's tiles are as wide in an envelope that has an effect as in one
+/// without.
+#[test]
+fn an_effect_on_an_envelope_keeps_the_strokes_of_a_scaled_pattern() {
+    let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));
+    let line = Node::path(NodeId(109), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let mut lines = PatternDef::new("Lines", vec![Arc::new(line)]);
+    lines.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.patterns.push(lines);
+    let mut content = stroked();
+    let paint = Paint::Pattern { pattern: "Lines".into(), xf: Affine::scale(4.0) };
+    content.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+    // A mesh that keeps the shape of what is in it.
+    let points = [(50.0, 50.0), (150.0, 50.0), (50.0, 150.0), (150.0, 150.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+    let mut envelope = squeezed(content, bending());
+    let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+    **kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let plain = expand_live_deep(Some(&doc), &envelope);
+    envelope.appearance.effects.push(moved(40.0));
+
+    let art = reshape(Some(&doc), &envelope, None).unwrap();
+
+    let lines: Vec<Rect> = painted(&art).into_iter().map(|(b, _)| b).filter(|b| b.width() < 30.0).collect();
+    assert!(!lines.is_empty(), "the tiles are drawn");
+    assert!(lines.iter().all(|b| (b.width() - 24.0).abs() < 0.01 && (b.height() - 4.0).abs() < 0.01), "{lines:?}");
+    assert_moved(&art, &plain, 40.0, "the tiles");
+}
+
 /// Paints that tell the parts of the clip group in [`flared`] apart: its pattern's dots, the stroke
 /// of its clipping path and the art it clips.
 const DOT: [f32; 3] = [0.0, 0.0, 1.0];
