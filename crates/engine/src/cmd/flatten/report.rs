@@ -8,7 +8,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use super::analysis::painted;
 use super::apply::{
     Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, knocks_out_nothing,
-    needs_selected_repeat_placement, normalize_own_transparency, opaque, place_selected_repeat_sources, plan, plan_placed_sources,
+    needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
     see_through_clip_layers, stroked,
 };
 use super::files::Files;
@@ -181,7 +181,8 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
             roots.push(id);
             continue;
         };
-        let alone = !g.clips() && g.children().is_some_and(|c| c.len() == 1);
+        let whole = g.clips() || (!o.preserve_overprints && overprints(g));
+        let alone = !whole && g.children().is_some_and(|c| c.len() == 1);
         let group = groups.entry(g.id).or_insert_with(|| {
             roots.push(g.id);
             paths.insert(g.id, path);
@@ -196,7 +197,9 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
 
 /// A group of [`group_layer_looks`].
 pub(super) struct LayerGroup {
-    /// The object of the live document it stands for: its only member, or the layer.
+    /// The object of the live document it stands for: its only member when the group has one,
+    /// has no clipping path and the options change none of its own overprints. Otherwise it stands
+    /// for the layer.
     stands_for: NodeId,
     /// The objects in it that are flattened, in paint order.
     pub(super) objects: Vec<NodeId>,
@@ -204,7 +207,8 @@ pub(super) struct LayerGroup {
 
 /// What a report on the whole of `doc` with `o` flattens, as EPS and print output do → the objects, the
 /// groups of [`group_layer_looks`] among them, and the document that holds them: `doc` without its
-/// template layers and with the art of layers in those groups.
+/// template layers, with the fills hidden by Don't Fill Open Paths removed before grouping, and
+/// with the art of layers in those groups.
 fn whole_document<'a>(doc: &'a Document, o: &FlattenOptions) -> (Targets, HashMap<NodeId, LayerGroup>, Cow<'a, Document>) {
     let mut art = doc.without_template_layers();
     // The template layers in `art` are hidden, so they keep no clipping layer from flattening.
@@ -217,6 +221,13 @@ fn whole_document<'a>(doc: &'a Document, o: &FlattenOptions) -> (Targets, HashMa
         targets.roots.retain(|&id| {
             art.node(id).is_some_and(|n| after.holds_art(n, &mut left)) || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held))
         });
+    }
+    let drawn = match art.with_open_fills_hidden() {
+        Cow::Owned(drawn) => Some(drawn),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(drawn) = drawn {
+        art = Cow::Owned(drawn);
     }
     let groups = group_layer_looks(&mut art, &mut targets, o);
     (targets, groups, art)
@@ -391,8 +402,8 @@ impl Overprints {
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
     /// The document the report was made from, when it is not the live one: without its template
-    /// layers, with selected Repeat source copies placed, or with the art of layers in the groups of
-    /// `layer_groups`.
+    /// layers, without fills hidden by Don't Fill Open Paths, with selected Repeat source copies
+    /// placed, or with the art of layers in the groups of `layer_groups`.
     prepared: Option<Document>,
     /// The groups of the scratch document that hold art of a layer ([`group_clip_layers`],
     /// [`group_layer_looks`]), each with the object of the live document it stands for.

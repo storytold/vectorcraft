@@ -416,6 +416,30 @@ fn a_preview_counts_the_overlapping_art_of_an_isolated_layer_as_one_object() {
     assert_eq!(kept, [false, false, false, true, true], "what a flattened document keeps");
 }
 
+/// An open path's Multiply fill activates Isolate Blending only while the fill draws.
+#[test]
+fn a_preview_groups_an_isolated_layer_without_the_fills_that_open_paths_hide() {
+    use vectorcraft_color::BlendMode;
+    let _settings = settings_lock();
+    let mut s = session();
+    let red = rect(&mut s, 10.0, 10.0, 70.0, 70.0, "#ff0000");
+    let open = run(&mut s, "path.create", json!({"d": "M55 20 L105 20 L105 70"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0080ff", "ids": [open]}));
+    run(&mut s, "paint.setStroke", json!({"none": true, "ids": [open]}));
+    let green = rect(&mut s, 15.0, 15.0, 30.0, 30.0, "#20a040");
+    run(&mut s, "transparency.set", json!({"ids": [green], "opacity": 50}));
+    move_to_layer_above(&mut s, &[green]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(open)).unwrap().appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    std::sync::Arc::make_mut(&mut doc.layers[0]).isolate = true;
+    let layer = doc.layers[0].id.0;
+    let affected = previewed(&mut s, "allAffected", json!({}));
+    assert!(affected.contains(&layer) && !affected.contains(&red), "the fill is drawn: {affected:?}");
+    run(&mut s, "document.setup", json!({"dontFillOpenPaths": true}));
+    let affected = previewed(&mut s, "allAffected", json!({}));
+    assert!(affected.contains(&red) && !affected.contains(&layer), "the fill is hidden: {affected:?}");
+}
+
 /// The Flattener Preview counts overlapping see-through objects of a top layer with Knockout Group on as
 /// one object, and one apart from them by itself. A locked one that overlaps no other is left out.
 #[test]
@@ -571,6 +595,27 @@ fn a_preview_counts_what_the_options_change_on_an_isolated_layer_itself() {
         let outlined = if clips { vec![text] } else { vec![] };
         assert_eq!(previewed(&mut s, "outlinedText", options), outlined, "clips {clips}");
     }
+}
+
+/// Discarding the overprint of a layer's own fill affects the layer even when it has only one child.
+#[test]
+fn a_preview_counts_an_isolated_layer_with_one_child_when_its_own_overprint_is_discarded() {
+    use vectorcraft_doc::{Appearance, Symbol};
+    let _settings = settings_lock();
+    let mut s = session();
+    let square = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut art = doc.node(square).unwrap().clone();
+    art.id = doc.alloc_id();
+    doc.symbols.push(Symbol { name: "Square".into(), art: std::sync::Arc::new(art), dynamic: false });
+    *doc.node_mut(square).unwrap() = Node::new(square, NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.isolate = true;
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer]);
 }
 
 /// The Flattener Preview counts a see-through path without paint in a top layer with Knockout Group on by

@@ -13969,7 +13969,8 @@ is in it also when it overlaps nothing. When a set is flattened, its locked obje
 counted.
 A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
 It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
-A set uses the layer's `id`. An object that is alone in its set keeps its own `id`. The `id` of a layer can occur
+A set uses the layer's `id`. An object that is alone in its set keeps its own `id`, unless the layer has a clipping mask
+or the options change overprints of a fill or stroke of the layer's own. The `id` of a layer can occur
 more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
 only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
 the options also change overprints of its own. The art of a top layer at 0% opacity is not counted, because EPS export

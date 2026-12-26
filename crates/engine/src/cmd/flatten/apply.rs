@@ -4732,7 +4732,7 @@ fn drop_own_overprints(n: &mut Node) {
     }
 }
 
-fn overprints(n: &Node) -> bool {
+pub(super) fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
         || n.extras().colorize_overprint
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
