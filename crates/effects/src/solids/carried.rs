@@ -438,7 +438,9 @@ impl Profile {
 /// Without room for the anchors of the copies ([`vectorcraft_doc::live::with_copy_room`]), `shapes`
 /// alone, which keep the places of their gradients and patterns. `None` when no paint differs from copy
 /// to copy, when a copy would be too far off to draw ([`within_reach`]), and when the shapes would pass
-/// `room` or the budget of geometry effects together.
+/// `room` or the budget of geometry effects together. The copies made before that still count toward
+/// what all effects may make: when little of that is left, the shapes copied on their own can be
+/// refused copies, and the evaluation then tells that it left some out.
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;

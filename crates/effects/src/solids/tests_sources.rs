@@ -488,6 +488,26 @@ fn copies_too_far_off_stay_in_one_outline_with_little_room() {
     assert_eq!(with_copy_room(most, copied), (whole, CopiesMade { copied: true, cut: false }));
 }
 
+/// The copies that are made apart and dropped, as a later one is too far off to draw, count toward what
+/// all effects may make. When the copies in one outline don't fit in the rest, that is noted, so a
+/// writer leaves out the copies of the object instead of writing some of them.
+#[test]
+fn copies_dropped_for_one_outline_count_as_made() {
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room_of};
+    let step = [crate::new_effect("distort.transform", &json!({"scaleH": 1000.0, "copies": 4})).unwrap()];
+    // The first three copies stay within reach, and the last does not.
+    let copied = || {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 5.0e5, 10.0));
+        let mut shapes = vec![Profile::new(path, FillRule::NonZero, vec![AppearanceItem::Fill(FillLayer::new(red_to_blue()))])];
+        carried::reshape(&step, &mut shapes, &GeomContext::default(), carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every });
+        shapes.iter().map(|s| s.path.anchor_count()).collect::<Vec<_>>()
+    };
+    // All effects may make copies of 32 anchors: three copies of 4 anchors, twice.
+    assert_eq!(with_copy_room_of(100, 2, copied), (vec![16], CopiesMade { copied: true, cut: false }));
+    // With 16 anchors, one more copy fits after the three that were dropped.
+    assert_eq!(with_copy_room_of(100, 1, copied), (vec![8], CopiesMade { copied: true, cut: true }));
+}
+
 #[test]
 fn a_rotated_diamond_within_reach_keeps_its_gradient_without_copy_room() {
     use crate::distort::{MAX_REACH, transform_affine, within_reach};

@@ -221,6 +221,8 @@ pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 thread_local! {
     /// The copies Transform effects have made on this thread.
     pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The opacity masks moved with images and symbol instances, their copies included, on this thread.
+    pub(crate) static MASKS_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one

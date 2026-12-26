@@ -65,7 +65,7 @@ pub fn with_copy_room<T>(room: usize, make: impl FnOnce() -> T) -> (T, CopiesMad
 /// The copies of effects are held to [`EFFECT_RUNS`] times the whole limit: those that are united
 /// later, as in a Pathfinder group, can fit in what is left.
 pub fn with_copy_room_of<T>(room: usize, limit: usize, make: impl FnOnce() -> T) -> (T, CopiesMade) {
-    let (left, effects_left) = (room.saturating_mul(EXPANSIONS), limit.max(room).saturating_mul(EFFECT_RUNS));
+    let (left, effects_left) = (room.saturating_mul(EXPANSIONS), limit.saturating_mul(EFFECT_RUNS));
     within(Room { each: room, left, effects_left, none: false, made: CopiesMade::default() }, make)
 }
 
@@ -267,6 +267,9 @@ mod tests {
         assert_eq!(made, CopiesMade { copied: true, cut: true });
         // What is left of a limit holds each effect, and the whole limit all of them.
         let (taken, _) = with_copy_room_of(1, 10, || (0..1000).filter(|_| copies_fit(1)).count());
+        assert_eq!(taken, 10 * EFFECT_RUNS);
+        // GUARDS: more room than the limit, as in a copy of art, gave all effects that much more.
+        let (taken, _) = with_copy_room_of(40, 10, || (0..1000).filter(|_| copies_fit(1)).count());
         assert_eq!(taken, 10 * EFFECT_RUNS);
     }
 

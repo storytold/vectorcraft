@@ -9064,16 +9064,21 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             if xf != Affine::IDENTITY && one.appearance.has_positioned_gradient() {
                 one.appearance.transform_gradients(xf);
             }
-            // So does the art of its linked opacity mask.
+            one
+        };
+        // So does the art of its linked opacity mask, which no bounds take in.
+        let with_mask = |mut one: Node, xf: Affine| {
             if xf != Affine::IDENTITY
                 && let Some(m) = one.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
             {
+                #[cfg(test)]
+                crate::distort::MASKS_MOVED.with(|n| n.set(n.get() + 1));
                 Arc::make_mut(&mut m.art).transform(xf, scaling);
             }
             one
         };
         if copies == 0 {
-            *c = Arc::new(placed(m));
+            *c = Arc::new(with_mask(placed(m), m));
             continue;
         }
         // The copies become nodes of their own, under a group with the object's id, name and place
@@ -9095,7 +9100,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(held) {
                 break;
             }
-            placements.push(Arc::new(copy));
+            // Only a copy that there is room for gets the art of its mask.
+            placements.push(Arc::new(with_mask(copy, xf)));
         }
         room.set(room.get() - room_for((placements.len() - 1) * one));
         // The object stays on top of its copies, as a path does.
