@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
@@ -919,6 +921,230 @@ fn clip_group(id: u64, clip: Rect, art: Node) -> Node {
     Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id + 1, clip)), Arc::new(art)], clip: true })
 }
 
+/// Twenty bars side by side in one path, each across the whole of a square of 80 pt: upright ones or
+/// lying ones. A path of each together has 20 × 20 crossings of bars, each of four pairs of sides.
+fn bars(id: u64, upright: bool) -> Node {
+    let bar = |i: i32| {
+        let (from, to) = (f64::from(i) * 4.0 + 1.0, f64::from(i) * 4.0 + 3.0);
+        let r = if upright { Rect::new(from, 0.0, to, 80.0) } else { Rect::new(0.0, from, 80.0, to) };
+        shapes::rectangle(r).subpaths
+    };
+    let path = PathData::new((0..20).flat_map(bar).collect());
+    Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0))
+}
+
+/// The steps that the pairs of sides in the crossings of upright and lying [`bars`] count as.
+const CROSSINGS: u64 = 20 * 20 * 4 * 64;
+
+/// What `build` gives, and the steps of 3D geometry it counts.
+fn counted<T>(build: impl FnOnce() -> T) -> (T, u64) {
+    let before = vectorcraft_three_d::geometry_work();
+    let built = build();
+    (built, vectorcraft_three_d::geometry_work() - before)
+}
+
+/// Cutting a clipping group's art to its clipping path counts the sides that may cross, before the
+/// cut: art and a clipping path of many segments take more steps than plain ones, and art whose cut
+/// takes more than are left is refused.
+#[test]
+fn a_clipping_group_counts_the_cuts_of_its_art_before_they_are_made() {
+    let d = document();
+    let group = |clip: Node| Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bars(12, false))], clip: true });
+    let grid = group(bars(11, true));
+    let (cut, steps) = counted(|| resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(cut.is_ok());
+    assert!(steps >= CROSSINGS, "{steps}");
+    let few = counted(|| resolve(Some(&d), &group(clipping_path(11, Rect::new(-1.0, -1.0, 81.0, 81.0))), "Extrude").is_ok());
+    assert!(few.0 && few.1 < steps / 4, "a plain clipping path: {} of {steps}", few.1);
+    let limited = vectorcraft_three_d::within_geometry_work(CROSSINGS - 1, || resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(limited.is_err_and(|e| e.contains("too many objects")));
+}
+
+/// A clipping path of several shapes counts their union before it is made, and an image cut to a
+/// clipping path counts the cut.
+#[test]
+fn a_clipping_path_counts_the_union_of_its_shapes_and_the_cut_of_an_image() {
+    let mask = Node::group(NodeId(11), vec![Arc::new(bars(13, true)), Arc::new(bars(14, false))]);
+    let (outline, steps) = counted(|| crate::clip_outline(&mask));
+    assert!(outline.is_some());
+    assert!(steps >= CROSSINGS, "{steps}");
+    // Past the limit the shapes are not united: every bar keeps its own outline.
+    let (kept, _) = vectorcraft_three_d::within_geometry_work(1, || crate::clip_outline(&mask)).unwrap();
+    assert_eq!(PathData::from_bezpath(&kept).subpaths.len(), 40);
+
+    // An image outside a clipping path's shape, within its bounds, is cut to find that.
+    let corner = PathData::single(craft_geom::SubPath::polyline(&[Point::new(-60.0, -60.0), Point::new(60.0, -60.0), Point::new(-60.0, 60.0)], true));
+    let mut clip = clipping_path(16, Rect::ZERO);
+    if let NodeKind::Path { path, .. } = &mut clip.kind {
+        *path = corner;
+    }
+    let mut photo = image(17);
+    if let NodeKind::Image(i) = &mut photo.kind {
+        i.xf = Affine::translate((45.0, 45.0));
+    }
+    let art = |children: Vec<Node>| Node::new(NodeId(10), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
+    let shape = rect(12, -50.0, -50.0, -40.0, -40.0, 0.0);
+    let with_image = art(vec![clip.clone(), photo, shape.clone()]);
+    let without = art(vec![clip, shape]);
+    let d = document();
+    let ((image_left_out, more), (plain, fewer)) =
+        (counted(|| resolve(Some(&d), &with_image, "Extrude").is_ok()), counted(|| resolve(Some(&d), &without, "Extrude").is_ok()));
+    assert!(image_left_out && plain);
+    // The image counts as an object listed and one cut, 32 steps each; its frame and the clipping
+    // path have seven segments of 8 steps, and each has its own corners as pairs of 64.
+    assert!(more >= fewer + 2 * 32 + 7 * 8 + 7 * 64, "{more} {fewer}");
+}
+
+/// The copies of a repeat, and the art of a symbol instance with its opacity masks, count their
+/// anchors.
+#[test]
+fn copies_of_art_count_their_anchors() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
+    let (placed, steps) = counted(|| resolve(Some(&d), &instance(30, "Bars", Affine::IDENTITY), "Extrude").is_ok());
+    assert!(placed && steps >= 80 * 16, "{steps}");
+    // The art of a linked opacity mask, and of a linked mask on that art, is placed with the symbol's.
+    // An unlinked mask's art is shared and counts nothing.
+    let mut masked = |name: &str, linked: bool| {
+        let mask = |art: Node| {
+            let mut m = vectorcraft_doc::OpacityMask::new(art, true);
+            m.linked = linked;
+            Some(Box::new(m))
+        };
+        let (mut art, mut inner) = (bars(0, true), bars(0, false));
+        inner.extras_mut().mask = mask(bars(0, true));
+        art.extras_mut().mask = mask(inner);
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::IDENTITY), "Extrude").is_ok())
+    };
+    let (placed, linked) = masked("Linked", true);
+    assert!(placed && linked >= steps + 2 * 80 * 16, "{linked} {steps}");
+    assert_eq!(masked("Unlinked", false), (true, steps));
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(bars(21, true))], 10.0, 10.0));
+    let (resolved, steps) = counted(|| resolve(Some(&d), &n, "Extrude").map(Cow::into_owned));
+    let mut copies = 0u64;
+    resolved.unwrap().walk(&mut |c| copies += u64::from(c.path_data().is_some()));
+    assert!(copies >= 2, "{copies}");
+    // Eighty anchors each, of 16 steps.
+    assert!(steps >= copies * 80 * 16, "{steps} for {copies} copies");
+    // Each copy of a repeat holds the art of an unlinked mask too.
+    let mut source = bars(21, true);
+    let mut mask = vectorcraft_doc::OpacityMask::new(bars(22, false), true);
+    mask.linked = false;
+    source.extras_mut().mask = Some(Box::new(mask));
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0));
+    let (resolved, masked) = counted(|| resolve(Some(&d), &n, "Extrude").is_ok());
+    assert!(resolved && masked >= 2 * copies * 80 * 16, "{masked} for {copies} masked copies, {steps} without masks");
+}
+
+/// A gradient path that crosses a symbol's 9-slice guides is placed once in each cell, and the art of
+/// a linked opacity mask is placed with each copy: every copy counts its anchors. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn the_copies_in_9_slice_cells_count_the_anchors_of_their_masks() {
+    let mut d = document();
+    let mut sliced = |name: &str, linked: bool| {
+        let mut art = bars(0, true);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::scale(2.0)), "Extrude").is_ok())
+    };
+    let ((placed, linked), (shared, unlinked)) = (sliced("Linked", true), sliced("Unlinked", false));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    assert_eq!(linked - unlinked, 9 * 80 * 16, "{linked} {unlinked}");
+}
+
+/// The copies a Transform effect makes before a 3D effect count their anchors, whether they are one
+/// outline or, painted with a gradient, a shape each. Past the steps left no copies are made.
+#[test]
+fn the_copies_before_a_3d_effect_count_their_anchors() {
+    let copies = [crate::new_effect("distort.transform", &json!({"moveH": 100.0, "copies": 2})).unwrap()];
+    let shapes = |paint: Paint| {
+        let mut n = bars(20, true);
+        n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        let path = n.path_data().unwrap().clone();
+        let shapes = solid_shapes(&n, (path, FillRule::NonZero), n.appearance.items.to_vec(), &copies, (crate::REVOLVE, &json!({})));
+        shapes.iter().map(|s| s.path.anchor_count()).collect::<Vec<_>>()
+    };
+    // Eighty anchors each, of 16 steps.
+    let ((apart, steps), (one, outline)) = (counted(|| shapes(red_to_blue())), counted(|| shapes(Paint::solid(Color::BLACK))));
+    assert_eq!((apart, one), (vec![80; 3], vec![3 * 80]));
+    assert!(steps >= 3 * 80 * 16 && outline >= 3 * 80 * 16, "{steps} {outline}");
+    let limited = vectorcraft_three_d::within_geometry_work(3 * 80 * 16 - 1, || shapes(red_to_blue()));
+    assert_eq!(limited, [80]);
+}
+
+/// The whole art that the gradient of a cut piece follows counts its steps before an effect moves it with
+/// the piece. Past the steps left the gradient has no place.
+#[test]
+fn the_whole_art_of_a_cut_piece_counts_its_anchors_when_it_moves() {
+    let moved = [crate::new_effect("distort.transform", &json!({"moveH": 100.0})).unwrap()];
+    let whole = |art: Option<Node>| {
+        let mut n = rect(1, 0.0, 0.0, 10.0, 10.0, 0.0);
+        n.extras_mut().gradient_art = art.map(Arc::new);
+        let path = n.path_data().unwrap().clone();
+        let mut shapes = vec![carried::profile_of(&n, path, FillRule::NonZero, n.appearance.items.to_vec())];
+        carried::reshape(&moved, &mut shapes, &GeomContext::of(&n), carried::Room { most: 0, drawn: carried::Drawn::Every });
+        shapes[0].whole.as_ref().and_then(|w| w.geometric_bounds()).map(|b| b.x0)
+    };
+    let ((none, piece), (at, all)) = (counted(|| whole(None)), counted(|| whole(Some(bars(20, true)))));
+    assert_eq!((none, at), (None, Some(101.0)));
+    // The art is one object of 32 steps, with eighty anchors of 16.
+    assert_eq!(all - piece, 32 + 80 * 16);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(all - 1, || whole(Some(bars(20, true)))), None);
+}
+
+/// The type path that a gradient fits counts its anchors when an effect reshapes it, those read and those
+/// made, and once for the shape itself and each copy that a Transform effect makes of it.
+#[test]
+fn the_type_path_that_a_gradient_fits_counts_its_anchors() {
+    let steps_of = |params: Value, frame: Option<PathData>| {
+        let effects = [crate::new_effect("distort.transform", &params).unwrap()];
+        let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+        let fit = frame.as_ref().and_then(PathData::bounds);
+        let letters = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let mut made = vec![Profile { fit, frame, ..Profile::new(letters, FillRule::NonZero, fill) }];
+        let room = carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every };
+        let ((), steps) = counted(|| {
+            carried::reshape(&effects, &mut made, &GeomContext::default(), room);
+        });
+        (made.len(), steps)
+    };
+    let frame = bars(20, true).path_data().cloned();
+    // Eighty anchors, of 16 steps each time.
+    for (params, shapes, times) in [(json!({"moveH": 50.0}), 1, 2), (json!({"moveH": 100.0, "copies": 2}), 3, 3)] {
+        let ((plain, without), (framed, with)) = (steps_of(params.clone(), None), steps_of(params, frame.clone()));
+        assert_eq!((plain, framed), (shapes, shapes));
+        assert_eq!(with - without, times * 80 * 16, "{shapes} shapes");
+    }
+    // The copies of the path share the two million anchors of geometry effects with the letters: past them
+    // the copies are one shape.
+    let squares = (0..8000).flat_map(|i| shapes::rectangle(Rect::new(f64::from(i) * 2.0, 0.0, f64::from(i) * 2.0 + 1.0, 1.0)).subpaths);
+    let large = PathData::new(squares.collect());
+    let copies = json!({"moveH": 10.0, "copies": 62});
+    assert_eq!(steps_of(copies.clone(), None).0, 63);
+    assert_eq!(steps_of(copies, Some(large)).0, 1);
+}
+
+/// A gradient mesh counts the quads its patches are cut into before they are cut, however few pieces
+/// they make, and is refused when they are more than are left.
+#[test]
+fn a_gradient_mesh_counts_its_quads_before_its_pieces_are_made() {
+    let d = document();
+    let plain = mesh(20, 1, 2, |_| 0.5);
+    // Two patches of 8 × 8 quads, of 32 steps each.
+    let quads = 2 * 64 * 32;
+    let (built, steps) = counted(|| resolve(Some(&d), &plain, "Extrude").is_ok());
+    assert!(built && steps > quads, "{steps}");
+    let limited = vectorcraft_three_d::within_geometry_work(quads - 1, || resolve(Some(&d), &plain, "Extrude").map(Cow::into_owned));
+    assert!(limited.is_err_and(|e| e.contains("too many objects")));
+}
+
 fn blend(id: u64, steps: u32) -> Node {
     let keys = vec![Arc::new(rect(id + 1, 100.0, 100.0, 140.0, 140.0, 0.0)), Arc::new(rect(id + 2, 300.0, 120.0, 360.0, 180.0, 0.0))];
     let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() };
@@ -1767,6 +1993,55 @@ fn compound_shapes_combining_more_members_than_the_work_limit_are_refused() {
         let err = refused(&group(source::MAX_WORK / 1024)).unwrap_err();
         assert!(err.contains("hold too many objects") || err.contains("too complex to combine"), "{what}: {err}");
     }
+}
+
+/// The art of a symbol among the members of a compound shape counts its anchors when it is placed, as
+/// that of an instance outside one does.
+#[test]
+fn a_compound_shape_counts_the_anchors_of_the_symbols_it_places() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
+    let steps = |member: Node| {
+        let (built, steps) = counted(|| resolve(Some(&d), &painted_compound_shape(vec![member]), "Extrude").is_ok());
+        assert!(built);
+        steps
+    };
+    let (path, placed) = (steps(bars(1, true)), steps(instance(1, "Bars", Affine::IDENTITY)));
+    // Eighty anchors, of 16 steps each.
+    assert!(placed >= path + 80 * 16, "{placed} {path}");
+}
+
+/// The copies that 9-slice guides make of a symbol's art among the members of a compound shape count
+/// their anchors, with those of the linked opacity mask placed with each copy. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn a_compound_shape_counts_the_copies_in_the_9_slice_cells_of_its_symbols() {
+    let mut d = document();
+    let mut add = |name: &str, linked: bool| {
+        let mut art = rect(0, 0.0, 0.0, 100.0, 100.0, 0.0);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+    };
+    add("Linked", true);
+    add("Unlinked", false);
+    let builds = |name: &str| {
+        let shape = painted_compound_shape(vec![instance(31, name, Affine::scale(2.0))]);
+        resolve(Some(&d), &shape, "Extrude").is_ok()
+    };
+    let ((placed, linked), (shared, unlinked)) = (counted(|| builds("Linked")), counted(|| builds("Unlinked")));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    let mask = 80 * 16;
+    assert_eq!(linked - unlinked, 9 * mask, "{linked} {unlinked}");
+    // Room for the mask of the symbol's own art is not enough for the one in each cell.
+    let within = |steps: u64, name: &str| vectorcraft_three_d::within_geometry_work(steps, || builds(name));
+    assert!(within(unlinked, "Unlinked"));
+    assert!(!within(unlinked + mask, "Linked"));
+    assert!(within(linked, "Linked"));
 }
 
 /// A 3D effect on a compound shape whose members can't be combined is refused with the reason: the

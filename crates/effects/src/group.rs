@@ -31,6 +31,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::RepeaterCharges;
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
+use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::reshape::SymbolNodes;
 
@@ -998,8 +999,9 @@ fn shape_op(mode: ShapeMode) -> po::BoolOp {
 /// The area compound shape `n` draws: each visible member's shape (a group's leaves together, type
 /// as its outlines through `hook`, open paths closed) combined with the area of the members below
 /// it by the member's shape mode; the backmost member starts the area. `None` when `n` is not a
-/// compound shape, or its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
-/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)).
+/// compound shape, its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
+/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)), or combining
+/// them takes more steps than a check of a 3D effect has left ([`spend_union_work`]).
 pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<PathData> {
     let charges = RepeaterCharges::now();
     // The caller takes the members as they are, or evaluates them again.
@@ -1010,8 +1012,9 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 /// `None`, this gives what [`leaves`] gives for the members one after another, which the caller then
 /// uses or takes the charges for back ([`RepeaterCharges::take_back`]). It gives nothing, and charges
 /// nothing, where the members were not all gathered here as they take part: for an object that is not a
-/// compound shape, for one refused before ([`refused_before`]), once `nodes` has refused symbol art,
-/// which it then does for all the members, and for a Shaper group, whose original shapes take no part.
+/// compound shape, for one refused before ([`refused_before`]), once the steps left for 3D geometry are
+/// spent ([`spend_geometry_work`]), once `nodes` has refused symbol art, which it then does for all the
+/// members, and for a Shaper group, whose original shapes take no part.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<PathData, Option<Vec<Node>>> {
     combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
 }
@@ -1019,14 +1022,24 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
 /// [`compound_shape_area`] with the art [`member_art`] gives, for a caller with a limit on its work: its
 /// members take at most `room` objects of symbol art, and a symbol of more is not placed. With the area,
 /// how many objects of symbol art and shapes were made for it. `None` also when the members can't be
-/// combined.
+/// combined, or when placing the art or combining them takes more steps than are left for 3D geometry.
 pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room: usize) -> Option<(PathData, usize)> {
     let nodes = SymbolNodes::default();
     nodes.restart_with(room as u64);
     let before = nodes.left();
     // Charging a count past the room marks it spent, which refuses the whole area.
     let fits = |count: u64| count <= nodes.left() || nodes.charge_count(count);
-    let hook = |m: &Node| member_art_within(doc, m, Some(&fits));
+    let hook = |m: &Node| {
+        let refuse = || {
+            nodes.charge_count(u64::MAX);
+            None
+        };
+        if !crate::solids::spend_symbol_anchors(doc, m) {
+            return refuse();
+        }
+        let placed = member_art_within(doc, m, Some(&fits))?;
+        if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
+    };
     let charges = RepeaterCharges::now();
     let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes, true).inspect_err(|_| charges.take_back()).ok()?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
@@ -1045,7 +1058,8 @@ fn combined_members(
 ) -> Result<(PathData, usize), Option<Vec<Node>>> {
     let _refused = RefusedScope::enter(doc);
     let Some(children) = n.children().filter(|_| n.is_compound_shape() && !nodes.spent()) else { return Err(None) };
-    if refused_before(n, None, hook.is_some(), nodes) {
+    // Once the steps for 3D geometry are spent no members are combined, so none are gathered for it.
+    if refused_before(n, None, hook.is_some(), nodes) || !spend_geometry_work(0) {
         return Err(None);
     }
     let (counted, charges) = (CountedArt::now(nodes), RepeaterCharges::now());
@@ -1059,7 +1073,7 @@ fn combined_members(
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) {
+    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all) {
         note_refused(n, PastBudget::Area, hook.is_some(), nodes, counted);
         if nodes.spent() || n.extras().shaper.is_some() {
             charges.take_back();
@@ -1322,8 +1336,13 @@ fn refused_before(n: &Node, effects: Option<&[Effect]>, hooked: bool, nodes: &Sy
 }
 
 /// Keep `n` for [`refused_before`], with `past` past the budget. `nodes` counted the symbol art of its
-/// members, starting with `counted`.
+/// members, starting with `counted`. Once the steps left for 3D geometry are spent
+/// ([`spend_geometry_work`]) nothing is kept: they can have refused `n` or changed what its members gave,
+/// and an evaluation inside this one can run without that limit.
 fn note_refused(n: &Node, past: PastBudget, hooked: bool, nodes: &SymbolNodes, counted: CountedArt) {
+    if !spend_geometry_work(0) {
+        return;
+    }
     let Some(members) = n.children().cloned() else { return };
     let shape = RefusedShape {
         members,
@@ -1694,6 +1713,14 @@ pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
     true
 }
 
+/// Counts the steps of the booleans a Pathfinder operation makes of `leaves` before they are made
+/// ([`spend_union_work`]). `false` when they do not fit the steps left for 3D geometry, which only the
+/// check of a 3D effect limits.
+fn spend_leaves<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+    let shapes: Vec<PathData> = leaves.into_iter().filter_map(geometry).map(|(path, _)| path).collect();
+    spend_union_work(&shapes.iter().collect::<Vec<_>>())
+}
+
 /// Are `leaves` within that budget wherever they are moved, turned or scaled, and with each segment cut
 /// into `pieces`? Every pair of shapes counts as overlapping, as turning them can make their bounds
 /// overlap. No more of `leaves` are made once they pass the budget.
@@ -1741,8 +1768,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         return Some(out);
     }
     let _refused = RefusedScope::enter(doc);
-    // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]).
-    if !group.is_compound_shape() && refused_before(group, Some(&group.appearance.effects), hook.is_some(), &SymbolNodes::default()) {
+    // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]). Once the steps
+    // for 3D geometry are spent no operation runs, so no members are gathered for one.
+    let refused = || !group.is_compound_shape() && refused_before(group, Some(&group.appearance.effects), hook.is_some(), &SymbolNodes::default());
+    if !spend_geometry_work(0) || refused() {
         crate::note_incomplete_effect();
         return Some(source.to_vec());
     }
@@ -1824,7 +1853,7 @@ fn pathfinder_pieces(
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
             charges.take_back();
-            if nodes.spent() || !within_budget(&lv) {
+            if nodes.spent() || !within_budget(&lv) || !spend_leaves(&lv) {
                 return past_budget(lv, members, nodes, taken_in);
             }
             taken_in = true;
@@ -1858,7 +1887,7 @@ fn pathfinder_pieces(
                 shaped_leaves(doc, lv, &mut segments)
             })
             .collect();
-        if nodes.spent() || !within_budget(all.iter().flatten()) {
+        if nodes.spent() || !within_budget(all.iter().flatten()) || !spend_leaves(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
         taken_in = true;

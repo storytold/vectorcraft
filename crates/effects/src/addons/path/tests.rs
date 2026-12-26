@@ -270,6 +270,32 @@ fn junk_params_and_paths_are_harmless() {
     }
 }
 
+/// Simplify counts its passes over the anchors as steps of 3D geometry before it runs, and leaves
+/// the path when they are more than a check of a 3D effect has left.
+#[test]
+fn simplify_counts_its_passes_before_it_runs() {
+    let pts: Vec<(f64, f64)> = (0..64).map(|i| (f64::from(i), (f64::from(i) / 63.0 * std::f64::consts::PI).sin() * 3.0)).collect();
+    let path = line(&pts, false);
+    let simplify = || run(SIMPLIFY, json!({"tolerance": 200}), &path);
+    let before = vectorcraft_three_d::geometry_work();
+    assert!(simplify().anchor_count() < 64);
+    // Seven passes over 64 anchors, of 256 steps each.
+    let passes = 7 * 64 * 256;
+    assert!(vectorcraft_three_d::geometry_work() - before >= passes);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(passes, simplify), path);
+}
+
+/// A run of a live-effect plug-in counts as enough steps of 3D geometry, whatever the size of the path,
+/// that the 1,000,000,000 steps of one plug-in's output hold at most 40 runs.
+#[test]
+fn a_plug_in_counts_its_run_before_it_starts() {
+    let path = line(&[(0.0, 0.0), (10.0, 0.0)], false);
+    let before = vectorcraft_three_d::geometry_work();
+    // Not installed, so the path stays as it is.
+    assert_eq!(run("plugin.test.absent", json!({}), &path), path);
+    assert!((vectorcraft_three_d::geometry_work() - before) * 40 >= 1_000_000_000);
+}
+
 /// The dash generator's limit holds: a pattern too fine for the path leaves it solid.
 #[test]
 fn too_many_dashes_leave_the_path() {

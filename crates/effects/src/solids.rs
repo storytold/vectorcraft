@@ -10,7 +10,7 @@ use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace, SolidFaces,
-    SolidSurface, View,
+    SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
 };
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 pub(crate) mod bent_type;
 mod source;
-pub(crate) use source::{resolve, resolve_for, resolves_live, without_instance_pathfinder};
+pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_instance_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -1127,11 +1127,19 @@ fn facet_copies(facets: &[Facet], paint: &Paint, colored: bool) -> usize {
     facets.len().saturating_mul(per_facet)
 }
 
+/// The steps of 3D geometry ([`spend_geometry_work`]) comparing two faces that overlap on the
+/// drawing counts as.
+const OVERLAP_WORK: usize = 16;
+
 /// The area `item` paints on `path`, and the rule that fills it: the path itself for a fill, the
-/// stroke's outline (whose contours nest as its holes do) for a stroke.
+/// stroke's outline (whose contours nest as its holes do) for a stroke. A stroke whose outline takes
+/// more steps than are left ([`crate::geometry::spend_stroke_work`]) gives no area.
 fn region(path: &PathData, rule: FillRule, item: &AppearanceItem) -> (PathData, FillRule) {
     match item {
-        AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => (crate::stroke::outline_region(path, rule, s), FillRule::EvenOdd),
+        AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => {
+            let fits = crate::geometry::spend_stroke_work(path, s);
+            (if fits { crate::stroke::outline_region(path, rule, s) } else { PathData::default() }, FillRule::EvenOdd)
+        }
         _ => (path.clone(), rule),
     }
 }
@@ -1456,7 +1464,7 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
         let mut extent = stroke.get(k).and_then(convex_face).map(|(c, _)| polygon_bounds(c));
         for &(wall, outline, turn, bounds) in &walls {
             let Some(at) = extent.filter(|e| bounds.x0 < e.x1) else { break };
-            if *checks >= MAX_LOCAL_CHECKS || *room == 0 {
+            if *checks >= MAX_LOCAL_CHECKS || *room == 0 || !spend_geometry_work(1) {
                 return;
             }
             *checks += 1;
@@ -1467,6 +1475,8 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
             let Some((c, _)) = convex_face(s) else { break };
             if let Some((near, far)) = cut(s, c, wall, outline, turn) {
                 *room -= 1;
+                // Two pieces, each cut out of the face's outline.
+                spend_face_work(2);
                 extent = convex_face(&near).map(|(c, _)| polygon_bounds(c));
                 stroke[k] = near;
                 stroke.push(far);
@@ -1479,8 +1489,12 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
 /// Face `s` (polygon `c`) cut where its depth meets that of face `wall` (convex polygon `outline`,
 /// turning with sign `turn`): its piece nearer the viewer than the wall's plane and its piece
 /// farther. `None` when the two do not overlap on the drawing or `s` is on one side of the wall's
-/// plane wherever they do.
+/// plane wherever they do, and when comparing them takes more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
 fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Option<(Facet, Facet)> {
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let ahead = |p: Point| Some(s.depth_at(p)? - wall.depth_at(p)?);
     let overlap = clip_convex(c, outline, turn);
     centroid(&overlap)?;
@@ -1528,7 +1542,8 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
 
 /// Curved outline `outline` of a face with polygon `c`, cut along the line where `values` (one per
 /// point of `c`, varying linearly along each edge) is 0, keeping the side where `sign` times them is
-/// at least 0. `None` when the line does not cross `c` at two points or nothing is left.
+/// at least 0. `None` when the line does not cross `c` at two points, nothing is left, or the cut
+/// takes more steps than are left for 3D geometry ([`spend_boolean_work`]).
 fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> Option<PathData> {
     let mut crossings = vec![];
     for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
@@ -1558,7 +1573,11 @@ fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> O
     side.line_to(q0 + along * reach + across * reach);
     side.line_to(q0 - along * reach + across * reach);
     side.close_path();
-    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
+    let side = PathData::from_bezpath(&side);
+    if !spend_boolean_work([outline, &side]) {
+        return None;
+    }
+    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, BoolOp::Intersect);
     kept.bounds().is_some().then_some(kept)
 }
 
@@ -1611,7 +1630,7 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     'probe: for (i, &f) in sweep.iter().enumerate() {
         let a = &faces[f];
         for &s in sweep.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
-            if checks >= MAX_LOCAL_CHECKS {
+            if checks >= MAX_LOCAL_CHECKS || !spend_geometry_work(1) {
                 break 'probe;
             }
             checks += 1;
@@ -1636,7 +1655,7 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     'pairs: for (i, &k) in sweep.iter().enumerate() {
         let a = &faces[k];
         for &j in sweep.iter().skip(i + 1).take_while(|&&j| faces[j].bounds.x0 < a.bounds.x1) {
-            if checks >= MAX_LOCAL_CHECKS {
+            if checks >= MAX_LOCAL_CHECKS || !spend_geometry_work(1) {
                 break 'pairs;
             }
             checks += 1;
@@ -1655,8 +1674,11 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     }
     // Breaking rings has what is left of the limit.
     let last: Vec<bool> = faces.iter().map(|f| f.depth >= f64::MAX).collect();
-    let mut room = MAX_LOCAL_CHECKS.saturating_sub(checks);
-    drawn_in_pairs_order(order, &position, &last, pairs, &mut room)
+    let most = MAX_LOCAL_CHECKS.saturating_sub(checks);
+    let mut room = most;
+    let order = drawn_in_pairs_order(order, &position, &last, pairs, &mut room);
+    spend_geometry_work(most.saturating_sub(room));
+    order
 }
 
 /// `order` with each face after the faces that go before it: each of `pairs` is a face and a face
@@ -1996,8 +2018,12 @@ impl RingFinder {
 
 /// Whether face `a` is nearer the viewer than face `b` where their polygons overlap on the drawing,
 /// measured at the middle of the overlap. `None` when they do not overlap, when either polygon is
-/// not convex, or when they are at the same depth there.
+/// not convex, when they are at the same depth there, or when comparing them takes more steps than are
+/// left for 3D geometry ([`spend_geometry_work`]).
 fn nearer_where_overlapping(a: &Placed, b: &Placed) -> Option<bool> {
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let (pa, pb) = (a.plane?, b.plane?);
     let turn = convex(&b.outline)?;
     convex(&a.outline)?;
@@ -2103,7 +2129,7 @@ fn draw_order(faces: &[Placed], sealed: bool) -> Vec<usize> {
             }
             let Some(list) = strokes.get(f.member).filter(|l| !l.is_empty()) else { continue };
             for s in list.iter().take_while(|s| s.depth <= f.depth) {
-                if checks >= MAX_OVERLAP_CHECKS {
+                if checks >= MAX_OVERLAP_CHECKS || !spend_geometry_work(1) {
                     break;
                 }
                 checks += 1;
@@ -2658,7 +2684,8 @@ fn surfaces_with(
             Err(_) => return None,
         }
     }
-    if solids.is_empty() {
+    // Every face becomes art of its own next.
+    if solids.is_empty() || !spend_face_work(solids.iter().map(|(.., f, _)| f.len()).sum()) {
         return None;
     }
     let opaque = solids.iter().all(|(item, member, _, _, _)| {

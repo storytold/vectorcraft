@@ -18,6 +18,28 @@ fn sq(id: u64, x: f64, color: Color) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
 }
 
+/// A compound shape and a Pathfinder effect count the booleans on their members as steps of 3D
+/// geometry before they are made. When they are more than a check of a 3D effect has left, the shape
+/// has no area and the members stay as they are.
+#[test]
+fn pathfinder_operations_count_their_booleans() {
+    let steps = |build: &dyn Fn()| {
+        let before = vectorcraft_three_d::geometry_work();
+        build();
+        vectorcraft_three_d::geometry_work() - before
+    };
+    // Two squares side by side that overlap: ten pairs of sides or more, of 64 steps each.
+    let least = 10 * 64;
+    let mut shape = group_with("pathfinder.add");
+    let united = |g: &Node| pathfinder_children(None, g, None).unwrap().len();
+    assert!(steps(&|| assert_eq!(united(&shape), 1)) >= least);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(least - 1, || united(&shape)), 2);
+    shape.appearance.effects.clear();
+    shape.extras_mut().compound_shape = true;
+    assert!(steps(&|| assert!(compound_shape_area(None, &shape, None).is_some())) >= least);
+    assert!(vectorcraft_three_d::within_geometry_work(least - 1, || compound_shape_area(None, &shape, None)).is_none());
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
@@ -7233,6 +7255,34 @@ fn a_compound_shape_past_one_callers_room_is_combined_within_a_larger_one() {
     assert!(compound_shape_area_within(Some(&doc), &shape, 3).is_none(), "no room for the instance");
     let (area, _) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
     assert!((po::area(&area, FillRule::NonZero).abs() - 800.0).abs() < 0.01);
+}
+
+/// A shape refused because the steps for 3D geometry were spent is combined where that limit does not
+/// hold, also in the evaluation that refused it. Once they are spent, no members are gathered for an
+/// operation that would not run.
+#[test]
+fn a_shape_refused_for_the_steps_of_3d_geometry_is_combined_without_that_limit() {
+    use vectorcraft_three_d::{spend_geometry_work, whole_geometry_work, within_geometry_work};
+    let _scope = RefusedScope::enter(None);
+    let mut shape = group_with("pathfinder.add");
+    let shapes_of = |g: &Node| pathfinder_children(None, g, None).unwrap().len();
+    let limited = within_geometry_work(1, || (shapes_of(&shape), whole_geometry_work(|| shapes_of(&shape))));
+    assert_eq!(limited, (2, 1), "both members inside the limit, one shape without it");
+    let walked = |f: &dyn Fn()| {
+        within_geometry_work(0, || {
+            assert!(!spend_geometry_work(1));
+            let before = OBJECTS_WALKED.get();
+            f();
+            OBJECTS_WALKED.get() - before
+        })
+    };
+    assert_eq!(walked(&|| assert_eq!(shapes_of(&shape), 2)), 0);
+    shape.appearance.effects.clear();
+    shape.extras_mut().compound_shape = true;
+    let has_area = |g: &Node| compound_shape_area(None, g, None).is_some();
+    let limited = within_geometry_work(1, || (has_area(&shape), whole_geometry_work(|| has_area(&shape))));
+    assert_eq!(limited, (false, true));
+    assert_eq!(walked(&|| assert!(!has_area(&shape))), 0);
 }
 
 /// The members of nested compound shapes past the limits are visited a few times for each level, so a

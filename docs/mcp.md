@@ -21998,7 +21998,8 @@ move it on flat art: a gradient follows Transform, Free Distort and the Warp eff
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
 Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
-an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+an effect takes, when the copied outlines, with the copies of a type path whose gradient they show, would have more
+than 2,000,000 anchors or 8,000,000 lines, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
 paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
 A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D

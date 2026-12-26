@@ -30,9 +30,11 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
     PerspectiveAttachment, SymbolBoxes, TextObject,
 };
+use vectorcraft_three_d::spend_geometry_work;
 
 use crate::live::separate_type_paint;
-use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_one, is_geometry, merged_params};
+use crate::solids::placing_work;
+use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_counted, is_geometry, merged_params, painted_run_needs_document, spend_painted_run};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
 /// neither a path nor a container)?
@@ -5042,10 +5044,11 @@ fn holds_uncut_image(n: &Node) -> bool {
 }
 
 /// Put each of `images` that has a path whose place is in `kept`, or is clipped by one, back in `art`
-/// as it was, and with `uncut` also each that a Warp effect would still cut ([`holds_uncut_image`]).
-/// Add its paths to `kept`, mark it as left as it was ([`vectorcraft_doc::NodeExtras::kept_shape`]), and
-/// count what it costs in `used` as it was. Returns how many images and symbol instances they hold,
-/// one or more for each put back.
+/// as it was, each whose pixels a Transform effect could not move ([`copy_placed`]), and with `uncut`
+/// also each that a Warp effect would still cut ([`holds_uncut_image`]). Add its paths to `kept`, mark
+/// it as left as it was ([`vectorcraft_doc::NodeExtras::kept_shape`]), and count what it costs in
+/// `used` as it was. Returns how many images and symbol instances they hold, one or more for each put
+/// back.
 fn put_back_kept_images(art: &mut Node, images: Vec<DrawnImage>, uncut: bool, kept: &mut HashSet<usize>, used: &mut Budget) -> usize {
     fn at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
         let Some((i, rest)) = path.split_first() else { return Some(n) };
@@ -5054,8 +5057,8 @@ fn put_back_kept_images(art: &mut Node, images: Vec<DrawnImage>, uncut: bool, ke
     let mut placed = 0;
     for image in images {
         let stays = image.clips.iter().chain([&image.leaves]).any(|places| places.clone().any(|p| kept.contains(&p)));
-        if (stays || uncut && holds_uncut_image(&image.was))
-            && let Some(n) = at(art, &image.at)
+        if let Some(n) = at(art, &image.at)
+            && (stays || uncut && holds_uncut_image(&image.was) || holds_kept(n))
         {
             *used = used.minus(art_cost(n)).plus(art_cost(&image.was));
             placed += placed_count(&image.was);
@@ -6029,7 +6032,8 @@ struct Step<'a> {
 
 /// What [`Step::run`] did to a piece of art.
 struct Ran {
-    /// A path in the art kept its shape (past the budget or a failed plug-in run).
+    /// A path in the art kept its shape (past the budget or a failed plug-in run), or an image or
+    /// symbol instance stayed where it is because its move was refused ([`copy_placed`]).
     kept: bool,
     /// A path, image or symbol instance in the art took the effect.
     took: bool,
@@ -6328,7 +6332,7 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
+            let Some(out) = charging_members(|| apply_counted(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
                 leaf.extras_mut().kept_shape = true;
                 kept_leaves.insert(at);
                 return;
@@ -6386,6 +6390,8 @@ impl Step<'_> {
             let f: WarpMap = Rc::from(crate::warp::warp_map(bounds, style, params));
             mark_warped_images(art, &f, &kept_leaves, false, &mut 0, warped);
         }
+        // How many images and symbol instances stayed where they are, each marked ([`holds_kept`]).
+        let mut stayed = 0;
         if let Some((m, copies, options, _)) = transform
             && options.objects
         {
@@ -6404,15 +6410,16 @@ impl Step<'_> {
             } else {
                 0
             };
-            // Images and symbol instances take the effect whatever the budget.
-            took = took || placed_count(art) > 0;
             // Scale Strokes & Effects leaves the raster effects that follow the effect to
             // [`follow_art`].
             let mut scaling = copy_scaling(options);
             if raster_map.is_some() {
                 scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
             }
-            transform_placed(art, m, copies, scaling, &self.room);
+            stayed = transform_placed(art, m, copies, scaling, &self.room);
+            // Images and symbol instances take the effect whatever the budget, except those whose move
+            // was refused.
+            took = took || placed_count(art) > stayed;
             if self.strict || watch {
                 let after = if self.strict { placed_outside(art, objects) } else { masked_placed(art, own) };
                 short |= after < placed.saturating_mul(copies.saturating_add(1));
@@ -6422,13 +6429,14 @@ impl Step<'_> {
             }
         }
         // An image drawn with its own effects stays whole as it was when its frame, or a path its
-        // fills and strokes paint, kept its shape (past the budget), or when the art has no room for
+        // fills and strokes paint, kept its shape (past the budget), when its pixels could not be moved
+        // past the steps left for 3D geometry ([`copy_placed`]), or when the art has no room for
         // the pieces of the images a Warp effect bends ([`cut_warped_images`]). The effect moved the
         // art only when something else took it.
         let uncut = warp.is_some()
             && !images_before.is_empty()
             && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::MAX_COPY_OBJECTS));
-        let mut kept = !kept_leaves.is_empty();
+        let mut kept = !kept_leaves.is_empty() || stayed > 0;
         if uncut || kept {
             let placed = put_back_kept_images(art, images_before, uncut, &mut kept_leaves, used);
             took &= placed == 0 || kept_leaves.len() < leaf_at || placed_count(art) > placed;
@@ -6892,7 +6900,8 @@ fn contents_raster(effects: &[Effect]) -> bool {
 /// caller. The effects `kept` names keep their values on the leaf and on each copy
 /// ([`keep_listed`]), whether Scale Strokes & Effects scaled them or left them to the caller.
 /// Returns what the leaf costs after, and `false` when the path kept its shape because the moved
-/// path would pass `budget`, which fails an evaluation that requires whole effects
+/// path would pass `budget`, or moving it takes more steps than are left for 3D geometry
+/// ([`placing_work`]), which fails an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]).
 #[allow(clippy::too_many_arguments)]
 fn transform_leaf(
@@ -6908,6 +6917,11 @@ fn transform_leaf(
     let mut scaling = copy_scaling(options);
     if follows {
         scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
+    }
+    // Copies count one at a time, in [`copy_leaf`].
+    if copies == 0 && !spend_geometry_work(placing_work(leaf)) {
+        crate::note_incomplete_effect();
+        return (Budget::of(path), false);
     }
     if !options.objects {
         if options.strokes
@@ -7084,12 +7098,13 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// each mapped once more by `m` than the last (with `scaling`), as a Transform effect copies a
 /// group, without its guides. The original and the copies are without the subpaths that have no
 /// anchors ([`without_empty_subpaths`]). The copies stop where [`copy_leaf`]'s would, before they pass
-/// `budget` or add more nodes than `room` holds, the art of opacity masks counted, and what they and
-/// the group around the original add is taken off `room` ([`copy_room`]). They also stop where there is
-/// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer
-/// copies than asked of art that has bounds fail an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
-/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
+/// `budget`, add more nodes than `room` holds, the art of opacity masks counted, or take more steps
+/// than are left for 3D geometry ([`placing_work`]), and what they and the group around the original
+/// add is taken off `room` ([`copy_room`]). They also stop where there is no room for their anchors
+/// ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer copies than asked of art
+/// that has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]). A
+/// Shaper group's original shapes are not copied, and its art is no Shaper group
+/// ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
@@ -7125,6 +7140,7 @@ fn copy_art_counting(
     without_guides(&mut drawn);
     let made_nodes = drawn.count_with_masks();
     let one = made_nodes.saturating_sub(around);
+    let steps = placing_work(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
@@ -7132,7 +7148,7 @@ fn copy_art_counting(
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| made_nodes) {
+        if room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| made_nodes) || !spend_geometry_work(steps) {
             break;
         }
         #[cfg(test)]
@@ -7223,7 +7239,8 @@ fn room_for(nodes: usize) -> isize {
 /// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
 /// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
 /// `budget` with what each copy's own geometry effects make ([`effects_cost`]), before one's strokes
-/// would scale past [`MAX_STROKE_SCALE`], and where they have no room for their anchors
+/// would scale past [`MAX_STROKE_SCALE`], before one would take more steps than are left for 3D
+/// geometry ([`placing_work`]), and where they have no room for their anchors
 /// ([`vectorcraft_doc::live::with_copy_room`]). The original and the copies are without the subpaths
 /// that have no anchors ([`without_empty_subpaths`]). When a copy has more nodes than its anchors
 /// account for (`leaf` or a member of it has an opacity mask), the copies also stop before they add
@@ -7263,6 +7280,7 @@ fn copy_leaf(
     }
     room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
+    let steps = placing_work(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
     let mut copied = 0usize;
     let mut xf = Affine::IDENTITY;
@@ -7271,7 +7289,7 @@ fn copy_leaf(
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if limited && room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
+        if limited && room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) || !spend_geometry_work(steps) {
             break;
         }
         // A copy scaled up is drawn with more lines.
@@ -7316,7 +7334,8 @@ fn copy_leaf(
 /// and effects ([`dress_piece`]). The swatches and patterns the pieces
 /// name must be in `doc`, and without one the pieces may name none. Returns what the pieces cost
 /// ([`piece_cost`]); `None` (the leaf stays as it is) when the plug-in fails, the pieces are
-/// refused, or they would pass `budget`. A deferred run is listed by `at`.
+/// refused, they would pass `budget`, or the run takes more steps than are left for 3D geometry
+/// ([`spend_painted_run`]). A deferred run is listed by `at`.
 fn paint_leaf(
     leaf: &mut Node,
     plugin: &str,
@@ -7326,7 +7345,7 @@ fn paint_leaf(
     doc: Option<&Document>,
     at: Option<vectorcraft_plugins::deferred::Stage>,
 ) -> Option<Budget> {
-    let (path, rule) = leaf_geometry(leaf)?;
+    let (path, rule) = leaf_geometry(leaf).filter(|(path, _)| spend_painted_run(path))?;
     crate::params::check_returned_effects();
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&leaf.appearance), item: None, at };
     let pieces = vectorcraft_plugins::effect::apply_painted(plugin, params, &path, bounds, rule, paints, doc)?;
@@ -7366,7 +7385,7 @@ fn leaf_pieces_need_document(
 ) -> bool {
     let Some((path, rule)) = leaf_geometry(leaf) else { return false };
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&leaf.appearance), item: None, at };
-    vectorcraft_plugins::effect::needs_document(plugin, params, &path, bounds, rule, paints)
+    painted_run_needs_document(plugin, params, &path, bounds, rule, paints)
 }
 
 /// Gives `one`, the object a painted piece becomes, the piece's `look`: its opacity times the
@@ -7487,8 +7506,9 @@ fn piece_share() -> Budget {
 /// and strokes; one that gives none keeps the leaf's. Each path takes its piece's opacity, blending
 /// mode and effects ([`dress_piece`]). Returns
 /// what the paths cost ([`piece_cost`]); `None` (the leaf stays as it is) when the plug-in fails,
-/// the pieces are refused (a swatch or pattern not in `doc`, or any without one), or they would pass
-/// `budget`. A deferred run is listed by `at`.
+/// the pieces are refused (a swatch or pattern not in `doc`, or any without one), they would pass
+/// `budget`, or the run takes more steps than are left for 3D geometry ([`spend_painted_run`]). A
+/// deferred run is listed by `at`.
 #[allow(clippy::too_many_arguments)]
 fn paint_piece(
     leaf: &mut Node,
@@ -7500,7 +7520,7 @@ fn paint_piece(
     doc: Option<&Document>,
     at: Option<vectorcraft_plugins::deferred::Stage>,
 ) -> Option<Budget> {
-    let (path, rule) = leaf_geometry(leaf)?;
+    let (path, rule) = leaf_geometry(leaf).filter(|(path, _)| spend_painted_run(path))?;
     crate::params::check_returned_effects();
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(appearance), item: Some(index), at };
     let pieces = vectorcraft_plugins::effect::apply_painted(plugin, params, &path, bounds, rule, paints, doc)?;
@@ -7714,7 +7734,9 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let stage = vectorcraft_plugins::deferred::Stage { object: ctx.seed, effect: at, item: Some(i) };
             let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&original.appearance), item: Some(i), at: Some(stage) };
             crate::params::check_returned_effects();
-            let painted = vectorcraft_plugins::effect::apply_painted(plugin, &params, &g, tb, rule, paints, doc)
+            let painted = spend_painted_run(&g)
+                .then(|| vectorcraft_plugins::effect::apply_painted(plugin, &params, &g, tb, rule, paints, doc))
+                .flatten()
                 .map(|pieces| {
                     pieces.iter().map(|p| (p.path.clone(), p.rule, vectorcraft_plugins::painted::items(&it, p), p.look.clone())).collect::<Vec<_>>()
                 })
@@ -7750,7 +7772,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 built
             } else {
                 // Pieces refused only for want of a document are left to the evaluation that has one.
-                if doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, &params, &g, tb, rule, paints) {
+                if doc.is_some() || !painted_run_needs_document(plugin, &params, &g, tb, rule, paints) {
                     crate::note_incomplete_effect();
                 }
                 if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
@@ -8189,7 +8211,7 @@ fn stage_needs_document(leaf: &Node, e: &Effect, at: &PieceStage, (appearance, i
     let e = &*at.pinned(e);
     let (Some(plugin), Some((path, rule))) = (painted_plugin(e), leaf_geometry(leaf)) else { return false };
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(appearance), item: Some(index), at: Some(at.stage) };
-    vectorcraft_plugins::effect::needs_document(plugin, &merged_params(&e.id, &e.params), &path, at.bounds, rule, paints)
+    painted_run_needs_document(plugin, &merged_params(&e.id, &e.params), &path, at.bounds, rule, paints)
 }
 
 /// Each map that a placement gave the Transform effects at index `j` of the fills and strokes in `p`
@@ -8698,9 +8720,10 @@ pub(crate) fn box_map(from: Rect, to: Rect) -> craft_geom::Affine {
 /// follow, each mapped once more than the last. Without copies the object itself takes the map,
 /// as a path does. The art of each one's linked opacity mask takes the map with `scaling`, as a
 /// path's mask does. The images in an object copied whole ([`is_whole_object`]) take nothing with
-/// copies: [`copy_object`] mapped them. The copies keep to `room` ([`copy_room`]).
-fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) {
-    copy_placed(n, m, copies, scaling, room);
+/// copies: [`copy_object`] mapped them. The copies keep to `room` ([`copy_room`]). Returns how many
+/// objects could not be moved, as [`copy_placed`] does.
+fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) -> usize {
+    copy_placed(n, m, copies, scaling, room)
 }
 
 /// [`transform_placed`] whose copies make at most `max` nodes of the art, the originals and the
@@ -9039,12 +9062,16 @@ fn is_placed(n: &Node) -> bool {
 /// and the group that holds them one more, until one does not fit. As with a
 /// path, the copies stop before one reaches past [`crate::distort::within_reach`], and the art of
 /// the masks of the object and its copies is without the subpaths that have no anchors
-/// ([`without_empty_subpaths`]). An object that `room` holds no copy of stays as it is.
-fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) {
-    let Some(children) = n.children_mut() else { return };
+/// ([`without_empty_subpaths`]). An object that `room` holds no copy of stays as it is. Each move and
+/// each copy counts its steps of 3D geometry first ([`placing_work`]), and none is made past those left.
+/// An object that is to be moved without copies, and whose move is refused, is marked as left as it
+/// was ([`holds_kept`]). Returns how many are.
+fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) -> usize {
+    let mut stayed = 0;
+    let Some(children) = n.children_mut() else { return stayed };
     for c in children.iter_mut().filter(|c| copies == 0 || !is_whole_object(c)) {
         if !is_placed(c) {
-            copy_placed(Arc::make_mut(c), m, copies, scaling, room);
+            stayed += copy_placed(Arc::make_mut(c), m, copies, scaling, room);
             continue;
         }
         let mut src = (**c).clone();
@@ -9054,8 +9081,16 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         if copies > 0 && room_for(one) >= room.get() + room_for(freed) {
             continue;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(usize::from(copies > 0))) {
-            return;
+        let reserved = vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(usize::from(copies > 0)));
+        let steps = placing_work(&src);
+        if copies == 0 && !(reserved && spend_geometry_work(steps)) {
+            Arc::make_mut(c).extras_mut().kept_shape = true;
+            stayed += 1;
+            continue;
+        }
+        // Once refused, nothing more is reserved.
+        if !reserved {
+            return stayed;
         }
         let placed = |xf: Affine| {
             let mut one = src.clone();
@@ -9102,7 +9137,10 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         let mut xf = Affine::IDENTITY;
         room.set(room.get() + room_for(freed) - 1);
         for k in 1..=copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
-            if !vectorcraft_doc::live::reserve_placement_work(|| one) || !vectorcraft_doc::live::copies_fit(held.saturating_mul(k)) {
+            if !vectorcraft_doc::live::reserve_placement_work(|| one)
+                || !vectorcraft_doc::live::copies_fit(held.saturating_mul(k))
+                || !spend_geometry_work(steps)
+            {
                 break;
             }
             xf *= m;
@@ -9121,6 +9159,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         g.name = src.name.clone();
         *c = Arc::new(g);
     }
+    stayed
 }
 
 /// How many images and symbol instances `n` holds below itself.
@@ -9413,6 +9452,26 @@ mod review11_marks {
         assert!(art.children().unwrap()[0].extras().kept_shape && !art.extras().kept_shape);
         unmark_kept(&mut art);
         assert!(!holds_kept(&art));
+    }
+
+    /// An image drawn in a frame stays whole when a Transform effect has steps left to scale the frame
+    /// but not to move the pixels.
+    #[test]
+    fn an_image_that_is_not_moved_keeps_its_frame() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let was = Node::group(NodeId(3), vec![Arc::new(image_drawn_in(Some(square), None))]);
+        let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+        let run = || {
+            let (mut art, mut complete) = (was.clone(), true);
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, false), None, Some(&mut complete));
+            (art, complete)
+        };
+        let before = vectorcraft_three_d::geometry_work();
+        let (whole, complete) = run();
+        let all = vectorcraft_three_d::geometry_work() - before;
+        assert!(complete && whole != was);
+        // The image is placed last.
+        assert_eq!(vectorcraft_three_d::within_geometry_work(all - 1, run), (was.clone(), false));
     }
 
     /// An image whose fill paints a shape that a Warp effect cannot bend within the budget is not cut
@@ -11490,5 +11549,179 @@ mod row_effect_transfer_tests {
             assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
         }
         assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
+    }
+
+    /// A geometry effect of a group counts its steps of 3D geometry on each member before it is
+    /// applied, and leaves the members when they are more than a check of a 3D effect has left.
+    #[test]
+    fn a_groups_geometry_effect_counts_its_steps_on_each_member() {
+        let anchor = |i: u32| {
+            let x = f64::from(i);
+            craft_geom::Anchor::corner(Point::new(x, (x / 63.0 * std::f64::consts::PI).sin() * 3.0))
+        };
+        let member = |id: u64| {
+            let path = PathData::single(craft_geom::SubPath::new((0..64).map(anchor).collect(), false));
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let group = Node::group(NodeId(1), vec![member(2), member(3)]);
+        let simplify = Effect { id: crate::addons::path::SIMPLIFY.into(), params: serde_json::json!({"tolerance": 200}), visible: true };
+        let anchors = || {
+            let mut art = group.clone();
+            reshape_leaves(&mut art, &[&simplify], &[], None);
+            let mut anchors = 0;
+            art.walk(&mut |n| anchors += n.path_data().map_or(0, PathData::anchor_count));
+            anchors
+        };
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(anchors() < 64);
+        // Seven passes over the 64 anchors of each member, of 256 steps each.
+        let passes = 7 * 64 * 256;
+        assert!(vectorcraft_three_d::geometry_work() - before >= 2 * passes);
+        assert_eq!(vectorcraft_three_d::within_geometry_work(passes, anchors), 2 * 64);
+    }
+
+    /// A Transform effect that moves or copies paths, whole objects, whole art and images as objects
+    /// counts each move and each copy before it is made, and makes none past the steps left.
+    #[test]
+    fn a_transform_effect_counts_each_object_it_moves_or_copies() {
+        use vectorcraft_three_d::{geometry_work, within_geometry_work};
+        let corner = |i: u32| Point::new(f64::from(i), f64::from(i % 2));
+        let path = PathData::single(craft_geom::SubPath::polyline(&(0..64).map(corner).collect::<Vec<_>>(), false));
+        let leaf = |id: u64| Node::path(NodeId(id), path.clone(), Appearance::default_art());
+        let pair = Node::group(NodeId(1), vec![Arc::new(leaf(2)), Arc::new(leaf(3))]);
+        let (anchors, object) = (64 * 16, 32);
+
+        // Scale Strokes & Effects moves each path as an object.
+        let params = serde_json::json!({"moveH": 100, "strokes": true});
+        let effect = Effect { id: "distort.transform".into(), params, visible: true };
+        let left = || {
+            let mut art = pair.clone();
+            reshape_leaves(&mut art, &[&effect], &[], None);
+            art.children().unwrap().iter().map(|c| c.path_data().unwrap().bounds().unwrap().x0).collect::<Vec<_>>()
+        };
+        let before = geometry_work();
+        assert_eq!(left(), [100.0; 2]);
+        assert!(geometry_work() - before >= 2 * (anchors + object));
+        assert_eq!(within_geometry_work(anchors + object - 1, left), [0.0; 2]);
+
+        // Of three copies asked for, two fit twice the steps of one, and the third is not made.
+        let (m, scaling) = (Affine::translate((1.0, 0.0)), vectorcraft_doc::Scaling::default());
+        let of_path = || {
+            let mut art = leaf(2);
+            let room = copy_room(&art);
+            copy_leaf(&mut art, &path, m, 3, scaling, (Budget::EFFECTS, &room), None);
+            art.children().map_or(0, Vec::len) - 1
+        };
+        let of_object = || {
+            let mut art = leaf(2);
+            let room = copy_room(&art);
+            copy_object(&mut art, m, 3, scaling, Budget::EFFECTS, &room).1
+        };
+        let of_art = || {
+            let mut art = pair.clone();
+            let room = copy_room(&art);
+            copy_art(&mut art, m, 3, scaling, Budget::EFFECTS, &room);
+            art.children().map_or(0, Vec::len) - 1
+        };
+        let pixels =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(pixels))))]);
+        let of_image = || {
+            let mut art = image.clone();
+            transform_placed_within(&mut art, m, 3, 100);
+            placed_count(&art) - 1
+        };
+        // A whole object and whole art are copied with the group around them.
+        let cases: [(&str, u64, &dyn Fn() -> usize); 4] = [
+            ("path", anchors + object, &of_path),
+            ("whole object", anchors + 2 * object, &of_object),
+            ("whole art", 2 * anchors + 3 * object, &of_art),
+            ("image", object, &of_image),
+        ];
+        for (what, one, copies) in cases {
+            assert_eq!(copies(), 3, "{what}");
+            assert_eq!(within_geometry_work(2 * one, copies), 2, "{what}");
+        }
+
+        // The points of a gradient mesh and the art of a linked mask count, and that of an unlinked
+        // mask, which the copies share, does not.
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let color = |_: Point| (vectorcraft_doc::color::Color::BLACK, 1.0);
+        let mesh = vectorcraft_doc::GradientMesh::for_path_with(&square, 4, 4, &color).unwrap();
+        let points = mesh.points.len();
+        assert_eq!(points, 25);
+        assert_eq!(placing_work(&Node::new(NodeId(2), NodeKind::Mesh(mesh))), points * 16 + 32);
+        for (linked, work) in [(true, 2 * (64 * 16 + 32)), (false, 64 * 16 + 32)] {
+            let mut masked = leaf(2);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf(3), true)));
+            masked.extras_mut().mask.as_mut().unwrap().linked = linked;
+            assert_eq!(placing_work(&masked), work, "linked: {linked}");
+        }
+        // The areas where a member of an Intertwine group is drawn over the others move with it.
+        let mut raised = leaf(2);
+        raised.extras_mut().intertwine = Some(Box::new(square.clone()));
+        raised.extras_mut().intertwine_tiers = vec![square.clone(), square];
+        assert_eq!(placing_work(&raised), (64 + 3 * 4) * 16 + 32);
+
+        // An image that is moved, not copied, stays where it is past the steps left.
+        let moved = || {
+            let mut art = image.clone();
+            transform_placed_within(&mut art, m, 0, 100);
+            art.geometric_bounds().unwrap().x0
+        };
+        assert_eq!((moved(), within_geometry_work(object - 1, moved)), (1.0, 0.0));
+    }
+
+    /// An image whose move by a Transform effect is refused stays as it was, with the effects on its
+    /// fill, and the effect is reported as incomplete. One moved before it is scaled with its own.
+    #[test]
+    fn an_image_that_is_not_moved_leaves_its_transform_effect_incomplete() {
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let image = |id: u64| {
+            let pixels =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(pixels)));
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            let params = serde_json::json!({"x": 5, "y": 5, "blur": 2});
+            fill.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            Arc::new(n)
+        };
+        let was = Node::group(NodeId(1), vec![image(2), image(3)]);
+        let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+        let run = || {
+            let (mut art, mut complete) = (was.clone(), true);
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, false), None, Some(&mut complete));
+            (art, complete)
+        };
+        let (whole, complete) = run();
+        assert!(complete);
+        let (before, after) = (was.children().unwrap(), whole.children().unwrap());
+        assert_eq!((before.len(), after.len()), (2, 2));
+        assert!(before.iter().zip(after).all(|(a, b)| a.kind != b.kind && a.appearance != b.appearance), "the images and their shadows grow");
+        let one = placing_work(&before[0]) as u64;
+        let limited = |steps: u64| vectorcraft_three_d::within_geometry_work(steps, run);
+        assert_eq!(limited(2 * one), (whole.clone(), true));
+        assert_eq!(limited(one), (Node::group(NodeId(1), vec![after[0].clone(), before[1].clone()]), false), "the second image stays");
+        assert_eq!(limited(one - 1), (was.clone(), false), "both stay");
+    }
+
+    /// A live-effect plug-in that paints its pieces counts its run before it starts, whether it runs
+    /// on a whole object or on a fill's own piece.
+    #[test]
+    fn a_painting_plug_in_counts_its_run() {
+        let params = serde_json::json!({});
+        let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let appearance = Appearance::default_art();
+        let mut leaf = Node::path(NodeId(1), shapes::rectangle(bounds), appearance.clone());
+        let before = vectorcraft_three_d::geometry_work();
+        // Not installed, so the path stays as it is.
+        assert!(paint_leaf(&mut leaf, "test.absent", &params, bounds, Budget::EFFECTS, None, None).is_none());
+        let one = vectorcraft_three_d::geometry_work() - before;
+        assert!(one >= 25_000_000);
+        let item = &appearance.items[0];
+        assert!(paint_piece(&mut leaf, item, (&appearance, 0), ("test.absent", &params), bounds, Budget::EFFECTS, None, None).is_none());
+        assert_eq!(vectorcraft_three_d::geometry_work() - before - one, one);
     }
 }

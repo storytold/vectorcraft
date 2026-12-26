@@ -8,14 +8,19 @@
 //! object shows. Images build no solid: they are traced first.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
+use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::live::PlacementCharges;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
+use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
 use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use crate::geometry::ANCHOR_WORK;
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
@@ -288,13 +293,26 @@ struct Shown {
 }
 
 impl Resolver<'_> {
-    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`].
+    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`] or when they do not
+    /// fit the steps left for all 3D geometry ([`spend_face_work`], an object counted as a face).
     fn spend(&mut self, steps: usize) -> Result<(), String> {
         self.work = self.work.saturating_add(steps);
-        if self.work > MAX_WORK {
+        if self.work > MAX_WORK || !spend_face_work(steps) {
             return Err(self.too_much_work());
         }
         Ok(())
+    }
+
+    /// Count `anchors` anchors just made among the steps left for all 3D geometry, or an error when
+    /// they do not fit.
+    fn spend_anchors(&self, anchors: usize) -> Result<(), String> {
+        if spend_geometry_work(anchors.saturating_mul(ANCHOR_WORK)) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
+    /// Count cutting `area` to `clip` among the steps left for all 3D geometry before it is done
+    /// ([`spend_boolean_work`]), or an error when it does not fit.
+    fn spend_cut(&self, area: &PathData, clip: &PathData) -> Result<(), String> {
+        if spend_boolean_work([area, clip]) { Ok(()) } else { Err(self.too_much_work()) }
     }
 
     /// Count `shapes` more shapes that Transform effects' copies are cut as, or an error past
@@ -351,6 +369,7 @@ impl Resolver<'_> {
                 return Err(self.too_much_work());
             }
             self.spend(1)?;
+            self.spend_cut(&left, &clip.0)?;
             left =
                 po::try_boolean(&left, FillRule::NonZero, &clip.0, clip.1, po::BoolOp::Intersect, CUT_PRECISION).map_err(|_| self.too_complex())?;
             if left.subpaths.iter().all(|s| s.area().abs() <= SHOWN_AREA) {
@@ -381,12 +400,20 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
+                let anchors = anchors_to_place(&sym.art);
+                self.spend_anchors(anchors)?;
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-                let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+                let slices = doc.symbol_slice_map(symbol, *xf);
+                let most = slices.as_ref().map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
                     return Err(self.too_much_work());
                 }
                 let placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                // The guides place a copy of an object that crosses them in each cell it reaches,
+                // with the masks that move with it. The copies past the first count once they are made.
+                if slices.is_some() {
+                    self.spend_anchors(anchors_to_place(&placed).saturating_sub(anchors))?;
+                }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
             }
             NodeKind::Blend { children, spec } => {
@@ -397,12 +424,18 @@ impl Resolver<'_> {
                 }
                 self.spend(made)?;
                 let steps: Vec<Arc<Node>> = crate::expand_live(self.doc, n).into_iter().map(Arc::new).collect();
+                self.spend_anchors(anchors_of(&steps))?;
                 Ok(self.list(&steps, depth + 1)?.0)
             }
             NodeKind::Mesh(m) => {
                 // Each piece builds a solid of its own, so a mesh of more pieces than are left is
-                // refused before they are all cut.
+                // refused before they are all cut. The quads they are cut from count before that among
+                // the steps left for all 3D geometry.
                 let room = MAX_MEMBERS.saturating_sub(self.leaves);
+                let patches = (m.rows as usize).saturating_mul(m.cols as usize).min(room);
+                if !spend_face_work(patches.saturating_mul(MESH_SUBDIVISION * MESH_SUBDIVISION)) {
+                    return Err(self.too_much_work());
+                }
                 let pieces = m.pieces_within(MESH_SUBDIVISION, room).ok_or_else(|| self.too_many())?;
                 self.spend(pieces.len())?;
                 let pieces: Vec<Arc<Node>> = vectorcraft_doc::live::mesh_piece_nodes(m, pieces).into_iter().map(Arc::new).collect();
@@ -422,9 +455,11 @@ impl Resolver<'_> {
                 // Evaluation reserves each object before it makes it, out of what the limit has left.
                 let mut left = MAX_WORK.saturating_sub(self.work);
                 let art = crate::live::expand_live_charged(self.doc, n, &mut left);
+                spend_face_work((MAX_WORK - left).saturating_sub(self.work));
                 self.work = MAX_WORK - left;
                 let art = art.ok_or_else(|| self.too_much_work())?.into_iter();
                 let art: Vec<Arc<Node>> = art.map(|n| Arc::new(bent_type::joined(&n).unwrap_or(n))).collect();
+                self.spend_anchors(anchors_of(&art))?;
                 Ok(self.list(&art, depth + 1)?.0)
             }
             _ if n.clips() => {
@@ -433,6 +468,8 @@ impl Resolver<'_> {
                     return Err(self.too_deep());
                 }
                 let clip = Arc::new(clip_area(first));
+                // The unions the area takes count before they are made; one that does not fit fails here.
+                self.spend_anchors(clip.0.anchor_count())?;
                 // An image wholly outside what the clips around it show together draws nothing and
                 // is left out.
                 let here = clip.0.bounds().unwrap_or(Rect::ZERO);
@@ -617,6 +654,7 @@ impl Resolver<'_> {
         self.count_apart(more)?;
         self.spend(more)?;
         let cut = |area: &PathData, rule: FillRule| -> Result<Option<PathData>, String> {
+            self.spend_cut(area, &clip.0)?;
             let inside =
                 po::try_boolean(area, rule, &clip.0, clip.1, po::BoolOp::Intersect, po::DEFAULT_PRECISION).map_err(|_| self.too_complex())?;
             Ok(inside.bounds().is_some().then_some(inside))
@@ -664,6 +702,79 @@ impl Resolver<'_> {
         }
         Ok((!pieces.is_empty()).then(|| wrap(n, pieces)))
     }
+}
+
+/// The anchors that placing `n` itself moves: its own ([`Node::own_anchors`]) and those of the areas
+/// where it is drawn over other members of an Intertwine group ([`tier_areas`]).
+fn placed_anchors(n: &Node) -> usize {
+    tier_areas(n).fold(n.own_anchors(), |sum, (_, area)| sum.saturating_add(area.anchor_count()))
+}
+
+/// The anchors of every object in the symbol art `art` ([`placed_anchors`]), with those in the art of
+/// the opacity masks that placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is,
+/// and every instance shares its art.
+fn anchors_to_place(art: &Node) -> usize {
+    sum_within(art, MaskScope::default(), &mut |_| false, &placed_anchors)
+}
+
+/// Count the anchors that placing the symbol art of `n` moves among the steps left for all 3D geometry
+/// before the art is placed, as [`Resolver::content`] counts those of an instance it lists. `false` when
+/// they do not fit. An object other than a symbol instance counts nothing.
+pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return true };
+    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| &s.art);
+    art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
+}
+
+/// Count the anchors that the 9-slice guides of the symbol of `n` added in `placed`, its art as the
+/// guides placed it, past those [`spend_symbol_anchors`] counted: a copy of an object that crosses the
+/// guides in each cell it reaches, with the opacity masks that move with it. `false` when they do not
+/// fit. A symbol without guides, or an object other than a symbol instance, counts nothing.
+pub(crate) fn spend_sliced_anchors(doc: Option<&Document>, n: &Node, placed: &Node) -> bool {
+    let (NodeKind::SymbolInstance { symbol, .. }, Some(doc)) = (&n.kind, doc) else { return true };
+    if doc.symbol_nine_slice(symbol).is_none() {
+        return true;
+    }
+    let Some(sym) = doc.symbols.iter().find(|s| s.name == *symbol) else { return true };
+    let more = anchors_to_place(placed).saturating_sub(anchors_to_place(&sym.art));
+    spend_geometry_work(more.saturating_mul(ANCHOR_WORK))
+}
+
+/// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
+/// as a face.
+const OBJECT_WORK: usize = 32;
+
+/// The steps of 3D geometry ([`spend_geometry_work`]) that moving or copying `n` once with a Transform
+/// effect counts as: its objects and their anchors, with those in the art of the opacity masks that
+/// move with it, as [`anchors_to_place`] takes them.
+pub(crate) fn placing_work(n: &Node) -> usize {
+    let work = |c: &Node| placed_anchors(c).saturating_mul(ANCHOR_WORK).saturating_add(OBJECT_WORK);
+    sum_within(n, MaskScope::default(), &mut |_| false, &work)
+}
+
+/// The anchors of every object in `made`, the copies that a live object made ([`placed_anchors`]), with
+/// those in the art of their opacity masks. The copies of a repeat each hold the art of an unlinked
+/// mask, which counts for each; art that copies share counts once.
+fn anchors_of(made: &[Arc<Node>]) -> usize {
+    let mut seen = HashSet::new();
+    let mut first = |art: &Arc<Node>| seen.insert(Arc::as_ptr(art));
+    made.iter().fold(0, |sum, n| sum.saturating_add(sum_within(n, MaskScope::default(), &mut first, &placed_anchors)))
+}
+
+/// What `each` gives for every object in `n`, which is in the scope `outer`, and in the art of its
+/// opacity masks, together: the masks that move with it, and the others whose art `unlinked` takes.
+fn sum_within(n: &Node, outer: MaskScope, unlinked: &mut dyn FnMut(&Arc<Node>) -> bool, each: &dyn Fn(&Node) -> usize) -> usize {
+    let scope = outer.at(n);
+    let mut sum = each(n);
+    if let Some(m) = &n.extras().mask
+        && (scope.moves(m) || unlinked(&m.art))
+    {
+        sum = sum.saturating_add(sum_within(&m.art, scope.mask_art(), unlinked, each));
+    }
+    for c in n.children().into_iter().flatten() {
+        sum = sum.saturating_add(sum_within(c, scope, unlinked, each));
+    }
+    sum
 }
 
 /// The area clipping path `first` keeps, as the renderer clips by it ([`crate::clip_outline`]): a

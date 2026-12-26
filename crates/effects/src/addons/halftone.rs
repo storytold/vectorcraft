@@ -23,6 +23,7 @@ use craft_pathops::{self as po, BoolOp};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_three_d::{spend_geometry_work, whole_geometry_work};
 
 use crate::catalog::{EffectInfo, Lengths};
 use crate::util::{flag, num, text};
@@ -43,6 +44,9 @@ pub const HALFTONE: &str = "addon.color.halftone";
 pub const MAX_CELLS: f64 = 100_000.0;
 /// Most pixels the tone is sampled from.
 pub const MAX_SAMPLE_PIXELS: f64 = 16.0e6;
+/// The steps of 3D geometry one cell of a screen counts as: its dot shaped, cut and joined to the
+/// dots beside it.
+const CELL_WORK: f64 = 256.0;
 /// Sampling stays below the renderer's 32,768-pixel side limit, with room for rounding.
 const MAX_SAMPLE_SIDE: f64 = 32_766.0;
 /// AM omits cell tones below this, though shared corners can still contribute ink, and closes the
@@ -1408,6 +1412,25 @@ impl Halftone {
         Some((region, scale))
     }
 
+    /// Counts the steps of sampling the art over `region` at `scale` ([`Self::plan`]) and making its
+    /// dots, as steps of 3D geometry ([`spend_geometry_work`]): each pixel, and each cell of each
+    /// screen's grid, which covers the box around the region turned by the screen's angle. Scattered
+    /// dots have no grid, and about one cell each.
+    pub fn count_work(&self, region: Rect, scale: f64) {
+        let (area, cell) = (region.area(), self.cell());
+        let scattered = matches!(self.screening, Screening::Scattered { .. });
+        let grid = |sc: &Screen| {
+            if scattered {
+                return area;
+            }
+            let (sin, cos) = sc.angle.to_radians().sin_cos();
+            let (sin, cos) = (sin.abs(), cos.abs());
+            (region.width() * cos + region.height() * sin) * (region.width() * sin + region.height() * cos)
+        };
+        let cells = self.screens().iter().map(grid).sum::<f64>() / (cell * cell);
+        spend_geometry_work((area * scale * scale + cells * CELL_WORK) as usize);
+    }
+
     /// The screens, bottom to top. CMYK leaves out the inks that are not shown, and turns each
     /// ink's screen by its own angle from the halftone's. Stored settings with every ink hidden,
     /// which the commands refuse, draw all four inks.
@@ -1832,12 +1855,17 @@ pub fn set_art(f: ArtHook) {
 /// ([`set_art`]), and when the art has no area or would take too many cells ([`Halftone::plan`]).
 /// The renderer keeps the dots of an object for later, so they are those of the object as it draws,
 /// with all its copies, whatever room there is for copies ([`vectorcraft_doc::live::with_copy_room`]).
+/// Within a limit on 3D geometry they are made whole too, or not at all once the limit is passed
+/// ([`whole_geometry_work`]).
 pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
     if !has_halftone(n) {
         return None;
     }
     let art = ART.get()?;
-    vectorcraft_doc::live::without_copy_room(|| art(d, n))
+    if !spend_geometry_work(0) {
+        return None;
+    }
+    whole_geometry_work(|| vectorcraft_doc::live::without_copy_room(|| art(d, n)))
 }
 
 #[cfg(test)]
@@ -3651,6 +3679,29 @@ mod tests {
             let am = Halftone { screening: Screening::Am, ..hybrid_screen(shape) };
             assert_eq!(flat_dots(&hybrid_screen(shape), 0.05), flat_dots(&am, 0.05), "{shape:?}");
         }
+    }
+
+    /// Each pixel sampled is a step of 3D geometry, and each cell of each screen 256. A screen at an
+    /// angle has the cells of the box around the turned region, scattered dots those of the region.
+    #[test]
+    fn a_halftone_counts_its_pixels_and_cells() {
+        let within = |region: Rect, params: Value| {
+            let h = Halftone::of(&effect(params)).unwrap();
+            let before = vectorcraft_three_d::geometry_work();
+            h.count_work(region, 2.0);
+            vectorcraft_three_d::geometry_work() - before
+        };
+        let steps = |params: Value| within(Rect::new(0.0, 0.0, 40.0, 40.0), params);
+        // Cells of 4 pt: 100 of them.
+        assert_eq!(steps(json!({"frequency": 18, "angle": 0})), 80 * 80 + 100 * 256);
+        assert_eq!(steps(json!({"frequency": 18, "screening": "scattered"})), 80 * 80 + 100 * 256);
+        assert_eq!(steps(json!({"frequency": 18, "mode": "cmyk", "screening": "scattered"})), 80 * 80 + 4 * 100 * 256);
+        // The grids of the four inks at 0°, 15°, 45° and 75°.
+        assert!(steps(json!({"frequency": 18, "mode": "cmyk"})) > 80 * 80 + 550 * 256);
+        // A strip of 100 cells lies across a grid of about 5,100 at 45°.
+        let strip = Rect::new(0.0, 0.0, 400.0, 4.0);
+        assert_eq!(within(strip, json!({"frequency": 18, "angle": 0})), 800 * 8 + 100 * 256);
+        assert!(within(strip, json!({"frequency": 18, "angle": 45})) > 5_000 * 256);
     }
 
     #[test]

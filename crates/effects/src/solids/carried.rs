@@ -8,10 +8,11 @@ use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_three_d::spend_geometry_work;
 
-use super::{Profile, union_bounds};
+use super::{Profile, placing_work, union_bounds};
 use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
-use crate::geometry::{Budget, apply_one, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects};
+use crate::geometry::{ANCHOR_WORK, Budget, apply_counted, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects};
 use crate::reshape::is_similarity;
 use crate::{Carry, GeomContext, is_geometry};
 
@@ -313,7 +314,7 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
         let mut skipped = false;
         for s in shapes.iter_mut().filter(|s| !s.path.is_empty()) {
             let limit = Budget::EFFECTS.shared_by(s.share).at_least(Budget::of(&s.path));
-            let Some(next) = apply_one(&e.id, &p, &s.path, b, &ctx.at(fx, e), limit, false) else {
+            let Some(next) = apply_counted(&e.id, &p, &s.path, b, &ctx.at(fx, e), limit, false) else {
                 skipped = true;
                 continue;
             };
@@ -337,7 +338,7 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
                     Some(frame)
                 } else {
                     let limit = Budget::EFFECTS.shared_by(s.share).at_least(Budget::of(&frame));
-                    measuring_effects(|| apply_one(&e.id, &p, &frame, b, &ctx.at(fx, e), limit, false)).or(Some(frame))
+                    measuring_effects(|| apply_counted(&e.id, &p, &frame, b, &ctx.at(fx, e), limit, false)).or(Some(frame))
                 };
                 let last = s.fit;
                 s.fit_frame(after);
@@ -411,10 +412,13 @@ impl Profile {
 
     /// Move the whole art that its gradient follows ([`Self::whole`]) along `map`, by which an effect
     /// moved its outline. Without a map, or with one that flips or stretches, nothing gives the art as
-    /// the effect would leave it: its gradients have no place then.
+    /// the effect would leave it: its gradients have no place then. Nor have they when moving it takes
+    /// more steps than are left for 3D geometry ([`placing_work`]).
     fn move_whole(&mut self, map: Option<Affine>) {
         let Some(whole) = &mut self.whole else { return };
-        if let Some(map) = map.filter(|m| is_similarity(*m) && m.determinant() > 0.0) {
+        if let Some(map) = map.filter(|m| is_similarity(*m) && m.determinant() > 0.0)
+            && spend_geometry_work(placing_work(whole))
+        {
             Arc::make_mut(whole).transform(map, true);
         } else {
             self.whole = None;
@@ -501,7 +505,9 @@ impl Profile {
 /// Without room for the anchors of the copies ([`vectorcraft_doc::live::with_copy_room`]), `shapes`
 /// alone, which keep the places of their gradients and patterns. `None` when no paint differs from copy
 /// to copy, when a copy would be too far off to draw ([`within_reach`]), and when the shapes would pass
-/// `room` or the budget of geometry effects together.
+/// `room` or, with the type paths their gradients fit ([`Profile::frame`]), the budget of geometry
+/// effects together, or their anchors take more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;
@@ -517,9 +523,17 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
     for k in 0..times {
         let mut layer = Vec::with_capacity(shapes.len());
         for s in shapes {
+            // The type path that its gradients fit is copied with it.
+            let anchors = s.path.anchor_count().saturating_add(s.frame.as_ref().map_or(0, PathData::anchor_count));
+            if !spend_geometry_work(anchors.saturating_mul(ANCHOR_WORK)) {
+                return None;
+            }
             let mut copy = if k == 0 { s.settled() } else { s.copied(map, step.patterns) };
             drop_empty_subpaths(&mut copy.path);
             made = made.plus(Budget::of(&copy.path));
+            if let Some(frame) = &copy.frame {
+                made = made.plus(Budget::of(frame));
+            }
             if !Budget::EFFECTS.fits(made) || k > 0 && copy.path.bounds().is_some_and(|b| !within_reach(b)) {
                 return None;
             }

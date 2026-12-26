@@ -195,6 +195,13 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
     // z = x - 8: behind the wall left of x = 8, in front of it right of it.
     let r = std::f64::consts::FRAC_1_SQRT_2;
     let mut stroke = vec![facet(5.0, [-r, 0.0, r], -8.0 * r)];
+    // Looking at the pair takes a step and comparing it 16: with one step fewer it is not cut.
+    let mut limited = stroke.clone();
+    let cut = |stroke: &mut Vec<Facet>| super::super::cut_through(std::slice::from_ref(&wall), stroke, &mut 10, &mut 0);
+    vectorcraft_three_d::within_geometry_work(16, || cut(&mut limited));
+    assert_eq!(limited.len(), 1, "no cut past the steps left");
+    vectorcraft_three_d::within_geometry_work(17, || cut(&mut limited));
+    assert_eq!(limited.len(), 2, "a comparison that fits is made");
     super::super::cut_through(std::slice::from_ref(&wall), &mut stroke, &mut 10, &mut 0);
     assert_eq!(stroke.len(), 2, "cut where it passes through the wall");
     // The graphic covers the whole face, x 5 to 15 on the page.

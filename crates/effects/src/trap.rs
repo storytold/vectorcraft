@@ -37,6 +37,7 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId};
+use vectorcraft_three_d::spend_boolean_work;
 
 use crate::util::{flag, num};
 
@@ -287,7 +288,8 @@ pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiec
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapFailure {
     /// There are more than [`MAX_NEAR_PAIRS`] candidate pairs, or the scan for them is too long
-    /// (`MAX_NEAR_SCAN` pairs examined).
+    /// (`MAX_NEAR_SCAN` pairs examined), or the traps take more steps than a check of a 3D effect
+    /// has left.
     TooManyPairs,
     /// The visible areas of the shapes can't be found, as when the shapes are too complex.
     NoAreas,
@@ -326,6 +328,10 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
         let (mut from, mut into) = if lighter(ci, cj) { (i, j) } else { (j, i) };
         if o.reverse && colors[into].is_some_and(|c| !rich_black(c)) {
             (from, into) = (into, from);
+        }
+        // Each band counts before it is cut, for a check of a 3D effect that limits its geometry.
+        if !spend_boolean_work([&vis[from], &vis[into]]) {
+            return Err(TrapFailure::TooManyPairs);
         }
         let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
         if o.remove_redundant {
@@ -375,6 +381,17 @@ mod tests {
 
     fn abutting() -> Vec<TrapSource> {
         vec![src(Rect::new(0.0, 0.0, 50.0, 40.0), yellow()), src(Rect::new(50.0, 0.0, 100.0, 40.0), blue())]
+    }
+
+    /// A trap counts as steps of 3D geometry before it is cut; past the steps left there are none.
+    #[test]
+    fn a_trap_counts_its_cut() {
+        let o = TrapOptions::default();
+        let before = vectorcraft_three_d::geometry_work();
+        assert_eq!(try_traps(&abutting(), &o).map(|t| t.len()), Some(1));
+        // Eight segments of 8 steps, and the corners of each rectangle as pairs of 64.
+        assert!(vectorcraft_three_d::geometry_work() - before >= 8 * 8 + 8 * 64);
+        assert!(vectorcraft_three_d::within_geometry_work(1, || try_traps(&abutting(), &o)).is_none());
     }
 
     #[test]
