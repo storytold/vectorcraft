@@ -280,7 +280,7 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.runs[0].text = text.into();
         (t.runs[0].style.all_caps, t.runs[0].style.tracking) = (true, tracking);
     };
-    let cases: [(&str, bool, bool, Change); 29] = [
+    let cases: [(&str, bool, bool, Change); _] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
