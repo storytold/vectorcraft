@@ -19,7 +19,9 @@ use vectorcraft_doc::{
     SymbolBoxes, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
+use vectorcraft_effects::{
+    TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text, type_outline, whole_type_outline,
+};
 use vectorcraft_pdf::CmykImages;
 use vectorcraft_text::PositionedGlyph;
 
@@ -1558,10 +1560,7 @@ impl<'a> Scene<'a> {
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
-            let mut all = layout.to_bezpath();
-            for (_, bar) in &bars {
-                all.extend(bar.iter());
-            }
+            let mut all = whole_type_outline(&layout, &bars, &n.appearance.items);
             all.apply_affine(t.xf);
             all
         });
@@ -1580,6 +1579,7 @@ impl<'a> Scene<'a> {
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
+            let stroked = run.style.has_stroke();
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
             // holds the outlines of those it draws as art.
@@ -1587,7 +1587,7 @@ impl<'a> Scene<'a> {
             let mut shown = vec![];
             let mut art = BezPath::new();
             for (_, g) in glyphs.of(i) {
-                bp.extend(g.outline.iter());
+                bp.extend(type_outline(&g.outline, stroked).iter());
                 match fonts.and_then(|f| self.font_of(f, g)) {
                     Some((face, upem)) => shown.push((face, upem, g)),
                     None if fonts.is_some() => art.extend(g.outline.iter()),
@@ -1606,7 +1606,7 @@ impl<'a> Scene<'a> {
             // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
             // strikethrough bars, as the canvas draws them.
             for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
-                bp.extend(outline.iter());
+                bp.extend(type_outline(outline, stroked).iter());
                 if fonts.is_some() {
                     art.extend(outline.iter());
                 }

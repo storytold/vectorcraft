@@ -343,8 +343,10 @@ fn gradient_expands(d: &Document, l: &Node) -> bool {
 /// paths `type.createOutlines` makes of its glyphs, ruby glyphs and underline and strikethrough
 /// bars, each painted as its run with its unplaced gradients fitted to the layout's bounds, or the
 /// path filled with its run's stroke under a transform that is not a similarity, has one
-/// ([`gradient_expands`] on that path). Inline graphics and color glyphs become other art. Leaves
-/// the document as it is and stops at the first such path.
+/// ([`gradient_expands`] on that path). A stroked glyph whose contours overlap is measured with all
+/// its contours: they cover the same area as its outside, which `type.createOutlines` makes. Inline
+/// graphics and color glyphs become other art. Leaves the document as it is and stops at the first
+/// such path.
 fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
     let gradient =
         |st: &vectorcraft_doc::CharStyle| matches!(st.fill, Paint::Gradient(_)) || (st.has_stroke() && matches!(st.stroke, Paint::Gradient(_)));
@@ -373,8 +375,9 @@ fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
 }
 
 /// The path of type `t`'s whole outline in the document (glyphs, ruby glyphs and underline and
-/// strikethrough bars), which `type.createOutlines` paints with the type object's own fills and
-/// strokes, and the layout's bounds there; `None` when the type has no outline.
+/// strikethrough bars), and the layout's bounds there; `None` when the type has no outline. It has
+/// the bounds of the path that `type.createOutlines` paints with the type object's own fills and
+/// strokes, and holds all contours of a stroked glyph whose contours overlap.
 fn text_whole_outline(t: &TextObject) -> Option<(PathData, Rect)> {
     let db = vectorcraft_text::FontDb::global();
     let lay = vectorcraft_text::layout(db, t);

@@ -2,9 +2,9 @@
 //! stroke with a scaled weight under a similarity, otherwise the area the stroke paints in text
 //! space, placed by the transform and filled.
 
-use craft_geom::{Affine, FillRule, Rect, shapes};
+use craft_geom::{Affine, FillRule, PathData, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Dash, LineCap, LineJoin, Node, NodeId, StrokeAlign};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer};
 
 use crate::*;
 
@@ -236,6 +236,96 @@ fn the_stroke_options_shape_the_filled_stroke_in_text_space() {
     let dash = Dash { pattern: vec![5.0, 5.0], ..Default::default() };
     let dashed = area(&filled(CharStyle { stroke_dash: Some(dash), ..style(1.0) }).unwrap());
     assert!(dashed < 0.7 * solid && dashed > 0.3 * solid, "{dashed} of {solid}");
+}
+
+/// `text` in the font of [`vectorcraft_text::test_fonts::overlap_type`] outlined with the object's
+/// own `items`: the path of its one run, that of its rows over the characters when it has any, and
+/// the outlines of its glyphs as laid out.
+fn outlined(text: &str, style: CharStyle, items: Vec<AppearanceItem>) -> (PathData, Option<PathData>, PathData) {
+    let t = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, text, CharStyle { size: 100.0, ..style }).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let mut laid = kurbo::BezPath::new();
+    layout.glyphs.iter().for_each(|g| laid.extend(g.outline.iter()));
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    n.appearance.items = items;
+    let art = outline_text(&n).unwrap();
+    let paths: Vec<PathData> = art.children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+    (paths[0].clone(), paths.get(1).cloned(), PathData::from_bezpath(&laid))
+}
+
+#[test]
+fn a_stroked_letter_of_overlapping_contours_is_outlined_as_its_outside() {
+    let plain = || CharStyle { fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let (run, rows, laid) = outlined("H", style(4.0), vec![]);
+    assert_eq!((laid.subpaths.len(), run.subpaths.len()), (3, 1), "the stems and the crossbar are one contour");
+    assert!(rows.is_none());
+    // Two stems of 13 × 70 pt and the 28 × 14 pt of the crossbar between them.
+    let covered = craft_pathops::area(&run, FillRule::NonZero).abs();
+    assert!((covered - 2212.0).abs() < 1.0, "{covered}");
+    // Without a stroke, and under a fill of the object's own, the contours stay.
+    let (run, rows, laid) = outlined("H", plain(), vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(red())))]);
+    assert_eq!((&run, rows.as_ref()), (&laid, Some(&laid)));
+    // A stroke of the object's own follows the outside, and the run without one keeps its contours.
+    let (run, rows, laid) = outlined("H", plain(), vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0))]);
+    assert_eq!(run, laid);
+    assert_eq!(rows.unwrap().subpaths.len(), 1);
+}
+
+/// The fills of clipping type keep the weights of strokes that are not painted, for an Outline Stroke
+/// effect to take ([`vectorcraft_doc::NodeExtras::hidden_text_strokes`]). That effect outlines the
+/// outside of the letter too.
+#[test]
+fn a_hidden_stroke_follows_the_outside_of_overlapping_contours() {
+    let hidden = CharStyle { size: 100.0, stroke: Paint::None, ..style(4.0) };
+    let t = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", hidden).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    for (kept, contours) in [(false, 3), (true, 1)] {
+        n.extras_mut().hidden_text_strokes = kept;
+        let art = outline_text(&n).unwrap();
+        let pieces = art.children().unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].path_data().unwrap().subpaths.len(), contours, "hidden strokes kept: {kept}");
+    }
+}
+
+/// Beside characters written as text, the fill is drawn on the contours of the font, and the
+/// strokes of the characters and of the object on the outside of the letter.
+#[test]
+fn strokes_beside_text_follow_the_outside_of_overlapping_contours() {
+    let t = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let n = Node::new(NodeId(7), NodeKind::Text(Box::new(t.clone())));
+    let own = [AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0))];
+    let pieces = type_beside_text(&n, &t, &layout, &own, &mut |_, _, _| false);
+    let contours = |art: &Node| -> Vec<usize> { art.children().unwrap().iter().map(|c| c.path_data().unwrap().subpaths.len()).collect() };
+    assert_eq!(contours(&pieces.placed), [3, 1], "the fill and the object's stroke");
+    assert_eq!(contours(&pieces.in_type.unwrap()), [1], "the characters' stroke");
+}
+
+/// Fonts of both kinds of outlines draw their contours, one clockwise and one counterclockwise. A
+/// letter's outside runs as its contours do, so a letter that overlaps it in the same path adds to
+/// a nonzero fill.
+#[test]
+fn the_outside_of_a_letter_runs_the_way_its_contours_do() {
+    let bars = |x: f64| [Rect::new(x, 0.0, x + 10.0, 40.0), Rect::new(x + 5.0, 10.0, x + 30.0, 20.0)];
+    let mut letter = kurbo::BezPath::new();
+    bars(0.0).iter().for_each(|r| letter.extend(r.to_path(0.1)));
+    for glyph in [letter.clone(), letter.reverse_subpaths()] {
+        let outside = type_outline(&glyph, true).into_owned();
+        assert_eq!(PathData::from_bezpath(&outside).subpaths.len(), 1);
+        assert!((outside.area().abs() - 600.0).abs() < 0.01, "{}", outside.area());
+        assert_eq!(outside.area() > 0.0, glyph.area() > 0.0);
+    }
+}
+
+#[test]
+fn stroked_letters_with_counters_and_separate_parts_keep_their_contours() {
+    for text in ["O", "i"] {
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0));
+        let (run, rows, laid) = outlined(text, style(4.0), vec![stroke]);
+        assert_eq!(laid.subpaths.len(), 2, "{text}");
+        assert_eq!((&run, rows.as_ref()), (&laid, Some(&laid)), "{text}");
+    }
 }
 
 #[test]

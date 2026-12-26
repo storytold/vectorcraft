@@ -1534,9 +1534,11 @@ impl<'a> Writer<'a> {
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
+            // One path holds the run's fill and stroke.
+            let stroked = run.style.has_stroke();
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i) {
-                bp.extend(g.outline.iter());
+                bp.extend(vectorcraft_effects::type_outline(&g.outline, stroked).iter());
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
@@ -1548,11 +1550,8 @@ impl<'a> Writer<'a> {
             }
             // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
             // strikethrough bars, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
-            }
-            for (_, (_, bar)) in bars.of(i) {
-                bp.extend(bar.iter());
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                bp.extend(vectorcraft_effects::type_outline(outline, stroked).iter());
             }
             if bp.elements().is_empty() {
                 continue;
