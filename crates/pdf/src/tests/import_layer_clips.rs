@@ -145,17 +145,24 @@ fn a_clipping_layer_in_a_clipping_layer_opens_clipping_too() {
 }
 
 /// A page that draws `content` with the gradient `/Sh` and the groups "P", "A" and "B" as `/MC0`, `/MC1`
-/// and `/MC2`, listed as `order`, where `{0}`, `{1}` and `{2}` stand for them.
+/// and `/MC2`, listed as `order`, where `{0}`, `{1}` and `{2}` stand for them. The state `/Half` halves
+/// the opacity of the form `/Outline`, a transparency group that strokes [`TRIANGLE`] in green.
 fn page_document(content: &str, order: &str) -> Document {
     let refs = [0, 1, 2].map(|i| format!("{} 0 R", first_extra(1) + i));
     let order = refs.iter().enumerate().fold(order.to_string(), |s, (i, r)| s.replace(&format!("{{{i}}}"), r));
     let objs = ["P", "A", "B"].map(|name| format!("<< /Type /OCG /Name ({name}) >>"));
     let shading = "/Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
-    let resources = format!("/Properties << /MC0 {} /MC1 {} /MC2 {} >> {shading}", refs[0], refs[1], refs[2]);
+    let states = format!("/ExtGState << /Half << /ca 0.5 >> >> /XObject << /Outline {} 0 R >>", first_extra(1) + 3);
+    let resources = format!("/Properties << /MC0 {} /MC1 {} /MC2 {} >> {shading} {states}", refs[0], refs[1], refs[2]);
+    let drawn = format!("0 1 0 RG {TRIANGLE} S");
+    let outline = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Length {} >>\nstream\n{drawn}\nendstream",
+        drawn.len()
+    );
     let catalog = format!("/OCProperties << /OCGs [{}] /D << /Order {order} >> >> ", refs.join(" "));
     let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
-    import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &objs[2]], &catalog, None)).unwrap()
+    import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &objs[2], &outline], &catalog, None)).unwrap()
 }
 
 /// The rows of [`page_document`].
@@ -179,6 +186,18 @@ fn one_clip_round_the_sublayers_of_a_layer_is_its_clipping_path() {
     assert_eq!(opened(&format!("{CLIP} {RED_ON_A} {BLUE_ON_B} Q"), SUBLAYERS), expected, "outside every layer");
     let stroked = opened(&format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {BLUE_ON_B} Q 0 1 0 RG {TRIANGLE} S EMC"), SUBLAYERS);
     assert_eq!(stroked, ["0 P clipping", "1 clip -/green", "1 A", "2 red/-", "1 B", "2 blue/-"], "with a stroke over it");
+}
+
+/// One clipping path has one opacity, so a fill of another opacity than the stroke stays art under it.
+#[test]
+fn a_fill_and_a_stroke_of_two_opacities_are_not_both_on_the_clipping_path() {
+    let page = |stroke: &str| format!("/OC /MC0 BDC {CLIP} 0 0 1 rg {TRIANGLE} f {RED_ON_A} {BLUE_ON_B} Q {stroke} EMC");
+    let d = page_document(&page("/Outline Do"), SUBLAYERS);
+    assert_eq!(layer_rows(&d), ["0 P clipping", "1 clip blue/green", "1 A", "2 red/-", "1 B", "2 blue/-"], "one opacity");
+    let d = page_document(&page("/Half gs /Outline Do"), SUBLAYERS);
+    assert_eq!(layer_rows(&d), ["0 P clipping", "1 clip -/green", "1 blue/-", "1 A", "2 red/-", "1 B", "2 blue/-"], "two opacities");
+    let opacities: Vec<f32> = d.layers[0].children().unwrap().iter().take(2).map(|n| n.opacity).collect();
+    assert_eq!(opacities, [0.5, 1.0]);
 }
 
 /// Gradients that fill the clip of the sublayers are rectangles under the clipping path of the layer, and
@@ -241,6 +260,44 @@ fn a_clip_that_is_not_round_just_the_sublayers_of_a_layer_stays_in_clip_groups()
             [&["0 P", "1 -/green"][..], &a, &b].concat(),
         ),
         (
+            "another outline than the clip's stroked over it",
+            format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {BLUE_ON_B} Q 0 1 0 RG 40 60 m 45 60 l 42 65 l h S EMC"),
+            SUBLAYERS,
+            [&both[..], &["1 -/green"]].concat(),
+        ),
+        (
+            "an outline a little beside the clip's stroked over it",
+            format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {BLUE_ON_B} Q 0 1 0 RG 10.01 10 m 90 10 l 50 90 l h S EMC"),
+            SUBLAYERS,
+            [&both[..], &["1 -/green"]].concat(),
+        ),
+        (
+            "the outline of the clip stroked over it in a sublayer",
+            format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {BLUE_ON_B} Q /OC /MC2 BDC 0 1 0 RG {TRIANGLE} S EMC EMC"),
+            SUBLAYERS,
+            [&both[..], &["2 -/green"]].concat(),
+        ),
+        (
+            "two clips round both sublayers, one in the other",
+            format!("/OC /MC0 BDC {CLIP} {INNER_CLIP} {RED_ON_A} {BLUE_ON_B} Q Q EMC"),
+            SUBLAYERS,
+            vec![
+                "0 P",
+                "1 A",
+                "2 clip group",
+                "3 clip -/-",
+                "3 clip group",
+                "4 clip -/-",
+                "4 red/-",
+                "1 B",
+                "2 clip group",
+                "3 clip -/-",
+                "3 clip group",
+                "4 clip -/-",
+                "4 blue/-",
+            ],
+        ),
+        (
             "a clip round one sublayer in the clip round both",
             format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {INNER_CLIP} {BLUE_ON_B} Q Q EMC"),
             SUBLAYERS,
@@ -249,6 +306,12 @@ fn a_clip_that_is_not_round_just_the_sublayers_of_a_layer_stays_in_clip_groups()
         (
             "from one sublayer's content into the other's",
             format!("/OC /MC0 BDC /OC /MC1 BDC {CLIP} 1 0 0 rg 10 5 30 30 re f EMC /OC /MC2 BDC 0 0 1 rg 50 5 30 30 re f Q EMC EMC"),
+            SUBLAYERS,
+            both.clone(),
+        ),
+        (
+            "from the layer's own content into a sublayer's",
+            format!("/OC /MC0 BDC {CLIP} {RED_ON_A} /OC /MC2 BDC 0 0 1 rg 50 5 30 30 re f Q EMC EMC"),
             SUBLAYERS,
             both,
         ),

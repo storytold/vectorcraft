@@ -262,7 +262,8 @@ fn give_paint(clip: &mut Node, fill: Option<&Node>, stroke: Option<&Node>) {
 /// The layers that open clipping, each with its clipping path. A layer does when one of the `shared`
 /// clips, in the order they end, goes round all the art of the layer and its sublayers and nothing
 /// else. That art in `art` loses the clip group of that clip. The clip groups stay when a clip inside
-/// that one goes round art of several layers too and doesn't open as the clipping path of a layer.
+/// that one goes round art of several layers too and doesn't open as the clipping path of a layer, as
+/// when two clips go round all the sublayers of one layer.
 pub(super) fn clip_layers(art: &mut GroupArt, shared: &[SharedClip], ocgs: &Ocgs) -> HashMap<usize, Node> {
     let clips = Clips::new(shared, art, ocgs);
     if clips.inside.is_empty() {
