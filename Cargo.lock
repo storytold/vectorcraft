@@ -10541,6 +10541,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-ui-egui-tests"
+version = "0.25.3"
+dependencies = [
+ "craft",
+ "craft-geom",
+ "craft-image-codecs",
+ "egui",
+ "egui_kittest",
+ "image",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-ui-egui",
+ "wat",
+]
+
+[[package]]
 name = "vectorcraft-web"
 version = "0.25.3"
 dependencies = [
