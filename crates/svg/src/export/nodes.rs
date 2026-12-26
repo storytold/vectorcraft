@@ -2244,11 +2244,16 @@ impl Writer<'_> {
             };
             let fill = match fill {
                 Some(fill) => {
-                    let unread_pieces: Vec<&Node> = pieces.into_iter().zip(unread).filter_map(|(piece, unread)| unread.then_some(piece)).collect();
-                    if unread_pieces.is_empty() {
+                    let blends = self.holds_blend(&pieces);
+                    let masking_pieces: Vec<&Node> = pieces
+                        .into_iter()
+                        .zip(unread)
+                        .filter_map(|(piece, unread)| (unread || blends && self.blends_with_backdrop(piece)).then_some(piece))
+                        .collect();
+                    if masking_pieces.is_empty() {
                         Some(fill)
                     } else {
-                        self.fill_under_pieces(fill, &unread_pieces);
+                        self.fill_under_pieces(fill, &masking_pieces);
                         None
                     }
                 }

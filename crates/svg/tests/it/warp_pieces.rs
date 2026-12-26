@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::mesh_warp_image;
 use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind};
 use vectorcraft_svg::{ExportOptions, export_full};
@@ -354,6 +354,17 @@ fn warp_pieces_with_translucent_mask_art_knock_out_the_fill_of_their_clipping_pa
         });
         let svg = export_full(&d, &ExportOptions::default(), None).svg;
         assert_eq!(masks_around_the_fill(&svg), masks, "mask art opacity {opacity}: {svg}");
+    }
+}
+
+/// Opaque warp pieces with a blend mode need a knockout mask for the clipping path's fill.
+#[test]
+fn opaque_warp_pieces_with_a_blend_mode_knock_out_the_fill_of_their_clipping_path() {
+    for (blend, masks) in [(BlendMode::Normal, 0), (BlendMode::Multiply, 1)] {
+        let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+        clip_warp_pieces(&mut d, false, |piece| piece.blend = blend);
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(masks_around_the_fill(&svg), masks, "blend {blend:?}: {svg}");
     }
 }
 
