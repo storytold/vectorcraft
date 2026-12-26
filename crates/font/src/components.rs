@@ -1,5 +1,7 @@
-use crate::font_design::Letters;
-use crate::font_opentype::rules;
+//! Composed glyphs, and the anchors that combining marks attach by.
+
+use crate::design::Letters;
+use crate::opentype::rules;
 use craft_geom::{Affine, BezPath, FillRule, PathData};
 use std::collections::BTreeMap;
 use vectorcraft_text::retype::is_nonspacing_mark;
@@ -32,26 +34,30 @@ impl AnchorClass {
     }
 }
 
+/// The anchors that combining marks and the glyphs under them attach by.
 #[derive(Default)]
-pub(crate) struct Anchors {
+pub struct Anchors {
     bases: BTreeMap<char, BTreeMap<AnchorClass, Coordinate>>,
     marks: BTreeMap<char, (AnchorClass, Coordinate)>,
 }
 
 impl Anchors {
-    pub(crate) fn positions_marks(&self) -> bool {
+    /// Whether the font positions any combining mark.
+    pub fn positions_marks(&self) -> bool {
         !self.active_classes().is_empty()
     }
 
     pub(crate) fn positioned_scripts(&self) -> impl Iterator<Item = write_fonts::types::Tag> + '_ {
-        self.bases.keys().copied().map(crate::font_opentype::script_tag)
+        self.bases.keys().copied().map(crate::opentype::script_tag)
     }
 
-    pub(crate) fn attaches(&self, ch: char) -> bool {
+    /// Whether `ch` is a combining mark that attaches to a base glyph.
+    pub fn attaches(&self, ch: char) -> bool {
         is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| self.bases.values().any(|points| points.contains_key(class)))
     }
 
-    pub(crate) fn is_mark(&self, ch: char) -> bool {
+    /// Whether `ch` is a combining mark that is not a base glyph as well.
+    pub fn is_mark(&self, ch: char) -> bool {
         is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)
     }
 
@@ -89,7 +95,7 @@ impl Anchors {
     }
 
     /// Each combining mark with an anchor that no base anchor matches, with the error export gives for it.
-    pub(crate) fn unmatched_marks(&self) -> impl Iterator<Item = (char, String)> + '_ {
+    pub fn unmatched_marks(&self) -> impl Iterator<Item = (char, String)> + '_ {
         let unmatched = self.marks.keys().copied().filter(|&ch| is_nonspacing_mark(ch) && !self.attaches(ch));
         unmatched.map(|ch| (ch, format!("Add a matching base anchor for this combining mark.\n{ch}")))
     }
@@ -247,7 +253,8 @@ fn resolve(ch: char, sources: &Sources<'_>, cache: &mut BTreeMap<char, Glyph>, w
     Ok(())
 }
 
-pub(crate) fn glyph_character(text: &str) -> Option<char> {
+/// The character that `text` names: the character itself, or its code as `\u{e9}`.
+pub fn glyph_character(text: &str) -> Option<char> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix("\\u{").and_then(|text| text.strip_suffix('}')) {
         return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
@@ -256,7 +263,10 @@ pub(crate) fn glyph_character(text: &str) -> Option<char> {
     characters.next().filter(|_| characters.next().is_none())
 }
 
-pub(crate) fn apply(
+/// Builds the composed glyphs of `letters` from their recipes and reads the anchors. Every recipe and anchor is checked;
+/// `sample` limits only the glyphs that are built to those its characters need. No outlines are built when
+/// `build_outlines` is false, and `placement` is how far a glyph moves to its bearing.
+pub fn apply(
     letters: &mut Letters,
     components: &str,
     bases: &str,
@@ -372,13 +382,13 @@ pub(crate) fn apply(
 
 /// The combining marks that attach to a base anchor, which export gives an advance of 0. Empty when the anchor rules
 /// cannot be read.
-pub(crate) fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
+pub fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
     let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
     attached_marks_for(bases, marks, &glyph).unwrap_or_default()
 }
 
 /// Identifies attached marks while retaining invalid-anchor errors for user-facing role queries.
-pub(crate) fn checked_attached_marks(bases: &str, marks: &str, mapped: &[(char, usize)]) -> Result<std::collections::BTreeSet<char>, String> {
+pub fn checked_attached_marks(bases: &str, marks: &str, mapped: &[(char, usize)]) -> Result<std::collections::BTreeSet<char>, String> {
     attached_marks_for(bases, marks, &|text| mapped_character(text, mapped))
 }
 
@@ -388,12 +398,12 @@ fn attached_marks_for(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<
 }
 
 /// Characters whose glyphs a component recipe builds.
-pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
+pub fn targets(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
 }
 
 /// The characters that each component recipe places, by the character it builds.
-pub(crate) fn sources_by_target(components: &str) -> Result<BTreeMap<char, Vec<char>>, String> {
+pub fn sources_by_target(components: &str) -> Result<BTreeMap<char, Vec<char>>, String> {
     let sources = |recipe: &str| {
         recipe.split('+').filter_map(|part| glyph_character(part.split_once('@').map_or(part, |(source, _)| source))).collect::<Vec<_>>()
     };
@@ -402,7 +412,7 @@ pub(crate) fn sources_by_target(components: &str) -> Result<BTreeMap<char, Vec<c
 
 /// The `mapped` characters that component recipes can build from the `drawn` ones, and those. A drawing on the artboard
 /// of a recipe's own glyph does not take the place of its parts.
-pub(crate) fn built(
+pub fn built(
     components: &str,
     mapped: &[(char, usize)],
     mut drawn: std::collections::BTreeSet<char>,
@@ -436,7 +446,7 @@ fn mapped_character(text: &str, mapped: &[(char, usize)]) -> Result<char, String
 }
 
 /// Mapped component recipe targets and sources, including sources that are themselves composed glyphs.
-pub(crate) fn component_roles(
+pub fn component_roles(
     components: &str,
     mapped: &[(char, usize)],
 ) -> Result<(std::collections::BTreeSet<char>, std::collections::BTreeSet<char>), String> {
@@ -465,7 +475,7 @@ pub(crate) fn first_sources(components: &str) -> Result<impl Fn(char) -> char, S
 }
 
 /// Follows up to eight first-component links, stopping at the first glyph that satisfies `stop`.
-pub(crate) fn first_sources_until(components: &str, stop: impl Fn(char) -> bool) -> Result<impl Fn(char) -> char, String> {
+pub fn first_sources_until(components: &str, stop: impl Fn(char) -> bool) -> Result<impl Fn(char) -> char, String> {
     let mut origins = BTreeMap::new();
     for (target, recipe) in rules(components)? {
         let first = recipe.split('+').next().unwrap_or_default();
@@ -485,7 +495,8 @@ pub(crate) fn first_sources_until(components: &str, stop: impl Fn(char) -> bool)
     })
 }
 
-pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, components: &str) -> Result<(), String> {
+/// Adds the characters that the recipes of `used` are built from, and those of their sources.
+pub fn include_sources(used: &mut std::collections::BTreeSet<char>, components: &str) -> Result<(), String> {
     let rules = rules(components)?;
     let mut pending: Vec<_> = used.iter().copied().collect();
     while let Some(ch) = pending.pop() {
@@ -506,7 +517,7 @@ pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, compo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::font_export::{Features, export};
+    use crate::{formats::export, opentype::Features};
     use craft_geom::{Rect, Shape};
 
     #[test]
@@ -593,7 +604,7 @@ mod tests {
         for ch in ['A', '\u{300}'] {
             let glyph = fitted.glyphs.get_mut(&ch).unwrap();
             fitted.fitted_offsets.insert(ch, 50. - glyph.0.bounding_box().x0);
-            *glyph = crate::font_spacing::spacing_from_visible(&glyph.0, &glyph.0, 50)?;
+            *glyph = crate::spacing::spacing_from_visible(&glyph.0, &glyph.0, 50)?;
         }
         let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650,Á=top:300:650", "\u{300}=top:10:0", None, true, &|_| 0)?;
         assert_eq!(anchors.attachment('A', '\u{300}'), Some(([340, 650], [60, 0])));

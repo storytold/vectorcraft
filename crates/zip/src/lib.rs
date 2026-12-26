@@ -3,6 +3,8 @@
 //!
 //! [`Archive`] reads the files of a ZIP archive, stored or deflated, as PKWARE's APPNOTE.TXT
 //! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>).
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -12,7 +14,7 @@ use flate2::Crc;
 /// The DOS date of every entry: 1980-01-01, the earliest a ZIP date can say (no clock on the web,
 /// and a fixed date keeps archives of the same files identical).
 const DOS_DATE: u16 = (1 << 5) | 1;
-/// The MS-DOS time and date [`store`] gives every entry: midnight on [`DOS_DATE`].
+/// The MS-DOS time and date [`store`] gives every entry: midnight on `DOS_DATE`.
 pub const FIXED_TIME: (u16, u16) = (0, DOS_DATE);
 /// General purpose flag: file names are UTF-8.
 const UTF8_NAMES: u16 = 1 << 11;
@@ -331,7 +333,7 @@ impl<'a> Archive<'a> {
 
 /// The entries of an archive written by [`store`] or [`deflate`] (read through its central
 /// directory, checking every CRC and size) → `(name, bytes)`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-access"))]
 pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let u16_at = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or("truncated");
     let u32_at = |at: usize| zip.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("truncated");

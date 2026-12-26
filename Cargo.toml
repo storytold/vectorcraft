@@ -107,6 +107,8 @@ vectorcraft-tools = { path = "crates/tools" }
 # them, so an embedder can build without them (docs/development.md › Leaving out the bundled fonts).
 vectorcraft-engine = { path = "crates/engine", default-features = false }
 vectorcraft-engine-test-support = { path = "crates/engine-test-support" }
+vectorcraft-font = { path = "crates/font" }
+vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
 vectorcraft-mcp = { path = "crates/mcp" }

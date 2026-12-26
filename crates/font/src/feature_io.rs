@@ -4,13 +4,16 @@
 //! Glyph names must identify mapped project glyphs. Production names match the names
 //! in the exported font; a single ASCII letter may also identify that character.
 
-use crate::font_opentype::{Features, rules, script_tag};
+use crate::opentype::{Features, rules, script_tag};
 use craft_font_features::{Feature, Name, Rule, Statement, Tag};
 use std::collections::{BTreeMap, BTreeSet};
 use write_fonts::types::Tag as FontTag;
 
-pub(crate) struct LayoutFields {
+/// The settings of a font after a feature file was read into them.
+pub struct LayoutFields {
+    /// The settings before, with the feature blocks that the file has replaced.
     pub features: Features,
+    /// The kerning pairs: those of the file, or the ones before when it has no kerning block.
     pub pairs: String,
 }
 
@@ -113,7 +116,7 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
 
 /// Imports supported feature blocks into a copy of the current settings. The caller
 /// validates the returned draft against the actual outlines before committing it.
-pub(crate) fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
+pub fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
     let blocks = craft_font_features::read(source).map_err(|error| error.to_string())?;
     apply_blocks(&blocks, current, pairs, mapped)
 }
@@ -142,7 +145,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
         }
         let text = rows.join(if tag == "kern" { ", " } else { "," });
         if tag == "kern" {
-            crate::font_design::parse_pairs(&text)?;
+            crate::design::parse_pairs(&text)?;
             result.pairs = text;
             continue;
         }
@@ -194,7 +197,7 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
 
 /// Exports the supported authored layout rules, rejecting settings the codec cannot
 /// express so a successful export never silently drops a layout rule.
-pub(crate) fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
+pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
     if !features.fractions.trim().is_empty()
         || !features.base_anchors.trim().is_empty()
         || !features.mark_anchors.trim().is_empty()
@@ -214,7 +217,7 @@ pub(crate) fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) 
         }
         blocks.extend(export_field(&tag, text, mapped)?);
     }
-    let pairs = crate::font_design::parse_pairs(pairs)?;
+    let pairs = crate::design::parse_pairs(pairs)?;
     if !pairs.is_empty() {
         let mut statements = Vec::new();
         for (left, right, adjustment) in pairs {

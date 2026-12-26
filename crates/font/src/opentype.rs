@@ -1,5 +1,7 @@
-use crate::font_design::Letters;
-use crate::font_metadata::FontMetadata;
+//! The font settings of a drawing, and the OpenType tables they make.
+
+use crate::design::Letters;
+use crate::metadata::FontMetadata;
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{
@@ -9,6 +11,7 @@ use write_fonts::{
 
 mod cff2;
 
+/// The saved font settings of a design, as Create Font edits them.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Features {
@@ -71,6 +74,7 @@ pub struct Features {
     pub font_metrics: FontMetrics,
 }
 
+/// The font-wide metrics, in font units. `None` leaves a value to the design.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FontMetrics {
@@ -106,11 +110,13 @@ impl FontMetrics {
         *self == Self::default()
     }
 
+    /// The ascent and descent, from `baseline` where they are not set.
     pub(crate) fn vertical(self, baseline: i16) -> (i16, i16) {
         (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
     }
 
-    pub(crate) fn validate(self, baseline: i16) -> Result<(), String> {
+    /// Checks that the metrics are in range for a font with this `baseline`.
+    pub fn validate(self, baseline: i16) -> Result<(), String> {
         let (ascent, descent) = self.vertical(baseline);
         if !(0..=16000).contains(&ascent) || !(-16000..=0).contains(&descent) || ascent == descent {
             return Err("Use an ascent from 0 to 16,000 and a descent from -16,000 to 0, with a positive total height.".into());
@@ -141,6 +147,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The style of a font in its family.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Style {
@@ -156,6 +163,7 @@ impl Style {
         *self == Self::Regular
     }
 
+    /// The name of the style in the font and in dialogs.
     pub fn label(self) -> &'static str {
         match self {
             Self::Regular => "Regular",
@@ -165,15 +173,18 @@ impl Style {
         }
     }
 
+    /// Whether the style is a bold one.
     pub(crate) fn bold(self) -> bool {
         matches!(self, Self::Bold | Self::BoldItalic)
     }
 
-    pub(crate) fn italic(self) -> bool {
+    /// Whether the style is an italic one.
+    pub fn italic(self) -> bool {
         matches!(self, Self::Italic | Self::BoldItalic)
     }
 
-    pub(crate) fn instance_name(self, label: &str) -> String {
+    /// The name of a variable font's instance: `label`, with Italic added in an italic style when it is not in the label.
+    pub fn instance_name(self, label: &str) -> String {
         if self.italic() && !label.split([' ', '-']).any(|word| word.eq_ignore_ascii_case("Italic")) {
             format!("{label} Italic")
         } else {
@@ -182,6 +193,7 @@ impl Style {
     }
 }
 
+/// A glyph's own advance and left side bearing, in font units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GlyphMetrics {
@@ -236,25 +248,33 @@ impl Default for Features {
     }
 }
 
+/// What [`Features::apply`] works out from the settings and the glyphs, for the compiler.
 #[derive(Default)]
-pub(crate) struct Plan {
-    pub anchors: crate::font_components::Anchors,
-    pub metadata: FontMetadata,
-    pub ligatures: BTreeMap<Vec<char>, char>,
-    pub alternates: BTreeMap<char, Vec<char>>,
-    pub variation_sequences: Vec<VariationSequence>,
+pub struct Plan {
+    /// The mark anchors.
+    pub anchors: crate::components::Anchors,
+    pub(crate) metadata: FontMetadata,
+    pub(crate) ligatures: BTreeMap<Vec<char>, char>,
+    pub(crate) alternates: BTreeMap<char, Vec<char>>,
+    pub(crate) variation_sequences: Vec<VariationSequence>,
+    /// The color layers of each base character, bottom first: a character and its color.
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
-    pub(crate) gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
+    /// The placed gradient of each character that a color layer uses as its gradient.
+    pub gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
+    /// The gradient of a base character's color layer, by the layer's index.
     pub(crate) gradient_layers: BTreeMap<(char, usize), vectorcraft_color::GradientPaint>,
+    /// The heavy weight master of each regular character. The intermediate masters are apart.
     pub masters: BTreeMap<char, char>,
-    pub font_metrics: FontMetrics,
+    pub(crate) font_metrics: FontMetrics,
     bearing_placements: BTreeMap<char, BearingPlacement>,
-    pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+    pub(crate) palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
     replacements: BTreeMap<Tag, BTreeMap<char, char>>,
     fractions: BTreeMap<Vec<char>, char>,
     contextual: BTreeMap<(char, char, char), char>,
+    /// The style of the font in its family.
     pub style: Style,
-    pub italic_angle: i8,
+    pub(crate) italic_angle: i8,
+    /// The named weights of a variable font, by their place on the weight axis.
     pub weight_instances: BTreeMap<u16, String>,
     intermediate_masters: BTreeMap<char, BTreeMap<u16, char>>,
     width_axis: bool,
@@ -290,18 +310,20 @@ use write_fonts::{
 };
 
 impl Plan {
-    pub(crate) fn bearing_offset(&self, character: char) -> i32 {
+    /// How far export moves `character` to its bearing.
+    pub fn bearing_offset(&self, character: char) -> i32 {
         self.bearing_placements.get(&character).map_or(0, |placement| placement.offset)
     }
 
-    pub(crate) fn weight_sources(&self, ch: char) -> impl Iterator<Item = char> + '_ {
+    /// The weight masters of `ch`: the heavy one, then the intermediate ones by weight.
+    pub fn weight_sources(&self, ch: char) -> impl Iterator<Item = char> + '_ {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
     /// Removes the weight masters of `ch` that `keep` rejects and returns them. When `keep` rejects
     /// the heavy master, the lightest intermediate master that `keep` accepts takes its place, so the
     /// remaining masters can still be compared with the glyph.
-    pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
+    pub fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
         if let Some(&heavy) = self.masters.get(&ch).filter(|&&heavy| !keep(heavy)) {
             self.masters.remove(&ch);
             let mut dropped = vec![heavy];
@@ -339,6 +361,7 @@ impl Plan {
             && self.ligature_carets.is_empty()
     }
 
+    /// Whether the font has a weight, width or slant axis.
     pub(crate) fn is_variable(&self) -> bool {
         !self.masters.is_empty() || self.width_axis || self.slant_axis
     }
@@ -354,6 +377,7 @@ impl Plan {
         ligatures.chain(fractions).chain(contextual).chain(marks).max().unwrap_or(1)
     }
 
+    /// `color` as the alternate palette numbered `palette` gives it. Palette 0 is the original one.
     pub(crate) fn palette_color(&self, palette: usize, color: [u8; 3]) -> [u8; 3] {
         palette.checked_sub(1).and_then(|i| self.palettes.get(i)).and_then(|colors| colors.get(&color)).copied().unwrap_or(color)
     }
@@ -367,7 +391,8 @@ fn parse_color(code: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-pub(crate) fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
+/// The `input=output` rules of a feature field, which commas separate.
+pub fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
     parse_rules(text, false)
 }
 
@@ -1187,6 +1212,7 @@ fn fraction_caret_counts(
 }
 
 impl Features {
+    /// Moves a color layer of `character`. False when the order stays the same.
     pub fn move_color_layer(&mut self, character: char, from: usize, to: usize) -> Result<bool, String> {
         let mut rows: Vec<_> = rules(&self.layers)?.into_iter().map(|(base, layers)| (base, layers.split('+').collect::<Vec<_>>())).collect();
         let key = character.to_string();
@@ -1206,6 +1232,7 @@ impl Features {
         Ok(true)
     }
 
+    /// Each character with color layers, and its layers in the order of the rule.
     pub fn color_layer_rows(&self) -> impl Iterator<Item = (char, Vec<&str>)> {
         rules(&self.layers).unwrap_or_default().into_iter().filter_map(|(base, layers)| {
             let mut chars = base.chars();
@@ -1214,6 +1241,7 @@ impl Features {
         })
     }
 
+    /// The solid colors of the color layers, each with its hexadecimal code.
     pub fn layer_colors(&self) -> Vec<(String, [u8; 3])> {
         let colors: std::collections::BTreeSet<_> = rules(&self.layers)
             .unwrap_or_default()
@@ -1224,22 +1252,24 @@ impl Features {
         colors.into_iter().map(|[r, g, b]| (format!("{r:02X}{g:02X}{b:02X}"), [r, g, b])).collect()
     }
 
+    /// The OpenType features that a preview can turn on.
     pub fn preview_tags() -> impl Iterator<Item = String> {
         ["smcp", "frac", "calt"].into_iter().map(str::to_string).chain((1..=20).map(|i| format!("ss{i:02}")))
     }
 
+    /// Checks the settings against `letters` and fills in its plan and composed glyphs.
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
         self.apply_features(letters, true, true)
     }
 
     /// Checks saved settings before the artwork is collected, so outlines may still be empty.
-    pub(crate) fn validate_draft(&self, letters: &mut Letters, auto_space: bool) -> Result<(), String> {
+    pub fn validate_draft(&self, letters: &mut Letters, auto_space: bool) -> Result<(), String> {
         self.apply_features(letters, false, !auto_space)
     }
 
     /// `only` limits the weight master checks to the rules of that character.
-    pub(crate) fn check_composed_metrics(&self, only: Option<char>) -> Result<(), String> {
-        let composed = crate::font_components::targets(&self.components)?;
+    pub fn check_composed_metrics(&self, only: Option<char>) -> Result<(), String> {
+        let composed = crate::components::targets(&self.components)?;
         if let Some(ch) = self.glyph_metrics.keys().find(|ch| composed.contains(ch)) {
             return Err(format!("Set glyph metrics on the first component instead of the composed glyph.\n{ch}"));
         }
@@ -1259,7 +1289,7 @@ impl Features {
 
     /// The first composed glyph of each weight family whose drawn glyphs have custom metrics. Custom bearings measure
     /// the drawn weight masters together before components are joined. Metrics on a composed glyph are an error of their own.
-    pub(crate) fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
+    pub fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
         if self.true_type_bearings == Some(false) {
             return Vec::new();
         }
@@ -1276,8 +1306,8 @@ impl Features {
         sample: Option<&str>,
         build: bool,
         placement: &dyn Fn(char) -> i32,
-    ) -> Result<crate::font_components::Anchors, String> {
-        let anchors = crate::font_components::apply(letters, &self.components, &self.base_anchors, &self.mark_anchors, sample, build, placement)?;
+    ) -> Result<crate::components::Anchors, String> {
+        let anchors = crate::components::apply(letters, &self.components, &self.base_anchors, &self.mark_anchors, sample, build, placement)?;
         anchors.validate_export()?;
         if let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| anchors.attaches(**ch) && metric.advance != 0) {
             return Err(format!("Use an advance of 0 for a positioned combining mark.\n{ch}"));
@@ -1309,7 +1339,8 @@ impl Features {
         Ok(())
     }
 
-    pub(crate) fn validate_values(&self) -> Result<(), String> {
+    /// Checks the settings that need no glyphs.
+    pub fn validate_values(&self) -> Result<(), String> {
         self.validate_variation_values()?;
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
@@ -1328,7 +1359,8 @@ impl Features {
         self.metadata.validate()
     }
 
-    pub(crate) fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
+    /// Checks that the variation sequences use mapped characters (`nominal`) and named glyphs (`named`).
+    pub fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
         self.validate_variation_values()?;
         for sequence in &self.variation_sequences {
             match &sequence.glyph {
@@ -1356,7 +1388,7 @@ impl Features {
         plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.
-        let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
+        let marks_positioned = crate::components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
         let all_mapped = |input: &str| input.chars().all(|ch| letters.contains_key(&ch));
         let has_advance = |ch: char| match self.glyph_metrics.get(&ch) {
             Some(metric) => metric.advance > 0,
@@ -1398,7 +1430,7 @@ impl Features {
                 if let Some(source) = part.strip_suffix("@gradient") {
                     let source = glyph(source)?;
                     if let Some(paint) = plan.gradient_sources.get(&source) {
-                        let color = crate::font_gradients::colors(paint).next().ok_or("A gradient layer needs color stops.")?;
+                        let color = crate::gradients::colors(paint).next().ok_or("A gradient layer needs color stops.")?;
                         plan.gradient_layers.insert((base, layers.len()), paint.clone());
                         layers.push((source, color));
                     } else if build {
@@ -1419,16 +1451,11 @@ impl Features {
         if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
             return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
         }
-        let colors: std::collections::BTreeSet<_> = plan
-            .layers
-            .values()
-            .flatten()
-            .map(|(_, rgb)| *rgb)
-            .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
-            .collect();
+        let colors: std::collections::BTreeSet<_> =
+            plan.layers.values().flatten().map(|(_, rgb)| *rgb).chain(plan.gradient_layers.values().flat_map(crate::gradients::colors)).collect();
         // The colors of a gradient that a preview fills in are not known yet.
         let any_color = if build {
-            crate::font_gradients::sources(&self.layers)?.into_iter().any(|source| letters.stands_in(source))
+            crate::gradients::sources(&self.layers)?.into_iter().any(|source| letters.stands_in(source))
         } else {
             self.layers.contains("@gradient")
         };
@@ -1636,7 +1663,7 @@ impl Features {
         }
         // A custom bearing moves the outline and its anchors by an offset known only once the outline is drawn.
         // A composed glyph moves with its first component.
-        let first_source = crate::font_components::first_sources(&self.components)?;
+        let first_source = crate::components::first_sources(&self.components)?;
         let placed = |ch: char| {
             let source = first_source(ch);
             !self.glyph_metrics.contains_key(&source) || plan.bearing_placements.contains_key(&source)
@@ -1685,7 +1712,7 @@ impl Features {
 
     /// How far export moves `ch` to its custom bearing, measured with the weight masters in `letters`' plan that
     /// `usable` accepts. `None` when the glyph has no custom metrics or does not convert.
-    pub(crate) fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
+    pub fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
         let metric = self.glyph_metrics.get(&ch)?;
         let masters = letters.plan.weight_sources(ch).filter(|&master| usable(master));
         self.bearing_placement(letters, ch, metric, masters).ok().map(|placement| placement.offset)
@@ -1693,7 +1720,7 @@ impl Features {
 
     /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'
     /// plan. Masters that do not convert with the glyph are left to the master comparison.
-    pub(crate) fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
+    pub fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
         let Some(metric) = self.glyph_metrics.get(&ch) else { return Ok(()) };
         if base_outline(letters, ch).is_err() {
             letters.plan.drop_weight_sources(ch, |_| false);
@@ -1722,13 +1749,14 @@ impl Features {
         }
     }
 
-    pub(crate) fn metric_masters(&self) -> Result<BTreeMap<char, Vec<char>>, String> {
+    /// The weight masters of each regular glyph: the heavy one, then the intermediate ones by weight.
+    pub fn metric_masters(&self) -> Result<BTreeMap<char, Vec<char>>, String> {
         self.parse_metric_masters(false)
     }
 
     /// The weight masters of `ch` alone, checked as [`Self::metric_masters`] checks every rule:
     /// rules for other characters are not checked beyond their input=output form.
-    pub(crate) fn character_masters(&self, ch: char) -> Result<Option<Vec<char>>, String> {
+    pub fn character_masters(&self, ch: char) -> Result<Option<Vec<char>>, String> {
         Ok(self.checked_metric_masters(Some(ch))?.remove(&ch))
     }
 
@@ -1828,8 +1856,8 @@ impl Features {
         for link in links.values().flat_map(|links| [&links.advance, &links.left, &links.right]).flatten() {
             needed.insert(link.glyph.clone());
         }
-        let composed = crate::font_components::targets(&self.components)?;
-        let attached_marks = crate::font_components::attached_marks(&self.base_anchors, &self.mark_anchors);
+        let composed = crate::components::targets(&self.components)?;
+        let attached_marks = crate::components::attached_marks(&self.base_anchors, &self.mark_anchors);
         let mut measured = BTreeMap::new();
         for glyph in needed {
             let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
@@ -1841,7 +1869,7 @@ impl Features {
                 return Err(format!("Draw the glyph before linking its metrics.\n{ch}"));
             }
             let (min, max) = if self.true_type_bearings == Some(false) {
-                let bounds = crate::font_formats::cubic_bounds(path)?;
+                let bounds = crate::formats::cubic_bounds(path)?;
                 (bounds.x_min, bounds.x_max)
             } else {
                 let masters = self.character_masters(ch)?;
@@ -1872,6 +1900,7 @@ impl Features {
         Ok(metrics)
     }
 
+    /// The left side bearing `ch` has without metrics of its own.
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
         let masters = if self.true_type_bearings == Some(false) { None } else { self.character_masters(ch)? };
         self.bearing_reference(letters, ch, masters.into_iter().flatten())
@@ -1880,7 +1909,7 @@ impl Features {
     fn bearing_reference(&self, letters: &Letters, ch: char, masters: impl Iterator<Item = char>) -> Result<i16, String> {
         if self.true_type_bearings == Some(false) {
             let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
-            return Ok(crate::font_formats::cubic_bounds(path)?.x_min);
+            return Ok(crate::formats::cubic_bounds(path)?.x_min);
         }
         Ok(Self::true_type_metric_outline(letters, ch, masters)?.bbox.x_min)
     }
@@ -1889,20 +1918,20 @@ impl Features {
         let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
         let sources: Vec<_> = std::iter::once(path).chain(masters.filter_map(|master| letters.get(&master).map(|(path, _)| path))).collect();
         if sources.len() > 1 {
-            return crate::font_design::master_outline(&sources, 0);
+            return crate::design::master_outline(&sources, 0);
         }
-        crate::font_design::outline(path)
+        crate::design::outline(path)
     }
 
     /// Each base glyph followed by its weight masters. Incomplete rules are skipped here; export validates them.
-    pub(crate) fn weight_master_families(&self) -> Vec<Vec<char>> {
+    pub fn weight_master_families(&self) -> Vec<Vec<char>> {
         self.parse_metric_masters(true)
             .map(|masters| masters.into_iter().map(|(base, sources)| std::iter::once(base).chain(sources).collect()).collect())
             .unwrap_or_default()
     }
 
     /// These features without the weight families that have a master outside `drawn`. Such a base glyph is measured alone.
-    pub(crate) fn without_undrawn_masters(&self, drawn: &str) -> Result<Self, String> {
+    pub fn without_undrawn_masters(&self, drawn: &str) -> Result<Self, String> {
         let mut features = self.clone();
         let families = self.parse_metric_masters(true)?;
         let undrawn: BTreeSet<char> =
@@ -1925,7 +1954,9 @@ impl Features {
         Ok(features)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
+    /// The glyphs whose own contours decide their bearing: those with custom metrics, and every glyph of a weight family
+    /// with one. `allow_incomplete` skips rules that are not finished.
+    pub fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
         for (base, masters) in self.parse_metric_masters(allow_incomplete)? {
             if self.glyph_metrics.contains_key(&base) || masters.iter().any(|master| self.glyph_metrics.contains_key(master)) {
@@ -1937,38 +1968,37 @@ impl Features {
     }
 
     fn cff_kerning_outline(source: &craft_geom::BezPath, metric: Option<&GlyphMetrics>) -> Result<(craft_geom::BezPath, i32), String> {
-        let (outline, bounds) = crate::font_formats::cubic_outline_and_bounds(source)?;
+        let (outline, bounds) = crate::formats::cubic_outline_and_bounds(source)?;
         let offset = metric.map_or(0, |metric| i32::from(metric.left_bearing) - i32::from(bounds.x_min));
-        match crate::font_formats::position_outline(&outline, offset)? {
+        match crate::formats::position_outline(&outline, offset)? {
             std::borrow::Cow::Borrowed(_) => Ok((outline, offset)),
             std::borrow::Cow::Owned(path) => Ok((path, offset)),
         }
     }
 
-    pub(crate) fn kerning_uses_true_type_outlines(&self, letters: &Letters) -> bool {
+    /// Whether kerning is measured on the TrueType outlines, as custom metrics need.
+    pub fn kerning_uses_true_type_outlines(&self, letters: &Letters) -> bool {
         // Use the mapped font settings so changing the sample cannot change the measurement basis.
         self.true_type_bearings != Some(false) && self.glyph_metrics.keys().any(|ch| letters.contains_key(ch))
     }
 
-    pub(crate) fn kerning_outline_sources(
-        &self,
-        sample: &str,
-        masters: &BTreeMap<char, Vec<char>>,
-    ) -> Result<(BTreeSet<char>, BTreeSet<char>), String> {
+    /// The characters `sample` needs with their component sources, and those with the composed weight masters in `masters` too.
+    pub fn kerning_outline_sources(&self, sample: &str, masters: &BTreeMap<char, Vec<char>>) -> Result<(BTreeSet<char>, BTreeSet<char>), String> {
         let mut sampled: BTreeSet<_> = sample.chars().collect();
-        crate::font_components::include_sources(&mut sampled, &self.components)?;
+        crate::components::include_sources(&mut sampled, &self.components)?;
         let mut required = sampled.clone();
         if !masters.is_empty() {
-            let composed = crate::font_components::targets(&self.components)?;
+            let composed = crate::components::targets(&self.components)?;
             required.extend(sampled.iter().filter_map(|ch| masters.get(ch)).flatten().copied().filter(|ch| composed.contains(ch)));
             if required.len() != sampled.len() {
-                crate::font_components::include_sources(&mut required, &self.components)?;
+                crate::components::include_sources(&mut required, &self.components)?;
             }
         }
         Ok((sampled, required))
     }
 
-    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+    /// Moves the glyphs that `sample` needs to the bearings and advances export gives them.
+    pub fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
         self.validate_metrics(letters)?;
         self.check_composed_metrics(None)?;
         self.apply_advances(letters);
@@ -1993,9 +2023,9 @@ impl Features {
                 Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => return Ok(None),
                 result => result?,
             };
-            let offset = metric.map_or(0, |metric| crate::font_design::bearing_translation(&glyph, metric.left_bearing));
-            let glyph = crate::font_design::translate_glyph(glyph, offset)?;
-            Ok(Some((crate::font_design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?, offset)))
+            let offset = metric.map_or(0, |metric| crate::design::bearing_translation(&glyph, metric.left_bearing));
+            let glyph = crate::design::translate_glyph(glyph, offset)?;
+            Ok(Some((crate::design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?, offset)))
         };
         // Glyphs with custom metrics are placed first. Their weight families contain no composed glyphs.
         let mut positioned = Vec::new();
@@ -2040,33 +2070,33 @@ fn one_char(text: &str) -> Option<char> {
 fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<SimpleGlyph>), String> {
     let position = |character, glyph: SimpleGlyph| {
         let offset = letters.plan.bearing_placements.get(&character).map_or(0, |placement| match placement.point_bearing {
-            Some(bearing) => crate::font_design::bearing_translation(&glyph, bearing),
+            Some(bearing) => crate::design::bearing_translation(&glyph, bearing),
             None => placement.offset,
         });
-        crate::font_design::translate_glyph(glyph, offset)
+        crate::design::translate_glyph(glyph, offset)
     };
     let (base, _) = &letters[&ch];
     if !letters.plan.masters.contains_key(&ch) {
-        return Ok((position(ch, crate::font_design::outline(base)?)?, Vec::new()));
+        return Ok((position(ch, crate::design::outline(base)?)?, Vec::new()));
     }
     let mut sources = vec![base];
     for master in letters.plan.weight_sources(ch) {
         let path = &letters[&master].0;
-        if !crate::font_design::matching_master_winding(base, path) {
+        if !crate::design::matching_master_winding(base, path) {
             return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
         }
         sources.push(path);
     }
     // Conversion together can change each master's quadratic approximation and point bounds.
     let mut compiled =
-        std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
+        std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
     let compiled: Vec<_> = compiled.collect::<Result<_, _>>()?;
     // Rounding to the font grid can reverse a thin contour that matched when it was drawn.
-    let rounded = |glyph: &SimpleGlyph| crate::font_design::glyph_path(glyph).ok_or("Remove stray points and collapsed contours.");
+    let rounded = |glyph: &SimpleGlyph| crate::design::glyph_path(glyph).ok_or("Remove stray points and collapsed contours.");
     let regular_path = rounded(&regular)?;
     for (master, glyph) in letters.plan.weight_sources(ch).zip(&compiled) {
-        if crate::font_design::contours_reverse(&regular_path, &rounded(glyph)?)? {
+        if crate::design::contours_reverse(&regular_path, &rounded(glyph)?)? {
             return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
         }
     }
@@ -2074,7 +2104,7 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
 }
 
 /// Converts a glyph with its weight masters and compares their points as variable export does.
-pub(crate) fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
+pub fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
     let rules = || letters.plan.weight_sources(ch).map(|master| format!("{ch}={master}")).collect::<Vec<_>>().join(" ");
     let (regular, compiled) =
         converted_masters(letters, ch).map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{}", rules()) })?;
@@ -2123,7 +2153,8 @@ fn specific_script(ch: char) -> Option<WritingSystem> {
     (!matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown)).then_some(script)
 }
 
-pub(crate) fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) -> Vec<std::ops::Range<usize>> {
+/// `range` of `text` split where the script changes, in display order.
+pub fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) -> Vec<std::ops::Range<usize>> {
     let mut start = range.start;
     let mut current = None;
     let mut runs = Vec::new();
@@ -2273,7 +2304,7 @@ pub(crate) fn add_tables(
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
     if !plan.gradient_layers.is_empty() {
-        crate::font_gradients::add_tables(font, letters, ids)?;
+        crate::gradients::add_tables(font, letters, ids)?;
     } else if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
@@ -2308,7 +2339,7 @@ pub(crate) fn add_tables(
 }
 
 /// Checks that caret glyphs are spacing glyphs and their last caret lies inside the glyph advance.
-pub(crate) fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn(char) -> u16) -> Result<(), String> {
+pub fn validate_ligature_caret_bounds(letters: &Letters, advance: impl Fn(char) -> u16) -> Result<(), String> {
     let anchors = &letters.plan.anchors;
     let positions_marks = anchors.positions_marks();
     for (&ch, carets) in &letters.plan.ligature_carets {
@@ -2590,7 +2621,8 @@ fn carets_stay_ordered(carets: &[i16], deltas: &[Vec<i16>], tuples: &[(Vec<Regio
     })
 }
 
-pub(crate) fn normalized_weight(weight: u16) -> F2Dot14 {
+/// `weight`, 400 to 900, on the normalized weight axis.
+pub fn normalized_weight(weight: u16) -> F2Dot14 {
     let axis_range = 500;
     let offset = i32::from(weight) - 400;
     let fixed = (offset * 65536 + axis_range / 2) / axis_range;
@@ -2737,7 +2769,7 @@ fn add_variations(
     for (name, (path, advance)) in &letters.named_glyphs {
         let mut tuples = Vec::new();
         if plan.width_axis || plan.slant_axis {
-            let glyph = crate::font_design::outline(path).map_err(|error| format!("{error}\n{name}"))?;
+            let glyph = crate::design::outline(path).map_err(|error| format!("{error}\n{name}"))?;
             add_width_slant_deltas(&mut tuples, &glyph, *advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
         }
         vars.push(GlyphVariations::new(GlyphId::new(u32::from(named_ids[name])), tuples));
@@ -2850,7 +2882,7 @@ mod tests {
         assert!(face.glyph_bounding_box(id).is_some_and(|r| r.x_max > 339));
         Ok(())
     }
-    use crate::font_formats::export;
+    use crate::formats::export;
     use craft_geom::{Rect, Shape};
     fn sample() -> Letters {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);

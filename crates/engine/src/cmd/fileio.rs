@@ -88,7 +88,7 @@ mod screens;
 mod svg;
 mod text;
 mod tgaread;
-pub mod zip;
+pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
 

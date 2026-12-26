@@ -1,20 +1,30 @@
+//! The glyphs of a font design, and the TrueType, OpenType and WOFF2 files compiled from them.
+
 use craft_geom::{BezPath, Rect};
 use std::collections::{BTreeMap, BTreeSet};
+/// The glyphs of a font design, as the exports take them.
 pub struct Letters {
-    pub(crate) plan: crate::font_opentype::Plan,
-    pub(crate) baseline: i16,
-    pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
-    pub(crate) named_glyphs: BTreeMap<String, (BezPath, u16)>,
-    pub(crate) fitted_offsets: BTreeMap<char, f64>,
+    /// The features, axes and settings to compile, which [`Features::apply`](crate::opentype::Features::apply) fills in.
+    pub plan: crate::opentype::Plan,
+    /// Font units from the top of the em to the baseline.
+    pub baseline: i16,
+    /// The outline and advance of each mapped character.
+    pub glyphs: BTreeMap<char, (BezPath, u16)>,
+    /// The outline and advance of each glyph that has a name and no character.
+    pub named_glyphs: BTreeMap<String, (BezPath, u16)>,
+    /// How far each fitted glyph moved from its drawing.
+    pub fitted_offsets: BTreeMap<char, f64>,
     /// The glyphs a preview fills in; `None` for a font to export, which needs every glyph drawn.
-    pub(crate) stand_ins: Option<StandIns>,
+    pub stand_ins: Option<StandIns>,
 }
 
 /// The mapped glyphs of a preview that are not drawn yet. Each has an outline that takes the place of the drawing.
 #[derive(Default)]
-pub(crate) struct StandIns {
-    pub(crate) characters: BTreeSet<char>,
-    pub(crate) named: BTreeSet<String>,
+pub struct StandIns {
+    /// The mapped characters that are not drawn.
+    pub characters: BTreeSet<char>,
+    /// The names of the glyphs without a character that are not drawn.
+    pub named: BTreeSet<String>,
 }
 
 impl Letters {
@@ -24,7 +34,7 @@ impl Letters {
     }
 
     /// Whether a preview fills in the glyph of `ch`, because it is mapped and not drawn yet.
-    pub(crate) fn stands_in(&self, ch: char) -> bool {
+    pub fn stands_in(&self, ch: char) -> bool {
         self.stand_ins.as_ref().is_some_and(|stand_ins| stand_ins.characters.contains(&ch))
     }
 
@@ -34,7 +44,7 @@ impl Letters {
     }
 
     /// The glyphs of the compiled font that take the place of missing ones, the font's own box for them included.
-    pub(crate) fn stand_in_glyphs(&self) -> BTreeSet<u16> {
+    pub fn stand_in_glyphs(&self) -> BTreeSet<u16> {
         let Some(stand_ins) = &self.stand_ins else { return BTreeSet::new() };
         // [`compile`] numbers the box and the space first, then the characters, then the named glyphs.
         let characters = self.glyphs.keys().map(|ch| stand_ins.characters.contains(ch));
@@ -45,7 +55,7 @@ impl Letters {
 }
 
 /// Why a font cannot be exported while the artboard of the glyph `name` has no filled shape.
-pub(crate) fn empty_glyph(name: impl std::fmt::Display) -> String {
+pub fn empty_glyph(name: impl std::fmt::Display) -> String {
     format!("{EMPTY_GLYPH_START}{name}{EMPTY_GLYPH_END}")
 }
 
@@ -65,7 +75,8 @@ impl std::ops::Deref for Letters {
     }
 }
 
-#[cfg(test)]
+/// Drawn glyphs with no other settings, for tests.
+#[cfg(any(test, feature = "test-access"))]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
         Self {
@@ -100,7 +111,8 @@ use write_fonts::{
     types::{Fixed, GlyphId, NameId, Tag, Uint24, Version16Dot16},
 };
 
-pub(crate) fn validate_coordinates(path: &BezPath) -> Result<(), String> {
+/// Checks that `path` is finite and within 16,000 units of the origin.
+pub fn validate_coordinates(path: &BezPath) -> Result<(), String> {
     let b = path.control_box();
     if !path.is_finite() || b.min_x() < -16000. || b.min_y() < -16000. || b.max_x() > 16000. || b.max_y() > 16000. {
         return Err("Keep outlines within 16,000 units of the origin.".into());
@@ -151,11 +163,13 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
     Ok(out)
 }
 
-pub(crate) fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
+/// The TrueType outline of the closed `path`.
+pub fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
     checked_glyph(SimpleGlyph::from_bezpath(&quadratic(path)?).map_err(|e| format!("Invalid outline: {e:?}"))?)
 }
 
-pub(crate) fn translate_glyph(mut glyph: SimpleGlyph, delta: i32) -> Result<SimpleGlyph, String> {
+/// `glyph` moved `delta` units sideways. An error when it leaves the 16,000 units around the origin.
+pub fn translate_glyph(mut glyph: SimpleGlyph, delta: i32) -> Result<SimpleGlyph, String> {
     if delta != 0 {
         let left = i32::from(glyph.bbox.x_min) + delta;
         let right = i32::from(glyph.bbox.x_max) + delta;
@@ -175,20 +189,25 @@ pub(crate) fn translate_glyph(mut glyph: SimpleGlyph, delta: i32) -> Result<Simp
     Ok(glyph)
 }
 
-pub(crate) fn bearing_translation(glyph: &SimpleGlyph, bearing: i16) -> i32 {
+/// How far to move `glyph` for a left side bearing of `bearing`.
+pub fn bearing_translation(glyph: &SimpleGlyph, bearing: i16) -> i32 {
     i32::from(bearing) - i32::from(glyph.bbox.x_min)
 }
 
-pub(crate) fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
+/// The TrueType outlines of weight masters, converted together so that their points match.
+pub fn masters(sources: &[&BezPath]) -> Result<Vec<SimpleGlyph>, String> {
     converted_masters(sources)?.into_iter().map(checked_glyph).collect()
 }
 
-pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<SimpleGlyph, String> {
+/// The outline [`masters`] gives for the source at `index`.
+pub fn master_outline(sources: &[&BezPath], index: usize) -> Result<SimpleGlyph, String> {
     let glyph = converted_masters(sources)?.into_iter().nth(index).ok_or("Missing weight outline.")?;
     checked_glyph(glyph)
 }
 
-pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
+/// Whether each contour of `master` runs the same way as the one of `base` at its place. Contours that only one of them
+/// has are not compared.
+pub fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
     !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
 }
 
@@ -233,7 +252,8 @@ fn runs_one_way(contour: &BezPath) -> Result<bool, String> {
     Ok(true)
 }
 
-pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
+/// The outlines of [`masters`] at the indexes `include` accepts, each with its index.
+pub fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
     converted_masters(sources)?
         .into_iter()
         .enumerate()
@@ -335,7 +355,8 @@ pub(crate) fn glyph_path(glyph: &SimpleGlyph) -> Option<BezPath> {
     Some(path)
 }
 
-pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
+/// Whether `path` encloses an area that is filled.
+pub fn has_fill(path: &BezPath) -> Result<bool, String> {
     use craft_geom::{FillRule, PathData};
     if path.area().abs() > 0.001 {
         return Ok(true);
@@ -346,16 +367,20 @@ pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
     Ok(filled.to_bezpath().area() != 0.)
 }
 
-pub(crate) const MAX_PAIRS: usize = 10920;
+/// The most kerning pairs a font can have.
+pub const MAX_PAIRS: usize = 10920;
+/// The most glyphs a font can map.
 pub const MAX_MAPPED_GLYPHS: usize = 65_000;
-pub(crate) const GLYPH_LIMIT_ERROR: &str = "Map between 1 and 65,000 glyphs.";
+/// The error for a font with no glyphs or more than [`MAX_MAPPED_GLYPHS`].
+pub const GLYPH_LIMIT_ERROR: &str = "Map between 1 and 65,000 glyphs.";
 
-pub(crate) fn parse_pairs(input: &str) -> Result<Vec<(char, char, i16)>, String> {
+/// The kerning pairs of `input`, such as `AV -60, To -30`, up to [`MAX_PAIRS`].
+pub fn parse_pairs(input: &str) -> Result<Vec<(char, char, i16)>, String> {
     parse_pairs_up_to(input, MAX_PAIRS, "Use at most 10,920 kerning pairs.")
 }
 
 /// The pairs of `input`; `too_many` is the error for more than `most` of them.
-pub(crate) fn parse_pairs_up_to(mut input: &str, most: usize, too_many: &str) -> Result<Vec<(char, char, i16)>, String> {
+pub fn parse_pairs_up_to(mut input: &str, most: usize, too_many: &str) -> Result<Vec<(char, char, i16)>, String> {
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     let mut pairs = Vec::new();
     while !input.trim_start().is_empty() {
@@ -383,7 +408,7 @@ fn add_positioning(
     font: &mut FontBuilder<'_>,
     ids: &BTreeMap<char, u16>,
     input: &str,
-    anchors: &crate::font_components::Anchors,
+    anchors: &crate::components::Anchors,
     mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
     use write_fonts::tables::{
@@ -447,7 +472,7 @@ fn add_positioning(
 }
 
 /// Check that the family name has 1 to 48 ASCII letters, digits, spaces or hyphens.
-pub(crate) fn validate_family(family: &str) -> Result<(), String> {
+pub fn validate_family(family: &str) -> Result<(), String> {
     let family = family.trim();
     if family.is_empty() || family.len() > 48 || !family.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') {
         return Err("Use 1 to 48 letters A to Z, digits, spaces or hyphens for the family.".into());
@@ -455,18 +480,16 @@ pub(crate) fn validate_family(family: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+/// Checks the family name, the glyphs and the kerning pairs of an export.
+pub fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
     validate_family(family)?;
     validate_layout_settings(letters, pairs)
 }
 
 /// Names used by the generated nominal glyphs and the font's built-in glyphs are reserved.
-pub(crate) fn validate_named_glyph_names<'a>(
-    nominal: impl IntoIterator<Item = char>,
-    named: impl IntoIterator<Item = &'a str>,
-) -> Result<(), String> {
-    let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::font_formats::glyph_name).collect();
-    names.extend(["space".to_owned(), ".notdef".to_owned(), crate::font_formats::glyph_name(' ')]);
+pub fn validate_named_glyph_names<'a>(nominal: impl IntoIterator<Item = char>, named: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::formats::glyph_name).collect();
+    names.extend(["space".to_owned(), ".notdef".to_owned(), crate::formats::glyph_name(' ')]);
     for name in named {
         if !names.insert(name.to_owned()) {
             return Err(format!("Use a distinct glyph name.\n{name}"));
@@ -475,7 +498,8 @@ pub(crate) fn validate_named_glyph_names<'a>(
     Ok(())
 }
 
-pub(crate) fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
+/// Checks the glyphs and the kerning pairs, as [`validate_settings`] does without a family name.
+pub fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
     if (letters.is_empty() && letters.named_glyphs.is_empty()) || letters.len() + letters.named_glyphs.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
     }
@@ -522,7 +546,7 @@ fn add_variation_cmap(
     nominal: &BTreeMap<char, u16>,
     named: &BTreeMap<String, u16>,
     glyph_count: u16,
-    sequences: &[crate::font_opentype::VariationSequence],
+    sequences: &[crate::opentype::VariationSequence],
 ) -> Result<(), String> {
     if sequences.is_empty() {
         return Ok(());
@@ -558,7 +582,7 @@ fn add_variation_cmap(
 
 fn post_table(letters: &Letters, cff: bool) -> Post {
     let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
-        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
+        let nominal_names: Vec<_> = letters.keys().copied().map(crate::formats::glyph_name).collect();
         let names =
             [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
         Post::new_v2(names)
@@ -572,7 +596,7 @@ fn post_table(letters: &Letters, cff: bool) -> Post {
 }
 
 /// The PostScript name that the font of the trimmed `family` and `style` has.
-pub(crate) fn postscript_name(family: &str, style: crate::font_opentype::Style) -> String {
+pub fn postscript_name(family: &str, style: crate::opentype::Style) -> String {
     format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
 }
 
@@ -616,13 +640,13 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     for (&ch, (path, width)) in letters.iter() {
         let offset = letters.plan.bearing_offset(ch);
         let bbox = if cff && letters.plan.is_variable() {
-            crate::font_formats::positioned_cubic_outline(path, offset).map_err(|e| format!("{e}\n{ch}"))?.1
+            crate::formats::positioned_cubic_outline(path, offset).map_err(|e| format!("{e}\n{ch}"))?.1
         } else if cff {
-            let (bbox, program) = crate::font_formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
-            cff_glyphs.push((crate::font_formats::glyph_name(ch), program));
+            let (bbox, program) = crate::formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
+            cff_glyphs.push((crate::formats::glyph_name(ch), program));
             bbox
         } else {
-            let g = crate::font_opentype::base_outline(letters, ch).map_err(|e| format!("{e}\n{ch}"))?;
+            let g = crate::opentype::base_outline(letters, ch).map_err(|e| format!("{e}\n{ch}"))?;
             points = points.max(g.contours.iter().map(|c| c.len()).sum::<usize>());
             contours = contours.max(g.contours.len());
             builder.add_glyph(&g).map_err(|e| e.to_string())?;
@@ -642,9 +666,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut named_ids = BTreeMap::new();
     for (name, (path, width)) in &letters.named_glyphs {
         let bbox = if cff && letters.plan.is_variable() {
-            crate::font_formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?.1
+            crate::formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?.1
         } else if cff {
-            let (bbox, program) = crate::font_formats::cff_glyph(path, *width, 0).map_err(|error| format!("{error}\n{name}"))?;
+            let (bbox, program) = crate::formats::cff_glyph(path, *width, 0).map_err(|error| format!("{error}\n{name}"))?;
             cff_glyphs.push((name.clone(), program));
             bbox
         } else {
@@ -795,7 +819,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         max_component_depth: Some(0),
     };
     let mut font = FontBuilder::new();
-    let gdef = crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
+    let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
@@ -809,7 +833,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
         if !letters.plan.is_variable() {
             let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
-            font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
+            font.add_raw(Tag::new(b"CFF "), crate::formats::cff_data(cff_glyphs, family, bbox, letters)?);
         }
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
@@ -1137,7 +1161,7 @@ mod tests {
 
     #[test]
     fn exported_variation_sequences_resolve_named_glyphs_and_defaults() -> Result<(), String> {
-        use crate::font_opentype::{Features, VariationSequence};
+        use crate::opentype::{Features, VariationSequence};
         let nominal = Rect::new(40., 0., 240., 400.).to_path(0.1);
         let alternate = Rect::new(70., 0., 470., 600.).to_path(0.1);
         let mut letters = Letters::from([('A', (nominal, 500))]);
