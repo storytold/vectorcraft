@@ -61,7 +61,7 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 /// [`brush_art_bounds`] of `n`, with its placements and live objects and the objects made for them taken
 /// from `left`. `None` when some of its brush art is estimated instead of made: past `left`, or where a
 /// live object is not evaluated.
-pub(super) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
+pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
     let estimated = Cell::new(false);
     let b = measured_with(symbols, left, Some(&estimated), |m| m.object(n));
     (!estimated.get()).then_some(b)
@@ -229,7 +229,9 @@ impl Measure<'_, '_> {
         if effects::has_container_appearance(n) {
             return self.container(n);
         }
-        if let Some(art) = painted_art(self.symbols, n) {
+        if effects::has_painted_effects(n)
+            && let Some(art) = self.made(|| painted_art(self.symbols, n))?
+        {
             // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
             let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
             return b.map(|b| with_raster_reach(self.symbols, n, b));

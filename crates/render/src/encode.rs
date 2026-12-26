@@ -778,7 +778,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
 /// lists them). Symbol instances are measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
-    drawn_bounds_with(symbols, n, None, None)
+    fx::sharing_live_brushes(|| drawn_bounds_with(symbols, n, None, None))
 }
 
 /// [`drawn_bounds`] of `n` with type measured by its layout box, with room for the miters of its

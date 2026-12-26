@@ -948,6 +948,25 @@ fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
     }
 }
 
+/// Two 40 × 40 grids share the plain group's budget of 4,096 objects. The left edge ends at
+/// the first grid's brush art, and the right edge keeps room past the second grid's brush art.
+#[test]
+fn drawn_bounds_of_a_plain_group_share_the_live_brush_budget() {
+    let mut d = nib_doc();
+    let first_line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let mut second_line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    second_line.transform(craft_geom::Affine::translate((100.0, 0.0)), false);
+    let first = Arc::new(nib_grid(&mut d, vec![Arc::new(first_line)], 40));
+    let second = Arc::new(nib_grid(&mut d, vec![Arc::new(second_line)], 40));
+    let group = Node::group(d.alloc_id(), vec![first, Arc::clone(&second)]);
+
+    let symbols = d.symbol_boxes();
+    let alone = drawn_bounds(&symbols, &second).unwrap();
+    let b = drawn_bounds(&symbols, &group).unwrap();
+    assert!((b.x0 - 40.0).abs() < 0.5, "the left edge ends at the first grid's brush art: {b:?}");
+    assert!(b.x1 > alone.x1 + 10.0, "the right edge keeps room past the second grid's brush art: {b:?}, second grid alone: {alone:?}");
+}
+
 fn wide_nib_doc() -> Document {
     let mut d = nib_doc();
     let mut lib = vectorcraft_brush::library(&d);
