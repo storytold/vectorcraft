@@ -1,4 +1,4 @@
-use super::brush_reach::{brush_art_bounds, brush_art_bounds_before_raster, path_brush_bounds};
+use super::brush_reach::{PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, made_brush_art_bounds, path_brush_bounds};
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
@@ -6,6 +6,7 @@ use super::{
     effects,
 };
 use crate::view_items::ViewItems;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
@@ -24,6 +25,8 @@ struct PlacedExtentKey {
     after_reshape: bool,
     brush: bool,
     letters: bool,
+    // Whether the extent leaves brush art out ([`crate::brush_fx::without_brush_art`]).
+    bare: bool,
 }
 
 struct PlacedExtent {
@@ -42,6 +45,8 @@ struct SymbolExtentKey {
     after_reshape: bool,
     brush: bool,
     letters: bool,
+    // Whether the extent leaves brush art out ([`crate::brush_fx::without_brush_art`]).
+    bare: bool,
 }
 
 struct SymbolExtent {
@@ -56,7 +61,8 @@ struct OutputWork {
     placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
     symbols: std::cell::RefCell<std::collections::HashMap<SymbolExtentKey, SymbolExtent>>,
     /// Measure type by what its letters and their strokes paint ([`letters_bounds`]) instead of by
-    /// its layout box with room for miters.
+    /// its layout box with room for miters, and the brush art in live objects by what it paints
+    /// ([`live_brush_bounds`]) instead of with the room culling leaves for it.
     letters: std::cell::Cell<bool>,
     /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
     inline_depth: std::cell::Cell<u32>,
@@ -84,7 +90,8 @@ impl OutputWork {
         Self { drawn, ..Self::new(OUTPUT_PLACEMENTS) }
     }
 
-    /// Runs `measure` with type measured by its layout box.
+    /// Runs `measure` with type measured by its layout box and with room for the brush art in live
+    /// objects.
     fn without_letters<T>(&self, measure: impl FnOnce() -> T) -> T {
         let letters = self.letters.replace(false);
         let out = measure();
@@ -1523,11 +1530,69 @@ fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<R
 /// [`effect_cull_bounds`] of what an export draws of `n`, with type measured by its letters and
 /// their strokes, wherever `n` holds it ([`letters_bounds`]). Type keeps its layout box, with room
 /// for miters, in Outline view, under an effect that paints by the size of that box ([`sizes_image`]),
-/// and in placements past the limit on expanded art.
+/// and in placements past the limit on expanded art. The brush art in live objects is measured by
+/// what it paints ([`live_brush_bounds`]).
 pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(true);
-    output_bounds(symbols, n, &work)
+    sharing_live_brushes(|| output_bounds(symbols, n, &work))
+}
+
+thread_local! {
+    /// How many objects the measure under way can still make to find the brush art in live objects, or
+    /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
+    /// in it, a step of a blend the objects in it, and each live object one. A symbol instance or inline
+    /// graphic takes one only when [`live_brush_bounds`] measures it or an object around it. The objects
+    /// that effects make take one each too, and those of a live object two.
+    static LIVE_BRUSHES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `measure`, in which every [`live_brush_bounds`] takes the objects it makes from one count of
+/// [`PLACEMENTS`] ([`LIVE_BRUSHES_LEFT`]): that of the measure around it, when there is one.
+pub(crate) fn sharing_live_brushes<T>(measure: impl FnOnce() -> T) -> T {
+    struct Around(Option<usize>);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            if self.0.is_none() {
+                LIVE_BRUSHES_LEFT.set(None);
+            }
+        }
+    }
+    let around = Around(LIVE_BRUSHES_LEFT.get());
+    LIVE_BRUSHES_LEFT.set(Some(around.0.unwrap_or(PLACEMENTS)));
+    measure()
+}
+
+/// What a measure took from the count that [`sharing_live_brushes`] shares, to keep with its result: the
+/// count before it ([`LIVE_BRUSHES_LEFT`]) and after it.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveBrushes {
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+impl LiveBrushes {
+    /// The result of `measure`, and what it took.
+    pub(crate) fn taken<T>(measure: impl FnOnce() -> T) -> (T, Self) {
+        let before = LIVE_BRUSHES_LEFT.get();
+        let out = measure();
+        (out, Self { before, after: LIVE_BRUSHES_LEFT.get() })
+    }
+
+    /// Does the kept result stand for a measure made now? If so, this takes from the count what that
+    /// measure would. The room left for brush art depends on the count, so the count has to be what it
+    /// was before the kept measure. A measure that took nothing while some was left made no brush art,
+    /// and its result stands for any count.
+    pub(crate) fn take_again(self) -> bool {
+        if self.before == self.after && self.before.is_some_and(|left| left > 0) {
+            return true;
+        }
+        let same = LIVE_BRUSHES_LEFT.get() == self.before;
+        if same {
+            LIVE_BRUSHES_LEFT.set(self.after);
+        }
+        same
+    }
 }
 
 /// [`plain_cull_bounds`] of `n`, a clip group or clipping layer, with a clipping path that holds
@@ -1535,15 +1600,15 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(!outline_view() && !sizes_image(n));
-    shown_bounds(symbols, n, true, false, &work)
+    sharing_live_brushes(|| shown_bounds(symbols, n, true, false, &work))
 }
 
-/// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type,
-/// in it or in the art of a symbol or placed document it shows? Not when a 3D effect of its own
-/// draws a solid, which both measure.
-pub(crate) fn export_measures_letters(symbols: &SymbolBoxes, n: &Node) -> bool {
+/// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type
+/// or a live object with brushed strokes, in it or in the art of a symbol it shows, or type in a
+/// placed document? Not when a 3D effect of its own draws a solid, which both measure.
+pub(crate) fn export_measures_paint(symbols: &SymbolBoxes, n: &Node) -> bool {
     let solid = crate::node_checks::measures_three_d(n) && (effects::has_solid(n) || !matches!(n.kind, NodeKind::Text(_)));
-    !solid && draws_type(symbols, n)
+    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n))
 }
 
 /// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
@@ -1587,27 +1652,156 @@ fn sizes_image(n: &Node) -> bool {
 /// Does the art of the symbol named `name` hold an object that draws type and [`sizes_image`], in it
 /// or in the art of the symbols that its instances and inline graphics show? The canvas sizes that
 /// image by the layout box of the type, which the outlines of type that shows the symbol as an
-/// inline graphic do not have. The art of each symbol is searched once.
-fn holds_sized_image<'a>(symbols: &'a SymbolBoxes, name: &'a str) -> bool {
-    let mut seen = std::collections::HashSet::from([name]);
+/// inline graphic do not have.
+fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
+    symbol_art_holds(symbols, name, "sized image", &|c| sizes_image(c) && draws_type(symbols, c))
+}
+
+/// Is `wanted` true of an object in the art of the symbol named `name`, or in the art of the symbols
+/// that its instances and inline graphics show, at any depth? `kind` names what `wanted` looks for.
+/// The art of each symbol is searched once per `kind` for `symbols`, however many symbols show it and
+/// also when symbols hold each other: a search keeps the answer of every symbol it searches, and ends
+/// at the first one that holds such an object.
+fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0));
+    if let Some(known) = kept(name) {
+        return known;
+    }
+    // The symbols searched so far, and those whose art shows each symbol.
+    let mut found: HashMap<&str, bool> = HashMap::new();
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut holding = Vec::new();
+    // The symbols still to search. What a symbol shows goes on top, also when it is listed below
+    // already, so all that a symbol shows is searched before what is listed under it.
     let mut names = vec![name];
-    while let Some(art) = names.pop() {
-        let Some(symbol) = symbols.symbol(art) else { continue };
-        let mut holds = false;
-        symbol.art.walk(&mut |c| {
-            holds |= sizes_image(c) && draws_type(symbols, c);
-            let mut show = |name: &'a str| names.extend(seen.insert(name).then_some(name));
-            match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => show(symbol),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| show(&i.symbol)),
-                _ => {}
-            }
-        });
-        if holds {
-            return true;
+    while let Some(outer) = names.pop() {
+        if found.contains_key(outer) {
+            continue;
+        }
+        found.insert(outer, false);
+        let mut shows = Vec::new();
+        if kept(outer).unwrap_or_else(|| own_art_holds(symbols, outer, wanted, &mut shows)) {
+            holding.push(outer);
+            break;
+        }
+        for inner in shows {
+            shown_in.entry(inner).or_default().push(outer);
+            names.push(inner);
         }
     }
-    false
+    // A symbol that shows one that holds the object holds it too. That takes in every symbol with some
+    // of what it shows still to search, as it led to the last one searched. The others hold none.
+    while let Some(inner) = holding.pop() {
+        holding.extend(shown_in.remove(inner).unwrap_or_default());
+        found.insert(inner, true);
+    }
+    for (name, holds) in &found {
+        symbols.measured_width(kind, name, || Some(if *holds { 1.0 } else { 0.0 }));
+    }
+    found.get(name).is_some_and(|holds| *holds)
+}
+
+/// Is `wanted` true of an object in the art of the symbol named `name`, the art of other symbols left
+/// out? When it is false, `shows` gets the name of each symbol that the instances and inline graphics
+/// in that art show, once each, in the order of the art.
+fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node) -> bool, shows: &mut Vec<&'a str>) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    let Some(symbol) = symbols.symbol(name) else { return false };
+    let mut listed = HashSet::new();
+    let held = symbol.art.try_walk(&mut |c| {
+        if wanted(c) {
+            return Break(());
+        }
+        let mut show = |name: &'a str| shows.extend(listed.insert(name).then_some(name));
+        match &c.kind {
+            NodeKind::SymbolInstance { symbol, .. } => show(symbol),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| show(&i.symbol)),
+            _ => {}
+        }
+        Continue(())
+    });
+    held.is_break()
+}
+
+/// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
+/// `wanted` accepts ([`symbol_art_holds`])?
+fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    let holds = |name: &str| symbol_art_holds(symbols, name, kind, wanted);
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => holds(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| holds(&i.symbol)),
+        _ => false,
+    }
+}
+
+/// Does `n` draw a blend, envelope or repeat, or an Intertwine group with effects, that holds a
+/// brushed stroke, in it or in the art of the symbols its instances and inline graphics show?
+/// A clip group or clipped Repeater keeps the brush art inside its clip. This check also returns
+/// false while [`crate::brush_fx::without_brush_art`] measures. The members of an Intertwine group
+/// without effects count as those of a group do.
+fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
+        return false;
+    }
+    let live = match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => true,
+        NodeKind::Intertwine { .. } => has_object_fx(n),
+        _ => false,
+    };
+    if live {
+        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let mut brushed = false;
+        n.walk(&mut |c| {
+            brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
+        });
+        return brushed;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let found = || symbols.measure_art(symbol, |art| if draws_live_brushes(symbols, art) { 1.0 } else { 0.0 });
+            symbols.measured_width("live brushes", symbol, found).is_some_and(|b| b > 0.0)
+        }
+        _ => n.children().is_some_and(|members| members.iter().any(|c| draws_live_brushes(symbols, c))),
+    }
+}
+
+/// The bounds of `n`, a live object with brushed strokes or an object whose own effects draw one
+/// ([`draws_live_brushes`]), when `work` asks for its letters: what `n` paints with each brushed
+/// stroke measured by its width, and the brush art of those strokes. `None` for other objects, and
+/// where the room that culling leaves for brush art stays: where an effect in `n` paints by the size
+/// of a box that has that room ([`sizes_image`]), around placed documents, and when some of the brush
+/// art is not made ([`made_brush_art_bounds`]).
+fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    let whole = match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
+        _ => false,
+    };
+    if !whole || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
+        return None;
+    }
+    let keeps_room = |c: &Node| sizes_image(c) || matches!(c.kind, NodeKind::PlacedDocument(_));
+    let mut kept = false;
+    n.walk(&mut |c| {
+        kept = kept || keeps_room(c) || shown_symbol_art_holds(symbols, c, "live brush room", &keeps_room);
+    });
+    if kept {
+        return None;
+    }
+    let left = std::cell::Cell::new(LIVE_BRUSHES_LEFT.get()?);
+    let art = made_brush_art_bounds(symbols, n, &left);
+    LIVE_BRUSHES_LEFT.set(Some(left.get()));
+    let art = art?;
+    // `symbols` keep the measures of symbol art they made with room for brush art.
+    let symbols = symbols.unmeasured();
+    let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
+    Some(craft_geom::union_opt(bare, art))
+}
+
+/// Is `n` drawn as crop marks, a halftone or 3D art, which are made around or from the object and not
+/// from its pieces?
+fn framed(n: &Node) -> bool {
+    effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n)
 }
 
 /// [`cull_bounds`] with room for the brush art of the members of the groups and layers in `n`, each
@@ -1725,16 +1919,17 @@ fn measured_cull_bounds_in(
     if work.letters.get() && (outline_view() || sizes_image(n)) {
         return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
     }
+    if let Some(b) = live_brush_bounds(symbols, n, after_reshape, painted_results, work) {
+        return b;
+    }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
     let member = |c: &Node| member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work);
     // The art that a group's or layer's crop marks or Vector Halftone draw holds its members. The
     // caller leaves the room for an object's own brushed strokes.
     let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results, work);
-    // Crop marks, a halftone and 3D art are made around or from the object, not from its pieces.
-    let framed = || effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n);
     if work.drawn
         && ViewItems::now().is_some()
-        && !framed()
+        && !framed(n)
         && let Some(b) = pieces_without_view_items(symbols, n, &member)
     {
         return b.map(|b| with_own_raster_reach(symbols, n, b));
@@ -1841,7 +2036,7 @@ fn measured_cull_bounds_in(
         NodeKind::SymbolInstance { symbol, xf }
             if painted_results
                 && symbols.symbol(symbol).is_some_and(|s| {
-                    (work.letters.get() && draws_type(symbols, n))
+                    (work.letters.get() && (draws_type(symbols, n) || draws_live_brushes(symbols, n)))
                         || crate::node_checks::holds_pathfinder(&s.art)
                         || crate::node_checks::holds_instance(&s.art)
                         || crate::node_checks::holds_placed_document(&s.art)
@@ -1980,7 +2175,7 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
-        if vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
+        if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
             let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
@@ -2163,7 +2358,8 @@ fn placed_fallback_bounds(
     let Some(read) = vectorcraft_doc::placed_document::read_cached(&prepared) else { return fallback() };
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
     let letters = work.letters.get();
-    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters };
+    let bare = crate::brush_fx::leaves_brush_art_out();
+    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters, bare };
     let cached = work.placed.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, &read)).map(|entry| entry.bounds);
     let extent = cached.unwrap_or_else(|| {
         work.depth.set(depth + 1);
@@ -2205,6 +2401,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
                 after_reshape,
                 brush,
                 letters: work.letters.get(),
+                bare: crate::brush_fx::leaves_brush_art_out(),
             };
             let cached = work.symbols.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, source)).map(|entry| entry.bounds);
             cached.unwrap_or_else(|| {
@@ -3901,6 +4098,172 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    /// While brush art is left out, a brushed line beside type is measured as the same line without a
+    /// brush.
+    #[test]
+    fn letters_bounds_measures_only_stroke_width_without_brush_art() {
+        use vectorcraft_color::{Color, Paint};
+
+        let doc = Document::new(200.0, 100.0);
+        let symbols = doc.symbol_boxes();
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut line = Node::path(NodeId(1), shapes::line(craft_geom::Point::new(150.0, 40.0), craft_geom::Point::new(150.0, 60.0)), look);
+        let text = Arc::new(stroked_type(2, "A"));
+        let measure = |line| {
+            let n = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![text.clone(), Arc::new(line)] });
+            let work = OutputWork::measuring(true);
+            work.letters.set(true);
+            crate::brush_fx::without_brush_art(|| letters_bounds(&symbols, &n, true, false, &work)).flatten().unwrap()
+        };
+        let plain = measure(line.clone());
+        line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        assert_eq!(measure(line), plain);
+    }
+
+    /// A square, object `id`.
+    fn plain_square(id: u64) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    }
+
+    fn instance_of(id: u64, symbol: &str) -> Node {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// Type whose inline graphic shows the symbol named `symbol`.
+    fn type_showing(id: u64, symbol: &str) -> Node {
+        use vectorcraft_doc::{InlineArt, TextRun};
+        let mut n = stroked_type(id, "A");
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let style = t.runs[0].style.clone();
+        t.runs.push(TextRun::inline(InlineArt::new(symbol), style));
+        n
+    }
+
+    /// Adds the symbol named `name`, whose art is a group of `members`.
+    fn add_symbol(doc: &mut Document, name: &str, members: Vec<Node>) {
+        let art = Arc::new(Node::group(NodeId(900), members.into_iter().map(Arc::new).collect()));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+    }
+
+    /// Ten symbols show one symbol of 20 squares, five of them as an inline graphic. Searching them all
+    /// looks at the group and the object in each of the ten, and once at the group and the 20 squares,
+    /// both when no object is what is searched for and when the last square is.
+    #[test]
+    fn a_symbol_that_many_symbols_show_is_searched_once() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Shared", (1..=20).map(plain_square).collect());
+        let names: Vec<String> = (0..10).map(|i| format!("Outer {i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let member = if i % 2 == 0 { instance_of(100, "Shared") } else { type_showing(100, "Shared") };
+            add_symbol(&mut doc, name, vec![member]);
+        }
+        for (id, held) in [(999, false), (20, true)] {
+            let symbols = doc.symbol_boxes();
+            let looked = std::cell::Cell::new(0);
+            let wanted = |n: &Node| {
+                looked.set(looked.get() + 1);
+                n.id == NodeId(id)
+            };
+            for name in &names {
+                assert_eq!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), held, "{name}, object {id}");
+            }
+            assert_eq!(looked.get(), 41, "object {id}: 2 objects in each of 10 symbols, and 21 in the one they show");
+        }
+    }
+
+    /// `Loop` shows `Found` and `Other`, `Other` shows `Loop`, and only `Found` has the object searched
+    /// for. Every one of them holds it, whichever is asked about first, and each is searched once.
+    /// `Bare`, which shows itself and a symbol the document does not have, does not hold it.
+    #[test]
+    fn symbols_that_hold_each_other_keep_the_right_answers_in_any_order() {
+        let mut doc = Document::new(200.0, 200.0);
+        // The search looks at the last symbol that art shows first: at "Other" before "Found".
+        add_symbol(&mut doc, "Loop", vec![instance_of(1, "Found"), instance_of(2, "Other")]);
+        add_symbol(&mut doc, "Other", vec![instance_of(3, "Loop")]);
+        add_symbol(&mut doc, "Found", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Bare", vec![instance_of(5, "Bare"), instance_of(6, "Missing")]);
+        for order in [["Loop", "Other", "Found"], ["Other", "Loop", "Found"], ["Found", "Other", "Loop"], ["Other", "Found", "Loop"]] {
+            let symbols = doc.symbol_boxes();
+            let looked = std::cell::Cell::new(0);
+            let wanted = |n: &Node| {
+                looked.set(looked.get() + 1);
+                n.id == NodeId(4)
+            };
+            let holds = |name: &str| shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted);
+            for name in order {
+                assert!(holds(name), "{name} in {order:?}");
+            }
+            assert_eq!(looked.get(), 7, "{order:?}: 3 objects in Loop, 2 in Other and 2 in Found");
+            assert!(!holds("Bare"));
+            assert_eq!(looked.get(), 10, "{order:?}: 3 objects in Bare");
+        }
+    }
+
+    /// `Top` shows `Above`, `Found` and `Past`. The search looks at `Past`, ends at `Found`, which has the
+    /// object, and leaves `Above` for a search that asks about it. The answer about `Past` is kept. The
+    /// square after the object in `Found` is never looked at.
+    #[test]
+    fn a_symbol_search_ends_at_the_object_and_keeps_what_it_learned() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Top", vec![instance_of(101, "Above"), instance_of(102, "Found"), instance_of(103, "Past")]);
+        add_symbol(&mut doc, "Above", (1..=20).map(plain_square).collect());
+        add_symbol(&mut doc, "Found", vec![plain_square(21), plain_square(23)]);
+        add_symbol(&mut doc, "Past", vec![plain_square(22)]);
+        let symbols = doc.symbol_boxes();
+        let looked = std::cell::Cell::new(0);
+        let wanted = |n: &Node| {
+            looked.set(looked.get() + 1);
+            n.id == NodeId(21)
+        };
+        for (name, held, count) in [("Top", true, 8), ("Past", false, 8), ("Found", true, 8), ("Above", false, 29)] {
+            assert_eq!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), held, "{name}");
+            assert_eq!(looked.get(), count, "after {name}");
+        }
+    }
+
+    /// `Top` shows `Hidden`, `Found` and `Past`, and `Past` shows `Hidden` too. `Hidden` and `Found` have
+    /// the object. The search looks at `Past` first, then at the `Hidden` that `Past` shows, and ends
+    /// there, before `Found`. The answer kept about `Past` is that it holds the object.
+    #[test]
+    fn a_symbol_listed_twice_is_searched_before_the_answer_of_the_symbol_that_shows_it_is_kept() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Top", vec![instance_of(1, "Hidden"), instance_of(2, "Found"), instance_of(3, "Past")]);
+        add_symbol(&mut doc, "Hidden", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Found", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Past", vec![instance_of(5, "Hidden")]);
+        let symbols = doc.symbol_boxes();
+        let looked = std::cell::Cell::new(0);
+        let wanted = |n: &Node| {
+            looked.set(looked.get() + 1);
+            n.id == NodeId(4)
+        };
+        for (name, count) in [("Top", 8), ("Past", 8), ("Hidden", 8), ("Found", 10)] {
+            assert!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), "{name}");
+            assert_eq!(looked.get(), count, "after {name}");
+        }
+    }
+
+    /// The search for type whose image is sized by its box keeps the answers of the symbols it reaches,
+    /// apart from those of the other searches.
+    #[test]
+    fn the_search_for_a_sized_image_keeps_the_answers_of_nested_symbols() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut rasterized = stroked_type(1, "A");
+        rasterized.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        add_symbol(&mut doc, "Rasterized", vec![rasterized]);
+        add_symbol(&mut doc, "Square", vec![plain_square(2)]);
+        // The search looks at the last symbol that art shows first: at "Square" before "Rasterized".
+        add_symbol(&mut doc, "Holder", vec![type_showing(3, "Rasterized"), instance_of(4, "Square")]);
+        let symbols = doc.symbol_boxes();
+        assert!(holds_sized_image(&symbols, "Holder"));
+        // What is not kept yet is `None`.
+        let kept = |kind, name| symbols.measured_width(kind, name, || None);
+        assert_eq!(kept("sized image", "Holder"), Some(1.0));
+        assert_eq!(kept("sized image", "Rasterized"), Some(1.0));
+        assert_eq!(kept("sized image", "Square"), Some(0.0));
+        assert_eq!(kept("live brush room", "Rasterized"), None);
+    }
 
     /// A hard drop shadow `x` pt to the right.
     fn shadow(x: f64) -> Effect {

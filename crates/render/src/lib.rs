@@ -79,6 +79,10 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 /// what the art read from outside the object (`None`: nothing), with its warnings.
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 
+/// A layer ([`Renderer::pass_pieces`]), the bounds of the painted objects in its evaluated art, and the
+/// brush art made to measure them.
+pub(crate) type LayerPieces = (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes);
+
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
@@ -389,11 +393,12 @@ pub struct Renderer {
     measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
-    /// let go when a frame ends.
-    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
+    /// let go when a frame ends. Each is kept with the brush art its measure made.
+    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
-    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends. Each is
+    /// kept with the brush art its measure made.
+    pub(crate) pass_pieces: PtrMap<usize, LayerPieces>,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,

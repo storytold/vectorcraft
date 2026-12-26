@@ -2061,6 +2061,12 @@ impl<'a> SymbolBoxes<'a> {
         w
     }
 
+    /// The width these boxes keep for the symbol named `name` and `kind` ([`Self::measured_width`]), or
+    /// `None` when it has not been measured.
+    pub fn kept_width(&self, kind: &'static str, name: &str) -> Option<Option<f64>> {
+        self.widths.borrow().get(&(kind, name.to_string())).copied()
+    }
+
     /// How far the visual box of instance `inst` of the symbol named `name` grows in boxes made by
     /// [`Self::with_brush_art`]: `16 × max(w, 1) + 8` for the widest brushed stroke `w` it draws
     /// ([`Self::instance_brush_width`]).
