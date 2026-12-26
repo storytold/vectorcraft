@@ -535,7 +535,7 @@ fn export_held_inner(
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
-    let symbol_cuts =crate::symbol_guides::cuts(doc);
+    let symbol_cuts = crate::symbol_guides::cuts(doc);
     let unbaked_on_path = writer::unbaked_on_path(doc);
     let hidden_moved = moved_from_hidden(doc);
     // The symbol instances, before baking makes art of those with live effects.
