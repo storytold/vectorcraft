@@ -502,18 +502,44 @@ fn selecting_a_group_again_charges_the_picked_paths_it_checks() {
     assert!(error.contains("passed more data"), "{error}");
 }
 
+/// Type on an open path of `points` points.
+fn path_type(s: &mut Session, points: usize) -> u64 {
+    let anchors: Vec<Value> = (0..points).map(|i| json!({"x": 10 + i, "y": 50 + i % 2})).collect();
+    let path = s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap()["id"].as_u64().unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Path"})).unwrap();
+    made["id"].as_u64().unwrap()
+}
+
+/// A run keeps the type path it read last, so reading two of them in turn measures each again and
+/// is charged for its points.
+#[test]
+fn type_paths_read_in_turn_are_charged_by_their_points() {
+    let read = |points: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        path_type(&mut s, points);
+        path_type(&mut s, points);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let source = "var f = app.activeDocument.textFrames, p = f[0].textPath, q = f[1].textPath;\
+            for (var i = 0; i < 50; i++) { p.closed; q.closed; }";
+        let r = run(&mut s, source);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    read(2).unwrap();
+    let e = read(400).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// `selectedPathPoints` of a type path counts each point it gives toward the data a run may read.
 #[test]
 fn selected_path_points_are_charged_by_their_number() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    let anchors: Vec<Value> = (0..200).map(|i| json!({"x": 10 + i, "y": 50 + i % 2})).collect();
-    let path = s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap()["id"].as_u64().unwrap();
-    let made = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Path"})).unwrap();
-    let id = made["id"].as_u64().unwrap();
+    let id = path_type(&mut s, 400);
     let mut read = |command: &str, params: Value| {
         s.execute(command, &params).unwrap();
-        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 14)));
         let r = run(&mut s, "var p = app.activeDocument.textFrames[0].textPath; for (var i = 0; i < 50; i++) p.selectedPathPoints;");
         crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
         r

@@ -38,12 +38,13 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect};
 use serde_json::json;
-use vectorcraft_doc::Node;
+use vectorcraft_doc::{Node, TextKind};
 use vectorcraft_js::{Data, HostError, HostMember, MemberInfo, host_ref};
 
 use super::super::{
     Answer, BLEND_MODES, Coords, Described, Frame, Host, Item, Link, MAX_SIZE, STALE_ITEM, arg, boolean, class_text, command, coordinate, frame, get,
-    handle_of, later, named, node_of, num, number, on_doc, pair, point, point_get, point_method, point_property, property, returns, typed, with_doc,
+    handle_of, later, list_charge, named, node_of, num, number, on_doc, pair, point, point_get, point_method, point_property, property, returns,
+    typed, with_doc,
 };
 use super::{edit_points_keeping, held_selected, node_arc, path_class, read_path};
 use crate::{DocState, NodeId, NodeKind};
@@ -69,13 +70,18 @@ pub(super) fn type_outline(n: &Node) -> Option<PathData> {
 }
 
 /// [`type_outline`] of the type `id`. The last one is kept while the type's node is the same one, so
-/// a loop over the points of a path measures it once.
+/// a loop over the points of a path measures it once. Measuring it is charged for its points.
 pub(super) fn outline(h: &Host, st: &DocState, id: NodeId) -> Result<Rc<PathData>, HostError> {
     let node = node_arc(&st.doc, id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     if let Some((kept, path)) = &*h.dom.text_outline.borrow()
         && Arc::ptr_eq(kept, node)
     {
         return Ok(path.clone());
+    }
+    if let NodeKind::Text(t) = &node.kind
+        && let TextKind::Area { frame: path } | TextKind::OnPath { path, .. } = &t.kind
+    {
+        h.charge_call(list_charge(path.anchors().count()))?;
     }
     let path = type_outline(node).ok_or_else(|| {
         let why = if node.extras().perspective.is_some() { IN_PERSPECTIVE } else { STALE_ITEM };
