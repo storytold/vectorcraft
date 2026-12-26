@@ -1165,11 +1165,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let mut setting_notes = bitmap_notes;
     let transparency_warning = if !bitmap {
         let selected = select_print_layers(doc, set.print_layers);
+        let flatten = FlattenOptions::default();
         let transparent = images_flattened
-            || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
-            || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
-            || brush_art_shows_transparency(&selected, &FlattenOptions::default());
+            || selected.layers.iter().any(|l| flatten.shows_transparency(&selected, l))
+            || placed_art_shows_transparency(&selected, &flatten)
+            || symbol_art_shows_transparency(&selected, &flatten)
+            || brush_art_shows_transparency(&selected, &flatten);
         transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
     } else {
         None

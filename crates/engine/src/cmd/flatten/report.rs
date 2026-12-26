@@ -1,19 +1,21 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use vectorcraft_doc::Selection;
+use vectorcraft_brush::BrushLookup;
+use vectorcraft_doc::{Selection, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::analysis::painted;
+use super::analysis::{has_effects, painted};
 use super::apply::{
-    Plan, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, opaque,
-    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers, stroked,
+    Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, holds_visible_objects, knocks_out_nothing,
+    needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
+    see_through_clip_layers, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
 use super::{
-    Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, effects,
-    isolated_doc, json, roots_of, shape_node, str_param, targets,
+    Appearance, Arc, Color, Deserialize, Document, Knockout, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad,
+    effects, isolated_doc, json, roots_of, shape_node, str_param, targets,
 };
 use crate::cmd::edit::outermost;
 use crate::cmd::patterncmds::RepeatExpansion;
@@ -128,13 +130,154 @@ fn paints(d: &Document, n: &Node) -> bool {
     painted(n).is_some() && d.symbol_boxes().holds_art(n, &mut std::collections::HashMap::new())
 }
 
+/// Whether `n` holds visible art, including blend steps made from hidden keys or guides and regions made by visible clipping containers.
+fn holds_painted_art<'a>(n: &'a Node, symbols: &SymbolBoxes<'a>, known: &mut HashMap<&'a str, bool>) -> bool {
+    fn holds_visible_clip(n: &Node) -> bool {
+        n.visible && (n.clips() || n.children().into_iter().flatten().any(|c| holds_visible_clip(c)))
+    }
+
+    (holds_visible_objects(n) || holds_visible_clip(n)) && symbols.holds_art(n, known)
+}
+
+/// Moves the art of each layer of `art` with a look that EPS and print output flatten in a group
+/// ([`flattens_own_look`]) into such groups, those of objects that do not overlap apart: a layer whose
+/// Isolate Blending or Knockout Group can change how its art looks, and one with effects that only
+/// reshape it. The art of a layer moves too when `o` drops the overprint of a fill or stroke of the
+/// layer itself that paints. A layer with transparency of its own ([`composites`]) stays as it is, and so
+/// does one without a targeted object unless it has a targeted clipping path and loses an overprint
+/// of its own. Knockout Group that does not change the art of its layer is turned off. In `targets`,
+/// the groups take the place of the objects in them. → those groups.
+fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &FlattenOptions) -> HashMap<NodeId, LayerGroup> {
+    let brushes = BrushLookup::default();
+    let mut objects: HashSet<NodeId> = targets.roots.iter().copied().collect();
+    // The layers whose art moves into groups, by position: a group with a random effect takes the id of
+    // its layer.
+    let mut moved: HashMap<usize, NodeId> = HashMap::new();
+    for i in 0..art.layers.len() {
+        let layer = &art.layers[i];
+        if composites(layer) {
+            continue;
+        }
+        let drops_overprint = !o.preserve_overprints
+            && layer.visible
+            && !layer.is_template()
+            && layer.appearance.items.iter().any(|i| i.overprint() && effects::paints(i))
+            && holds_painted_art(layer, &art.symbol_boxes(), &mut HashMap::new());
+        if !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
+            let clip = layer.children().and_then(|c| c.first());
+            let Some(clip) = clip.filter(|_| drops_overprint && targets.clip_layers.contains(&layer.id) && paints(art, layer)) else {
+                continue;
+            };
+            // The clipping path stands for the group that carries the layer's paint.
+            objects.insert(clip.id);
+            targets.roots.push(clip.id);
+        }
+        let (moves, idle) = (drops_overprint || flattens_own_look(layer, o, true), knocks_out_nothing(layer));
+        if !moves && !idle {
+            continue;
+        }
+        let mut layer = layer.clone();
+        let l = Arc::make_mut(&mut layer);
+        if idle {
+            l.knockout = Knockout::Off;
+        }
+        let d = art.to_mut();
+        if moves {
+            moved.insert(i, l.id);
+            normalize_own_transparency(d, l, o, &brushes, true);
+        }
+        d.layers[i] = layer;
+    }
+    let mut groups: HashMap<NodeId, LayerGroup> = HashMap::new();
+    if moved.is_empty() {
+        return groups;
+    }
+    // The clipping path of such a layer clips in the group.
+    let moved_layers: HashSet<_> = moved.values().copied().collect();
+    targets.clip_layers.retain(|id| !moved_layers.contains(id));
+    let mut paths = art.index_paths(objects.iter().copied());
+    let mut roots = vec![];
+    let symbols = art.symbol_boxes();
+    let mut known = HashMap::new();
+    let mut group_paints = HashMap::new();
+    for id in std::mem::take(&mut targets.roots) {
+        let holder = paths.get(&id).filter(|p| p.len() > 2).and_then(|p| {
+            let layer = *moved.get(&p[0])?;
+            Some((layer, art.layers[p[0]].children()?.get(p[1])?, vec![p[0], p[1]]))
+        });
+        // A group that paints nothing leaves its members as individual targets.
+        let Some((layer, g, path)) =
+            holder.filter(|(_, g, _)| *group_paints.entry(g.id).or_insert_with(|| holds_painted_art(g, &symbols, &mut known)))
+        else {
+            roots.push(id);
+            continue;
+        };
+        let group = groups.entry(g.id).or_insert_with(|| {
+            roots.push(g.id);
+            paths.insert(g.id, path);
+            let whole = g.clips() || (!o.preserve_overprints && overprints(g));
+            let only_member = if whole {
+                None
+            } else {
+                let mut members = g.children().into_iter().flatten().filter(|c| !c.is_guide()).map(|c| c.id);
+                members.next().filter(|id| members.next().is_none() && objects.contains(id))
+            };
+            LayerGroup { layer, only_member, objects: vec![] }
+        });
+        group.objects.push(id);
+    }
+    roots.sort_by_cached_key(|id| paths.get(id).cloned());
+    targets.roots = roots;
+    groups
+}
+
+/// A group of [`group_layer_looks`].
+pub(super) struct LayerGroup {
+    /// The layer of the live document whose look it has.
+    layer: NodeId,
+    /// The ID of the group's only non-guide child, if that child is flattened, the group has
+    /// no clipping path, and its overprints are preserved or absent. Otherwise the group is reported
+    /// under the layer's ID.
+    only_member: Option<NodeId>,
+    /// The objects in it that are flattened, in paint order.
+    pub(super) objects: Vec<NodeId>,
+}
+
+/// What a report on the whole of `doc` with `o` flattens, as EPS and print output do → the objects, the
+/// groups of [`group_layer_looks`] among them, and the document that holds them: `doc` without its
+/// template layers, with the fills hidden by Don't Fill Open Paths removed before grouping, and
+/// with the art of layers in those groups.
+fn whole_document<'a>(doc: &'a Document, o: &FlattenOptions) -> (Targets, HashMap<NodeId, LayerGroup>, Cow<'a, Document>) {
+    let mut art = doc.without_template_layers();
+    // The template layers in `art` are hidden, so they keep no clipping layer from flattening.
+    let mut targets = document_targets(&art);
+    if matches!(art, Cow::Owned(_)) {
+        // A layer, group, live object or symbol instance whose art is all in template layers
+        // has nothing left to flatten.
+        let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
+        let (mut held, mut left) = (HashMap::new(), HashMap::new());
+        targets.roots.retain(|&id| {
+            art.node(id).is_some_and(|n| after.holds_art(n, &mut left)) || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held))
+        });
+    }
+    let drawn = match art.with_open_fills_hidden() {
+        Cow::Owned(drawn) => Some(drawn),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(drawn) = drawn {
+        art = Cow::Owned(drawn);
+    }
+    let groups = group_layer_looks(&mut art, &mut targets, o);
+    (targets, groups, art)
+}
+
 /// What a report on the whole of `d` flattens, in paint order: the objects and sublayers directly
 /// in its layers, each sublayer one object, and each layer with transparency of its own as one
-/// object, as a PDF file without transparency flattens them. Hidden and locked ones and clipping
-/// paths are left out.
+/// object. Hidden and locked ones, clipping paths and layers at 0% opacity are left out.
 fn document_targets(d: &Document) -> Targets {
     let mut roots = vec![];
-    for l in &d.layers {
+    // The art of a layer at 0% opacity does not draw, and EPS and print output do not flatten it.
+    for l in d.layers.iter().filter(|l| l.opacity > 0.0) {
         if !l.is_template() && composites(l) && paints(d, l) {
             roots.push(l.id);
         } else {
@@ -297,12 +440,15 @@ impl Overprints {
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
     /// The document the report was made from, when it is not the live one: without its template
-    /// layers, with selected Repeat source copies placed, or with the art of clipping layers in the
-    /// clip groups of `clip_groups`.
+    /// layers, without fills hidden by Don't Fill Open Paths, with selected Repeat source copies
+    /// placed, or with the art of layers in the groups of `layer_groups`.
     prepared: Option<Document>,
-    /// The clip groups of the scratch document that hold the art of a clipping layer, each with that
-    /// layer ([`group_clip_layers`]).
-    clip_groups: Vec<(NodeId, NodeId)>,
+    /// The groups of the scratch document that hold art of a layer ([`group_clip_layers`],
+    /// [`group_layer_looks`]), each with that layer of the live document.
+    layer_groups: HashMap<NodeId, NodeId>,
+    /// The entries in `layer_groups` that are reported under their only member's ID, mapped to that ID
+    /// ([`LayerGroup::only_member`]).
+    only_members: HashMap<NodeId, NodeId>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
     /// Top-level objects flattening changes: the overlapping groups with transparency, and those
@@ -366,17 +512,28 @@ impl FlattenReport {
         let art = self.prepared.as_ref().unwrap_or(doc);
         let symbols = art.symbol_boxes();
         let ids = self.objects(h);
-        let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
+        // A pattern of the group itself is the layer's, also when the group counts as its only member.
+        let member = |id: NodeId| self.only_members.get(&id).filter(|_| h != Highlight::ExpandedPatterns);
+        let shown_as = |id: NodeId| member(id).or_else(|| self.layer_groups.get(&id)).copied().unwrap_or(id);
+        let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().map(|id| shown_as(*id))));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
         // An object that holds other art too is measured without its symbol instances that draw nothing.
         let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
         art.empty_artless_objects(&mut drawn);
+        // The effects of a layer that only reshape its art can move it: its groups are measured where
+        // the canvas draws them.
+        let measure = |n: &Node| {
+            if self.layer_groups.contains_key(&n.id) && has_effects(n) && !composites(n) {
+                vectorcraft_render::drawn_bounds_with(&symbols, n)
+            } else {
+                n.visual_bounds_with(&symbols)
+            }
+        };
         let objects = drawn.iter().filter_map(|n| {
-            let bounds = rect(n.visual_bounds_with(&symbols).or_else(|| art.node(n.id)?.visual_bounds_with(&symbols))?);
-            Some(if let Some((_, layer)) = self.clip_groups.iter().find(|(group, _)| *group == n.id) {
-                json!({"id": layer.0, "bounds": bounds})
-            } else if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&n.id)) {
-                json!({"id": n.id.0, "bounds": bounds})
+            let bounds = rect(measure(n).or_else(|| measure(art.node(n.id)?))?);
+            let id = shown_as(n.id);
+            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&id)) {
+                json!({"id": id.0, "bounds": bounds})
             } else {
                 json!({"bounds": bounds})
             })
@@ -414,32 +571,50 @@ impl FlattenReport {
 /// Fails where flattening them would fail to outline art, also art without transparency that the
 /// outline options change.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
-    let changed = |plan: Plan, d: &Document| if o.in_layers { plan.with_art_of_kept_layers(d, o) } else { plan };
+    report_with_groups(doc, roots, &HashMap::new(), o)
+}
+
+/// [`report`] where the objects in each of `groups` ([`group_layer_looks`]) that has nothing to flatten
+/// count one by one ([`Plan::with_objects_of_kept_groups`]).
+fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
+    let changed = |plan: Plan, d: &Document| -> Result<Plan> {
+        if o.in_layers {
+            Ok(plan.with_art_of_kept_layers(d, o))
+        } else if groups.is_empty() {
+            Ok(plan)
+        } else {
+            plan.with_objects_of_kept_groups(d, o, groups)
+        }
+    };
     let mut placed = HashSet::new();
     let mut expansion = RepeatExpansion::new(&mut placed);
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
         let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result =
-            report_with_plan(&prepared, o, &mut expansion, || Ok(changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared)))?;
+        let mut result = report_with_plan(&prepared, o, &mut expansion, || changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared))?;
         result.prepared = Some(prepared);
         return Ok(result);
     }
-    report_with_plan(doc, o, &mut expansion, || Ok(changed(plan(doc, roots, o, false, None)?, doc)))
+    report_with_plan(doc, o, &mut expansion, || changed(plan(doc, roots, o, false, None)?, doc))
 }
 
-/// What flattening `targets` of `doc` with `o` would do. Fails as [`report`] does.
-fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Result<FlattenReport> {
+/// What flattening `targets` of `doc`, with `groups` ([`group_layer_looks`]) among them, with `o` would
+/// do. Fails as [`report`] does.
+fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
     let layers = see_through_clip_layers(doc, &targets.clip_layers, o)?;
-    if layers.is_empty() {
-        return report(doc, &targets.roots, o);
-    }
-    let mut prepared = doc.clone();
-    let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
-    let o = FlattenOptions { clip_layer_groups: clip_groups.iter().map(|(group, _)| *group).collect(), ..o.clone() };
-    let mut r = report(&prepared, &roots, &o)?;
-    r.prepared.get_or_insert(prepared);
-    r.clip_groups = clip_groups;
+    let mut r = if layers.is_empty() {
+        report_with_groups(doc, &targets.roots, groups, o)?
+    } else {
+        let mut prepared = doc.clone();
+        let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
+        let o = FlattenOptions { clip_layer_groups: clip_groups.iter().map(|(group, _)| *group).collect(), ..o.clone() };
+        let mut r = report_with_groups(&prepared, &roots, groups, &o)?;
+        r.prepared.get_or_insert(prepared);
+        r.layer_groups.extend(clip_groups);
+        r
+    };
+    r.layer_groups.extend(groups.iter().map(|(id, g)| (*id, g.layer)));
+    r.only_members = groups.iter().filter_map(|(id, g)| g.only_member.map(|member| (*id, member))).collect();
     Ok(r)
 }
 
@@ -547,39 +722,32 @@ impl Session {
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
-        let (targets, art) = if o.in_layers {
-            (target_roots(self, p)?, Cow::Borrowed(doc))
-        } else {
-            let art = doc.without_template_layers();
-            // The template layers in `art` are hidden, so they keep no clipping layer from flattening.
-            let mut targets = document_targets(&art);
-            if matches!(art, Cow::Owned(_)) {
-                // A layer, group, live object or symbol instance whose art is all in template layers
-                // has nothing left to flatten.
-                let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
-                let (mut held, mut left) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-                targets.roots.retain(|&id| {
-                    art.node(id).is_some_and(|n| after.holds_art(n, &mut left)) || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held))
-                });
+        let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
+            let (targets, groups, art) = match o.in_layers {
+                true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
+                false => whole_document(doc, &o),
+            };
+            let mut r = report_targets(&art, targets, &groups, &o)?;
+            // The highlight and its bounds leave out the template layers too.
+            if let Cow::Owned(art) = art {
+                r.prepared.get_or_insert(art);
             }
-            (targets, art)
-        };
-        let mut r = with_trim_inner_lobes(trim, || report_targets(&art, targets, &o))?;
-        // The highlight and its bounds leave out the template layers too.
-        if let Cow::Owned(art) = art {
-            r.prepared.get_or_insert(art);
-        }
+            Ok(r)
+        })?;
         Ok((o, r))
     }
 }
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "flattener.preview";
     let h = match str_param(p, "highlight") {
-        Some(v) => Highlight::parse(v).ok_or_else(|| bad("flattener.preview", format!("unknown highlight `{v}`")))?,
+        Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
     let (o, r) = s.flattener_report(p)?;
-    let mut out = r.to_json(&s.doc()?.doc, h);
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let doc = &s.doc()?.doc;
+    let mut out = with_trim_inner_lobes(trim, || r.to_json(doc, h));
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     Ok(out)
 }
