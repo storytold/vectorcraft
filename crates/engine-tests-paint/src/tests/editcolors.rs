@@ -482,10 +482,10 @@ fn a_cmyk_color_saturates_and_inverts_through_the_document_profile() {
         let mut s = session();
         let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
         let numbers = json!({"c": 20, "m": 50, "y": 30, "k": 10});
-        s.execute("swatch.new", &json!({"name": "Rose", "color": numbers, "spot": true})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Spot Ink", "color": numbers, "spot": true})).unwrap();
         let plain = rect(&mut s, numbers);
         let spot = rect(&mut s, json!("#000000"));
-        s.execute("paint.setFill", &json!({"ids": [spot.0], "swatch": "Rose"})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [spot.0], "swatch": "Spot Ink"})).unwrap();
         let black = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 75}));
         s.execute("select.set", &json!({"ids": [plain.0, spot.0, black.0]})).unwrap();
         let paint = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().clone();
