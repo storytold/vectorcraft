@@ -26,6 +26,7 @@ use craft_geom::{Affine, ArcPath, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
+use crate::gradients::GivenGradients;
 use crate::objects::{MAX_COORD, MAX_OBJECTS, OutObject, declined, out_err, printable};
 use crate::{Error, Kind, Limits, OutputKind, Plugin, Result, registry};
 
@@ -508,7 +509,9 @@ fn decode_type(v: &Value, at: &str, anchors: &mut usize) -> Result<OutType> {
     let fill = match o.get("fill") {
         None => None,
         Some(f) => {
-            let paint = crate::objects::decode_paint(f, &format!("{at}.fill"))?;
+            let at_fill = format!("{at}.fill");
+            let mut paint = crate::objects::decode_paint(f, &at_fill)?;
+            GivenGradients::default().admit(&mut paint, &at_fill)?;
             if matches!(paint, Paint::Pattern { .. }) {
                 return Err(out_err(at, "a type fill must be a color or a gradient"));
             }
@@ -969,6 +972,13 @@ mod tests {
             (Box::new(|v: &mut Value| v["objects"][0]["kind"] = json!("area")), "unknown field `kind`"),
             (Box::new(|v: &mut Value| v["objects"][0]["text"] = json!("a\u{7}b")), "control characters"),
             (Box::new(|v: &mut Value| v["objects"][0]["fill"] = json!({"type": "pattern", "pattern": "p"})), "objects[0]"),
+            (
+                Box::new(|v: &mut Value| {
+                    let gradient = json!({"kind": "Contour", "stops": [{"offset": 0, "color": {"model": "gray", "k": 0}}]});
+                    v["objects"][0]["fill"] = json!({"type": "gradient", "gradient": gradient, "contour": {"distance": 0, "direction": "inward"}});
+                }),
+                "objects[0].fill.contour.distance",
+            ),
             (Box::new(|v: &mut Value| v["objects"][0]["transform"] = json!([0, 0, 0, 0, 0, 0])), "six finite numbers"),
             (Box::new(|v: &mut Value| v["layers"][0]["name"] = json!("Art\u{202E}txt")), "text direction characters"),
             (Box::new(|v: &mut Value| v["artboards"][0]["name"] = json!("A\u{0}")), "text direction characters"),

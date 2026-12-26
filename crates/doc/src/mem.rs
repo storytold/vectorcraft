@@ -101,7 +101,9 @@ impl Document {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
         n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
-        let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
+        let styles = |s: &Vec<TextStyleDef>| {
+            vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum::<usize>()
+        };
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
         n += shared(&self.composite_fonts, &newer.composite_fonts, |c| {
@@ -270,6 +272,18 @@ impl Walk<'_> {
     }
 }
 
+impl Node {
+    /// Roughly how many bytes of heap this object and its descendants hold, whether or not another
+    /// object shares them, without the art of opacity masks: what keeping art made of an object costs
+    /// at most (see the [module docs](self)).
+    pub fn held_bytes(&self) -> usize {
+        let mut counted = HashSet::new();
+        let mut bytes = 0usize;
+        self.walk(&mut |n| bytes = bytes.saturating_add(node_bytes(n, None, &mut counted)));
+        bytes
+    }
+}
+
 /// One node's own heap: the node, and what it owns besides its children and mask art (counted
 /// as nodes of their own). Its appearance counts unless `other`, its other version, shares it, or
 /// another node of the same side shares it and was counted already (its address is in `counted`).
@@ -286,7 +300,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         b += ALLOC + size_of::<NodeExtras>();
         b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
         b += e.attrs.as_deref().map_or(0, attrs_bytes);
-        b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize);
+        b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize) + boxed(&e.placed_around);
         b += e
             .color_mask
             .as_deref()
@@ -505,6 +519,19 @@ mod tests {
         }
     }
 
+    /// What a node holds counts the anchors and the effect params of all of its members.
+    #[test]
+    fn held_bytes_count_the_members_with_their_effects() {
+        let doc = doc_with_rects(2);
+        let [a, b] = [0, 1].map(|i| doc.layers[0].children().unwrap()[i].clone());
+        let both = Node::group(a.id, vec![a.clone(), b.clone()]).held_bytes();
+        assert!(a.held_bytes() >= size_of::<Node>() + 4 * size_of::<Anchor>());
+        assert!(both > a.held_bytes() + b.held_bytes());
+        let mut filtered = Node::clone(&b);
+        filtered.appearance.effects.push(Effect { id: "svg".into(), params: serde_json::json!({"xml": "x".repeat(1 << 20)}), visible: true });
+        assert!(Node::group(a.id, vec![a, Arc::new(filtered)]).held_bytes() >= both + (1 << 20));
+    }
+
     #[test]
     fn an_unchanged_copy_keeps_nothing_of_its_own() {
         let d = doc_with_rects(10);
@@ -559,7 +586,10 @@ mod tests {
             }
         }
         let per = before.retained_bytes(&after) / n;
-        assert!((400..1200).contains(&per), "{per} bytes per moved rectangle");
+        assert!(per >= 400, "{per} bytes per moved rectangle");
+        // The node, its subpath and its four anchors, and what the allocations around them add.
+        let most = 2 * (size_of::<Node>() + size_of::<SubPath>() + 4 * size_of::<Anchor>());
+        assert!(per < most, "{per} bytes per moved rectangle, at most {most}");
     }
 
     /// An object's attributes count with their text: a version of a rectangle with a long tag and
@@ -588,8 +618,12 @@ mod tests {
         let kids = std::mem::take(layer.children_mut().unwrap());
         layer.children_mut().unwrap().push(Arc::new(Node::group(gid, kids)));
         assert_eq!(ids.len(), 100);
-        let bytes = before.retained_bytes(&after);
-        assert!(bytes < 8192, "only the old layer and its child list: {bytes}");
+        assert_eq!(before.retained_bytes(&after), with_its_layer(&before, &after), "only the old layer and its child list");
+    }
+
+    /// What `before` keeps when only its first layer and that layer's child list are its own.
+    fn with_its_layer(before: &Document, after: &Document) -> usize {
+        before.retained_bytes(&before.clone()) + node_bytes(&before.layers[0], Some(&after.layers[0]), &mut HashSet::new())
     }
 
     /// One walk gives both ways, each what a walk the other way gives; an insertion and a deletion
@@ -608,7 +642,7 @@ mod tests {
         assert_eq!((kept, added), (before.retained_bytes(&after), after.retained_bytes(&before)));
         assert_eq!(after.retained_bytes_each(&before), (added, kept));
         // The old layer and its list are the old version's own; the new one holds three new nodes.
-        assert!(kept < 4096, "{kept}");
+        assert_eq!(kept, with_its_layer(&before, &after));
         assert!(added > kept + 3 * 300, "{added} for three new rectangles");
     }
 

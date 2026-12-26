@@ -2,7 +2,7 @@ use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
 /// The line a transform turns a ruler guide's line into ([`Document::transformed_guide`]): vertical
@@ -340,15 +340,22 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in others {
-            if root.is_ruler_guide() {
-                *root = Arc::new(Node::group(root.id, vec![]));
-                gone += 1;
-            } else if let Some(found) = guides_below(root, &Node::is_ruler_guide) {
-                gone += drop_guides_below(Arc::make_mut(root), found);
-            }
+        gone + others.map(Self::drop_ruler_guides).sum::<usize>()
+    }
+
+    /// Remove the ruler guides of `art`, the art of a symbol, a graph design or a pattern, which
+    /// holds none: those on its layers, in its objects and in its opacity-mask art. Art that is
+    /// itself a ruler guide becomes an empty group. Only the nodes holding one are copied. Returns
+    /// how many were removed.
+    pub fn drop_ruler_guides(art: &mut Arc<Node>) -> usize {
+        if art.is_ruler_guide() {
+            *art = Arc::new(Node::group(art.id, vec![]));
+            1
+        } else if let Some(found) = guides_below(art, &Node::is_ruler_guide) {
+            drop_guides_below(Arc::make_mut(art), found)
+        } else {
+            0
         }
-        gone
     }
 
     /// Make the saved ruler guides (read from a file: [`Document::guides_to_saved`]'s list) into
@@ -485,6 +492,15 @@ impl Document {
             ch.push(Arc::new(n));
         }
         id
+    }
+
+    /// The art on `layer`, the temporary layer of opacity-mask, symbol or pattern editing: its
+    /// objects without the ruler guides on it and on its sublayers. `None` when no layer has that
+    /// id. Only the sublayers that hold a guide are copied.
+    pub fn edit_layer_art(&self, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+        let mut layer = self.node(layer).filter(|n| n.is_layer())?.clone();
+        layer.strip_ruler_guides();
+        layer.children().cloned()
     }
 
     /// Remove node `id`, the temporary layer of opacity-mask, symbol or pattern editing, keeping the
@@ -751,6 +767,18 @@ impl Document {
     pub fn pattern_mut(&mut self, name: &str) -> Option<&mut PatternDef> {
         self.patterns.iter_mut().find(|p| p.name == name)
     }
+    pub fn symbol(&self, name: &str) -> Option<&Symbol> {
+        self.symbols.iter().find(|s| s.name == name)
+    }
+    /// The names of the patterns this document and `before` don't have alike: added, removed or
+    /// changed.
+    pub fn changed_patterns(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.patterns.iter().chain(&self.patterns).map(|p| &p.name).filter(|name| before.pattern(name) != self.pattern(name)).cloned().collect()
+    }
+    /// The names of the symbols this document and `before` don't have alike.
+    pub fn changed_symbols(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.symbols.iter().chain(&self.symbols).map(|s| &s.name).filter(|name| before.symbol(name) != self.symbol(name)).cloned().collect()
+    }
 
     /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
     /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
@@ -854,7 +882,7 @@ impl Document {
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
-        n.id = self.alloc_id();
+        self.set_fresh_id(&mut n);
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
         // is this document's node with that id; a node from another document may share the id of an
         // unrelated set here.

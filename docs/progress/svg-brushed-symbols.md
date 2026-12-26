@@ -1,0 +1,1 @@
+SVG export: brush art on a path in a symbol, or in an inline graphic of type, is the size the canvas draws it. The export bent the brush along the path in the symbol's own space and then stretched the result with the instance, so at natural size a 20 pt brush could come out 120 pt thick one way and 170 pt the other. Symbols without a brush share their definition as before.

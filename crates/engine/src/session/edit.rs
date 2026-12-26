@@ -402,6 +402,84 @@ fn save_blend_matches(before: &Document, doc: &mut Arc<Document>, wrap: &mut cmd
     Ok(snapped)
 }
 
+/// An edit to [`settle`]: the document and selection before it, and what it asks of the passes.
+pub(crate) struct Edit<'a> {
+    pub before: &'a Document,
+    pub before_sel: &'a Selection,
+    /// The objects that must stay on the canvas though the edit took them out of the selection,
+    /// which Global Edit then passes the change on from alone.
+    pub trimmed: Option<&'a [NodeId]>,
+    pub mesh_effect: MeshEffect<'a>,
+    /// The generated Repeaters whose placed samples belong to the edit.
+    pub placed_backdrops: &'a HashSet<NodeId>,
+    /// The blend keys the edit moves whole, with the objects in them it did not name.
+    pub held_keys: Option<&'a HeldKeys>,
+    /// Global Edit leaves each member its own stroke width profiles.
+    pub keep_peer_profiles: bool,
+}
+
+/// What [`settle`] did beyond the edit itself.
+pub(crate) struct Settled {
+    /// The Global Edit members the edit reached besides the selection.
+    spread: Propagation,
+    snapped: bool,
+    /// The inline graphics' cache for the settled document.
+    pub inline: Option<cmd::inline::Resolved>,
+}
+
+/// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
+/// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
+/// result too deep or off the canvas, or a pattern being edited whose tile art comes to paint the
+/// pattern itself. For [`Session::edit`], and for `document.patch` beneath an interaction, which
+/// edits the interaction's documents itself.
+pub(crate) fn settle(
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    &Edit { before, before_sel, trimmed, mesh_effect, placed_backdrops, held_keys, keep_peer_profiles }: &Edit<'_>,
+    global_edit: Option<&cmd::globaledit::GlobalEdit>,
+    inline: Option<&cmd::inline::Resolved>,
+    check_outline: &cmd::globaledit::OutlineCheck<'_>,
+) -> Result<Settled> {
+    let mut spread = Propagation::default();
+    // An edit that makes the canvas infinite is laid out with its limit; one that makes it
+    // standard keeps the infinite limit, so the checks see what ends past the standard one.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
+    // Global Edit: the other members take what the edit changed about the one it edited.
+    if let Some(ge) = global_edit {
+        let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
+        let selected = [selected_before, selection.objects.as_slice()];
+        spread = cmd::globaledit::propagate(before, Arc::make_mut(doc), ge, selected, mesh_effect, check_outline)?;
+        if keep_peer_profiles {
+            restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
+        }
+    }
+    // The whole key moves, with the objects in it that the edit did not name. A clipping
+    // group measures as its mask, so each object inside the key is checked on its own.
+    let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
+    let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    // Art made again above can leave a Template Repeater without the source the edit kept.
+    doc.recheck_template_sources()?;
+    if doc.too_deep(Some(before)) {
+        // Deeper trees overflow the stack of what walks them.
+        return Err(EngineError::Other(TOO_DEEP.into()));
+    }
+    cmd::patterncmds::check_edited_tile(before, doc)?;
+    spread.created_meshes = select_created_meshes(before, doc, selection, mesh_effect);
+    if !doc_sane(doc, selection)
+        || !objects_in_range(doc, &spread.edited)
+        || !objects_in_range(doc, &held_ids)
+        || !objects_in_range(doc, trimmed.unwrap_or_default())
+        || doc.breaks_pattern_placement(before)
+    {
+        return Err(out_of_range());
+    }
+    Ok(Settled { spread, snapped, inline })
+}
+
+fn out_of_range() -> EngineError {
+    EngineError::Other("result would exceed the canvas (coordinates out of range)".into())
+}
+
 fn refresh_after_edit(
     before: &Document,
     before_sel: &Selection,
@@ -410,12 +488,18 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // The variants of an edited symbol take its options before their instances go on the pixel grid,
+    // and its art as snapped before anything measures them.
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let current = Arc::make_mut(doc);
-    cmd::refresh_positional_masks(before, current);
+    cmd::drop_unused_variants(current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -423,7 +507,6 @@ fn refresh_after_edit(
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
-    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
     let mut resolved = None;
     let synced_art = (|| -> Result<()> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
@@ -460,11 +543,14 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
+    // The steps above can change the art of any symbol.
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+        cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
     Ok((resolved, snapped))
 }
@@ -512,20 +598,28 @@ impl Session {
             }
             it.delivered_swatch_edits.extend_from_slice(&edits);
         }
+        if let Some(st) = self.document_mut(document) {
+            edits.iter().for_each(|edit| st.follow_swatch_edit(edit));
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
         }
     }
 
-    /// A group rewrite can remove and recreate a name inside one edit. Its actual removals
-    /// identify replacements that the boundary name sets cannot distinguish.
-    pub(crate) fn record_swatch_replacements(&mut self, removed: &[String]) -> Result<()> {
+    /// A group rewrite can remove and recreate a name inside one edit, and a deletion or a merge can
+    /// leave the name to another swatch that has it too. The actual removals identify replacements
+    /// that the boundary name sets cannot distinguish.
+    pub(crate) fn record_swatch_replacements<'a>(&mut self, removed: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let mut removed = removed.into_iter().peekable();
+        if removed.peek().is_none() {
+            return Ok(());
+        }
         let st = self.doc_mut()?;
         let uid = st.uid;
+        let left: std::collections::HashSet<&str> = st.doc.swatches_iter().map(|w| w.name.as_str()).collect();
         let edits: Vec<_> = removed
-            .iter()
-            .filter(|name| st.doc.swatch(name).is_some())
+            .filter(|name| left.contains(name.as_str()))
             .flat_map(|name| {
                 [crate::swatch_state::SwatchEdit::presence(name.clone(), false), crate::swatch_state::SwatchEdit::presence(name.clone(), true)]
             })
@@ -829,43 +923,23 @@ impl Session {
         let doc = Arc::make_mut(&mut st.doc);
         doc.clear_checked_templates();
         let edited = f(doc, &mut st.selection, &mut placed_backdrops);
+        let edit = Edit {
+            before: &before,
+            before_sel: &before_sel,
+            trimmed,
+            mesh_effect,
+            placed_backdrops: &placed_backdrops,
+            held_keys: held_keys.as_ref(),
+            keep_peer_profiles,
+        };
         let result = edited.and_then(|v| {
-            let doc = Arc::make_mut(&mut st.doc);
-            // An edit that makes the canvas infinite is laid out with its limit; one that makes it
-            // standard keeps the infinite limit, so the checks see what ends past the standard one.
-            let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
-            // Global Edit: the other members take what the edit changed about the one it edited.
-            if let Some(ge) = &st.global_edit {
-                let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
-                let selected = [selected_before, st.selection.objects.as_slice()];
-                spread = cmd::globaledit::propagate(&before, doc, ge, selected, mesh_effect, &|peer, replacement| {
+            let settled =
+                settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
-                if keep_peer_profiles {
-                    restore_peer_profiles(&before, doc, &spread.edited);
-                }
-            }
-            // The whole key moves, with the objects in it that the edit did not name. A clipping
-            // group measures as its mask, so each object inside the key is checked on its own.
-            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
-            let (resolved, refreshed_snap) =
-                refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
-            snapped = refreshed_snap;
-            // Art made again above can leave a Template Repeater without the source the edit kept.
-            st.doc.recheck_template_sources()?;
-            if st.doc.too_deep(Some(&before)) {
-                // Deeper trees overflow the stack of what walks them.
-                return Err(EngineError::Other(TOO_DEEP.into()));
-            }
-            spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
-            if !doc_sane(&st.doc, &st.selection)
-                || !objects_in_range(&st.doc, &spread.edited)
-                || !objects_in_range(&st.doc, &held_ids)
-                || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
-                || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
-                || st.doc.breaks_pattern_placement(&before)
-            {
-                return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
+            (spread, snapped) = (settled.spread, settled.snapped);
+            if !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id])) {
+                return Err(out_of_range());
             }
             validate(EditValidation::BeforeCommit {
                 before: &before,
@@ -877,7 +951,7 @@ impl Session {
                 commit: &mut commit,
             })?;
             if commit {
-                st.inline_resolved = resolved;
+                st.inline_resolved = settled.inline;
             }
             Ok(v)
         });
@@ -1272,11 +1346,13 @@ impl Session {
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
     /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
-    /// copies (it copies the document as the drag's move left it). A command that settles,
+    /// copies (it copies the document as the drag's move left it), and for `document.patch`, which
+    /// applies beneath the drag itself, keeping what the drag changed ([`cmd::patch`]): set aside, the
+    /// drag would move again what a patch wrote back as the drag had moved it. A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) {
+        if cmd::typing_in_progress(self) || id == cmd::patch::CMD {
             return f(self);
         }
         let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
@@ -1294,6 +1370,8 @@ impl Session {
             return f(self);
         }
         let Some(mut interaction) = st.interaction.take() else { return f(self) };
+        interaction.note_not_kept();
+        let rollbacks = st.rollbacks;
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
@@ -1313,6 +1391,7 @@ impl Session {
             st.revision += 1;
             cmd::globaledit::follow_history(st);
         }
+        let new_type_shown = std::mem::replace(&mut st.new_type_attrs, interaction.new_type_attrs.clone());
         // The journal holds the dialog's base selection, so the command replays on the one it acts on.
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
@@ -1351,20 +1430,22 @@ impl Session {
         } else {
             None
         };
-        self.held_interaction = Some(crate::HeldInteraction {
+        self.held_interaction = Some(Box::new(crate::HeldInteraction {
             uid,
             interaction,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
+            new_type_shown,
             appearance_item,
             paint,
             journaled,
             journal_start,
             undo_grouped,
             refused: false,
-        });
+        }));
         if previewed {
             self.sync_front_profiles();
             if let Some(held) = self.held_interaction.as_mut() {
@@ -1431,23 +1512,25 @@ impl Session {
     /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
     /// the story the Type tool is editing, or the stories of selected text if there is no active Type edit.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction {
+        let Some(held) = self.held_interaction.take() else {
+            return;
+        };
+        let crate::HeldInteraction {
             uid,
             interaction: mut it,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
+            new_type_shown,
             appearance_item,
             paint,
             journaled,
             journal_start,
             undo_grouped,
             refused,
-        }) = self.held_interaction.take()
-        else {
-            return;
-        };
+        } = *held;
         // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
         let gesture_ends = self.plugin_tool_gesture_outdated();
         if !gesture_ends {
@@ -1510,11 +1593,12 @@ impl Session {
             }
             None => (*it.selection).clone(),
         };
-        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given {
+        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given && state.show_new_type(st, new_type_shown) {
             // The journal goes back to the dialog's base selection, as the preview on show again holds it.
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
+                it.resumed_rollbacks += st.rollbacks.saturating_sub(rollbacks);
                 st.svg_source_targets.extend(svg_source_targets);
                 st.selection = selection;
                 st.revision += 1;
@@ -1857,11 +1941,14 @@ impl Session {
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
+            resumed_rollbacks: 0,
+            kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
             preview_warn_on_snap: false,
             preview_queued: false,
             preview_commands: Vec::new(),
+            preview_run: 0,
             screen_exports_written: Default::default(),
             preview_selection_changed: false,
             preview_defaults_only: false,
@@ -1883,12 +1970,15 @@ impl Session {
             active_layer: st.active_layer,
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
+            new_type_attrs: st.new_type_attrs.clone(),
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
             repeater_last: None,
             copies: None,
+            preview_copied: false,
+            copy_shown: false,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
             field_preview: false,
@@ -1937,6 +2027,8 @@ impl Session {
     }
 
     fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
+        let copies = previews_copy(cmd, params);
+        let feeds_samples = self.feeds_samples;
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -1998,6 +2090,7 @@ impl Session {
             it.effect = None;
             it.suppress_subject = false;
             it.appearance_rows_changed = false;
+            st.new_type_attrs.clone_from(&it.new_type_attrs);
             if selection_changed {
                 st.selection.clone_from(&it.selection);
             }
@@ -2041,14 +2134,15 @@ impl Session {
             // step. The refusal fails the preview as any other error does.
             (None, Some(cmd::bad(cmd, "`prefs.import` runs on its own, not as a preview")))
         } else if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
-            (Some((c, p, false)), None)
+            (Some((c, p, false, None)), None)
         } else {
             match cmd::bounds_rewrite(self, cmd, params) {
                 Ok(rw) => (rw, None),
                 Err(error) => (None, Some(error)),
             }
         };
-        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, stored_snap_warning), |(c, p, warn)| (c.as_str(), p, *warn));
+        let (cmd, params, warn_on_snap, flat_warning) =
+            rw.as_ref().map_or((cmd, params, stored_snap_warning, None), |(c, p, warn, flat)| (c.as_str(), p, *warn, *flat));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
@@ -2061,6 +2155,10 @@ impl Session {
         } else {
             self.execute(cmd, params)
         };
+        let r = r.map(|mut reply| {
+            cmd::add_flat_warning(&mut reply, flat_warning);
+            reply
+        });
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
         let ran_defaults_only = !rewrite_failed && self.defaults_only_ran.is_some();
@@ -2100,6 +2198,12 @@ impl Session {
             // Keep this preview's row snapshots independent of the undo baseline.
             it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
+            // A width point dropped onto the same half of another leaves the profile as it was, and a
+            // perspective plane with no objects on it moves alone: neither shows a copy.
+            it.preview_copied = copies
+                && !Arc::ptr_eq(&st.doc, &it.doc)
+                && r.as_ref().is_ok_and(|reply| cmd != "perspective.plane.move" || reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()));
+            it.copy_shown |= it.preview_copied && !feeds_samples;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
@@ -2239,6 +2343,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
@@ -2253,18 +2358,18 @@ impl Session {
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
-        let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
-        // Alt pressed or released during a move drag turns it into a copy or back: name it for
-        // what it did in the end.
-        match (it.label.as_str(), copy) {
-            ("Move", true) => it.label = "Copy".into(),
-            ("Copy", false) if preview.0 == "object.transform" => it.label = "Move".into(),
-            _ => {}
-        }
-        // The same for a drag of a width point's center with the Width tool.
-        match (it.label.as_str(), preview.0.as_str()) {
-            ("Width Point", "stroke.widthPoint.copy") => it.label = "Copy Width Point".into(),
-            ("Copy Width Point", "stroke.widthPoint.set") => it.label = "Width Point".into(),
+        // Alt pressed or released during a drag of objects, of objects in perspective, of ruler guides
+        // or of a width point's center turns a move into a copy or back: name it for what it did in
+        // the end.
+        match (it.label.as_str(), preview.0.as_str(), previews_copy(&preview.0, &preview.1)) {
+            ("Move", "object.transform", true) => it.label = "Copy".into(),
+            ("Copy", "object.transform", false) => it.label = "Move".into(),
+            ("Move in Perspective", "perspective.move", true) => it.label = "Copy in Perspective".into(),
+            ("Copy in Perspective", "perspective.move", false) => it.label = "Move in Perspective".into(),
+            ("Move Guide", "guide.move", true) => it.label = "Copy Guide".into(),
+            ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
+            ("Width Point", "stroke.widthPoint.copy", _) => it.label = "Copy Width Point".into(),
+            ("Copy Width Point", "stroke.widthPoint.set", _) => it.label = "Width Point".into(),
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
@@ -2915,6 +3020,14 @@ fn take_changed_paints(
     }
 }
 
+/// Whether command `id` with `params`, previewed by a drag, leaves what it drags in place and adds a
+/// copy: `copy`, `objects` of a perspective plane's move, or the Width tool's own copy command.
+pub(crate) fn previews_copy(id: &str, params: &Value) -> bool {
+    id == "stroke.widthPoint.copy"
+        || params.get("copy").and_then(Value::as_bool) == Some(true)
+        || (id == "perspective.plane.move" && params.get("objects").and_then(Value::as_str) == Some("copy"))
+}
+
 /// Commands that can run on the drawing on show. Place adds art to the baseline. The `file.save*`
 /// commands use the drawing on show in a panel field gesture and the baseline in a dialog's live preview.
 fn reads_preview(id: &str) -> bool {
@@ -2932,7 +3045,11 @@ fn saves_document(id: &str) -> bool {
 /// is recorded on its own so it survives preview replacement and cancellation. An undo group begins
 /// or ends as its command runs, so its entry keeps its place in the journal.
 pub(super) fn journals_in_preview(it: &Interaction, id: &str, typing: bool) -> bool {
-    id != "text.rescanFonts" && !id.starts_with("edit.undoGroup.") && !typing && !(it.dialog_preview && saves_document(id))
+    // `document.patch` changes the document the interaction started from, beneath its preview.
+    !["text.rescanFonts", cmd::patch::CMD].contains(&id)
+        && !id.starts_with("edit.undoGroup.")
+        && !typing
+        && !(it.dialog_preview && saves_document(id))
 }
 
 /// Direct file output still to record. For screen exports, use the buffered write outcome.

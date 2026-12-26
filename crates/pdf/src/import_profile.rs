@@ -184,7 +184,7 @@ struct Nested {
     setting: Option<u64>,
     /// Whether an uncoloured cell takes the stroke's colour.
     stroke: bool,
-    /// Whether stencils in it paint no colour ([`Probe::white_images`]).
+    /// Whether stencils in it paint no colour of their own ([`Probe::white_images`]).
     white_images: bool,
 }
 
@@ -197,7 +197,7 @@ struct Probe {
     /// How many times each art was read for the setting that colours it.
     settings: HashMap<u128, u32>,
     nested: u32,
-    /// Inside an alpha soft mask, where an import reads stencils as white.
+    /// Inside an alpha soft mask, where an import reads stencils as white (but for a shading that paints one).
     white_images: bool,
     found: bool,
 }
@@ -227,7 +227,10 @@ impl Probe {
         if let Some(m) = mask {
             let outer = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
             let key = Nested { art: m.cache_key(), paint: (0, false), setting: None, stroke: false, white_images: self.white_images };
-            self.nested(key, |p| m.interpret(p));
+            self.nested(key, |p| {
+                p.found |= crate::import_mask::gray_backdrop(&m).is_some() && paints_icc_cmyk(&m.background_color());
+                m.interpret(p);
+            });
             self.white_images = outer;
         }
     }
@@ -304,10 +307,17 @@ impl<'a> Device<'a> for Probe {
         }
     }
     fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
-        if let Image::Stencil(s) = image
-            && !self.white_images
-        {
-            s.with_stencil(|_, paint| self.found |= matches!(paint, Paint::Color(c) if paints_icc_cmyk(c)), Some((1, 1)));
+        if let Image::Stencil(s) = image {
+            // Read as white, only a shading's own area is read with it.
+            let shading = |paint: &Paint<'_>| matches!(paint, Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Shading(_)));
+            s.with_stencil(
+                |_, paint| {
+                    if !self.white_images || shading(paint) {
+                        self.paint(paint, false);
+                    }
+                },
+                Some((1, 1)),
+            );
         }
     }
     fn pop_clip_path(&mut self) {}

@@ -14,12 +14,17 @@
 //!
 //! A test that opens a dialog again through the fixture (`&mut panel.app()` handed to a function, or
 //! `panel.app().run("ui.…")`) is not reported, and neither is one that does anything else with the
-//! app after it opens the dialog, such as closing it. The body of a closure counts only when the
-//! test runs the closure, and an opener behind a condition is not reported.
+//! app after it opens the dialog, such as closing it. Another fixture of the same name does not
+//! count. The body of a closure counts only when the test runs the closure, that of a function
+//! declared inside another one only when something calls it, and an opener behind a condition is not
+//! reported.
 
+use std::cell::LazyCell;
+
+use super::reach::run_code;
 use super::{
     File, Hit, Rule, TestFn, call_name_end, calls_at, closure_bodies, enclosing_block, enclosing_open, inline_module_blocks, is_ident, item_at,
-    matching, norm, runs_with_assertion_within, shadow_binding, skip_ws, split_args, statement_end, statement_start, words,
+    let_pattern_end, matching, norm, runs_with_assertion_within, shadow_binding, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 /// The fixture's constructors.
@@ -27,6 +32,8 @@ const FIXTURES: &[&str] = &["new", "showing", "measured", "recording"];
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.exec;
+    // The functions a test declares are blank in `exec`.
+    let run = LazyCell::new(|| run_code(&file.m));
     let mut hits = vec![];
     for t in &file.tests {
         let calls = calls_at(m, t.open, t.close);
@@ -39,7 +46,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             if !app.bytes().all(is_ident) || !(draw == "dialogs" || draw.ends_with("::dialogs")) {
                 continue;
             }
-            let Some((opened, (from, to))) = last_opened(file, t, &calls, app, *at) else { continue };
+            let Some((opened, (from, to))) = last_opened(file, &run, t, &calls, app, *at) else { continue };
             if reopens(file, t, *at) {
                 continue;
             }
@@ -72,8 +79,8 @@ fn arguments(m: &[u8], end: usize) -> Vec<String> {
 }
 
 /// Where the test opens a dialog on `app`, when that is the last thing it does with it before `to`,
-/// and the code that opens it: that call, or the body of the function it calls.
-fn last_opened(file: &File, t: &TestFn, calls: &[(usize, String, bool)], app: &str, to: usize) -> Option<(usize, (usize, usize))> {
+/// and the code that opens it: that call, or the body of the function it calls, read in `run`.
+fn last_opened(file: &File, run: &[u8], t: &TestFn, calls: &[(usize, String, bool)], app: &str, to: usize) -> Option<(usize, (usize, usize))> {
     let m = &file.exec;
     let start = t.open + 1;
     let body = &m[start..t.close];
@@ -101,7 +108,7 @@ fn last_opened(file: &File, t: &TestFn, calls: &[(usize, String, bool)], app: &s
     {
         return None;
     }
-    let code = if is_open(m, *at, name) { (*at, *at) } else { opens_a_dialog(m, *at, name)? };
+    let code = if is_open(m, *at, name) { (*at, *at) } else { opens_a_dialog(run, *at, name)? };
     Some((*at, code))
 }
 
@@ -155,15 +162,43 @@ fn closure_uses(file: &File, t: &TestFn, at: usize, to: usize) -> Vec<usize> {
     around.filter_map(|(_, sites)| sites).flatten().map(|site| file.lines.of(site)).collect()
 }
 
+/// Whether `value`, the rest of a `let` statement from its `=` and without whitespace, is one call of
+/// a fixture's constructor (`=Panel::new(second(),dialogs)`).
+fn makes_fixture(value: &str) -> bool {
+    let value = value.trim_start_matches('=');
+    let value = value.strip_prefix("&mut").unwrap_or(value);
+    let Some((path, _)) = value.split_once('(') else { return false };
+    let Some((ty, constructor)) = path.rsplit_once("::") else { return false };
+    let named = ty.bytes().all(|c| is_ident(c) || c == b':') && ty.split("::").any(|part| part == "Panel");
+    named && FIXTURES.contains(&constructor) && matching(value.as_bytes(), path.len()) == Some(value.len() - 1)
+}
+
 /// Whether the test, after it makes the fixture at `at`, hands the fixture's app on to be changed or
 /// runs a command of the interface (`ui.…`) on it, or keeps the fixture somewhere the rule cannot
 /// follow. Code that the test cannot run, such as the body of a closure it drops, does neither.
 fn reopens(file: &File, t: &TestFn, at: usize) -> bool {
     let m = &file.exec;
-    let statement = norm(&m[statement_start(m, t.open, at)..at]);
+    let first = statement_start(m, t.open, at);
+    let statement = norm(&m[first..at]);
     let Some(name) = let_name(&statement) else { return true };
+    let start = t.open + 1;
+    let body = &m[start..t.close];
+    // A `let` that makes another fixture under this name. Any other binding of the name, such as a
+    // closure's parameter, `let p: &mut Panel = &mut p;` or `let p = if reuse { saved } else { … };`,
+    // can stand for this fixture.
+    let another = |used: usize| {
+        let bound = shadow_binding(body, name, used - start).filter(|&bound| start + bound != skip_ws(m, first));
+        bound.is_some_and(|bound| {
+            let made = &m[start + bound..statement_end(m, start + bound)];
+            let value = &made[let_pattern_end(made, 0)..];
+            made.starts_with(b"let") && makes_fixture(&norm(value)) && words(value, name.as_bytes(), 0, value.len()).is_empty()
+        })
+    };
     name.is_empty()
         || words(m, name.as_bytes(), at, t.close).into_iter().any(|used| {
+            if another(used) {
+                return false;
+            }
             let lent = m[..used].trim_ascii_end().strip_suffix(b"mut").is_some_and(|before| before.trim_ascii_end().ends_with(b"&"));
             let rest = file.src_norm((used, statement_end(m, used).min(t.close)));
             let Some(rest) = rest.strip_prefix(name) else { return false };
@@ -263,6 +298,44 @@ mod tests {
             ("open_from_menu(&mut app);\nlet mut app = second();", 0),
         ] {
             assert_eq!(in_test(&format!("{opens}\nlet mut p = Panel::new(app, dialogs);\np.click(\"Add\");")), hits, "{opens}");
+        }
+    }
+
+    #[test]
+    fn another_panel_of_the_same_name_does_not_open_the_dialog_again() {
+        let opened = "open_from_menu(&mut app);\nlet mut p = Panel::new(app, dialogs);";
+        for (after, hits) in [
+            ("{\n    let mut p = Panel::new(second(), dialogs);\n    open_from_menu(&mut p.app());\n}", 1),
+            ("{\n    let mut p = Panel::new(second(), dialogs);\n    p.app().run(\"ui.dialog\", &q);\n}", 1),
+            ("{\n    let mut p = Panel::new(second(), dialogs);\n    p.frame();\n}\nopen_from_menu(&mut p.app());", 0),
+            ("{\n    let p = &mut fixtures::Panel::showing(second(), dialogs);\n    open_from_menu(&mut p.app());\n}", 1),
+            // This can be the same panel.
+            ("let saved = p;\nlet mut p = if reuse { saved } else { Panel::new(second(), dialogs) };\nopen_from_menu(&mut p.app());", 0),
+            ("let saved = p;\nlet mut p = Panel::new(second(), dialogs).or(saved);\nopen_from_menu(&mut p.app());", 0),
+            ("let saved = p;\nlet mut p = Panel::from(saved);\nopen_from_menu(&mut p.app());", 0),
+            // The same panel under a binding of its own.
+            ("{\n    let p = &mut p;\n    open_from_menu(&mut p.app());\n}", 0),
+            ("{\n    let p: &mut Panel = &mut p;\n    open_from_menu(&mut p.app());\n}", 0),
+            ("with(&mut p, |p| open_from_menu(&mut p.app()));", 0),
+        ] {
+            assert_eq!(in_test(&format!("{opened}\n{after}\np.click(\"Add\");")), hits, "{after}");
+        }
+    }
+
+    #[test]
+    fn a_function_declared_in_a_function_opens_a_dialog_when_it_is_called() {
+        let rest = "let mut p = Panel::new(app, dialogs);\np.click(\"Add\");\n}\n";
+        let own = HELPER.replace("open_from_menu", "open_here");
+        for opens in [format!("{own}open_here(&mut app);"), format!("open_here(&mut app);\n{own}")] {
+            assert_eq!(hits(&format!("#[test]\nfn t() {{\nlet mut app = app();\n{opens}\n{rest}")).len(), 1, "{opens}");
+        }
+        assert_eq!(hits(&format!("#[test]\nfn t() {{\nlet mut app = app();\n{own}{rest}")).len(), 0, "declared and not called");
+        for (inner, count) in [("", 0), ("later(app);\n", 1)] {
+            let helper = format!(
+                "fn open_document(app: &mut App) {{\nfn later(app: &mut App) {{\ncrate::menus::invoke(app, &id, p);\n}}\napp.load();\n{inner}}}\n"
+            );
+            let test = format!("#[test]\nfn t() {{\nlet mut app = app();\nopen_document(&mut app);\n{rest}");
+            assert_eq!(hits(&format!("{helper}{test}")).len(), count, "{inner}");
         }
     }
 

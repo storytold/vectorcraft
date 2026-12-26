@@ -202,9 +202,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     let mut failure = None;
     if let Some(text) = copy
-        && let Err(e) = app.clipboard.write_text(&text)
+        && let Err(e) = app.copy_text_now(&text)
     {
-        failure = Some(e.to_string());
+        failure = Some(e);
     }
     if read && let Err(e) = from_selection(app, &mut conv) {
         failure = Some(e);

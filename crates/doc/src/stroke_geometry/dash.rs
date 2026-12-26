@@ -7,10 +7,11 @@
 //! whole number of periods, stretched or squeezed to fit, starting and ending in the middle of the
 //! first dash, so a dash is centred on every corner and on both ends of an open path.
 
+use crate::segment_length::{segment_kink, segment_length, segment_param, segment_part, segment_point, segment_tangent};
 use crate::{Dash, LineCap};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
+use kurbo::{BezPath, ParamCurve, PathSeg, Point, Shape, Vec2};
 
-use super::{ARCLEN_ACCURACY, kink, push_seg, segments, subpaths, tangent};
+use super::{ARCLEN_ACCURACY, push_seg, segments, subpaths};
 
 /// More dashes than this (a tiny pattern on a long path) draws the line solid instead.
 const MAX_DASHES: f64 = 200_000.0;
@@ -59,8 +60,8 @@ thread_local! {
 }
 
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
-/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
-/// (then the line is drawn solid too).
+/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw,
+/// or `bp` has a coordinate that is not finite (then the line is drawn solid too).
 pub fn dash(bp: &BezPath, d: &Dash) -> Option<Dashed> {
     dash_kept(bp, d, &|_| true)
 }
@@ -86,13 +87,17 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if !period.is_finite() {
         return None;
     }
+    // A segment without a finite length has no place in the pattern.
+    if !bp.is_finite() {
+        return None;
+    }
     #[cfg(test)]
     DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let plans: Vec<Plan> = subpaths(bp)
         .into_iter()
         .map(|(r, closed)| {
             let segs = segments(&bp.elements()[r]);
-            let lens = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+            let lens = segs.iter().map(|s| segment_length(s, ARCLEN_ACCURACY)).collect();
             if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
         })
         .collect();
@@ -106,6 +111,7 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     // Where an exact pattern starts: `offset` into it.
     let mut off = d.offset.rem_euclid(period);
     let mut ix0 = 0;
+    #[allow(clippy::while_float, reason = "`off` is less than the sum of the entries, so about one round of them uses it up")]
     while off > pat[ix0] {
         off -= pat[ix0];
         ix0 = (ix0 + 1) % pat.len();
@@ -157,10 +163,10 @@ impl Plan {
         }
         // Corners: where segments with length meet at a kink (zero-length ones have no direction).
         let live: Vec<usize> = (0..n).filter(|&i| lens[i] > EPS).collect();
-        let mut corners: Vec<usize> = live.windows(2).filter(|w| kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();
+        let mut corners: Vec<usize> = live.windows(2).filter(|w| segment_kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();
         let mut rot = 0;
         if closed && let (Some(&first), Some(&last)) = (live.first(), live.last()) {
-            if kink(&segs[last], &segs[first]) {
+            if segment_kink(&segs[last], &segs[first]) {
                 corners.insert(0, first);
             }
             // Start at a corner so that no run crosses the start point.
@@ -276,7 +282,11 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
                     }
                 } else {
                     let t = param(seg, len, end);
-                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end), closed: plan.closed });
+                    push_dot(
+                        out,
+                        first_dot,
+                        Dot { at: segment_point(seg, t), dir: segment_tangent(seg, t), t: frac(acc + end), closed: plan.closed },
+                    );
                 }
             }
             let Some(rest) = budget.checked_sub(1) else { return false };
@@ -296,7 +306,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
         && let Some(seg) = plan.segs.last()
         && keep(seg)
     {
-        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0, closed: false });
+        push_dot(out, first_dot, Dot { at: seg.end(), dir: segment_tangent(seg, 1.0), t: 1.0, closed: false });
     }
     let ends_on = !cur.segs.is_empty();
     if ends_on {
@@ -351,20 +361,12 @@ fn write(out: &mut BezPath, segs: &[PathSeg]) {
 
 /// Curve parameter at arc length `s` along `seg` (of total length `len`).
 fn param(seg: &PathSeg, len: f64, s: f64) -> f64 {
-    if s <= 0.0 {
-        0.0
-    } else if s >= len {
-        1.0
-    } else if let PathSeg::Line(_) = seg {
-        s / len
-    } else {
-        seg.inv_arclen(s, ARCLEN_ACCURACY)
-    }
+    segment_param(seg, len, s, ARCLEN_ACCURACY)
 }
 
 /// The part of `seg` between arc lengths `s0` and `s1`.
 fn sub(seg: &PathSeg, len: f64, s0: f64, s1: f64) -> PathSeg {
-    seg.subsegment(param(seg, len, s0)..param(seg, len, s1))
+    segment_part(seg, param(seg, len, s0)..param(seg, len, s1))
 }
 
 /// Outlines of `dots` for a stroke of `width` with `cap`: discs (round), squares turned along the

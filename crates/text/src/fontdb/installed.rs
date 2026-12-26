@@ -2,14 +2,16 @@
 //! database (Retype's matching, `vectorcraft_text::retype`).
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft::font_catalog::{Catalog, FaceInfo};
+use craft::font_catalog::Catalog;
+use craft::font_catalog::FaceInfo;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
+use super::face::VariationAxis;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::{FontBytes, file_stamp};
+use super::face::{FileStamp, FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::{cataloged_fonts, enumerate_faces};
 use super::{Arc, FontDb, FontFace, PathBuf};
@@ -95,6 +97,25 @@ impl FontDb {
         }
     }
 
+    /// The Variable Font axes of the fonts in the file that holds `face`, a face of
+    /// [`Self::catalog`], each with its index in the catalog: read as [`Self::read_unloaded_faces`]
+    /// reads the file, of a suitcase font only the font `face` is in. Empty on wasm.
+    pub(super) fn read_file_axes(&self, face: &FaceInfo, max_len: u64) -> Vec<(u32, Vec<VariationAxis>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = face.path.as_deref() else { return vec![] };
+            let read = read_faces_of(self.catalog(), path, std::slice::from_ref(face), max_len);
+            // A suitcase font's index is its place in the fork, and each font read from there is a file of its own.
+            let suitcase = crate::suitcase::is_suitcase(path);
+            read.faces.iter().map(|f| (if suitcase { face.index } else { f.index }, f.axes())).collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (face, max_len);
+            vec![]
+        }
+    }
+
     /// Tests: [`Self::read_unloaded_faces`] for every face of the font file at `path`, whether or
     /// not this database's scan reads it.
     #[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
@@ -112,17 +133,7 @@ fn read_faces_of(catalog: &Catalog, path: &Path, infos: &[FaceInfo], max_len: u6
     // next rescan once the file is written again ([`FontDb::load_system_fonts`]).
     let stamp = file_stamp(path);
     let read = cataloged_fonts(catalog, infos, max_len);
-    let mut faces = vec![];
-    for data in read.fonts {
-        let data = Arc::new(data);
-        for (i, spec) in enumerate_faces(&data) {
-            if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
-                f.file_stamp = stamp;
-                faces.push(Arc::new(f));
-            }
-        }
-    }
-    UnloadedFile { faces, bytes: read.bytes, too_long: read.too_long }
+    unloaded((read.fonts, read.bytes, read.too_long), path, None, stamp)
 }
 
 /// What [`FontDb::read_unloaded_faces`] read from one font file.
@@ -222,6 +233,42 @@ fn file_len(path: &Path) -> u64 {
         Ok(m) => m.len(),
         Err(_) => 0,
     }
+}
+
+/// The font files read from one file, the bytes read, and whether it is longer than the limit (then
+/// no font files).
+#[cfg(not(target_arch = "wasm32"))]
+type FilesRead = (Vec<Vec<u8>>, u64, bool);
+
+/// The open file `file` from its start, read no further than one byte past `max_len`. No font files
+/// and no bytes when it cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_within(mut file: &std::fs::File, max_len: u64) -> FilesRead {
+    use std::io::{Read, Seek};
+    let mut data = Vec::new();
+    if file.rewind().and_then(|()| file.take(max_len.saturating_add(1)).read_to_end(&mut data)).is_err() {
+        return FilesRead::default();
+    }
+    let n = data.len() as u64;
+    if n > max_len { (vec![], n, true) } else { (vec![data], n, false) }
+}
+
+/// The faces of the font files `read` from the file at `path`, whose real path was `real` and whose
+/// stamp was `stamp` when it was read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn unloaded((files, bytes, too_long): FilesRead, path: &Path, real: Option<&Path>, stamp: Option<FileStamp>) -> UnloadedFile {
+    let mut faces = vec![];
+    for data in files {
+        let data = Arc::new(data);
+        for (i, spec) in enumerate_faces(&data) {
+            if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                f.file_stamp = stamp;
+                f.real_path = real.map(Path::to_path_buf);
+                faces.push(Arc::new(f));
+            }
+        }
+    }
+    UnloadedFile { faces, bytes, too_long }
 }
 
 #[cfg(test)]

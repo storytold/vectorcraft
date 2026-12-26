@@ -368,7 +368,9 @@ fn selection_tool_tab_stops_reach_every_frame_of_the_story() {
     assert!(apply(&mut app, std::slice::from_ref(&stop)));
     for id in frames {
         let t = text_of(&app, id);
-        assert!((0..t.paragraph_count()).all(|i| t.para_at(i).tabs == [stop.clone()]), "frame {id} takes the stop");
+        let tabs: Vec<_> = (0..t.paragraph_count()).map(|i| t.para_at(i).tabs.clone()).collect();
+        assert!(!tabs.is_empty(), "frame {id} holds a paragraph");
+        assert!(tabs.iter().all(|tabs| *tabs == [stop.clone()]), "frame {id} takes the stop");
     }
 }
 

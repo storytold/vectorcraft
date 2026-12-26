@@ -1,0 +1,11 @@
+# Libraries keep text
+
+- Text in the Libraries panel's Add Content menu adds the selected type object, or the characters the Type tool has selected, to the current library (`library.add` with `kind: "text"`). Dropping one type object on the panel's items does the same; with Ctrl (Command on a Mac) held at the drop it is added as a graphic. The item keeps the text with its character and paragraph styles and the resources its characters use. Effects and the object's own appearance are kept only in a graphic, and a message says when a text item leaves them behind.
+- The panel lists the items under Text with a thumbnail. An item's context menu has Place Copy, Place Without Styles (the default attributes, no styles) and Place Inline, which puts the text into the type the Type tool edits, over its selection or at its caret (`library.use` with `place`). Dragging the item onto the canvas places a copy. Each is one undo step. Place Inline reports the frame and the byte the caret is at, also when threaded text flows on into another frame.
+- A full library still finds an item it already holds, and an added item's name is cut to the 256 characters a library file keeps. A name that another item of its kind has gets a number, and the reply gives the item's `name`.
+- Text items are searched, grouped, reordered, renamed, exported, imported and deleted like the other items.
+- A library graphic that holds type is centered on the point it is placed at by the measured size of the type.
+- A change that would make a library's file larger than the 512 MB that can be read again is refused and undone, and so is its export.
+- The tip of a color theme shows the beginning and the end of a swatch name of more than 256 characters.
+- Library files written before open as they did. A version without text items shows such a library's other items, and the file loses its text items when that version saves it.
+- Tests: `crates/engine/src/tests/library_text.rs`, `a_text_item_is_added_and_placed_from_the_panel` and `dragged_type_is_added_as_text_or_with_the_command_key_as_a_graphic` in `crates/ui-egui/src/panels/libraries/tests.rs`, `a_library_text_item_dropped_on_the_canvas_is_placed_there` in `crates/ui-egui/src/canvas/drops/tests.rs`, and the library cases of `crates/engine/tests/import_fuzz.rs`.

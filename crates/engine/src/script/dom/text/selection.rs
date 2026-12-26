@@ -34,12 +34,19 @@
 //!   of one batch act on the objects that were selected before the text moved.
 //! - Selecting text changes no document and makes no undo step. The Type tool selects the text when
 //!   the run ends without an error, when the text's document is the active one then.
-//! - The text that was selected before the run is not selected in it.
+//! - The text the person has selected in the active document when the run starts, or the insertion
+//!   point there, is the selected text of the run ([`start`]). It counts toward the run's data
+//!   limit. When the script does not select other text and does not end the selection, the tool
+//!   has it again after the run, with the caret at the same end ([`crate::script::user_text`]).
+//! - After Select All in a story, the frame the person put the caret in is the selected object
+//!   until the run ends, also when the script adds text to the story. When the selected text is in
+//!   another frame alone by then and is not all of the story, that frame is selected.
 
 use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use vectorcraft_js::{Data, HostError};
+use vectorcraft_text::edit::{floor_char, runs_len};
 
 use super::super::{
     Answer, Described, Doc, Host, Item, Link, arg, boolean, command, ends_run, get, handle_of, method, named, on_doc, returns, typed, with_doc,
@@ -55,7 +62,18 @@ const APART: &str = "addToDocument: the range does not touch the selected text, 
 /// The error for `deSelect` on the middle of the selected text.
 const MIDDLE: &str = "deSelect: the range is in the middle of the selected text, and only one range of text can be selected";
 
-/// The text a script selected.
+/// The selected text for the tool, at the end of the run.
+#[derive(Clone)]
+pub(in crate::script) struct ToolText {
+    /// The uid of its document.
+    pub(in crate::script) uid: u64,
+    /// The `textSelection` option of a type tool.
+    pub(in crate::script) selection: Value,
+    /// Whether it is the selection the person made before the run.
+    pub(in crate::script) users: bool,
+}
+
+/// The selected text of a run.
 #[derive(Clone)]
 pub(super) struct Held {
     /// The text range, an object the script does not have.
@@ -74,6 +92,17 @@ pub(super) struct Held {
     /// `frame`, `own` and `objects` as they were while the text was in other frames of the story,
     /// one entry a frame ([`step_back`]).
     past: Vec<(NodeId, bool, Selection)>,
+    /// The `textSelection` option of the person's tool, for the text the person selected.
+    users: Option<Value>,
+}
+
+impl Held {
+    /// Whether this is the whole story the person selected, all of it, and `p` is where it is now.
+    /// It goes with the frame the person put the caret in, which may hold none of the text.
+    fn users_story(&self, p: &Place) -> bool {
+        let w = &p.whole;
+        self.users.is_some() && w.story && w.frames.len() > 1 && w.frames.contains(&self.frame) && p.start == 0 && p.end == w.index.text.len()
+    }
 }
 
 /// The selected text as it is now.
@@ -106,7 +135,7 @@ fn reach(h: &Host, w: &Whole, start: usize, end: usize) -> std::result::Result<O
     if start == end && !w.story {
         return Ok(start.checked_sub(w.before).map(|at| Reach::Frame { frame: w.item.id, start: at, end: at }));
     }
-    let spans = with_doc(h, w.item.doc, |_, st| threads::frame_spans(st, &w.frames));
+    let spans = with_doc(h, w.item.doc, |_, st| threads::spans_of(st, &w.frames));
     let found = if start == end {
         spans.iter().find(|(_, x, y)| *x < start && start <= *y).or(spans.first())
     } else {
@@ -185,15 +214,18 @@ pub(in crate::script) fn after(h: &Host, id: &str, params: &Value, reply: &Value
             end_in(h, uid);
         }
     }
-    if matches!(id, "edit.undo" | "edit.redo") {
+    // A step of a batch that ended the text selection left none selected already.
+    if matches!(id, "edit.undo" | "edit.redo" | "command.batch" | "action.batch") {
         step_back(h);
     }
     follow(h)
 }
 
-/// The uid of the document text is selected in and that document's selection since then.
-pub(in crate::script::dom) fn rests_on(h: &Host) -> Option<(u64, Selection)> {
-    h.dom.text.selected.borrow().as_ref().map(|held| (held.uid, held.objects.clone()))
+/// The uid of the document text is selected in, that document's selection since then, and its
+/// selections while the text was in other frames of the story, which Undo and Redo can put back.
+pub(in crate::script::dom) fn rests_on(h: &Host) -> Option<(u64, Selection, Vec<Selection>)> {
+    let selected = h.dom.text.selected.borrow();
+    selected.as_ref().map(|held| (held.uid, held.objects.clone(), held.past.iter().map(|(_, _, objects)| objects.clone()).collect()))
 }
 
 /// No text is selected from here on.
@@ -201,18 +233,31 @@ pub(in crate::script::dom) fn end(h: &Host) {
     *h.dom.text.selected.borrow_mut() = None;
 }
 
-/// No text of the document `uid` is selected from here on.
+/// The script chose the selected objects of the document `uid`, so none of its text is selected
+/// from here on.
 pub(in crate::script::dom) fn end_in(h: &Host, uid: u64) {
     h.dom.text.selected.borrow_mut().take_if(|held| held.uid == uid);
+    h.dom.text.objects_chosen.borrow_mut().insert(uid);
+}
+
+/// [`end_in`] the document that has text selected.
+pub(in crate::script::dom) fn end_for_objects(h: &Host) {
+    let uid = h.dom.text.selected.borrow().as_ref().map(|held| held.uid);
+    if let Some(uid) = uid {
+        end_in(h, uid);
+    }
 }
 
 /// Before a call of the script that may read the selected objects or act on them: when the selected
 /// text came to be in another text frame, [`current`] selects that frame. Only the text of a story
-/// can move to another frame, and it is looked at once for each change of its document.
+/// can move to another frame, and it is looked at once for each change of its document. Text the
+/// person selected keeps the frame the person selected until the run ends ([`for_tool`]), so a
+/// script that does not read it is not charged for it again.
 pub(in crate::script::dom) fn settle(h: &Host) -> std::result::Result<(), HostError> {
     let uid = {
         let mut selected = h.dom.text.selected.borrow_mut();
-        let Some(held) = selected.as_mut().filter(|held| handle_of(&held.range, "StoryRange").is_some()) else { return Ok(()) };
+        let moves = |held: &&mut Held| held.users.is_none() && handle_of(&held.range, "StoryRange").is_some();
+        let Some(held) = selected.as_mut().filter(moves) else { return Ok(()) };
         let s = h.session.borrow();
         let Some(st) = s.documents().iter().find(|d| d.uid == held.uid) else { return Ok(()) };
         if std::ptr::eq(held.doc.as_ptr(), Arc::as_ptr(&st.doc)) {
@@ -236,7 +281,8 @@ fn follow_to(h: &Host, doc: Doc, held: Held, frame: NodeId) -> std::result::Resu
         r => r.is_ok(),
     };
     h.charge_call(size(&held.objects))?;
-    let own = selectable && with_doc(h, doc, |_, st| !st.selection.objects.contains(&frame));
+    // A frame in a selected group is selected with it.
+    let own = selectable && with_doc(h, doc, |_, st| !st.selection.contains_object(&st.doc, frame));
     let mut selection = held.objects.clone();
     if held.own || !selectable {
         selection.remove(held.frame);
@@ -254,15 +300,16 @@ fn follow_to(h: &Host, doc: Doc, held: Held, frame: NodeId) -> std::result::Resu
         let Some(st) = s.document_mut(held.uid) else { return Ok(false) };
         st.selection.clone()
     };
-    let Held { range, uid, reverts, doc: seen, mut past, .. } = held;
+    let Held { range, uid, reverts, doc: seen, mut past, users, .. } = held;
     past.retain(|(f, ..)| *f != held.frame && *f != frame);
     past.push((held.frame, held.own, held.objects));
-    *h.dom.text.selected.borrow_mut() = selectable.then_some(Held { range, uid, reverts, doc: seen, frame, own, objects, past });
+    *h.dom.text.selected.borrow_mut() = selectable.then_some(Held { range, uid, reverts, doc: seen, frame, own, objects, past, users });
     Ok(selectable)
 }
 
-/// After Undo or Redo: the step may give the document the selection it had while the selected text
-/// was in another frame, which that text then still goes with. [`settle`] looks at the text next.
+/// After Undo or Redo, on its own or as a step of a batch: the step may give the document the
+/// selection it had while the selected text was in another frame, which that text then still goes
+/// with. [`settle`] looks at the text next.
 fn step_back(h: &Host) {
     let mut selected = h.dom.text.selected.borrow_mut();
     let Some(held) = selected.as_mut() else { return };
@@ -275,8 +322,8 @@ fn step_back(h: &Host) {
     }
 }
 
-/// The selected text of the document `uid` as it is now. When it came to be in another text frame,
-/// that frame is selected first ([`follow_to`]).
+/// The selected text of the document `uid` as it is now. When text the script selected came to be
+/// in another text frame, that frame is selected first ([`follow_to`]).
 pub(super) fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
     follow(h)?;
     let Some(held) = h.dom.text.selected.borrow().clone().filter(|held| held.uid == uid) else { return Ok(None) };
@@ -293,7 +340,7 @@ pub(super) fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>,
         end(h);
         return Ok(None);
     };
-    if reach.frame() != held.frame && !follow_to(h, place.whole.item.doc, held, reach.frame())? {
+    if reach.frame() != held.frame && held.users.is_none() && !follow_to(h, place.whole.item.doc, held, reach.frame())? {
         return Ok(None);
     }
     Ok(Some(Picked { place, reach }))
@@ -325,11 +372,17 @@ pub(super) fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others
         super::super::set_selection(h, doc, ids)?;
     } else {
         let last = h.dom.text.selected.borrow().as_ref().filter(|held| held.uid == doc.uid).map(|held| (held.frame, held.own));
-        if with_doc(h, doc, |_, st| st.selection.objects.contains(&frame)) {
-            own = last.is_some_and(|(f, own)| f == frame && own);
+        // The frame that text is selected in already can be selected through a group it is in.
+        let same = last.filter(|(f, _)| *f == frame);
+        if same.is_some() || with_doc(h, doc, |_, st| st.selection.objects.contains(&frame)) {
+            own = same.is_some_and(|(_, own)| own);
         } else {
             super::super::selection_ids(h, doc, &item)?;
-            on_doc(h, doc.uid, false, |h| command(h, "select.add", &json!({"ids": [frame.0]})))?;
+            // Text that moves to another frame of a selected group keeps the group selected.
+            own = others == Others::Keep || with_doc(h, doc, |_, st| !st.selection.contains_object(&st.doc, frame));
+            if own {
+                on_doc(h, doc.uid, false, |h| command(h, "select.add", &json!({"ids": [frame.0]})))?;
+            }
         }
         // The text joined to or left of the selected text in the same frame keeps its past frames.
         if others == Others::Follow
@@ -344,7 +397,41 @@ pub(super) fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others
     }
     let (objects, reverts, now) = with_doc(h, doc, |_, st| (st.selection.clone(), st.reverts, Arc::downgrade(&st.doc)));
     h.charge_call(size(&objects))?;
-    *h.dom.text.selected.borrow_mut() = Some(Held { range, uid: doc.uid, reverts, doc: now, frame, own, objects, past });
+    *h.dom.text.selected.borrow_mut() = Some(Held { range, uid: doc.uid, reverts, doc: now, frame, own, objects, past, users: None });
+    Ok(())
+}
+
+/// Starts the run with the text the person has selected in the active document: `option`, the
+/// tool's `textSelection`. The run has no text selected when that text cannot be read.
+pub(in crate::script) fn start(h: &Host) -> std::result::Result<(), HostError> {
+    let Some((uid, option)) = h.dom.text.users.borrow_mut().take() else { return Ok(()) };
+    match start_with(h, uid, option) {
+        Err(e) if ends_run(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn start_with(h: &Host, uid: u64, option: Value) -> std::result::Result<(), HostError> {
+    let index = h.session.borrow().documents().iter().position(|d| d.uid == uid);
+    let (Some(index), Some(frame)) = (index, option["editing"].as_u64().map(NodeId)) else { return Ok(()) };
+    let doc = Doc { index, uid };
+    let item = Item { doc, id: frame };
+    let mut w = whole(h, item, false)?;
+    h.charge_call(w.index.text.len() as u64)?;
+    let (start, end) = if option.get("story").is_some() && w.frames.len() > 1 {
+        w = whole(h, item, true)?;
+        (0, w.index.text.len())
+    } else {
+        // After Select All the caret is past the end of the text.
+        let at = |k: &str| w.before + floor_char(&w.index.text, option[k].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
+        let (anchor, caret) = (at("anchor"), at("caret"));
+        (anchor.min(caret), anchor.max(caret))
+    };
+    let range = range_at(h, &w, start, end)?;
+    let (objects, reverts, now) = with_doc(h, doc, |_, st| (st.selection.clone(), st.reverts, Arc::downgrade(&st.doc)));
+    h.charge_call(size(&objects))?;
+    let own = objects.objects == [frame];
+    *h.dom.text.selected.borrow_mut() = Some(Held { range, uid, reverts, doc: now, frame, own, objects, past: Vec::new(), users: Some(option) });
     Ok(())
 }
 
@@ -378,7 +465,7 @@ fn deselect(h: &Host, a: &[Data]) -> Answer {
         return Ok(Data::Undefined);
     }
     if p.start <= q.start && q.end <= p.end {
-        end(h);
+        end_in(h, p.whole.item.doc.uid);
         return Ok(Data::Undefined);
     }
     if p.start == p.end || p.end <= q.start || q.end <= p.start {
@@ -441,21 +528,33 @@ pub(in crate::script::dom) fn assign(h: &Host, doc: Doc, d: &Data) -> Option<Ans
     }))
 }
 
-/// The selected text at the end of the run, as the uid of its document and the `textSelection`
-/// option the Type tool takes.
-pub(in crate::script) fn for_tool(h: &Host) -> std::result::Result<Option<(u64, Value)>, HostError> {
+/// The selected text at the end of the run.
+pub(in crate::script) fn for_tool(h: &Host) -> std::result::Result<Option<ToolText>, HostError> {
     let Some(uid) = h.dom.text.selected.borrow().as_ref().map(|held| held.uid) else { return Ok(None) };
     let Some(Picked { place, reach }) = current(h, uid)? else { return Ok(None) };
-    Ok(Some((
-        uid,
-        match reach {
-            Reach::Frame { frame, start, end } => json!({"editing": frame.0, "anchor": start, "caret": end}),
-            Reach::Story { frame, end } => {
-                let story: Vec<u64> = place.whole.frames.iter().map(|f| f.0).collect();
-                json!({"editing": frame.0, "anchor": 0, "caret": end, "story": story})
-            }
-        },
-    )))
+    let Some(held) = h.dom.text.selected.borrow().clone() else { return Ok(None) };
+    let w = &place.whole;
+    let story = || json!(w.frames.iter().map(|f| f.0).collect::<Vec<_>>());
+    let all = held.users_story(&place);
+    let (frame, users) = (held.frame, held.users.clone());
+    if !all && reach.frame() != frame && !follow_to(h, w.item.doc, held, reach.frame())? {
+        return Ok(None);
+    }
+    let selection = match (&users, reach) {
+        // The person's whole story: the caret stays in the frame the person put it in, at the end
+        // of its text or past it, as after Select All.
+        (Some(option), _) if all => {
+            let len = with_doc(h, w.item.doc, |_, st| text_of(st, frame).map_or(0, |t| runs_len(&t.runs)));
+            let caret = option["caret"].as_u64().unwrap_or(0).max(len as u64);
+            json!({"editing": frame.0, "anchor": 0, "caret": caret, "story": story()})
+        }
+        (Some(option), Reach::Frame { frame, start, end }) if option["anchor"].as_u64() > option["caret"].as_u64() => {
+            json!({"editing": frame.0, "anchor": end, "caret": start})
+        }
+        (_, Reach::Frame { frame, start, end }) => json!({"editing": frame.0, "anchor": start, "caret": end}),
+        (_, Reach::Story { frame, end }) => json!({"editing": frame.0, "anchor": 0, "caret": end, "story": story()}),
+    };
+    Ok(Some(ToolText { uid, selection, users: users.is_some() }))
 }
 
 /// `textSelection` of `TextFrame`, `TextRange` and the range of a story.

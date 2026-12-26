@@ -24,7 +24,7 @@ thread_local! {
 /// editing copy's palette ([`use_palette`]), its graphic styles ([`use_styles`]), its symbols
 /// ([`use_symbols`]) and its variable library ([`use_variables`]) when it could be read, and with
 /// its layer tree, empty, below the page's layer when that could be read (#2033). A program in the
-/// legacy format without layers (`illustrator`, see [`program_alone`]) is read with its art on one
+/// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]).
 /// `names`: the encoding of names that aren't UTF-8. Cancellation stops recovery of the editing copy.
@@ -33,13 +33,13 @@ pub(in super::super) fn layered(
     visible: Box<Imported>,
     page_space: Affine,
     trust: bool,
-    illustrator: bool,
+    dsc: &super::super::Dsc,
     ai_file: bool,
     names: ai::NameEncoding,
 ) -> Result<Box<Imported>, String> {
     let program_page = if ai_file { Page::Program } else { Page::Art };
     let Some(data) = editing_copy(ps) else {
-        let read = illustrator.then(|| on_one_layer(ps, &visible, program_page, trust, names)).flatten();
+        let read = dsc.illustrator.then(|| on_one_layer(ps, &visible, program_page, trust, names)).flatten();
         return Ok(read.unwrap_or(visible));
     };
     // The layer tree is kept from the structure read, for the page to come in on when the layers
@@ -53,10 +53,19 @@ pub(in super::super) fn layered(
         (false, _) => ai::read_over_page(d, true, names),
     };
     // Private data is an EPS's editing copy, whatever the file is named.
-    let page = if private { Page::Art } else { program_page };
     let (tree, result) = match data.as_deref() {
         Ok(d) => match read(d) {
-            Ok(s) => (layer_tree(&s.doc.layers), from_layers(s, d, &visible, page, trust)),
+            Ok(s) => {
+                // Data without the mark can have template layers, which its page doesn't draw, as
+                // dimmed layers that don't print: it is compared with the layers that print.
+                let knows_templates = s.template_layers_flagged || !has_dimmed_non_printing(&s.doc.layers);
+                let page = match (private, dsc.own_eps && s.symbols_own_size && knows_templates) {
+                    (true, true) => Page::ExportedArt,
+                    (true, false) => Page::Art,
+                    (false, _) => program_page,
+                };
+                (layer_tree(&s.doc.layers), from_layers(s, d, &visible, page, trust))
+            }
             Err(why) => (vec![], Err(why)),
         },
         Err(why) => (vec![], Err(why.clone())),
@@ -68,12 +77,21 @@ pub(in super::super) fn layered(
     }
 }
 
+/// Does a layer that shows in `nodes` have its images dimmed, not print, and lack the template flag?
+fn has_dimmed_non_printing(nodes: &[Arc<Node>]) -> bool {
+    nodes.iter().filter(|n| n.visible).any(|n| match &n.kind {
+        NodeKind::Layer { template: false, printable: false, dim_images: Some(_), .. } => true,
+        NodeKind::Layer { children, .. } => has_dimmed_non_printing(children),
+        _ => false,
+    })
+}
+
 /// The program `ps`, without layers, read with its art on one layer ([`one_layer`]) and compared
 /// with its page `visible`. `None` when it can't be used.
 #[inline(never)]
 fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: ai::NameEncoding) -> Option<Box<Imported>> {
     let program = one_layer(ps)?;
-    let read = build(&program, Some(&visible.document), page, false, trust, 1.0, names).ok()?;
+    let read = build(&program, Some(visible), page, false, trust, 1.0, names).ok()?;
     let (document, warnings) = generated_page_layer(read);
     Some(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -81,7 +99,8 @@ fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: a
 /// The document of `structure`, the editing copy `data` read, compared with its page `visible`
 /// ([`build_from`]), with the notes of both.
 #[inline(never)]
-fn from_layers(structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+    structure.line_strokes = visible.line_strokes.clone();
     let (document, warnings) = build_from(structure, data, Some(&visible.document), page, false, trust, 1.0)?;
     Ok(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -143,7 +162,7 @@ fn with_page_notes(document: Document, mut warnings: Vec<String>, visible: &Impo
             warnings.push(w.clone());
         }
     }
-    Imported { document, warnings, preview: false }
+    Imported { document, warnings, preview: false, line_strokes: HashMap::new() }
 }
 
 /// The layers in `nodes` with only their sublayers in them: names, order and options without the art.
@@ -207,6 +226,20 @@ pub fn layered_ai_from(
     unit: f64,
     names: ai::NameEncoding,
 ) -> Result<(Document, Vec<String>, bool), String> {
+    let (doc, warnings, read, _) = layered_ai_with_mismatch(layers, visible, warnings, outlined, trust, unit, names)?;
+    Ok((doc, warnings, read))
+}
+
+/// Like [`layered_ai_from`], also reports whether a visual mismatch forced the PDF fallback.
+pub fn layered_ai_with_mismatch(
+    layers: AiLayers,
+    visible: Document,
+    warnings: Vec<String>,
+    outlined: bool,
+    trust: bool,
+    unit: f64,
+    names: ai::NameEncoding,
+) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
     let unread = |mut all: Vec<String>, why: &str| {
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
@@ -223,7 +256,7 @@ pub fn layered_ai_from(
         Err(why) => {
             let warnings = unread(warnings, &why);
             cancel::check().map_err(|e| e.to_string())?;
-            return Ok((visible, warnings, false));
+            return Ok((visible, warnings, false, false));
         }
     };
     if !has_layers(&data) {
@@ -242,7 +275,7 @@ pub fn layered_ai_from(
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
         cancel::check().map_err(|e| e.to_string())?;
-        return Ok((visible, warnings, false));
+        return Ok((visible, warnings, false, false));
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
@@ -258,7 +291,7 @@ pub fn layered_ai_from(
         // The editing data's locks, read again only here (and only when its layers could be read):
         // the layers read below are spent on the editable document, which most files open as.
         if layers_read {
-            match ai::read_over_page(&data, false, names) {
+            match ai::read_locks(&data, names) {
                 Ok(layers) => {
                     let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
                     apply_private_layer_locks(&mut visible.layers, &private_layers);
@@ -308,11 +341,24 @@ pub fn layered_ai_from(
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
-    let mut page_inks = false;
+    let (mut page_inks, mut visual_mismatch) = (false, false);
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(structure, &data, Some(visible_page), None, page, outlined, trust, unit, &mut free, &mut text, &mut page_inks)
+        build_weighing(
+            structure,
+            &data,
+            Some(visible_page),
+            None,
+            page,
+            outlined,
+            trust,
+            unit,
+            &mut free,
+            &mut text,
+            &mut page_inks,
+            &mut visual_mismatch,
+        )
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
@@ -336,7 +382,7 @@ pub fn layered_ai_from(
         cancel::check().map_err(|e| e.to_string())?;
         if let Some((mut done, notes)) = retried {
             done.setup.bleed = visible.setup.bleed;
-            return Ok((done, notes, true));
+            return Ok((done, notes, true, false));
         }
     }
     match built {
@@ -353,9 +399,12 @@ pub fn layered_ai_from(
             all.retain(|n| page_inks || !vectorcraft_pdf::is_inks_note(n));
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
             cancel::check().map_err(|e| e.to_string())?;
-            Ok((done, all, true))
+            Ok((done, all, true, false))
         }
-        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
+        Err(why) => {
+            let (doc, notes, read) = from_pdf_part(visible, warnings, &why, layers_read)?;
+            Ok((doc, notes, read, visual_mismatch))
+        }
     }
 }
 
@@ -591,6 +640,16 @@ struct PdfTrim {
 }
 
 impl AiLayers {
+    /// Only distinct unfiltered streams can justify growing past the ordinary limit.
+    pub fn read_data(opened: &vectorcraft_pdf::Opened) -> Option<Result<Vec<u8>, String>> {
+        opened.read_illustrator_data(|private| ai::decode_private_from(private, opened.illustrator_data_has_distinct_raw_streams()))
+    }
+
+    /// Borrow the editing copy already read when trying the layers alone.
+    pub fn data(&self) -> &Result<Vec<u8>, String> {
+        &self.data
+    }
+
     /// The editing copy `private` (as [`layered_ai`] takes it), decoded.
     pub fn decode(private: &[u8]) -> Self {
         Self::decoded(ai::decode_private(private))
@@ -651,7 +710,7 @@ impl AiLayers {
 /// other (`private`), decoded as it is read: the streams aren't joined first, so they are under the
 /// limits of the decoded data alone.
 pub fn decode_ai_private(private: impl std::io::Read) -> Result<Vec<u8>, String> {
-    ai::decode_private_from(private)
+    ai::decode_private_from(private, false)
 }
 
 /// The id of the artboard of `doc` that the editing copy `private` (as [`layered_ai`] takes it)
@@ -692,7 +751,9 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
 /// palette's names and keeps the notes on those the swatches take.
 fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, names) else { return false };
+    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
+        return false;
+    };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -722,12 +783,12 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
 /// editing data `data` in place of the default ones, as [`build`] gives a document read from the
 /// layers, the patterns of the editing data their art paints with (named apart from the first
 /// `have` patterns of `doc`, those of the page or PDF part, as [`use_palette`] names them, which
-/// may have added some of them already), and the note for the brushes left out added to
-/// `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
+/// may have added some of them already), and the notes on the brushes left out and their settings
+/// added to `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
 /// and keeps the notes on them.
 fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let page = doc.patterns.get(..have).unwrap_or(&doc.patterns);
-    let Some(ai::Brushes { brushes, patterns, images, note }) = ai::brushes(data, page, names) else { return };
+    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, doc.color_mode, names) else { return };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -739,7 +800,11 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
         doc.patterns.push(p);
     }
     vectorcraft_brush::store(doc, &brushes);
-    warnings.extend(note.filter(|n| !warnings.contains(n)));
+    for note in notes {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
 }
 
 /// The visible page that supplies placement and scale for the editing data's library artwork.
@@ -770,7 +835,7 @@ fn use_styles(
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
     let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
-        ai::graphic_styles(data, visible_space.is_some(), page_patterns, visible_space, pattern_placement_known, names);
+        ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
     }
@@ -783,6 +848,7 @@ fn use_styles(
         for style in &mut styles {
             if let Some(k) = scale {
                 super::build::scale_style(style, k);
+                style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {
                 super::build::transform_style_patterns(style, transform);
@@ -843,7 +909,7 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
-/// editing data `data` ([`ai::symbols`]), their registration points, the images their art shows and
+/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows and
 /// the global and spot colors it is linked to that `doc` has no such swatch for (a color whose name
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
@@ -868,8 +934,9 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
-    let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
+    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    warnings.extend(guides_warning);
+    let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
         LibraryPage::Eps(_) => Some(canvas_scale),
@@ -883,13 +950,13 @@ fn use_symbols(
     }
     let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
-    for (mut symbol, registration) in symbols.into_iter().zip(registrations) {
+    for (mut symbol, options) in symbols.into_iter().zip(options) {
         let mut art = reid_page_art(doc, &symbol.art);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
         symbol.art = Arc::new(art);
-        doc.set_symbol_registration(&symbol.name, registration);
+        options.give(doc, &symbol.name);
         doc.symbols.push(symbol);
     }
     // Symbols that hold instances of themselves can't be drawn: those instances go.
@@ -908,26 +975,38 @@ fn merge_file_inks(
     let is_default = |have: &vectorcraft_color::Swatch| {
         defaults.as_ref().is_some_and(|(swatches, groups)| swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|d| d == have))
     };
+    // The document's swatches by name, the built-in Registration swatch included, and the names in
+    // use, kept up as inks are added: looked up rather than searched for each ink.
+    let registration = vectorcraft_color::swatch::registration();
+    let mut known: HashMap<String, vectorcraft_color::Swatch> = HashMap::new();
+    for have in doc.swatches_iter().chain([registration]) {
+        known.entry(have.name.clone()).or_insert_with(|| have.clone());
+    }
+    let mut names = doc.free_swatch_names();
     let mut renamed = HashMap::new();
     for s in swatches {
         if let Some(alias) = aliases.and_then(|a| a.get(&s.name))
-            && doc.swatch(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
+            && known.get(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
         {
             renamed.insert(s.name, alias.clone());
             continue;
         }
-        match doc.swatch(&s.name) {
-            None if !doc.swatch_name_taken(&s.name) => doc.swatches.push(s),
+        match known.get(&s.name) {
             Some(have) if have == &s || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
             Some(have) if is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
-                    *default = s;
+                    default.clone_from(&s);
+                    known.insert(s.name.clone(), s);
                 }
             }
             _ => {
-                let name = doc.free_swatch_name(&s.name);
-                renamed.insert(s.name.clone(), name.clone());
-                doc.swatches.push(vectorcraft_color::Swatch { name, ..s });
+                let name = names.take(&s.name);
+                if name != s.name {
+                    renamed.insert(s.name.clone(), name.clone());
+                }
+                let added = vectorcraft_color::Swatch { name, ..s };
+                known.insert(added.name.clone(), added.clone());
+                doc.swatches.push(added);
             }
         }
     }
@@ -1047,7 +1126,7 @@ pub fn ai_alone_decoded_with_fonts(
 ) -> Result<(Document, Vec<String>), String> {
     let mut structure = ai::read_in(data, true, names)?;
     structure.page_widths = page_widths;
-    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)
+    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)
 }
 
 /// [`ai_alone`] for a `.ai` whose PDF part can't be read, its first page `page` (width and height)
@@ -1098,7 +1177,7 @@ pub(in super::super) fn program_alone(ps: &[u8], illustrator: bool, ai_file: boo
         let program = illustrator.then(|| one_layer(ps)).flatten()?;
         build(&program, None, page, false, false, 1.0, names).map(generated_page_layer)
     };
-    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false })))
+    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false, line_strokes: HashMap::new() })))
 }
 
 /// Mark only the outer layer inserted by `one_layer`, leaving authored children alone.
@@ -1149,6 +1228,74 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
         sp.closed = true;
     }
     path
+}
+
+#[cfg(test)]
+mod merge_inks_tests {
+    use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup, default_swatches};
+    use vectorcraft_doc::swatches::swatch_scans;
+
+    use super::{Document, HashMap, merge_file_inks};
+
+    fn ink(name: &str, k: f32) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true }
+    }
+
+    fn document() -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![ink("Red", 0.1)].into();
+        doc.swatch_groups = vec![SwatchGroup { name: "Inks".into(), swatches: vec![ink("Grouped", 0.2)] }].into();
+        doc
+    }
+
+    #[test]
+    fn a_files_inks_take_free_names_and_equal_ones_are_kept() {
+        let mut doc = document();
+        let theirs = vec![
+            // The document's own, in the list and in a group.
+            ink("Red", 0.1),
+            ink("Grouped", 0.2),
+            // Other colors of a name, one of them the name of a color group.
+            ink("Red", 0.5),
+            ink("Inks", 0.6),
+            ink("New", 0.3),
+            // The one just added, then another color of its name.
+            ink("New", 0.3),
+            ink("New", 0.4),
+            // Known in the document under another name.
+            ink("Alias", 0.1),
+        ];
+        let aliases = HashMap::from([("Alias".to_string(), "Red".to_string())]);
+        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases));
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 2", 0.5), ink("Inks 2", 0.6), ink("New", 0.3), ink("New 2", 0.4)]);
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(renamed, HashMap::from([pair("Red", "Red 2"), pair("Inks", "Inks 2"), pair("New", "New 2"), pair("Alias", "Red")]));
+    }
+
+    /// With replacement a default swatch takes the file's color in its place, once: the file's
+    /// second color of that name gets a free name.
+    #[test]
+    fn a_files_ink_replaces_a_default_swatch_of_its_name() {
+        let mut doc = document();
+        let (defaults, _) = default_swatches(doc.color_mode.model());
+        let default = defaults.into_iter().find(|s| !s.name.starts_with('[')).unwrap();
+        let name = default.name.clone();
+        doc.swatches = vec![ink("Red", 0.1), default].into();
+        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None);
+        let second = format!("{name} 2");
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink(&name, 0.7), ink(&second, 0.8)]);
+        assert_eq!(renamed, HashMap::from([(name, second)]));
+    }
+
+    #[test]
+    fn a_files_inks_are_added_without_searching_the_document_for_each() {
+        const INKS: usize = 200;
+        let mut doc = document();
+        let before = swatch_scans();
+        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(doc.swatches.len(), INKS + 1);
+    }
 }
 
 #[cfg(test)]

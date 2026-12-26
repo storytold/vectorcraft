@@ -941,16 +941,18 @@ fn each_tips_sample_paints_the_brush_with_its_method() {
     let d = fields_of(&app);
     let Some(FieldValue::Json(key)) = d.get("keyColor") else { panic!("the Key Color opens as a color") };
     let key: vectorcraft_color::Color = serde_json::from_value(key.clone()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
     let colors = |id: &str| -> Vec<String> {
         let method = vectorcraft_brush::Colorization::parse(id, key).unwrap();
-        let doc = brush_art_options::tip_doc(&brush_art_options::edited_def(&d), "scatter", method, 120.0, 44.0).unwrap();
-        let mut hex: Vec<String> = vectorcraft_brush::art_colors(doc.layers.iter().map(|l| l.as_ref())).iter().map(|c| c.to_hex()).collect();
+        let art = brush_art_options::tip_art(&doc, &brush_art_options::edited_def(&d), "scatter", method).unwrap();
+        let mut hex: Vec<String> = vectorcraft_brush::art_colors([&art]).iter().map(|c| c.to_hex()).collect();
         hex.sort();
         hex
     };
     let (black, blue) = ("#000000".to_string(), brush_art_options::TIP_STROKE.to_hex());
     let confetti = vectorcraft_brush::defaults().iter().find(|b| b.name == "Confetti").unwrap();
     let art: Vec<String> = vectorcraft_brush::art_colors(confetti.art()).iter().map(|c| c.to_hex()).collect();
+    assert!(!art.is_empty(), "Confetti's art has colors");
     let none = colors("none");
     assert!(none.len() == 2 && art.iter().all(|c| none.contains(c)), "None keeps the art's colors {art:?}: {none:?}");
     let (tints, shades, hue) = (colors("tints"), colors("tintsAndShades"), colors("hueShift"));
@@ -970,7 +972,115 @@ fn a_brush_definition_that_is_not_an_object_still_draws() {
     assert_eq!(def, json!(5));
     let method = vectorcraft_brush::Colorization::default();
     // A sample of a definition that is no object is drawn from the type alone, or not drawn: it never panics.
-    let _ = brush_art_options::tip_doc(&def, "scatter", method, 120.0, 44.0);
+    let _ = brush_art_options::tip_art(&Document::new(100.0, 100.0), &def, "scatter", method);
+}
+
+/// Changes the active document without an undo step.
+fn edit_document(app: &mut VectorcraftApp, change: impl FnOnce(&mut Document)) {
+    let st = app.session.active_mut().unwrap();
+    change(Arc::make_mut(&mut st.doc));
+    st.revision += 1;
+}
+
+/// The pictures of `size` pixels that the next frames upload.
+fn uploaded_pictures(panel: &mut crate::tests::panel_harness::Panel, size: [usize; 2]) -> Vec<egui::ColorImage> {
+    let uploads = (0..4).flat_map(|_| panel.paint_at(1.0).1);
+    let pictures = uploads.map(|(_, delta)| {
+        let egui::ImageData::Color(image) = delta.image;
+        Arc::unwrap_or_clone(image)
+    });
+    pictures.filter(|picture| picture.size == size).collect()
+}
+
+/// The pictures of a Pattern brush's tiles and the samples of Colorization Tips show a gradient between two spot inks
+/// as the document prints it, and are drawn again when an ink is no longer a spot color.
+#[test]
+fn art_pictures_print_two_spot_inks_over_each_other() {
+    use crate::tests::panel_harness::{Panel, duotone};
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Node};
+
+    let [warm, ink, duo] = duotone("Duo");
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    let art = serde_json::to_value(Node::path(NodeId(1), square, Appearance::basic(duo.paint, Paint::None, 0.0))).unwrap();
+    let mut app = app();
+    edit_document(&mut app, |doc| doc.swatches.extend([warm, ink]));
+    app.run("brush.new", json!({"type": "pattern", "name": "Tiles", "params": {"side": art}})).unwrap();
+    app.run("brush.new", json!({"type": "scatter", "name": "Copies", "params": {"art": art}})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+
+    // Neither ink nor an even mix of the two has any blue; where half of each covers the page, a quarter of the blue
+    // light is left.
+    let overprints = |picture: &egui::ColorImage| {
+        let opaque: Vec<u8> = picture.pixels.iter().filter(|c| c.a() == 255).map(|c| c.b()).collect();
+        assert!(!opaque.is_empty(), "the picture shows the art");
+        let bluest = opaque.into_iter().max().unwrap_or_default();
+        assert!(!(8..32).contains(&bluest), "blue {bluest}");
+        bluest >= 32
+    };
+    for spot in [true, false] {
+        edit_document(&mut panel.app(), |doc| doc.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = spot));
+        open(&mut panel.app(), "Tiles");
+        let tiles = uploaded_pictures(&mut panel, brush_art_options::TILE_SIZE);
+        assert!(!tiles.is_empty(), "the side tile is drawn, spot inks: {spot}");
+        assert!(tiles.iter().all(|tile| overprints(tile) == spot), "the side tile, spot inks: {spot}");
+        cancel(&mut panel.app());
+
+        open(&mut panel.app(), "Copies");
+        set(&mut panel.app(), json!({"tips": true}));
+        let samples = uploaded_pictures(&mut panel, brush_art_options::TIP_SIZE);
+        assert!(samples.len() >= 4, "a sample per method, spot inks: {spot}: {}", samples.len());
+        assert!(samples.iter().all(|sample| overprints(sample) == spot), "Colorization Tips, spot inks: {spot}");
+        cancel(&mut panel.app());
+        panel.frame();
+    }
+}
+
+/// A tile's picture shows the pattern its art is filled with, and fits a symbol's own art.
+#[test]
+fn art_pictures_use_the_documents_patterns_and_symbols() {
+    use crate::tests::panel_harness::Panel;
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, PatternDef, Symbol};
+
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let filled = |rect: Rect, paint: Paint| Node::path(NodeId(1), shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+    let mut app = app();
+    edit_document(&mut app, |doc| {
+        let tile = Arc::new(filled(Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(blue)));
+        doc.patterns.push(PatternDef::new("Blue", vec![tile]));
+        let art = Arc::new(filled(Rect::new(0.0, 0.0, 200.0, 100.0), Paint::solid(blue)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Wide".into(), art });
+    });
+    let patterned = filled(Rect::new(0.0, 0.0, 200.0, 100.0), vectorcraft_doc::pattern::pattern_paint("Blue"));
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::IDENTITY });
+    for (name, art) in [("Patterned", patterned), ("Instance", instance)] {
+        let side = serde_json::to_value(&art).unwrap();
+        app.run("brush.new", json!({"type": "pattern", "name": name, "params": {"side": side}})).unwrap();
+    }
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    for name in ["Patterned", "Instance"] {
+        open(&mut panel.app(), name);
+        let tiles = uploaded_pictures(&mut panel, brush_art_options::TILE_SIZE);
+        assert!(!tiles.is_empty(), "{name}: the side tile is drawn");
+        for tile in tiles {
+            let at = |x: usize, y: usize| tile.pixels[y * tile.size[0] + x];
+            // The art is 144 × 72 pixels in the middle of the picture, 8 above and below it.
+            for (x, y) in [(76, 44), (12, 44), (140, 44), (76, 14), (76, 74)] {
+                let color = at(x, y);
+                assert!(color.a() == 255 && color.b() > 200 && color.r() < 60, "{name} at {x}, {y}: {color:?}");
+            }
+            for (x, y) in [(1, 44), (150, 44), (76, 4), (76, 84)] {
+                assert_eq!(at(x, y), Color32::TRANSPARENT, "{name} at {x}, {y}");
+            }
+        }
+        cancel(&mut panel.app());
+        panel.frame();
+    }
 }
 
 /// Each corner tile has a menu: Original (only when the brush has corner art), None and the four
@@ -1367,7 +1477,8 @@ fn select(app: &mut VectorcraftApp, ids: &[u64]) {
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
-    brush_art_options::rows(ty, true, &OwnerProfiles::default()).into_iter().map(|row| row.key).collect()
+    let source = ArtSource::of(app().session.active().unwrap());
+    brush_art_options::rows(ty, true, &source, &OwnerProfiles::default()).into_iter().map(|row| row.key).collect()
 }
 
 #[test]

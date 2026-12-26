@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use super::kind::NodeKind;
 use super::{Arc, Color, Deserialize, Node, Paint, Serialize, yes};
+use crate::{Appearance, Shared};
 
 /// Opacity mask: the luminance of the mask art sets the object's opacity (white = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,11 @@ pub struct OpacityMask {
 impl OpacityMask {
     pub fn new(art: Node, clip: bool) -> Self {
         Self { art: Arc::new(art), clip, invert: false, disabled: false, linked: true }
+    }
+
+    /// The art as an enabled mask draws it: its root object draws also when it is hidden.
+    pub fn drawn_art(&self) -> Arc<Node> {
+        if self.art.visible { Arc::clone(&self.art) } else { Arc::new(Node { visible: true, ..(*self.art).clone() }) }
     }
 
     /// What identifies this mask while its art stays in memory.
@@ -64,7 +70,13 @@ pub struct MaskId {
 
 /// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity
 /// mask's, whose luminance over the black outside the art is then the art's alpha.
+/// A child that shares its parent's appearance (a subpath of a compound path) goes on sharing it.
 pub fn whiten(n: &mut Node) {
+    whiten_in(n, None);
+}
+
+/// [`whiten`] for `n` in a parent whose appearance, before and after, is `parent`.
+fn whiten_in(n: &mut Node, parent: Option<(&Shared<Appearance>, &Shared<Appearance>)>) {
     let white = |p: &mut Paint| match p {
         Paint::Solid { color, swatch, tint } => {
             (*color, *swatch, *tint) = (Color::WHITE, None, 1.0);
@@ -76,8 +88,10 @@ pub fn whiten(n: &mut Node) {
         }
         Paint::None | Paint::Pattern { .. } => {}
     };
-    for item in &mut n.appearance.items {
-        white(item.paint_mut());
+    let before = n.appearance.clone();
+    match parent {
+        Some((was, now)) if Shared::ptr_eq(&before, was) => n.appearance = now.clone(),
+        _ => n.appearance.items.iter_mut().for_each(|item| white(item.paint_mut())),
     }
     match &mut n.kind {
         NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.set_paint(&Paint::solid(Color::WHITE))),
@@ -87,9 +101,10 @@ pub fn whiten(n: &mut Node) {
         }),
         _ => {}
     }
+    let after = n.appearance.clone();
     if let Some(ch) = n.children_mut() {
         for c in ch {
-            whiten(Arc::make_mut(c));
+            whiten_in(Arc::make_mut(c), Some((&before, &after)));
         }
     }
 }

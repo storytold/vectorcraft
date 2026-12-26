@@ -50,14 +50,14 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// The text and the end of the plain string literal at `at`.
-fn literal(file: &File, at: usize) -> Option<(String, usize)> {
+pub(super) fn literal(file: &File, at: usize) -> Option<(String, usize)> {
     let close = find(&file.m, b"\"", at + 1).filter(|_| file.m.get(at) == Some(&b'"'))?;
     Some((unescape(std::str::from_utf8(&file.src[at + 1..close]).ok()?), close + 1))
 }
 
 /// Whether `t` runs only when someone asks for it, on every target: `#[ignore]`, not a
 /// `cfg_attr` that ignores it on some.
-fn ignored(file: &File, t: &TestFn) -> bool {
+pub(super) fn ignored(file: &File, t: &TestFn) -> bool {
     words(&file.m, b"ignore", t.attr, t.fn_at)
         .into_iter()
         .any(|at| file.m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|before| before.trim_ascii_end().ends_with(b"#")))
@@ -65,7 +65,7 @@ fn ignored(file: &File, t: &TestFn) -> bool {
 
 /// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
 /// and returns in the process it shares.
-fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
     let m = &file.m;
     let any = |names: &[&str], (from, to): Span| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
     // A `return` of the block's own, in a block of the test's own, is on every path to `at`.
@@ -123,7 +123,8 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         let branch = (open, close);
         let variables = [given("var", (from, to), true), given("var_os", (from, to), true)];
         // `std::env::args().any(|a| a == NAME)` compares after the call.
-        let arguments: Vec<_> = words(m, b"args", from, to).into_iter().map(|at| names(file, (at, to))).collect();
+        let reads = [&b"args"[..], b"args_os"].into_iter().flat_map(|call| words(m, call, from, to));
+        let arguments: Vec<_> = reads.map(|at| names(file, (at, to))).collect();
         // The comparison decides alone: a closure's block holds nothing else.
         !["&&", "||", ";"].iter().any(|other| text.contains(other))
             && !any(&["if", "match"], (from, to))
@@ -220,7 +221,7 @@ fn unmarked_value(condition: &str) -> Option<bool> {
     }
     // `args().any(|a| a == NAME)`, and the same with `all` and `!=`. `args().skip(1)` passes over the
     // path of the program.
-    let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let (_, rest) = call_of(condition, &["args", "args_os"]).filter(|(args, _)| args.is_empty())?;
     let rest = rest.strip_prefix(".skip(1)").unwrap_or(rest);
     let compares = |predicate: String, op: &str, value: bool| {
         let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
@@ -360,29 +361,35 @@ fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSe
         let len = owner.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
         // `*TURN.lock().unwrap()` copies the data and drops the guard; `&*` and `&mut *` borrow it
         // and keep it.
-        let before = owner[..owner.len() - len].trim_ascii_end();
-        let borrowed = |rest: &[u8]| {
-            let rest = rest.trim_ascii_end();
-            let rest = rest.strip_suffix(b"mut").filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map_or(rest, <[u8]>::trim_ascii_end);
-            rest.ends_with(b"&")
-        };
-        if before.strip_suffix(b"*").is_some_and(|rest| !borrowed(rest)) {
+        if copied(&owner[..owner.len() - len]) {
             return None;
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(file, scope, &path, at)).flatten()
+        let mutex = !name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase());
+        mutex.then(|| one_item(file, scope.get_or_init(|| Scope::of(file)), &path, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
 }
 
-/// The path of the mutex that `path` names at `at`, from the crate, or `path` as it is written when
-/// the modules and imports of the file do not lead to one. A bare `TURN` is then `None` in a file
-/// that has two, unless a `*` around it can bring it in.
-fn one_static(file: &File, scope: &OnceCell<Scope>, path: &str, at: usize) -> Option<String> {
+/// Whether the value after `before` is copied out of what holds it (`*TURN.lock().unwrap()`).
+pub(super) fn copied(before: &[u8]) -> bool {
+    before.trim_ascii_end().strip_suffix(b"*").is_some_and(|rest| !borrowed(rest))
+}
+
+/// Whether the value after `before` is borrowed: `&value`, `&mut value`.
+pub(super) fn borrowed(before: &[u8]) -> bool {
+    let rest = before.trim_ascii_end();
+    let rest = rest.strip_suffix(b"mut").filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map_or(rest, <[u8]>::trim_ascii_end);
+    rest.ends_with(b"&")
+}
+
+/// The path of the mutex, or of the function of [`Scope::of_functions`], that `path` names at `at`,
+/// from the crate, or `path` as it is written when the modules and imports of the file do not lead to
+/// one. A bare `TURN` is then `None` in a file that has two, unless a `*` around it can bring it in.
+pub(super) fn one_item(file: &File, scope: &Scope, path: &str, at: usize) -> Option<String> {
     let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
     let here = scope_at(&file.m, at);
-    let scope = scope.get_or_init(|| Scope::of(file));
     let named = scope.follow(&here, &parts, true, &mut Seen::default()).unwrap_or_else(|_| {
         let brought_in = scope.imports.iter().any(|i| i.name == "*" && here.starts_with(&i.scope));
         let several = scope.statics.iter().filter(|path| path.ends_with(&parts) && !in_block(&path[..path.len() - 1])).count() > 1;
@@ -391,9 +398,17 @@ fn one_static(file: &File, scope: &OnceCell<Scope>, path: &str, at: usize) -> Op
     (!named.is_empty()).then(|| named.join("::"))
 }
 
+/// The `impl Kit for Case` or `trait Kit` whose block holds the function at `at` directly, up to its `{`.
+pub(super) fn type_head(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    let open = enclosing_brace(m, at)?;
+    let head = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let holds = |word: &[u8]| !words(m, word, head, open).is_empty();
+    ((holds(b"impl") || holds(b"trait")) && !holds(b"fn")).then_some((head, open))
+}
+
 /// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
 /// block as a `{` with its offset.
-fn scope_at(m: &[u8], at: usize) -> Vec<String> {
+pub(super) fn scope_at(m: &[u8], at: usize) -> Vec<String> {
     let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
     let mut scope: Vec<String> = around
         .map(|open| inline_module_name(&m[..open]).map_or_else(|| format!("{{{open}"), |name| String::from_utf8_lossy(name).into_owned()))
@@ -414,10 +429,12 @@ struct Import {
     name: String,
     /// The path it stands for; for `*`, the path of the module.
     path: Vec<String>,
+    /// The `use` statement.
+    span: Span,
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
-fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+pub(super) fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
     let group = m[from..to].iter().position(|&c| c == b'{').map(|p| from + p);
     let text = norm_words(&m[from..group.unwrap_or(to)]);
     let (path, alias) = text.split_once(" as ").map_or((text.as_str(), None), |(path, alias)| (path, Some(alias)));
@@ -461,11 +478,15 @@ struct Seen {
     open: usize,
     /// All lookups so far.
     count: usize,
+    /// The `use` statements that the lookups went through. A `*` and the scope around a block give what no
+    /// other import of the scope names, so each import there is one of them.
+    uses: BTreeSet<Span>,
 }
 
 /// The statics and imports of a file, to work out which static a path names.
-struct Scope {
-    /// The path of each `static`, from the top of the file: its scope and its name.
+pub(super) struct Scope {
+    /// The path of each `static`, from the top of the file: its scope and its name. The functions of
+    /// one name in [`Scope::of_functions`].
     statics: BTreeSet<Vec<String>>,
     /// The path of each `mod name;`, from the top of the file. What it holds is in another file.
     files: BTreeSet<Vec<String>>,
@@ -479,7 +500,70 @@ struct Scope {
 }
 
 impl Scope {
-    fn of(file: &File) -> Scope {
+    /// [`Scope::of`] with the functions `name` in place of the statics, to work out which one a call
+    /// runs. A function of an `impl` or a `trait` is left out: a path has to name its type.
+    pub(super) fn of_functions(file: &File, name: &str) -> Scope {
+        let m = &file.m;
+        let functions = words(m, b"fn", 0, m.len()).into_iter().filter(|&at| {
+            let from = skip_ws(m, at + "fn".len());
+            let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+            &m[from..to] == name.as_bytes() && type_head(m, at).is_none()
+        });
+        let statics = functions.map(|at| [scope_at(m, at), vec![name.to_owned()]].concat()).collect();
+        Scope { statics, ..Scope::of(file) }
+    }
+
+    /// The scope with the items `name` that an `include!` brings into the file, each by its scope
+    /// ([`scope_at`]) and its name.
+    pub(super) fn including(mut self, name: &str, included: &[Vec<String>]) -> Scope {
+        self.statics.extend(included.iter().filter(|path| path.last().is_some_and(|last| last == name)).cloned());
+        self
+    }
+
+    /// The path from the crate of the function `name` declared at `at`.
+    pub(super) fn declared(&self, file: &File, name: &str, at: usize) -> Vec<String> {
+        self.crate_path(&[scope_at(&file.m, at), vec![name.to_owned()]].concat())
+    }
+
+    /// The path from the crate of the item that `path` names at `at`, when the file leads to one.
+    pub(super) fn leads_to(&self, file: &File, path: &str, at: usize) -> Option<Vec<String>> {
+        let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+        self.follow(&scope_at(&file.m, at), &parts, true, &mut Seen::default()).ok()
+    }
+
+    /// The `use` statements that lead `path` at `at` to an item. Empty when the file leads to none.
+    pub(super) fn led_by(&self, file: &File, path: &str, at: usize) -> BTreeSet<Span> {
+        let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+        let mut seen = Seen::default();
+        let found = self.follow(&scope_at(&file.m, at), &parts, true, &mut seen);
+        found.map_or(BTreeSet::new(), |_| seen.uses)
+    }
+
+    /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
+    /// around it.
+    pub(super) fn imports(&self, file: &File, name: &str, at: usize) -> bool {
+        self.importing(file, name, at).is_some()
+    }
+
+    /// The offset of the block around `at` whose import [`Scope::imports`] finds. `None` when it is an
+    /// import of the module, or there is none.
+    pub(super) fn importing_block(&self, file: &File, name: &str, at: usize) -> Option<usize> {
+        self.importing(file, name, at)?.last()?.strip_prefix('{')?.parse().ok()
+    }
+
+    /// The nearest scope around `at` with an import that writes `name` out.
+    fn importing(&self, file: &File, name: &str, at: usize) -> Option<Vec<String>> {
+        let mut here = scope_at(&file.m, at);
+        while !self.imports.iter().any(|i| i.scope == here && i.name == name) {
+            if !in_block(&here) {
+                return None;
+            }
+            here.pop();
+        }
+        Some(here)
+    }
+
+    pub(super) fn of(file: &File) -> Scope {
         let m = &file.m;
         let statics = words(m, b"static", 0, m.len())
             .into_iter()
@@ -507,9 +591,10 @@ impl Scope {
                 continue;
             }
             let mut names = vec![];
-            use_tree(m, (from, statement_end(m, from)), &[], &mut names);
+            let span = (at, statement_end(m, from));
+            use_tree(m, (from, span.1), &[], &mut names);
             let scope = scope_at(m, at);
-            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path }));
+            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path, span }));
         }
         // `tests/it/sub.rs` is the module `sub` of the crate that `tests/it/main.rs` starts.
         let beside = || file.path.split_once("tests/").and_then(|(_, path)| path.split_once('/'));
@@ -575,7 +660,16 @@ impl Scope {
             return Ok([&self.crate_path(&child), rest].concat());
         }
         let imported = self.imported(here, path, globs, seen);
-        if imported.is_err() && in_block(here) { self.find(&here[..here.len() - 1], path, true, seen) } else { imported }
+        if imported.is_ok() || !in_block(here) {
+            return imported;
+        }
+        seen.uses.extend(self.uses_in(here));
+        self.find(&here[..here.len() - 1], path, true, seen)
+    }
+
+    /// The `use` statements written in the scope `here`.
+    fn uses_in(&self, here: &[String]) -> impl Iterator<Item = Span> {
+        self.imports.iter().filter(move |i| i.scope == here).map(|i| i.span)
     }
 
     /// The one static that `path` names through the imports written in `here`. An import that names
@@ -586,6 +680,7 @@ impl Scope {
         if by_name.is_empty() {
             return if globs { self.starred(here, path, seen) } else { Err(Miss::Unknown) };
         }
+        seen.uses.extend(by_name.iter().map(|import| import.span));
         let named = by_name.into_iter().map(|import| {
             let target = [&import.path, rest].concat();
             let inside = if import.path.first() == Some(first) {
@@ -613,6 +708,9 @@ impl Scope {
             if inside(&[String::new()]).is_err() {
                 named.push(inside(path));
             }
+        }
+        if named.iter().any(Result::is_ok) {
+            seen.uses.extend(self.uses_in(here));
         }
         the_one(named)
     }
@@ -646,7 +744,7 @@ impl Scope {
     }
 
     /// The path from the crate of what `path` names from the top of the file.
-    fn crate_path(&self, path: &[String]) -> Vec<String> {
+    pub(super) fn crate_path(&self, path: &[String]) -> Vec<String> {
         [&["crate".to_owned()][..], &self.file, path].concat()
     }
 }
@@ -664,7 +762,7 @@ fn the_one(named: Vec<Named>) -> Named {
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
-fn anywhere_in(file: &File, t: &TestFn, mut hit: Hit) -> Hit {
+pub(super) fn anywhere_in(file: &File, t: &TestFn, mut hit: Hit) -> Hit {
     hit.gates.extend(file.lines.of(t.attr)..=file.lines.of(t.close));
     hit
 }
@@ -882,7 +980,7 @@ fn parameters(m: &[u8], f: usize, open: usize) -> Vec<String> {
     let Some(list) = (f..open).find(|&p| m[p] == b'(') else { return vec![] };
     let Some(close) = matching(m, list) else { return vec![] };
     let name = |(a, b): Span| norm(&m[a..b]).split(':').next().unwrap_or_default().trim_start_matches(['&', '*']).to_owned();
-    split_args(m, list + 1, close).into_iter().map(name).collect()
+    super::reach::param_spans(m, (list + 1, close)).into_iter().map(name).collect()
 }
 
 /// The type whose `impl` block holds the function at `f`.
@@ -961,7 +1059,7 @@ fn shared_colors(file: &File) -> Vec<Hit> {
 }
 
 /// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
-fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
+pub(super) fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
     let after = norm(&m[close + 1..statement_end(m, close + 1)]);
     // `assert!(app.run(…).is_err())`, not `!app.run(…).is_err()`.
     let asserted = || {
@@ -1416,6 +1514,7 @@ mod tests {
             "!std::env::args().any(|a| a == NAME)",
             "std::env::args().all(|a| a != NAME)",
             "!std::env::args().skip(1).any(|a| a == NAME)",
+            "!std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
         }
@@ -1432,6 +1531,7 @@ mod tests {
             "std::env::args().any(|a| a == NAME)",
             "std::env::args().any(|a| &a == NAME)",
             "std::env::args().skip(1).any(|a| a == NAME)",
+            "std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
         }

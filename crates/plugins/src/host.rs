@@ -3,10 +3,12 @@
 //! asked it to stop, and `vc_log` writes a log line (the `progress` permission); `vc_settings_*`
 //! read and write its settings (`settings`) and `vc_cache_*` its cache (`cache`, [`crate::storage`]);
 //! `vc_call` runs a command its manifest's `commandAllowlist` names and `vc_call_result` reads that
-//! command's result (`commands`, through the [`Bridge`] the run is given). A module may import one
-//! only when its manifest gives `api` 2 and lists the import's permission, and the host checks each import when the module is loaded ([`check_imports`], [`check_granted`]):
-//! one it doesn't offer, one with another signature and one the manifest doesn't allow are refused
-//! by name.
+//! command's result (`commands`, through the [`Bridge`] the run is given). From level 8 on,
+//! `vc_file_read` reads the files a person picked for the run (`files.read`, [`crate::picked`]). A
+//! module may import one only when its manifest gives at least the import's API level
+//! ([`Import::api`]) and lists its permission, and the host checks each import when the module is
+//! loaded ([`check_imports`], [`check_granted`]): one it doesn't offer, one with another signature
+//! and one the manifest doesn't allow are refused by name.
 //!
 //! Each call's arguments are checked: progress is clamped and passed on only when it changes (with
 //! a known total, to another tenth of a percent; past [`MAX_PROGRESS_REPORTS`], once per
@@ -15,7 +17,8 @@
 //! [`MAX_LOG_READ`]) are capped. Keys and values must lie inside the module's memory, keys must be
 //! [`crate::storage::valid_name`]s, values are capped, and so are each run's storage calls
 //! ([`MAX_STORAGE_CALLS`]) and the bytes they move ([`MAX_STORAGE_BYTES`]). Command calls are capped
-//! per call ([`MAX_CALL_DATA`]) and per run ([`MAX_CALLS`], [`MAX_CALL_BYTES`]). Nothing a module
+//! per call ([`MAX_CALL_DATA`]) and per run ([`MAX_CALLS`], [`MAX_CALL_BYTES`]), and so are file
+//! reads ([`crate::picked::MAX_FILE_READ`], [`crate::picked::MAX_FILE_BYTES`]). Nothing a module
 //! passes can panic the host.
 
 use std::sync::Arc;
@@ -23,7 +26,8 @@ use std::sync::Arc;
 use wasmi::{Caller, Engine, Extern, ExternType, Linker, Module, StoreLimits, ValType};
 
 use crate::manifest::Manifest;
-use crate::permissions::{self, PROGRESS_API, Permission};
+use crate::permissions::{self, FILES_API, PROGRESS_API, Permission};
+use crate::picked::{FILE_SLICE, MAX_FILE_BYTES, MAX_FILE_READ, PickedFiles};
 use crate::storage::{self, Meter, Storage, StorageError};
 use crate::{Error, Result};
 
@@ -143,6 +147,21 @@ pub const MAX_CALL_BYTES: usize = 64 << 20;
 /// result: [`MAX_CALLS`] calls cost a fifth of a filter's usual budget.
 pub const CALL_FUEL: u64 = 10_000;
 
+/// What `vc_file_read` returns: the run was given no file with that handle, or the plug-in was
+/// removed or replaced since the run began.
+pub const FILE_BAD_HANDLE: i32 = -1;
+/// What `vc_file_read` returns: the buffer doesn't lie inside the module's memory.
+pub const FILE_OUTSIDE_MEMORY: i32 = -2;
+/// What `vc_file_read` returns: the buffer is larger than [`crate::picked::MAX_FILE_READ`].
+pub const FILE_TOO_LARGE: i32 = -3;
+/// What `vc_file_read` returns: the offset is negative.
+pub const FILE_BAD_OFFSET: i32 = -4;
+/// What `vc_file_read` returns: the read would take the run past
+/// [`crate::picked::MAX_FILE_BYTES`]; nothing was read.
+pub const FILE_BUDGET: i32 = -5;
+/// What `vc_file_read` returns: reading the file failed, or it no longer holds the bytes asked for.
+pub const FILE_FAILED: i32 = -6;
+
 /// Why a command a plug-in called with `vc_call` didn't run, or failed: the code `vc_call` returns
 /// and the reason, which the run's error gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,8 +186,8 @@ impl std::fmt::Display for CallPending {
 
 impl wasmi::errors::HostError for CallPending {}
 
-/// What a storage call ends the run with when the instructions it may take can't pay for its bytes
-/// ([`STORAGE_BYTES_PER_FUEL`]); the host reports why ([`Run::storage_stop`]).
+/// What a storage call or a file read ends the run with when the instructions it may take can't pay
+/// for its bytes ([`STORAGE_BYTES_PER_FUEL`]); the host reports why ([`Run::storage_stop`]).
 #[derive(Debug)]
 pub(crate) struct StorageStop;
 
@@ -180,7 +199,7 @@ impl std::fmt::Display for StorageStop {
 
 impl wasmi::errors::HostError for StorageStop {}
 
-/// One host import: its name, its type and the permission it needs.
+/// One host import: its name, its type, and the permission and plug-in API level it needs.
 pub struct Import {
     pub name: &'static str,
     params: &'static [ValType],
@@ -188,16 +207,19 @@ pub struct Import {
     /// Its type as WebAssembly text writes it.
     pub signature: &'static str,
     pub permission: Permission,
+    /// The lowest plug-in API level whose modules may import it.
+    pub api: u32,
 }
 
 const I32: ValType = ValType::I32;
 
-/// An import that takes `params` i32 arguments and returns an i32.
+/// An import of API level 2 that takes `params` i32 arguments and returns an i32.
 const fn storage_import(name: &'static str, params: &'static [ValType], signature: &'static str, permission: Permission) -> Import {
-    Import { name, params, results: &[I32], signature, permission }
+    Import { name, params, results: &[I32], signature, permission, api: PROGRESS_API }
 }
 
-/// The host imports of API level 2, in module [`MODULE`]. With `progress`:
+/// The host imports, in module [`MODULE`]: all of API level 2 but `vc_file_read`, which is of level
+/// 8. With `progress`:
 ///
 /// - `vc_progress(done: i64, total: i64)`: `done` of `total` steps are finished (`total` 0 or less:
 ///   not known). Negative values count as 0 and `done` is clamped to `total`;
@@ -229,21 +251,31 @@ const fn storage_import(name: &'static str, params: &'static [ValType], signatur
 /// - `vc_call_result(out, out_cap) -> i32`: the length of the last successful call's result (JSON),
 ///   copied to `out` when it fits in `out_cap` (nothing is copied otherwise), or
 ///   [`CALL_NO_RESULT`].
-pub const IMPORTS: [Import; 11] = [
+///
+/// With `files.read`, for a file a person picked for the run ([`crate::picked`]):
+///
+/// - `vc_file_read(handle: i32, offset: i64, out: i32, out_cap: i32) -> i32`: copies the file's
+///   bytes from `offset` on into the `out_cap` bytes at `out` → how many it copied: `out_cap`, or
+///   fewer at the end of the file (0 from its end on). A read that fails returns
+///   [`FILE_BAD_HANDLE`], [`FILE_OUTSIDE_MEMORY`], [`FILE_TOO_LARGE`], [`FILE_BAD_OFFSET`],
+///   [`FILE_BUDGET`] or [`FILE_FAILED`].
+pub const IMPORTS: [Import; 12] = [
     Import {
         name: "vc_progress",
         params: &[ValType::I64, ValType::I64],
         results: &[],
         signature: "(param i64 i64)",
         permission: Permission::Progress,
+        api: PROGRESS_API,
     },
-    Import { name: "vc_cancelled", params: &[], results: &[I32], signature: "(result i32)", permission: Permission::Progress },
+    Import { name: "vc_cancelled", params: &[], results: &[I32], signature: "(result i32)", permission: Permission::Progress, api: PROGRESS_API },
     Import {
         name: "vc_log",
         params: &[I32, I32, I32],
         results: &[I32],
         signature: "(param i32 i32 i32) (result i32)",
         permission: Permission::Progress,
+        api: PROGRESS_API,
     },
     storage_import("vc_settings_get", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Settings),
     storage_import("vc_settings_set", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Settings),
@@ -253,6 +285,14 @@ pub const IMPORTS: [Import; 11] = [
     storage_import("vc_cache_clear", &[I32, I32], "(param i32 i32) (result i32)", Permission::Cache),
     storage_import("vc_call", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Commands),
     storage_import("vc_call_result", &[I32, I32], "(param i32 i32) (result i32)", Permission::Commands),
+    Import {
+        name: "vc_file_read",
+        params: &[I32, ValType::I64, I32, I32],
+        results: &[I32],
+        signature: "(param i32 i64 i32 i32) (result i32)",
+        permission: Permission::FilesRead,
+        api: FILES_API,
+    },
 ];
 
 /// Which of a plug-in's stores a storage import reads or writes.
@@ -391,12 +431,16 @@ pub(crate) struct Run {
     /// Bytes storage reads copied into the module's memory beyond the bytes the storage counted for
     /// them, such as a settings value answered from memory; they cost instructions at the same rate.
     copied_bytes: u64,
-    /// Instructions the last storage call cost ([`STORAGE_BYTES_PER_FUEL`]), still to be taken.
+    /// Instructions the last storage call or file read cost ([`STORAGE_BYTES_PER_FUEL`]), still to
+    /// be taken.
     fuel_owed: u64,
-    /// Why the call ends after a storage call: the instruction budget when it needed more
-    /// instructions than it could take, or the deadline or Cancel, checked before a storage call
-    /// takes from [`Run::fuel_left`] and after every storage call.
+    /// Why the call ends after a storage call or a file read: the instruction budget when it needed
+    /// more instructions than it could take, or the deadline or Cancel, checked before a storage call
+    /// takes from [`Run::fuel_left`], between the parts of a file read, and after every one of either.
     pub(crate) storage_stop: Option<Error>,
+    /// The files a person picked for the run ([`Run::give_files`]), and the bytes it read of them.
+    files: Option<Arc<PickedFiles>>,
+    file_bytes: usize,
     /// The commands `vc_call` may run (the manifest's `commandAllowlist`), once the module has
     /// loaded and when the run has something to run them ([`Run::allow_calls`]); `None` otherwise.
     allowed: Option<Vec<String>>,
@@ -431,6 +475,8 @@ impl Run {
             copied_bytes: 0,
             fuel_owed: 0,
             storage_stop: None,
+            files: None,
+            file_bytes: 0,
             allowed: None,
             calls: 0,
             call_bytes: 0,
@@ -450,6 +496,54 @@ impl Run {
     /// From now on, `vc_call` runs the commands in `allowed`.
     pub(crate) fn allow_calls(&mut self, allowed: Vec<String>) {
         self.allowed = Some(allowed);
+    }
+
+    /// From now on, `vc_file_read` reads `files`.
+    pub(crate) fn give_files(&mut self, files: Arc<PickedFiles>) {
+        self.files = Some(files);
+    }
+
+    /// `vc_file_read`: copies the bytes from `offset` on of the picked file with handle `handle` into
+    /// the `out_cap` bytes at `out` in `memory` → how many. Everything is checked before the file is
+    /// read, and the bytes cost one instruction for each whole [`STORAGE_BYTES_PER_FUEL`], counted
+    /// over the run. The store holds `held` instructions; a read they and [`Run::fuel_left`] can't
+    /// pay for, and one that meets the deadline or Cancel, sets [`Run::storage_stop`].
+    fn file_read(&mut self, memory: &mut [u8], handle: i32, offset: i64, out: (usize, usize), held: u64) -> i32 {
+        // A plug-in removed or replaced while it runs reads nothing more.
+        let installed = |files: &PickedFiles| crate::registry::get(&self.id).is_some_and(|p| p.serial() == files.serial());
+        let Some(files) = self.files.clone().filter(|f| installed(f)) else { return FILE_BAD_HANDLE };
+        let Some(file) = files.get(handle) else { return FILE_BAD_HANDLE };
+        if out.1 > MAX_FILE_READ {
+            return FILE_TOO_LARGE;
+        }
+        let Some(buffer) = out.0.checked_add(out.1).and_then(|end| memory.get_mut(out.0..end)) else { return FILE_OUTSIDE_MEMORY };
+        let Ok(offset) = u64::try_from(offset) else { return FILE_BAD_OFFSET };
+        let there = usize::try_from(file.size().saturating_sub(offset)).unwrap_or(usize::MAX);
+        let len = there.min(buffer.len());
+        if len > MAX_FILE_BYTES.saturating_sub(self.file_bytes) {
+            return FILE_BUDGET;
+        }
+        let before = self.file_bytes as u64 / STORAGE_BYTES_PER_FUEL;
+        let owed = (self.file_bytes + len) as u64 / STORAGE_BYTES_PER_FUEL - before;
+        if owed > held.saturating_add(self.fuel_left) {
+            self.storage_stop = Some(Error::Limit(INSTRUCTION_BUDGET.into()));
+            return FILE_BUDGET;
+        }
+        self.file_bytes += len;
+        self.fuel_owed = owed;
+        let mut at = offset;
+        for part in buffer.get_mut(..len).unwrap_or_default().chunks_mut(FILE_SLICE) {
+            // [`pay_storage`] ends the run with the same reasons after the last part.
+            if self.deadline.passed() || vectorcraft_doc::cancel::is_cancelled() {
+                return FILE_FAILED;
+            }
+            if file.read_at(at, part).is_err() {
+                return FILE_FAILED;
+            }
+            at += part.len() as u64;
+        }
+        // At most MAX_FILE_READ, which an i32 holds.
+        i32::try_from(len).unwrap_or(FILE_TOO_LARGE)
     }
 
     /// Records the run's first failed call, `e`, and returns `code`.
@@ -775,7 +869,7 @@ fn memory_and_host<'a>(caller: &'a mut Caller<'_, Host>) -> Option<(&'a mut [u8]
     Some(memory.data_and_store_mut(caller))
 }
 
-/// Takes what the last storage call cost ([`Run::fuel_owed`]) from the `held` instructions in the
+/// Takes what the last storage call or file read cost ([`Run::fuel_owed`]) from the `held` instructions in the
 /// store, then from [`Run::fuel_left`]. A call that needed more instructions than those, or that
 /// ended after the deadline or Cancel (checked in that order, as after a `vc_call`), ends the run
 /// with [`StorageStop`] and the reason in [`Run::storage_stop`].
@@ -859,6 +953,18 @@ pub(crate) fn linker(engine: &Engine, granted: &[Permission]) -> Linker<Host> {
                 pay_storage(&mut caller, held).map(|()| code)
             });
     }
+    if granted.contains(&Permission::FilesRead) {
+        let _ = linker.func_wrap(
+            MODULE,
+            "vc_file_read",
+            |mut caller: Caller<'_, Host>, handle: i32, from: i64, out: i32, out_cap: i32| -> std::result::Result<i32, wasmi::Error> {
+                let held = caller.get_fuel().unwrap_or(0);
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(FILE_OUTSIDE_MEMORY) };
+                let code = host.run.file_read(data, handle, from, (offset(out), offset(out_cap)), held);
+                pay_storage(&mut caller, held).map(|()| code)
+            },
+        );
+    }
     if granted.contains(&Permission::Commands) {
         // A call that can be made pauses the run: the host makes it with what the run was given to
         // make calls with ([`crate::Plugin::run_calling`]), and resumes the run with the code.
@@ -890,7 +996,7 @@ pub(crate) fn check_imports(module: &Module) -> Result<Vec<&'static Import>> {
         let (from, name) = (permissions::display_text(imp.module(), 64), permissions::display_text(imp.name(), 64));
         let Some(host) = offered else {
             return Err(Error::Abi(format!(
-                "the module imports `{from}.{name}`, which the host doesn't offer: a plug-in may import only the `env.vc_*` functions that docs/plugins.md lists (plug-in API level 2), and no WASI, files or network"
+                "the module imports `{from}.{name}`, which the host doesn't offer: a plug-in may import only the `env.vc_*` functions that docs/plugins.md lists (from plug-in API level 2 on), and no WASI, file system or network"
             )));
         };
         match imp.ty() {
@@ -904,15 +1010,15 @@ pub(crate) fn check_imports(module: &Module) -> Result<Vec<&'static Import>> {
     Ok(found)
 }
 
-/// Checks that `manifest` allows the host imports `imports`: `api` 2 and each import's permission.
+/// Checks that `manifest` allows the host imports `imports`: each import's API level and permission.
 /// The error names the first import it doesn't allow.
 pub(crate) fn check_granted(manifest: &Manifest, imports: &[&Import]) -> Result<()> {
     let granted = manifest.permissions();
-    match imports.iter().find(|i| manifest.api < PROGRESS_API || !granted.contains(&i.permission)) {
+    match imports.iter().find(|i| manifest.api < i.api || !granted.contains(&i.permission)) {
         Some(import) => {
-            let (name, permission) = (import.name, import.permission.name());
+            let (name, permission, api) = (import.name, import.permission.name(), import.api);
             Err(Error::Abi(format!(
-                "the module imports `env.{name}`, which a plug-in may use only at plug-in API level {PROGRESS_API} (`api` {PROGRESS_API}) and with the permission `{permission}`"
+                "the module imports `env.{name}`, which a plug-in may use only at plug-in API level {api} (`api` {api}) and with the permission `{permission}`"
             )))
         }
         None => Ok(()),

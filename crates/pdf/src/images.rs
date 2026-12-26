@@ -1422,7 +1422,7 @@ pub(crate) fn recode(
             }
             // Compatibility packing can retain native sample depth, so reserve its peak too.
             // Pixels that are converted are not packed at that depth.
-            if compatibility && !oversize && convert.is_none() && source.is_none() && (kept(writing) || alternate.is_some_and(&kept)) {
+            if compatibility && !oversize && convert.is_none() && source.is_none() && (kept(writing) || alternate.is_some_and(kept)) {
                 let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
                 peak = peak.max(native_peak(input, deep)?);
             }

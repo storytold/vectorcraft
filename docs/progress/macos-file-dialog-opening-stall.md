@@ -1,0 +1,1 @@
+On macOS, a freeze while the system opens a file dialog now writes a hang report after 3 s, and the report says the system was opening a file dialog. Before, that time was taken for the user's and left no report. A dialog that is open and waiting for the user still writes none.

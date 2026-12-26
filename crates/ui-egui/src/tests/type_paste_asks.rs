@@ -367,6 +367,21 @@ fn a_copy_elsewhere_while_the_question_is_open_is_what_pastes() {
     }
 }
 
+/// Text a `clipboard.import*` command loads while the question is open is what OK pastes, not the characters that the
+/// system clipboard still holds.
+#[test]
+fn an_import_while_the_question_is_open_is_what_pastes() {
+    let (mut app, _, _board) = copied(0, 2);
+    let into = new_type(&mut app, "abcd");
+    edit_type(&mut app, into, 1, 3);
+    paste_asks(&mut app);
+    run(&mut app, "clipboard.importText", json!({"text": "xyz"}));
+    let id = swatch_conflict::id(&app).expect("the question still waits");
+    assert!(host::confirm(&app, id));
+    crate::placing::settle_swatch_paste(&mut app);
+    assert_eq!((text_at(&app, into), brands(&app)), ("axyzd".into(), vec!["Brand".to_owned()]), "{}", app.ui.status);
+}
+
 /// With Ask When Pasting on, Paste Profile Mismatch comes first and Swatch Conflict after its answer. Converted
 /// characters change their numbers, and Cancel on either question pastes nothing.
 #[test]

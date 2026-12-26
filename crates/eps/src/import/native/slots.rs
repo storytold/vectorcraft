@@ -1,5 +1,7 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
+use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+use std::collections::HashMap;
 use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
@@ -24,16 +26,20 @@ pub(super) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from the file's own page came in as its art";
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
-/// layers that could not be read, or the page's type that no text object takes or may not take)?
+/// layers that could not be read, the look of type whose art style wasn't read, or the page's type
+/// that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
         || note.ends_with(TYPE_LEFT_OUT)
         || note.ends_with("they came in as the page's art")
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
+        || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
+        || note == ai::TYPE_STYLE_UNREAD
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
+        || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
@@ -107,6 +113,9 @@ pub(super) struct SlotInfo {
     pub(super) look: Option<Rect>,
     /// The group it is in.
     pub(super) group: Option<NodeId>,
+    /// It is in a key object of a blend that waits for its type ([`ai::TypedBlends`]): the page draws
+    /// the type of the blend's steps, never this.
+    pub(super) key: bool,
 }
 
 /// The text slots of the layers and objects, in order.
@@ -130,7 +139,7 @@ fn slots_in<'a>(
             let look = ai::is_look_slot(n.name.as_deref())
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
-            out.push(SlotInfo { id: n.id, story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
+            out.push(SlotInfo { id: n.id, story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group, key: false });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);
@@ -142,10 +151,12 @@ fn slots_in<'a>(
 /// Past the limits on matching the page's type (`pieces` text objects) with the text slots `infos` of
 /// `layers`, the slots of type that looks draw go: their copies' type is matched like any other of
 /// the page's type. They also go when the page's type comes in as outlines (`outlined`), which leaves
-/// them no type to hold.
+/// them no type to hold. The slots of blends' key objects, which none of the page's type goes to, don't
+/// count.
 pub(super) fn limit_look_slots(layers: &mut Vec<Arc<Node>>, infos: &mut Vec<SlotInfo>, pieces: usize, outlined: bool) {
     let looks = infos.iter().filter(|i| i.look.is_some()).count();
-    if looks > 0 && (outlined || looks > MAX_SLOTS || infos.len().saturating_mul(pieces) > MAX_PAIRS) {
+    let matched = infos.iter().filter(|i| !i.key).count();
+    if looks > 0 && (outlined || looks > MAX_SLOTS || matched.saturating_mul(pieces) > MAX_PAIRS) {
         drop_look_type_slots(layers);
         infos.retain(|i| i.look.is_none());
     }
@@ -166,14 +177,44 @@ fn drop_look_type_slots(nodes: &mut Vec<Arc<Node>>) {
 /// How far from a text object's own extent the strokes drawn around it reach (points).
 pub(super) const OUTLINE_REACH: f64 = 6.0;
 
-/// Does `n` look like part of a text object's outline: a path with a stroke, inside `around`?
-fn outlines(n: &Node, around: Rect) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0))
-        && n.visual_bounds().is_some_and(|b| {
-            let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
-        })
+/// The page's [`LINE_OUTLINE`]s, each as a stroke of the line's mean weight
+/// (`graphics::Out::line_strokes`).
+pub(super) type LineStrokes = HashMap<NodeId, Arc<Node>>;
+
+/// The other part of a shape that the page draws as a fill ([`STROKED_FILL`]) and the outline of its
+/// line ([`LINE_OUTLINE`]) right after it, where `nodes[at]` is one of the two.
+fn fill_or_line(nodes: &[Arc<Node>], at: usize) -> Option<&Arc<Node>> {
+    let n = nodes.get(at)?;
+    let (other, name) = match n.name.as_deref()? {
+        STROKED_FILL => (nodes.get(at + 1)?, LINE_OUTLINE),
+        LINE_OUTLINE => (nodes.get(at.checked_sub(1)?)?, STROKED_FILL),
+        _ => return None,
+    };
+    (other.name.as_deref() == Some(name) && other.visible == n.visible).then_some(other)
+}
+
+/// The box that tells where `nodes[at]`, one of the page's nodes in painting order, belongs: its own
+/// in `bounds`, or for a fill and its outlined line ([`fill_or_line`]) the box round both, which
+/// belong together.
+pub(super) fn box_with_line(nodes: &[Arc<Node>], at: usize, bounds: impl Fn(&Arc<Node>) -> Option<Rect>) -> Option<Rect> {
+    let own = bounds(nodes.get(at)?)?;
+    Some(fill_or_line(nodes, at).and_then(bounds).map_or(own, |other| own.union(other)))
+}
+
+/// Does `nodes[at]` look like part of a text object's outline: a path with a stroke, the outline of
+/// one ([`LINE_OUTLINE`], or that of glyphs the page kept as outlines) or the fill it goes with
+/// ([`fill_or_line`]), inside `around`? The line of a large shape can be small: a short dash.
+fn outlines(nodes: &[Arc<Node>], at: usize, around: Rect) -> bool {
+    nodes.get(at).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.name.as_deref() == Some(LINE_OUTLINE)
+                || vectorcraft_pdf::is_glyph_line_outlines(n)
+                || fill_or_line(nodes, at).is_some()
+                || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
+    }) && box_with_line(nodes, at, |n| n.visual_bounds()).is_some_and(|b| {
+        let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
+        b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
+    })
 }
 
 /// How far apart (points) the baselines of two text nodes may be for them to be on one line.
@@ -184,21 +225,29 @@ fn baseline(n: &Node) -> Option<f64> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let [a, b, _, _, e, f] = t.xf.as_coeffs();
     let len = a.hypot(b);
-    (len > 1e-9).then(|| (a * f - b * e) / len)
+    (len > 1e-9).then_some((a * f - b * e) / len)
 }
 
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for
 /// each fill and stroke it has, with the paths of its strokes), in painting order: those that
 /// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
-/// and nodes that don't are never one text object.
-pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
+/// and nodes that don't are never one text object. The outlines of lines in `lines` are their
+/// strokes there, in the objects too, so that a stretched line is matched as an even one is.
+pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
+    let with_strokes: Vec<Arc<Node>>;
+    let nodes = if nodes.iter().any(|n| lines.contains_key(&n.id)) {
+        with_strokes = nodes.iter().map(|n| lines.get(&n.id).unwrap_or(n).clone()).collect();
+        &with_strokes[..]
+    } else {
+        nodes
+    };
     let is_text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
     let shows = |n: &Node| on && n.visible;
     let (mut i, mut free) = (0, 0);
     while let Some(n) = nodes.get(i) {
         if !is_text(n) {
             if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
-                text_objects(c, on && n.visible, shown, hidden);
+                text_objects(c, on && n.visible, lines, shown, hidden);
                 free = i + 1;
             }
             i += 1;
@@ -209,7 +258,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         while start > free
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
-            && outlines(p, bounds)
+            && outlines(nodes, start - 1, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -222,7 +271,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
                 && baseline(next)
                     .zip(nodes.get(start..=end).unwrap_or_default().iter().find_map(|m| baseline(m)))
                     .is_some_and(|(x, y)| (x - y).abs() <= SAME_LINE)
-                || outlines(next, bounds))
+                || outlines(nodes, end + 1, bounds))
         {
             end += 1;
             bounds = bounds.union(b);
@@ -367,6 +416,20 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
     true
 }
 
+/// Gives the attributes (`attrs`: its URL and data) of a text slot to the first of `parts`, which fill
+/// the slot, that is type or a group that holds type, or to the first part when there is none, in place
+/// of its own. They don't change how the parts draw, so they are no reason to nest several parts deeper
+/// in a group.
+fn attrs_to_type(parts: &mut [Arc<Node>], attrs: Option<Box<vectorcraft_doc::ObjectAttributes>>) {
+    fn holds_type(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Text(_)) || n.children().into_iter().flatten().any(|c| holds_type(c))
+    }
+    let at = parts.iter().position(|p| holds_type(p)).unwrap_or(0);
+    if let (Some(p), Some(attrs)) = (parts.get_mut(at), attrs) {
+        Arc::make_mut(p).extras_mut().attrs = Some(attrs);
+    }
+}
+
 /// Where some of `parts` (the page's parts of a text slot's type) come with an opacity mask of their
 /// own, gives each of the others a copy of the slot's `mask`, so each part is masked once, as the page
 /// draws it: a part with its own keeps it (the slot's on it too would mask it twice). Each copy after
@@ -452,6 +515,8 @@ fn fill_within(
             let wrap = n.extras().wrap;
             // The opacity mask read onto the slot (`/AI9_Mask` after the text object) is the type's.
             let mask = n.extras().mask.clone();
+            // So are its URL and data (object tags).
+            let attrs = n.extras().attrs.clone();
             // An art style read onto the slot (fills, strokes and effects round the characters) is the type's.
             let styled = (!n.appearance.items.is_empty() || !n.appearance.effects.is_empty()).then(|| n.appearance.clone());
             // The graphic style it is linked to, which the type made from the text document keeps with it.
@@ -520,6 +585,7 @@ fn fill_within(
                             Arc::make_mut(p).extras_mut().wrap = wrap;
                         }
                     }
+                    attrs_to_type(&mut parts, attrs);
                     if !wrapped {
                         for p in &mut parts {
                             let p = Arc::make_mut(p);
@@ -574,6 +640,7 @@ fn fill_within(
                     }
                     if let Some(slot) = nodes.get_mut(i) {
                         *slot = Arc::new(*text);
+                        attrs_to_type(std::slice::from_mut(slot), attrs);
                     }
                     i += 1;
                     continue;
@@ -993,7 +1060,7 @@ mod tests {
                 n.visible = visible;
             }
             let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(&nodes.map(Arc::new), on, &mut shown, &mut hidden);
+            text_objects(&nodes.map(Arc::new), on, &LineStrokes::new(), &mut shown, &mut hidden);
             [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
         };
         assert_eq!(found(true, [true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
@@ -1003,6 +1070,93 @@ mod tests {
         // On a hidden layer, none of them shows.
         assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+    }
+
+    /// The outline of a line round glyphs the page kept as outlines is part of the text object, as a
+    /// stroke is. Those glyphs' own fill is not.
+    #[test]
+    fn the_outlined_stroke_of_glyphs_kept_as_outlines_is_part_of_the_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let found = |name: &str| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut glyphs = Node::path(NodeId(2), shape, look);
+            glyphs.name = Some(name.into());
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+            shown.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        assert_eq!(found("<Text Stroke Outlines>"), [2]);
+        assert_eq!(found("<Text Outlines>"), [1]);
+    }
+
+    /// The fill of a shape whose line is outlined is part of a text object it is inside of. That of
+    /// a larger shape is not, nor is the one dash its line shows by the text, whichever of the shape
+    /// and the text is drawn first.
+    #[test]
+    fn a_large_fill_with_a_short_outlined_dash_is_no_part_of_a_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let filled = |id: u64, name: &str, shape: Rect| {
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(shape), look);
+            n.name = Some(name.into());
+            n
+        };
+        let dash = Rect::new(14.0, 47.0, 15.0, 49.0);
+        // The ids of the nodes of the text object, with the shape drawn after the text and before it.
+        let found = |shape: Rect, line: Rect| {
+            let (fill, line) = (filled(2, STROKED_FILL, shape), filled(3, LINE_OUTLINE, line));
+            [[text.clone(), fill.clone(), line.clone()], [fill, line, text.clone()]].map(|nodes| {
+                let (mut shown, mut hidden) = (vec![], vec![]);
+                text_objects(&nodes.map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+                shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(found(Rect::new(14.0, 42.0, 20.0, 48.0), dash), [vec![vec![1, 2, 3]], vec![vec![2, 3, 1]]]);
+        assert_eq!(found(Rect::new(14.0, -200.0, 300.0, 48.0), dash), [vec![vec![1]], vec![vec![1]]]);
+        // A fill about 9 pt out of the text, within reach of the dash that is within reach of the text.
+        let by_dash = found(Rect::new(1.0, 42.0, 20.0, 48.0), Rect::new(6.0, 47.0, 15.0, 49.0));
+        assert_eq!(by_dash, [vec![vec![1]], vec![vec![1]]]);
+    }
+
+    /// The outline of a stretched line, and the fill under it, are part of a text object where a
+    /// stroke of the line's mean weight is: however far the outline reaches in one direction, and
+    /// not when the path goes on past the type, as far as its dashes show.
+    #[test]
+    fn the_outline_of_a_stretched_line_joins_type_as_its_stroke_does() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = |id: u64, x: f64| {
+            let t = TextObject::point(Point::new(x, 50.0), "Sale", Default::default());
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let art = |id: u64, name: &str, r: Rect| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
+            n.name = Some(name.into());
+            Arc::new(n)
+        };
+        let found = |nodes: &[Arc<Node>], line: Rect| {
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(nodes, true, &LineStrokes::from([(NodeId(3), art(3, LINE_OUTLINE, line))]), &mut shown, &mut hidden);
+            // The object holds the stroke, as wide as an even one, for what matches it later.
+            for n in shown.iter().flatten().filter(|n| n.id == NodeId(3)) {
+                assert_eq!(n.visual_bounds(), Some(line));
+            }
+            shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let letters = Rect::new(14.0, 42.0, 20.0, 48.0);
+        // 40 pt past the letters on each side, over the type further along the line.
+        let (fill, wide) = (art(2, STROKED_FILL, letters), art(3, LINE_OUTLINE, letters.inflate(40.0, 1.0)));
+        let far = text(4, 52.0);
+        let even = letters.inflate(3.0, 3.0);
+        assert_eq!(found(&[text(1, 10.0), fill.clone(), wide.clone(), far.clone()], even), [vec![1, 2, 3], vec![4]]);
+        assert_eq!(found(&[fill, wide, text(1, 10.0), far], even), [vec![2, 3, 1], vec![4]]);
+        // The one dash of a long path shows on the letters: its stroke is as long as the path.
+        let long = Rect::new(14.0, 42.0, 300.0, 48.0);
+        let (fill, dash) = (art(2, STROKED_FILL, long), art(3, LINE_OUTLINE, letters));
+        assert_eq!(found(&[text(1, 10.0), fill.clone(), dash.clone(), text(4, 200.0)], long), [vec![1], vec![4]]);
+        assert_eq!(found(&[fill, dash, text(1, 10.0), text(4, 200.0)], long), [vec![1], vec![4]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.
@@ -1028,6 +1182,12 @@ mod tests {
         limit_look_slots(&mut nodes, &mut infos, 10, false);
         assert_eq!(stories(&infos), [(None, true), (None, true), (Some(0), false)]);
         assert_eq!(stories(&collected(&nodes)), stories(&infos));
+        // Slots of blends' key objects beside them don't count towards the limits.
+        let key = |id: u64| SlotInfo { id: NodeId(id), story: Some(1), frame: 0, shown: false, art_path: None, look: None, group: None, key: true };
+        infos.extend((1000..1010).map(key));
+        limit_look_slots(&mut nodes, &mut infos, MAX_PAIRS / 3, false);
+        assert_eq!((infos.len(), infos.iter().filter(|i| i.look.is_some()).count()), (13, 2));
+        infos.retain(|i| !i.key);
         // Three slots and a third of `MAX_PAIRS` pieces of the page's type, and more, are past them.
         let mut past = nodes.clone();
         let mut past_infos = collected(&past);
@@ -1066,6 +1226,61 @@ mod tests {
         assert!(children.iter().all(|c| c.extras().wrap.is_none() && matches!(c.kind, NodeKind::Text(_))));
         // The slot became the group, which holds its two text objects.
         assert_eq!(filled.get(&slot), Some(&Filled { text: children.iter().map(|c| c.id).collect(), objects: vec![nodes[0].id] }));
+    }
+
+    /// A text slot's URL and data go to the type that fills it: to made type, to the page's one text
+    /// object, and to the first text object of the page's parts when there are several, which stay
+    /// apart.
+    #[test]
+    fn a_slots_url_and_data_are_its_types() {
+        let mut doc = Document::new(100.0, 100.0);
+        let text = |doc: &mut Document, x: f64| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "Part", Default::default());
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let url = "https://example.com/a";
+        let fill_slot = |doc: &mut Document, content: Content, tagged: bool, wrap: Option<vectorcraft_doc::TextWrap>| {
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            slot.extras_mut().wrap = wrap;
+            if tagged {
+                slot.edit_attrs(|a| {
+                    a.url = url.into();
+                    a.data.push(("Kind".into(), "title".into()));
+                });
+            }
+            let mut nodes = vec![Arc::new(slot)];
+            let mut content = vec![content].into_iter();
+            let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+            fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
+            nodes
+        };
+        let fill = |doc: &mut Document, content: Content, tagged: bool| fill_slot(doc, content, tagged, None);
+        let of = |n: &Node| n.extras().attrs.as_ref().map(|a| (a.url.clone(), a.data.clone()));
+        let want = Some((url.to_string(), vec![("Kind".to_string(), "title".to_string())]));
+        let made = Content::Made(Box::new(text(&mut doc, 10.0)), None, true);
+        let page = Content::Page(vec![Arc::new(text(&mut doc, 10.0))]);
+        for content in [made, page] {
+            let nodes = fill(&mut doc, content, true);
+            assert!(matches!(nodes.as_slice(), [n] if matches!(n.kind, NodeKind::Text(_)) && of(n) == want), "{nodes:?}");
+        }
+        // The first part is a stroke round the type.
+        let stroke = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let parts = vec![Arc::new(stroke), Arc::new(text(&mut doc, 10.0)), Arc::new(text(&mut doc, 60.0))];
+        let nodes = fill(&mut doc, Content::Page(parts.clone()), true);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone(), None], "{nodes:?}");
+        let nodes = fill(&mut doc, Content::Page(parts.clone()), false);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, None, None], "{nodes:?}");
+        // The page's type is in a group of its own after the stroke.
+        let group = Node::group(doc.alloc_id(), vec![parts[1].clone()]);
+        let nodes = fill(&mut doc, Content::Page(vec![parts[0].clone(), Arc::new(group)]), true);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone()], "{nodes:?}");
+        // A wrap object's parts are in a group, which takes them.
+        let wrap = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
+        let nodes = fill_slot(&mut doc, Content::Page(parts), true, Some(wrap));
+        let [group] = nodes.as_slice() else { panic!("one group: {nodes:?}") };
+        assert_eq!(of(group), want);
+        assert!(group.children().is_some_and(|c| c.len() == 3 && c.iter().all(|n| of(n).is_none())), "{group:?}");
     }
 
     /// A text slot with an opacity mask hands it to the type that fills it: to made type, to the

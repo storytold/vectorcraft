@@ -657,7 +657,8 @@ fn an_edge_that_crosses_another_contour_faces_the_hole_only_where_it_walls_it() 
         let walls = wall_directions(&m, radius);
         assert!(walls.iter().any(|s| *s > 0.0) && walls.iter().any(|s| *s < 0.0), "both ways at {radius}");
     }
-    assert!(wall_directions(&m, 150.0).iter().all(|s| *s > 0.0), "the second square's far edge faces out");
+    let far = wall_directions(&m, 150.0);
+    assert!(!far.is_empty() && far.iter().all(|s| *s > 0.0), "the second square's far edge faces out");
 }
 
 #[test]

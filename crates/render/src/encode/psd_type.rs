@@ -48,9 +48,10 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     plain.then_some(&**t)
 }
 
-/// The face the text of style `s` is drawn with: its font version when that is installed.
+/// The face the text of style `s` is drawn with: its font version when that is installed. `None`
+/// when its family isn't available and another family's face draws it.
 fn face(s: &CharStyle) -> Option<std::sync::Arc<vectorcraft_text::FontFace>> {
-    vectorcraft_text::FontDb::global().face_version(&s.font_family, &s.font_style, s.font_version.as_deref())
+    vectorcraft_text::FontDb::global().own_face_version(&s.font_family, &s.font_style, s.font_version.as_deref())
 }
 
 /// Does paragraph `p` set only its alignment, the others being at their defaults (no indents,
