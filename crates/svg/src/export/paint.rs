@@ -1,5 +1,6 @@
 use super::nodes::{MASK, UNDECODED, doc_path, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
+use super::text::extra_decimals;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
     LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
@@ -423,6 +424,7 @@ impl Writer<'_> {
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
@@ -460,6 +462,7 @@ impl Writer<'_> {
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
+        self.group_xf = saved_group_xf;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -727,7 +730,8 @@ impl Writer<'_> {
     /// a linear, radial, conic or diamond gradient is sampled at the document's raster effects
     /// resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot
     /// inks side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
-    /// Nothing is written for an empty box.
+    /// Art that is drawn enlarged ([`Self::drawn_scale`]) is sampled for that size. Nothing is written
+    /// for an empty box.
     ///
     /// A conic gradient (SVG has none) with opaque stops that isn't drawn as pixels is written as
     /// [`CONIC_WEDGES`] solid wedges around its center in the same clip group instead, each
@@ -771,13 +775,14 @@ impl Writer<'_> {
             None
         } else {
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover);
+                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover, self.drawn_axis_scales());
                 cover = covered;
                 (rgba, cols, rows)
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
-                let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
-                let (cols, rows) = (along(cover.width()), along(cover.height()));
+                let along = |len: f64, scale: f64| (len * k * scale.max(1.0)).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
+                let [across, down] = self.drawn_axis_scales();
+                let (cols, rows) = (along(cover.width(), across), along(cover.height(), down));
                 let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
             };
@@ -825,8 +830,7 @@ impl Writer<'_> {
         self.depth += 1;
         match href {
             Some(href) => {
-                let (x, y, w, h) = (self.num(cover.x0), self.num(cover.y0), self.num(cover.width()), self.num(cover.height()));
-                let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
+                let [x, y, w, h, tr] = self.image_rect(cover);
                 let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
                 self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{aspect} xlink:href=\"{href}\"/>"));
             }
@@ -905,7 +909,7 @@ impl Writer<'_> {
         }
         self.filter_context.note_filter_dependent_art();
         if self.filter_context.active {
-            let [x, y, w, h, tr] = self.contour_rect(bounds);
+            let [x, y, w, h, tr] = self.image_rect(bounds);
             let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
             self.line(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} pointer-events=\"none\"/>"));
         }
@@ -925,16 +929,31 @@ impl Writer<'_> {
         self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
     }
 
-    /// The values of the `x`, `y`, `width` and `height` of a contour gradient's `bounds`, and its
-    /// `transform` attribute (nothing for the identity).
-    fn contour_rect(&self, bounds: Rect) -> [String; 5] {
+    /// The values of the `x`, `y`, `width` and `height` of a gradient's image over `bounds`, and its
+    /// `transform` attribute (nothing for the identity). Where [`Self::xf`] enlarges the image, its
+    /// place and size take more decimals.
+    fn image_rect(&self, bounds: Rect) -> [String; 5] {
         let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-        [self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()), tr]
+        let extra = if self.drawn_scale() > 1.0 { extra_decimals(self.xf) } else { 0 };
+        let decimals = self.decimals.saturating_add(extra);
+        let [x, y, w, h] = [bounds.x0, bounds.y0, bounds.width(), bounds.height()].map(|v| fmt_num(v, decimals));
+        [x, y, w, h, tr]
+    }
+
+    /// How many times its own size the art being painted is drawn at, at most in any direction:
+    /// through [`Self::xf`] and the transform of the group type is written in.
+    fn drawn_scale(&self) -> f64 {
+        near_one(vectorcraft_doc::image_quad::max_stretch(self.group_xf * self.xf))
+    }
+
+    /// [`Self::drawn_scale`] of lengths along x and along y.
+    fn drawn_axis_scales(&self) -> [f64; 2] {
+        let [a, b, c, d, ..] = (self.group_xf * self.xf).as_coeffs();
+        [near_one(a.hypot(b)), near_one(c.hypot(d))]
     }
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
-        let [a, b, c, d, _, _] = self.xf.as_coeffs();
-        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let scale = self.drawn_scale() * self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(&shown, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
             return Some(());
@@ -955,7 +974,7 @@ impl Writer<'_> {
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
-        let [x, y, w, h, tr] = self.contour_rect(raster.bounds);
+        let [x, y, w, h, tr] = self.image_rect(raster.bounds);
         let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
         self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{attrs}{aspect} xlink:href=\"{href}\"/>"));
@@ -1245,10 +1264,16 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// of the grid the canvas samples on `b` at two pixels a point, and whole cells of that size past
 /// `b`, where the edge cells' colors run on as the canvas pads them: the box they cover can reach
 /// up to a cell past `cover` on each side. Along a side that would take more than
-/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself.
-fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect) -> (Vec<u8>, u16, u16, Rect) {
+/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself. A gradient drawn at `scales`
+/// times its width and height, where those are more than 1, takes the grid of that size, with no
+/// fewer cells along a side than at its own size.
+fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect, scales: [f64; 2]) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{grid_size, spread_scale};
-    let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()));
+    let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), 2.0 * w.max(h));
+    // The drawn size has the most cells along its longer side only: the other keeps its own.
+    let own = grid(b.width(), b.height());
+    let drawn = grid(b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
+    let (cols, rows) = (own.0.max(drawn.0), own.1.max(drawn.1));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The centers of the box's edge cells.
     let edge = b.inflate(-cell_w / 2.0, -cell_h / 2.0);
@@ -1291,6 +1316,11 @@ pub(super) fn pixel_gradient(p: &Paint, fill: bool) -> Option<&GradientPaint> {
         Paint::Gradient(g) if g.draws_as_pixels(fill) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond) => Some(g),
         _ => None,
     }
+}
+
+/// `scale`, or 1 where a turn makes it a little more or less than that.
+fn near_one(scale: f64) -> f64 {
+    if (scale - 1.0).abs() < 1e-9 { 1.0 } else { scale }
 }
 
 /// `a` as an SVG `matrix(…)` that reads back exactly, regardless of export precision. This
@@ -1564,12 +1594,12 @@ mod freeform_pixel_tests {
     fn a_larger_cover_adds_cells_of_the_edge_colors() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let (own, cols, rows, covered) = freeform_pixels(&g, b, b);
+        let (own, cols, rows, covered) = freeform_pixels(&g, b, b, [1.0; 2]);
         assert_eq!((cols, rows, covered), (64, 32, b));
         assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
         // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
         let double = Rect::new(0.0, 0.0, 200.0, 50.0);
-        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double, [1.0; 2]);
         assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
         let row = 64 * 4;
         assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
@@ -1578,8 +1608,27 @@ mod freeform_pixel_tests {
             assert_eq!(inside, own);
             assert_eq!(past, own[row - 4..].repeat(64));
         }
-        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0));
+        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0), [1.0; 2]);
         assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
+    }
+
+    /// A gradient that is drawn stretched in one direction takes the grid of the stretched box.
+    #[test]
+    fn a_stretched_gradient_takes_the_cells_of_its_drawn_size() {
+        let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let b = Rect::new(0.0, 0.0, 100.0, 1.0);
+        let cells = |b, scales| {
+            let (_, cols, rows, covered) = freeform_pixels(&g, b, b, scales);
+            assert_eq!(covered, b);
+            (cols, rows)
+        };
+        assert_eq!(cells(b, [1.0, 1.0]), (64, 2));
+        assert_eq!(cells(b, [1.0, 100.0]), (64, 64));
+        assert_eq!(cells(b, [4.0, 100.0]), (256, 64));
+        // The side that isn't stretched keeps its cells where the other has the most there are.
+        let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(cells(square, [1.0, 1.0]), (64, 64));
+        assert_eq!(cells(square, [100.0, 1.0]), (256, 64));
     }
 
     /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
@@ -1589,9 +1638,9 @@ mod freeform_pixel_tests {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         // 64 × 32 cells of 1.5625 points.
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let (own, ..) = freeform_pixels(&g, b, b);
+        let (own, ..) = freeform_pixels(&g, b, b, [1.0; 2]);
         // 1.28 cells to the left, 0.64 above and 0.32 to the right.
-        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0));
+        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0), [1.0; 2]);
         assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
         assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
         let (row, wide_row) = (64 * 4, 67 * 4);

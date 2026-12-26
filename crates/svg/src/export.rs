@@ -270,6 +270,7 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
+        group_xf: Affine::IDENTITY,
         stroke_first: false,
         exact_type: false,
         symbols: HashMap::new(),
@@ -643,6 +644,9 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
+    /// The transform of the group that type is being written in (the identity outside such a group):
+    /// images of gradients are sampled for the size it draws them at.
+    group_xf: Affine,
     /// Whether the characters being written have their stroke under their fill.
     stroke_first: bool,
     /// Whether the `<text>` being written has its transform at full precision.

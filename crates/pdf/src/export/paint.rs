@@ -714,6 +714,17 @@ impl Exporter<'_> {
         }
     }
 
+    /// [`near_placement`] of a tiling pattern that is painted in `space` (that space → the page), by
+    /// the numbers this file holds.
+    pub(super) fn near_tiling(&self, space: Affine, at: Affine, period: (f64, f64)) -> Affine {
+        let (height, limited) = (self.page_height, self.limits_reals());
+        near_placement(at, period, |at| {
+            let start = (space * at).translation();
+            // A page counts up from its bottom, and a form down from its top.
+            !limited || [start.x, start.y, height - start.y].into_iter().all(held_in_pdf14)
+        })
+    }
+
     /// Pattern swatch `name` placed by `at` (pattern space → the current space) as a PDF tiling
     /// pattern (ISO 32000-1, 8.7.3.1): one period of the tiling ([`vectorcraft_doc::PatternDef::period`],
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
@@ -727,12 +738,7 @@ impl Exporter<'_> {
         }
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
-        let (space, height, limited) = (ctm(s), self.page_height, self.limits_reals());
-        let transform = near_placement(at, (pw, ph), |at| {
-            let start = (space * at).translation();
-            // A page counts up from its bottom, and a form down from its top.
-            !limited || [start.x, start.y, height - start.y].into_iter().all(held_in_pdf14)
-        });
+        let transform = self.near_tiling(ctm(s), at, (pw, ph));
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
         let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();

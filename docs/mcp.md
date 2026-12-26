@@ -3224,7 +3224,10 @@ choosing a standard without giving `compatibility` sets its version (PDF 1.3 for
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at
 1.7 and 2.0) with its permissions; either password opens it (`document.open {password}`), and a password with PDF/A or PDF/X is refused.
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
-dashes, caps, profile, arrowheads and alignment), and freeform gradients as an image of their colour field at the
+dashes, caps, profile, arrowheads and alignment). Strokes in the tiles scale with the pattern. Tile art whose
+coordinates PDF cannot hold until the pattern shrinks it is written at its place on the page: when the pattern is
+stretched more in one direction, its strokes have an even width there, scaled by the geometric mean of the two scales,
+with a warning. Freeform gradients are written as an image of their colour field at the
 document's raster effects resolution, clipped the same way (a CMYK image when every point is CMYK or, in a CMYK
 document, every point is Gray; the Output settings convert it as they convert any CMYK image).
 `createLayers` writes each layer and sublayer (template layers are left out) as a PDF layer, an optional content group

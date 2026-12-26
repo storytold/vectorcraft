@@ -22,7 +22,7 @@ impl Exporter<'_> {
     fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
         let overprint = PaintOverprint::Character(st.overprint);
         if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
-            self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&xf(text_xf)));
+            self.text_space_stroke(s, (bp, path), st, page, bounds, overprint, text_xf);
         }
     }
 
@@ -115,6 +115,9 @@ impl Exporter<'_> {
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+        // The characters' tiles, strokes and color glyphs' art are placed in text space.
+        let placement = self.tile_placement;
+        self.tile_placement = placement * t.xf;
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
@@ -212,6 +215,7 @@ impl Exporter<'_> {
                 self.character_stroke(s, (&bp, &path), &run.style.stroke_layer(), page, layout.bounds, t.xf);
             }
         }
+        self.tile_placement = placement;
         if let Some(fl) = faded {
             faded_rest.apply_affine(t.xf);
             self.fill_opaque(s, fl, &faded_rest, page, tb);

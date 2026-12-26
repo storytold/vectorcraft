@@ -9,8 +9,9 @@ use craft_geom::{FillRule, PathData};
 use kurbo::{Affine, BezPath};
 use vectorcraft_color::{ContourGradient, Paint};
 
-use super::outline::needs_outline;
+use super::outline::{enlarged, needs_outline};
 use super::{MIN_DASH_ENTRY, contour_region, loses_inner_lobe, stroke_pieces, trims_inner_lobes, try_outline_region, with_enlarged_lobe_cutoff};
+use crate::image_quad::max_stretch;
 use crate::{MAX_COORD, StrokeLayer};
 
 /// A stroke and its path in a space enlarged by `scale`.
@@ -74,6 +75,19 @@ impl EnlargedStroke {
             _ => try_outline_region(&path, rule, &self.stroke).ok(),
         })
     }
+
+    /// [`Self::region`] of a stroke whose own space `shown` places. Where that draws the enlarged
+    /// stroke larger still, its area is outlined larger by the rest, unless that is too complex to
+    /// outline.
+    fn region_shown(&self, rule: FillRule, shown: Affine) -> Option<PathData> {
+        let rest = shown * Affine::scale(self.scale.recip());
+        let more = max_stretch(rest);
+        let larger = || {
+            let (path, stroke, back) = enlarged(&self.path, &self.stroke, rest)?;
+            Some(Self { path, stroke, scale: self.scale * more }.region(rule)?.transformed(back))
+        };
+        (more > 1.0 + 1e-6).then(larger).flatten().or_else(|| self.region(rule))
+    }
 }
 
 /// Does a writer fill the outline of `st` along `bp`, as [`for_writer`](super::for_writer) decides,
@@ -86,7 +100,7 @@ pub fn writes_outline(bp: &BezPath, st: &StrokeLayer) -> bool {
 /// is shown through `xf`: the most `xf` stretches any direction, rounded up, or less for a path that
 /// would pass [`MAX_COORD`]. `None` when `xf` enlarges nothing or there is no room to enlarge.
 fn enlargement(bp: &BezPath, width: f64, xf: Affine) -> Option<f64> {
-    let stretch = crate::image_quad::max_stretch(xf);
+    let stretch = max_stretch(xf);
     let b = bp.control_box();
     let reach = b.x0.abs().max(b.x1.abs()).max(b.y0.abs()).max(b.y1.abs()) + width;
     if !stretch.is_finite() || !reach.is_finite() {
@@ -107,6 +121,6 @@ pub fn enlarged_for_writer(bp: &BezPath, rule: FillRule, st: &StrokeLayer, xf: A
         return None;
     }
     let enlarged = EnlargedStroke::new(bp, st, scale);
-    let region = if area { Some(enlarged.region(rule)?) } else { None };
+    let region = if area { Some(enlarged.region_shown(rule, xf)?) } else { None };
     Some((enlarged, region))
 }

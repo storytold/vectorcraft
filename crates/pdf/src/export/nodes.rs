@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Vec2;
@@ -7,12 +7,56 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
 
-use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, ctm, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, SymbolBoxes, WrittenShape, krilla, stroke,
 };
+
+/// Does `n`, or the art of a symbol it shows as its instance colors it, paint a stroke? Hidden objects
+/// and disabled opacity masks do not count. The root of a symbol's or mask's art is drawn when it is
+/// hidden too, and so can the objects of a blend be.
+fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
+    use std::borrow::Cow;
+
+    let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
+    // The art left to look at, and the symbols looked at: each once as it is and once for each instance
+    // that changes its art, so that symbols that hold one another end.
+    let (mut arts, mut symbols) = (vec![Cow::Borrowed(n)], HashSet::new());
+    let mut root_shown = n.visible;
+    while let Some(art) = arts.pop() {
+        let (mut left, mut masks) = (vec![(&*art, root_shown)], HashSet::new());
+        root_shown = true;
+        while let Some((n, shown)) = left.pop() {
+            if !shown {
+                continue;
+            }
+            if n.appearance.items.iter().any(shows)
+                || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)))
+            {
+                return true;
+            }
+            let changed = !n.extras().symbol_overrides.is_empty();
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && let Some(s) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && symbols.insert((s.name.as_str(), changed.then_some(n.id)))
+            {
+                arts.push(if changed { Cow::Owned(vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) });
+            }
+            if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled && masks.insert(address(&m.art))) {
+                left.push((&*m.art, true));
+            }
+            // A compound path paints its members' shapes with its own fills and strokes.
+            if matches!(n.kind, NodeKind::Compound { .. }) {
+                continue;
+            }
+            let in_blend = matches!(n.kind, NodeKind::Blend { .. });
+            left.extend(n.children().into_iter().flatten().map(|c| (&**c, c.visible || in_blend)));
+        }
+    }
+    false
+}
 
 /// The warnings for a pattern fill of too many tiles that is written as one color, and that is left out
 /// of a plate.
@@ -1441,6 +1485,8 @@ impl Exporter<'_> {
         // the instances stay, and `symbol_art` leaves out those that don't fit.
         let slices = vectorcraft_effects::TileSlices::new(self.doc, def, at);
         let mut cuts_fit = true;
+        // The objects looked at for strokes that get an even width, once for all the tiles.
+        let mut evened = HashSet::new();
         for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
             let instance = at * def.instance_xf(o);
             for run in &runs {
@@ -1468,8 +1514,23 @@ impl Exporter<'_> {
                         (self.mounted_origin, self.tile_placement) = (origin, placement);
                         // One copy at a time: art this large can reach the area from many tiles.
                         for (n, _) in art {
+                            // The placement scales strokes and effects, as in the space of the tile. An
+                            // uneven one scales them by its mean scale, as it scales any art. The effects
+                            // in a symbol's art keep their size.
+                            if evened.insert(address(n))
+                                && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none()
+                                && shows_stroke(self.doc, n)
+                            {
+                                self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
+                            }
                             let mut n = n.clone();
-                            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+                            let scaling = vectorcraft_doc::Scaling {
+                                strokes: true,
+                                effects: Some(vectorcraft_effects::scale_effect),
+                                symbol_art_strokes: true,
+                                patterns: true,
+                                ..Default::default()
+                            };
                             vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
                             let cut = if cuts_fit { slices.cut(&n, instance) } else { None };
                             let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
@@ -1547,9 +1608,9 @@ impl Exporter<'_> {
     }
 
     /// Paint character stroke `st` of the glyphs `bp`, whose text space `text_xf` places, in a space
-    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]).
-    /// `bounds` places its unplaced gradients. False, with nothing painted, for a stroke that
-    /// [`Self::stroke`] writes in text space.
+    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]), which
+    /// [`Self::tile_placement`] gives: it includes `text_xf`. `bounds` places its unplaced gradients.
+    /// False, with nothing painted, for a stroke that [`Self::stroke`] writes in text space.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enlarged_stroke(
         &mut self,
@@ -1562,37 +1623,81 @@ impl Exporter<'_> {
         text_xf: Affine,
     ) -> bool {
         let area = self.area_paint(&st.paint, false) && st.path_gradient().is_none();
-        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, text_xf, area) else { return false };
-        let (bp, st) = (&enlarged.path, &enlarged.stroke);
-        // Tiles written one by one are placed in the text space itself.
-        if let Paint::Pattern { pattern, xf } = &st.paint
-            && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf))
+        let placement = self.tile_placement;
+        let Some((mut enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, placement, area) else { return false };
+        let back = Affine::scale(enlarged.scale.recip());
+        let space = text_xf * back;
+        // Whole periods bring a pattern near 0 in the enlarged space. One that is a tiling pattern in
+        // text space and not there is written in text space.
+        if let (Paint::Pattern { pattern, xf: own }, Paint::Pattern { xf, .. }) = (&st.paint, &mut enlarged.stroke.paint)
+            && let Some(def) = self.doc.pattern(pattern)
         {
-            return false;
+            *xf = self.near_tiling(ctm(s) * space, *xf, def.period());
+            if super::paint::writes_tiling(def, *own) && !super::paint::writes_tiling(def, *xf) {
+                return false;
+            }
         }
+        let (bp, st) = (&enlarged.path, &enlarged.stroke);
         let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
-        let space = text_xf * Affine::scale(enlarged.scale.recip());
         let transform = xf(space);
         let Some(region) = region else {
             s.push_transform(&transform);
             let path = to_path(s, bp);
             s.pop();
             let Some(path) = path else { return false };
-            enlarged.outlined(|| {
+            self.tile_placement = placement * back;
+            // A path enlarged by less than it is shown at is outlined larger by the rest.
+            let scale = enlarged.scale * vectorcraft_doc::image_quad::max_stretch(self.tile_placement).max(1.0);
+            stroke::with_enlarged_lobe_cutoff(scale, || {
                 self.stroke(s, (bp, None), &path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
             });
+            self.tile_placement = placement;
             return true;
         };
         // The page in the enlarged space. A transform that draws nothing has none.
         let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
-        // In a tile drawn larger than its art, the area is outlined as fine as the tile shows it.
-        let region = (vectorcraft_doc::image_quad::max_stretch(self.tile_placement) <= 1.0 + 1e-6).then_some(region);
+        self.tile_placement = placement * back;
         overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
             s.push_transform(&transform);
-            enlarged.outlined(|| ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, region));
+            ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
             s.pop();
         });
+        self.tile_placement = placement;
         true
+    }
+
+    /// Paint character stroke `st` of the glyphs `bp` (`path`) in text space, which `text_xf` places
+    /// and [`Self::tile_placement`] includes. The inner lobes trimmed are those that the stroke loses
+    /// at its own size, as on the canvas. `bounds` places its unplaced gradients.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn text_space_stroke(
+        &mut self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        text_xf: Affine,
+    ) {
+        let placement = self.tile_placement;
+        let stretch = vectorcraft_doc::image_quad::max_stretch(placement).max(1.0);
+        let transform = xf(text_xf);
+        if !matches!(st.paint, Paint::Pattern { .. }) || !self.area_paint(&st.paint, false) {
+            stroke::with_enlarged_lobe_cutoff(stretch, || {
+                self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
+            });
+            return;
+        }
+        // The strokes in the pattern's tiles are trimmed at the size they are placed at.
+        let geometry = craft_geom::PathData::from_bezpath(bp);
+        let region = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&geometry, FillRule::NonZero, st, placement));
+        let page = if text_xf.determinant().abs() > 0.0 { text_xf.inverse().transform_rect_bbox(page) } else { page };
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            s.push_transform(&transform);
+            ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
+            s.pop();
+        });
     }
 
     fn contour_stroke_left_out(&mut self) {
@@ -1685,6 +1790,7 @@ impl Exporter<'_> {
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
+            self.warn("strokes that reach past PDF's number limits are left out");
             return;
         }
         let mut pushes = 0;
@@ -2436,6 +2542,67 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    /// The stroke of an area type frame is the type path's own, not the object's.
+    #[test]
+    fn a_type_paths_stroke_shows_a_stroke() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+        let d = Document::new(10.0, 10.0);
+        let frame = |width| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), width)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        assert!(shows_stroke(&d, &frame(1.0)));
+        assert!(!shows_stroke(&d, &frame(0.0)));
+    }
+
+    #[test]
+    fn a_hidden_stroke_and_one_in_a_disabled_mask_show_no_stroke() {
+        use vectorcraft_doc::OpacityMask;
+        let mut d = Document::new(10.0, 10.0);
+        let line = |visible| {
+            let look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            Node { visible, ..Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), look) }
+        };
+        let group = |visible| Node::group(NodeId(2), vec![Arc::new(line(visible))]);
+        assert!(shows_stroke(&d, &group(true)));
+        assert!(!shows_stroke(&d, &group(false)));
+        assert!(!shows_stroke(&d, &line(false)));
+        // A compound path paints with its own look, not with that of its members.
+        let compound = |look| {
+            let kind = NodeKind::Compound { children: vec![Arc::new(line(true))], rule: craft_geom::FillRule::NonZero };
+            Node { appearance: look, ..Node::new(NodeId(5), kind) }
+        };
+        assert!(!shows_stroke(&d, &compound(Appearance::default().into())));
+        assert!(shows_stroke(&d, &compound(line(true).appearance)));
+        let masked = |disabled| {
+            let mut n = Node::group(NodeId(3), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(line(true), true) }));
+            n
+        };
+        assert!(shows_stroke(&d, &masked(false)));
+        assert!(!shows_stroke(&d, &masked(true)));
+        // The hidden root of a symbol's art is drawn.
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(line(false)), dynamic: false });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        assert!(shows_stroke(&d, &instance));
+        // An instance can take the stroke away, or give one to another symbol's art.
+        let plain = Node::path(NodeId(6), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().paint = Paint::None;
+            look
+        });
+        d.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(plain), dynamic: true });
+        let repainted = |symbol: &str, stroke: Paint| {
+            let mut n = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { stroke: Some(stroke), ..Default::default() }];
+            n
+        };
+        assert!(!shows_stroke(&d, &repainted("S", Paint::None)));
+        assert!(shows_stroke(&d, &repainted("Plain", Paint::solid(vectorcraft_color::Color::BLACK))));
+    }
 
     #[test]
     fn a_cmyk_mesh_is_cut_into_patches_that_hold_its_mixed_inks() {
