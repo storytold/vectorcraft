@@ -941,14 +941,14 @@ fn current(app: &VectorcraftApp) -> Option<GradientPaint> {
 }
 
 enum FillDraft {
-    Solid(GradientPaint),
+    Solid(Box<GradientPaint>),
     Mixed,
 }
 
 impl FillDraft {
     fn ramp(self, app: &VectorcraftApp) -> GradientPaint {
         match self {
-            Self::Solid(ramp) => ramp,
+            Self::Solid(ramp) => *ramp,
             // Applying the last gradient fits it to each object, discarding its old placement.
             Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
         }
@@ -968,13 +968,13 @@ fn fill_draft(app: &VectorcraftApp) -> Option<FillDraft> {
         let gradients = matches!(paint, Paint::Gradient(_)) && paints.all_paints_match(|paint| matches!(paint, Paint::Gradient(_)));
         return (!gradients).then_some(FillDraft::Mixed);
     }
-    session.gradient_from_fill_color(&paint).map(FillDraft::Solid)
+    session.gradient_from_fill_color(&paint).map(|ramp| FillDraft::Solid(Box::new(ramp)))
 }
 
 fn apply_fill_draft(app: &mut VectorcraftApp) {
     match fill_draft(app) {
         Some(FillDraft::Solid(ramp)) => {
-            app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp)))).ok();
+            app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(ramp))).ok();
         }
         Some(FillDraft::Mixed) => {
             app.run("paint.lastGradient", json!({ "stroke": false })).ok();
