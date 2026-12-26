@@ -2075,10 +2075,10 @@ fn uneven_stretch(a: Affine) -> f64 {
     if uneven.is_finite() { uneven.max(1.0) } else { 1.0 }
 }
 
-/// How far past its size [`RepeatSpec::reach_of_copies`] enlarges a source with 9-slice guides when no
-/// copy is larger. An instance at its natural size, which a shear along one axis can have too, is placed
-/// without the guides, and a copy of any other size with them.
-const SLICED_AT: f64 = 1.0 + 1e-6;
+/// How much larger than the largest copy [`RepeatSpec::reach_of_copies`] measures a source with 9-slice
+/// guides. An instance at its natural size, which a shear along one axis can have too, is placed without
+/// the guides, and one of any other size with them, also when it is this much larger.
+const SLICED_AT: f64 = 1.0 + 1e-8;
 
 /// How the copies that draw a source of a Repeater stretch it.
 struct CopyStretches {
@@ -2864,13 +2864,13 @@ impl RepeatSpec {
     /// the copies that draw that source, stretched as [`Self::transforms`] places them. A source that
     /// shows a symbol with 9-slice guides can stretch more than its copies do. When the copies scale
     /// evenly, `reach` measures such a source once more, as large as the largest copy: a cell between
-    /// the guides stretches the more, the larger the copy is. When some copies are smaller and none is
-    /// larger, it measures the source at its own size, placed through the guides ([`SLICED_AT`]). When
-    /// the copies can be sheared, it measures the source as each copy stretches it, once for the copies
-    /// that stretch it alike. When they stretch it in more than [`MAX_SHEARED_MEASURED`] ways, or it
-    /// holds a Repeat itself, it is measured only as large as the largest copy, and the most uneven copy
-    /// estimates how much farther the shear takes it ([`uneven_stretch`]). The named symbols of
-    /// Templates are measured by `symbols`, so nested symbols keep the boxes it has made.
+    /// the guides stretches the more, the larger the copy is. It is placed through the guides then,
+    /// although the largest copy may not be ([`SLICED_AT`]), as the smaller ones are. When the copies can
+    /// be sheared, it measures the source as each copy stretches it, once for the copies that stretch it
+    /// alike. When they stretch it in more than [`MAX_SHEARED_MEASURED`] ways, or it holds a Repeat
+    /// itself, it is measured only as large as the largest copy, and the most uneven copy estimates how
+    /// much farther the shear takes it ([`uneven_stretch`]). The named symbols of Templates are measured
+    /// by `symbols`, so nested symbols keep the boxes it has made.
     pub fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: impl Fn(&Node) -> f64) -> f64 {
         // Only a Repeater scales its copies. A clipped Repeater measures as its boundary, which its
         // copies do not paint past.
@@ -2941,7 +2941,7 @@ impl RepeatSpec {
                 return drawing_all.ways.iter().chain(&stretches.ways).map(|t| placed_reach(index, *t)).fold(own, f64::max);
             }
             let enlarged = if (drawing_all.resized || stretches.resized) && stretch.is_finite() {
-                placed_reach(index, Affine::scale(stretch.max(SLICED_AT))).max(own.unwrap_or(0.0))
+                placed_reach(index, Affine::scale(stretch * SLICED_AT)).max(own.unwrap_or(0.0))
             } else {
                 own.unwrap_or_else(|| reach(source)) * stretch
             };
@@ -7814,7 +7814,7 @@ mod tests {
 
     /// An instance sheared along one axis is at its natural size, which shows its art without the 9-slice
     /// guides. Its smaller copies are placed through them, and a cell stretches farther there than the
-    /// source does.
+    /// source does. The largest copy can be the one at its natural size.
     #[test]
     fn the_reach_of_smaller_copies_holds_the_cells_that_guides_stretch_in_them() {
         let mut doc = Document::new(200.0, 200.0);
@@ -7840,6 +7840,17 @@ mod tests {
         assert!(drawn > 1.1 * own, "setup: {drawn} {own}");
         let reach = repeat.reach_of_copies(&symbols, stretch);
         assert!((drawn..1.2 * drawn).contains(&reach), "{reach} {drawn}");
+
+        // Copies twice as large as a source of half the size show it at its natural size.
+        let half = Affine::scale(0.5) * xf;
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: half });
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance)], sq(0.0, 0.0, 200.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        (grid.clipped, grid.content) = (false, 200.0);
+        let [largest, smaller] = [2.0, 1.9].map(|k| symbols.placed_stretch("Panel", Affine::scale(k) * half));
+        assert!(smaller > 1.1 * largest, "setup: {smaller} {largest}");
+        let reach = repeat.reach_of_copies(&symbols, stretch);
+        assert!((smaller..1.2 * smaller).contains(&reach), "{reach} {smaller}");
     }
 
     /// An unclipped Repeater of `source` that shears its copies.
