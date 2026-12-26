@@ -5378,8 +5378,7 @@ dependencies = [
 [[package]]
 name = "kurbo"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
+source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -9246,6 +9245,162 @@ dependencies = [
  "zbus-secret-service-keyring-store",
  "zune-core",
  "zune-jpegxl",
+]
+
+[[package]]
+name = "vectorcraft-engine-test-support"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-image-codecs",
+ "crc32fast",
+ "image",
+ "serde_json",
+ "vectorcraft-doc",
+ "vectorcraft-engine",
+ "vectorcraft-format",
+ "vectorcraft-render",
+ "vectorcraft-tools",
+]
+
+[[package]]
+name = "vectorcraft-engine-tests-draw"
+version = "0.25.3"
+dependencies = [
+ "craft-cdr",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
+ "craft-zip",
+ "image",
+ "kurbo 0.13.1",
+ "serde_json",
+ "vectorcraft-affinity",
+ "vectorcraft-brush",
+ "vectorcraft-cad",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine",
+ "vectorcraft-engine-test-support",
+ "vectorcraft-eps",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-svg",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-trace",
+ "wat",
+]
+
+[[package]]
+name = "vectorcraft-engine-tests-files"
+version = "0.25.3"
+dependencies = [
+ "cfb",
+ "craft-cdr",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-proof",
+ "craft-psd",
+ "craft-zip",
+ "crc32fast",
+ "flate2",
+ "image",
+ "kurbo 0.13.1",
+ "rustix 1.1.6",
+ "serde_json",
+ "sha2 0.10.9",
+ "skrifa 0.47.0",
+ "vectorcraft-affinity",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine",
+ "vectorcraft-engine-test-support",
+ "vectorcraft-eps",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-metafile",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-svg",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "wat",
+]
+
+[[package]]
+name = "vectorcraft-engine-tests-paint"
+version = "0.25.3"
+dependencies = [
+ "craft-cdr",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
+ "craft-zip",
+ "image",
+ "kurbo 0.13.1",
+ "serde_json",
+ "tiff",
+ "vectorcraft-affinity",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine",
+ "vectorcraft-engine-test-support",
+ "vectorcraft-eps",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-svg",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "wat",
+]
+
+[[package]]
+name = "vectorcraft-engine-tests-session"
+version = "0.25.3"
+dependencies = [
+ "craft-cdr",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-zip",
+ "image",
+ "kurbo 0.13.1",
+ "proptest",
+ "rustix 1.1.6",
+ "serde_json",
+ "vectorcraft-affinity",
+ "vectorcraft-brush",
+ "vectorcraft-cad",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine",
+ "vectorcraft-engine-test-support",
+ "vectorcraft-eps",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-js",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-scriptcheck",
+ "vectorcraft-svg",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-trace",
+ "wat",
 ]
 
 [[package]]

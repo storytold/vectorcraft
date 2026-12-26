@@ -6460,6 +6460,25 @@ fn a_compound_shapes_transform_turns_its_fills_shadow() {
     }
 }
 
+/// A caller's room for symbol art covers all the instances in a compound shape. An instance past it
+/// refuses the whole area, instead of being left out of it, and the art made is counted.
+#[test]
+fn a_compound_shapes_symbol_art_is_held_to_the_callers_room() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = |y: f64| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf }))
+    };
+    let mut shape = Node::group(NodeId(0), vec![instance(0.0), instance(50.0)]);
+    shape.extras_mut().compound_shape = true;
+    let (area, made) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 1600.0).abs() < 0.01);
+    assert!(made >= 16, "the squares of both instances count: {made}");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 13).is_none(), "the second instance has no room");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 0).is_none(), "neither has room");
+}
+
 /// A compound shape draws the area its members' modes make, one unpainted path that its own
 /// appearance paints; evaluated, it is plain art painted with that appearance.
 #[test]
@@ -6714,9 +6733,45 @@ fn unpainted_paths_still_cut_beside_a_compound_shape_under_the_effect_of_a_group
     }
 }
 
+/// While an export bakes a clipping path, a symbol instance in a compound shape adds nothing to the
+/// shape's area, also when the group around the shape has an effect. Anywhere else it adds its art.
+#[test]
+fn an_instance_in_a_compound_shape_adds_nothing_to_an_exported_clipping_path_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(instance_of(7, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let hook = |c: &Node| member_art(Some(&doc), c);
+    for (clipping, want) in [(true, Rect::new(3.0, 0.0, 13.0, 10.0)), (false, Rect::new(3.0, 0.0, 203.0, 200.0))] {
+        let leaves = crate::bake::with_clipping_path(clipping, || member_leaves(Some(&doc), &moved, Some(&hook)));
+        assert_eq!(leaves.len(), 1, "clipping path: {clipping}");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!(near(b, want), "clipping path: {clipping}, {b:?}");
+    }
+}
+
+/// A compound shape past the budget in a group with an effect is drawn as its members, and the image
+/// that the refused area drew gives its room back: with room for the art of one image, the image takes
+/// its effect.
+#[test]
+fn the_image_of_a_refused_compound_area_gives_its_room_back_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![]);
+    let inner = with_effect(Node::group(NodeId(5), vec![Arc::new(with_effect(image_node(6), offset_10()))]), scaled(50.0));
+    // 200 squares in one place overlap in 19,900 pairs.
+    let squares = (100..300).map(|id| sq(id, 0.0, Color::BLACK));
+    let mut shape = Node::group(NodeId(10), std::iter::once(Arc::new(inner)).chain(squares).collect());
+    shape.extras_mut().compound_shape = true;
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    assert!(compound_shape_area(Some(&doc), &shape, Some(&hook)).is_none());
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let art = starting_with_placed_room(room_for_one_image(), || shape_art(Some(&doc), &moved, Some(&hook))).unwrap();
+    assert_eq!(images_and_effects(&art), (1, 0));
+}
+
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
 /// shape a box. One past the budget takes part as its members, each with its own effect applied before
-/// the one of the group, and its own fill adds nothing.
+/// the one of the group, and its own fill adds nothing, also with a Pathfinder effect of its own.
 #[test]
 fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     let mut apart = (*sq(2, 30.0, Color::BLACK)).clone();
@@ -6737,12 +6792,463 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
-    let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
-    assert_eq!(leaves.len(), 200);
-    for leaf in &leaves {
-        // 10 pt, offset by 10 pt on each side and then halved.
-        let b = leaf.geometric_bounds().unwrap();
-        assert!((b.width() - 15.0).abs() < 1e-3, "{:?}: {b:?}", leaf.id);
+    let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    for many in [many, divided] {
+        let own = many.appearance.effects.clone();
+        let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
+        assert_eq!(leaves.len(), 200, "{own:?}");
+        for leaf in &leaves {
+            // 10 pt, offset by 10 pt on each side and then halved.
+            let b = leaf.geometric_bounds().unwrap();
+            assert!((b.width() - 15.0).abs() < 1e-3, "{own:?}, {:?}: {b:?}", leaf.id);
+        }
+    }
+}
+
+/// A Transform effect that moves art by 1 pt to the right.
+fn moved_by_1() -> Effect {
+    effect("distort.transform", serde_json::json!({"moveH": 1}))
+}
+
+/// `levels` containers in one another, each made by `container` of its id and members: the one inside
+/// holds 200 squares in one place (19,900 overlapping pairs, past the limits) with ids from 100, and
+/// each of the others the one before it and a square of its own, with ids from 2001.
+fn nested_past_the_limits(levels: u64, container: impl Fn(u64, Vec<Arc<Node>>) -> Node) -> Node {
+    let mut n = container(1000, (100..300).map(|id| sq(id, 0.0, Color::BLACK)).collect());
+    for level in 1..levels {
+        n = container(1000 + level, vec![Arc::new(n), sq(2000 + level, 0.0, Color::BLACK)]);
+    }
+    n
+}
+
+/// Compound shape `id` of `members`, without paint.
+fn compound_of(id: u64, members: Vec<Arc<Node>>) -> Node {
+    let mut shape = Node::group(NodeId(id), members);
+    shape.extras_mut().compound_shape = true;
+    shape
+}
+
+/// What `run` gives, and how many objects it looked at.
+fn counting_walked<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    OBJECTS_WALKED.set(0);
+    let out = run();
+    (out, OBJECTS_WALKED.get())
+}
+
+/// Compound shapes nested in one another, each past the limits, take part as all their members, each
+/// once and moved by every effect around it. The objects looked at grow with the members and the
+/// levels, and are not doubled at each level: without effects each object is looked at once, and with a
+/// Transform effect on each shape or on a group around each, a few times for each level.
+#[test]
+fn nested_compound_shapes_past_the_limits_are_walked_a_few_times_for_each_level() {
+    let in_group = |id: u64, members| with_effect(Node::group(NodeId(id + 2000), vec![Arc::new(compound_of(id, members))]), moved_by_1());
+    for levels in [2, 4, 8] {
+        for (what, moves, n) in [
+            ("without effects", false, nested_past_the_limits(levels, compound_of)),
+            ("with effects", true, nested_past_the_limits(levels, |id, members| with_effect(compound_of(id, members), moved_by_1()))),
+            ("in groups with effects", true, nested_past_the_limits(levels, in_group)),
+        ] {
+            let what = format!("{levels} levels {what}");
+            let objects = n.count();
+            let most = 6 * objects * levels as usize;
+
+            let (leaves, walked) = counting_walked(|| member_leaves(None, &n, None));
+            let ids: Vec<u64> = leaves.iter().map(|l| l.id.0).collect();
+            assert_eq!(ids, (100..300).chain(2001..2000 + levels).collect::<Vec<_>>(), "{what}");
+            for l in &leaves {
+                let around = if l.id.0 < 2000 { levels } else { 2000 + levels - l.id.0 };
+                let x = if moves { around as f64 } else { 0.0 };
+                assert!(near(l.geometric_bounds().unwrap(), Rect::new(x, 0.0, x + 10.0, 10.0)), "{what}: {:?}", l.id);
+            }
+            if moves {
+                assert!(walked <= most, "{what}: {walked} of {objects} objects, leaves");
+                let whole = crate::try_whole_effects(|| member_leaves(None, &n, None).len());
+                assert_eq!(whole, Err(crate::IncompleteEffect), "{what}");
+            } else {
+                assert_eq!(walked, objects, "{what}, leaves");
+            }
+
+            let (art, walked) = counting_walked(|| evaluate_container(None, &n));
+            assert!(art.is_some(), "{what}");
+            assert!(walked <= most, "{what}: {walked} of {objects} objects, evaluated");
+
+            let (shapes, walked) = counting_walked(|| member_shapes(None, &Node::group(NodeId(1), vec![Arc::new(n)])));
+            assert_eq!(shapes.len(), 199 + levels as usize, "{what}");
+            assert!(walked <= most, "{what}: {walked} of {objects} objects, outlined");
+        }
+    }
+}
+
+/// The same goes for groups with a Pathfinder effect and a Transform effect: past the limits each gives
+/// its members, and what is nested in them is looked at a few times for each level.
+#[test]
+fn nested_pathfinder_groups_past_the_limits_are_walked_a_few_times_for_each_level() {
+    for levels in [2, 4, 12] {
+        for trap in [false, true] {
+            let n = nested_past_the_limits(levels, |id, members| moved_add(id, members, trap));
+            let (art, walked) = counting_walked(|| evaluate_container(None, &n).unwrap());
+            let mut squares = 0;
+            art.walk(&mut |c| squares += usize::from(c.path_data().is_some()));
+            assert_eq!(squares, 199 + levels as usize, "{levels} levels, trap {trap}");
+            assert!(walked <= 6 * n.count() * levels as usize, "{levels} levels, trap {trap}: {walked} of {} objects", n.count());
+        }
+    }
+}
+
+/// Group `id` of `members` with an Add effect and a Transform effect, below a Trap effect with `trap`.
+fn moved_add(id: u64, members: Vec<Arc<Node>>, trap: bool) -> Node {
+    let mut group = Node::group(NodeId(id), members);
+    if trap {
+        group = with_effect(group, effect(crate::trap::TRAP, serde_json::json!({})));
+    }
+    with_effect(with_effect(group, effect("pathfinder.add", serde_json::json!({}))), moved_by_1())
+}
+
+/// Compound shapes with a Transform effect and groups with an Add effect and a Transform effect, one
+/// around the other past the limits, are looked at a few times for each level too, also where the groups
+/// have a Trap effect, which takes no part in the operation around them.
+#[test]
+fn compound_shapes_and_pathfinder_groups_in_turn_past_the_limits_are_walked_a_few_times_for_each_level() {
+    let levels = 12;
+    for trap in [false, true] {
+        let n = nested_past_the_limits(levels, |id, members| {
+            if id % 2 == 0 { moved_add(id, members, trap) } else { with_effect(compound_of(id, members), moved_by_1()) }
+        });
+        let objects = n.count();
+        let most = 6 * objects * levels as usize;
+        let (leaves, walked) = counting_walked(|| member_leaves(None, &n, None));
+        let ids: Vec<u64> = leaves.iter().map(|l| l.id.0).collect();
+        assert_eq!(ids, (100..300).chain(2001..2000 + levels).collect::<Vec<_>>(), "trap {trap}");
+        assert!(walked <= most, "trap {trap}: {walked} of {objects} objects, leaves");
+        let (art, walked) = counting_walked(|| evaluate_container(None, &n));
+        assert!(art.is_some(), "trap {trap}");
+        assert!(walked <= most, "trap {trap}: {walked} of {objects} objects, evaluated");
+    }
+}
+
+/// A member whose operation leaves nothing takes part without area once at each level of a nest past the
+/// limits, and the look for what it was made of does not repeat at each level.
+#[test]
+fn members_without_an_area_in_nested_compound_shapes_past_the_limits_are_walked_a_few_times_for_each_level() {
+    let levels = 8;
+    let with_emptied = |id: u64, mut members: Vec<Arc<Node>>| {
+        let apart = Node::group(NodeId(2000 + id), vec![sq(3000 + id, 0.0, Color::BLACK), sq(4000 + id, 50.0, Color::BLACK)]);
+        members.push(Arc::new(with_effect(apart, effect("pathfinder.intersect", serde_json::json!({})))));
+        compound_of(id, members)
+    };
+    let gather = |n: &Node| {
+        let mut out = vec![];
+        let ((), walked) = counting_walked(|| leaves(None, n, None, &SymbolNodes::default(), &mut out));
+        assert!(walked <= 6 * n.count() * levels as usize, "{walked} of {} objects", n.count());
+        out
+    };
+    let out = gather(&nested_past_the_limits(levels, with_emptied));
+    let emptied: Vec<u64> = out.iter().filter(|l| is_empty_operand(l)).map(|l| l.id.0).collect();
+    assert_eq!(emptied, (3000..3000 + levels).collect::<Vec<_>>());
+    assert_eq!(out.len(), 199 + 2 * levels as usize);
+
+    let mut moved = gather(&nested_past_the_limits(levels, |id, members| with_effect(with_emptied(id, members), moved_by_1())));
+    moved.retain(|l| !is_empty_operand(l));
+    assert_eq!(moved.len(), 199 + levels as usize);
+}
+
+/// The art of symbols in compound shapes past the limits counts once toward the limit on symbol art,
+/// at any depth of nesting. With room for the first instance only, none takes part, and the objects
+/// looked at do not double at each level.
+#[test]
+fn symbols_in_nested_compound_shapes_past_the_limits_count_once() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![sq(7, 0.0, Color::BLACK)]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let gather = |n: &Node, room: u64| {
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(room);
+        let mut out = vec![];
+        let ((), walked) = counting_walked(|| leaves(Some(&doc), n, Some(&hook), &nodes, &mut out));
+        (out.iter().map(|l| l.id.0).collect::<Vec<_>>(), room - nodes.left(), walked)
+    };
+    let (ids, once, _) = gather(&instance_of(6, "s"), 1000);
+    assert_eq!(ids, [7]);
+    assert!(once > 0);
+
+    let levels = 8;
+    let n = nested_past_the_limits(levels, |id, mut members| {
+        members.push(Arc::new(instance_of(6, "s")));
+        compound_of(id, members)
+    });
+    let (ids, used, _) = gather(&n, 1000);
+    assert_eq!(ids.iter().filter(|id| **id == 7).count(), 8);
+    assert_eq!(ids.len(), 200 + 7 + 8);
+    assert_eq!(used, 8 * once);
+
+    let (ids, _, walked) = gather(&n, once);
+    assert_eq!(ids, (100..300).chain(2001..2008).collect::<Vec<_>>());
+    assert!(walked <= 6 * n.count() * levels as usize, "{walked} of {} objects", n.count());
+}
+
+/// Two compound shapes with one id and as many members in one evaluation: the one past the limits gives
+/// its members each time, and the other its area.
+#[test]
+fn compound_shapes_with_one_id_past_and_within_the_limits_keep_their_own_answers() {
+    let past = Arc::new(compound_of(10, (100..300).map(|id| sq(id, 0.0, Color::BLACK)).collect()));
+    let within = Arc::new(compound_of(10, (0..200).map(|i| sq(100 + i, 20.0 * i as f64, Color::BLACK)).collect()));
+    let n = Node::group(NodeId(1), vec![past.clone(), within, past]);
+    let leaves = member_leaves(None, &n, None);
+    assert_eq!(leaves.len(), 401);
+    let areas: Vec<usize> = leaves.iter().enumerate().filter(|(_, l)| l.id == NodeId(10)).map(|(i, _)| i).collect();
+    assert_eq!(areas, [200]);
+    assert!((shape_area(&leaves[200]) - 20_000.0).abs() < 0.1);
+}
+
+/// A shape found past the limits for its symbol art counts that art as past the limit each time it is
+/// asked for. Its answer ends with the evaluation, and is not the one for its effects, without type and
+/// symbols, or with more room for symbol art.
+#[test]
+fn a_shape_past_the_limit_on_symbol_art_is_past_it_again() {
+    let shape = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    let spent = SymbolNodes::default();
+    spent.charge_count(u64::MAX);
+    let nodes = SymbolNodes::default();
+    let with_room = |left: u64| {
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
+        nodes
+    };
+    {
+        let _scope = RefusedScope::enter(None);
+        assert!(matches!(RefusedScope::enter(None), RefusedScope::Part { drawing: false }), "the same evaluation goes on");
+        // Found with room for 10 objects, in the operation or in the drawing around it.
+        note_refused(&shape, PastBudget::Area, true, &spent, CountedArt::now(&with_room(10)));
+        assert!(!refused_before(&shape, None, true, &with_room(11)), "more room in the operation");
+        assert!(refused_before(&shape, None, true, &with_room(9)), "less room in the operation");
+        let drawn = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+        with_placed_room(10, || note_refused(&drawn, PastBudget::Area, true, &spent, CountedArt::now(&nodes)));
+        assert!(!refused_before(&drawn, None, true, &nodes), "outside the drawing");
+        assert!(!with_placed_room(11, || refused_before(&drawn, None, true, &with_room(100))), "more room in the drawing");
+        assert!(with_placed_room(9, || refused_before(&drawn, None, true, &with_room(100))), "less room in the drawing");
+
+        note_refused(&shape, PastBudget::Area, true, &spent, CountedArt::now(&nodes));
+        assert!(!refused_before(&shape, None, false, &nodes));
+        assert!(!refused_before(&shape, Some(&[]), true, &nodes));
+        {
+            let doc = Document::new(100.0, 100.0);
+            let _other = RefusedScope::enter(Some(&doc));
+            assert!(!refused_before(&shape, None, true, &nodes), "another document");
+        }
+        assert!(!nodes.spent());
+        assert!(refused_before(&shape, None, true, &nodes));
+        assert!(nodes.spent());
+    }
+    assert!(!refused_before(&shape, None, true, &nodes), "after the evaluation");
+}
+
+/// What a hook of the caller's makes of the members does not stand for how they are drawn, and what is
+/// found while drawing does not stand for that hook, also when both are in one evaluation.
+#[test]
+fn a_shape_past_the_limits_with_one_outline_hook_is_gathered_with_another() {
+    let shape = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    let nodes = SymbolNodes::default();
+    let refused = || refused_before(&shape, None, true, &nodes);
+    let _scope = RefusedScope::enter(None);
+    {
+        let _drawing = RefusedScope::enter_drawing(None);
+        note_refused(&shape, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+        assert!(refused(), "drawn again");
+    }
+    assert!(!refused(), "with the caller's hook");
+    note_refused(&shape, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    assert!(refused(), "with the caller's hook again");
+    {
+        let _clip = RefusedScope::with_own_hook();
+        assert!(!refused(), "with the hook of a clipping path");
+    }
+    assert!(refused(), "after the clipping path");
+}
+
+/// An answer for a later effect of a group stands only for the same effects and visible fill of its own,
+/// and one for its members stands for any effects. Both stand only for the same art around the group:
+/// an envelope, a clipping path or the art of a symbol.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_with_another_fill_or_in_other_art() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node, past: PastBudget| note_refused(n, past, true, &nodes, CountedArt::now(&nodes));
+    let refused = |n: &Node, effects: Option<&[Effect]>| refused_before(n, effects, true, &nodes);
+
+    let add = [effect("pathfinder.add", serde_json::json!({}))];
+    let divide = [effect("pathfinder.divide", serde_json::json!({}))];
+    let plain = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK)]);
+    let mut filled = plain.clone();
+    filled.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+    note(&plain, PastBudget::Later(add.to_vec(), false));
+    assert!(refused(&plain, Some(&add)));
+    assert!(!refused(&plain, Some(&divide)), "with another effect");
+    assert!(!refused(&plain, None), "as an area");
+    assert!(!refused(&filled, Some(&add)), "with a fill of its own");
+    note(&filled, PastBudget::Later(add.to_vec(), true));
+    assert!(refused(&filled, Some(&add)));
+
+    let taken_in = Node::group(NodeId(13), vec![sq(4, 0.0, Color::BLACK)]);
+    note(&taken_in, PastBudget::Members);
+    assert!(refused(&taken_in, Some(&add)) && refused(&taken_in, Some(&divide)));
+    assert!(!refused(&taken_in, None), "the members as an area");
+
+    let mapped = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    nodes.for_envelope(|| note(&mapped, PastBudget::Area));
+    assert!(!refused(&mapped, None), "outside the envelope");
+    assert!(nodes.for_envelope(|| refused(&mapped, None)));
+
+    let clipping = compound_of(14, vec![sq(5, 0.0, Color::BLACK)]);
+    in_region(true, || note(&clipping, PastBudget::Area));
+    assert!(!refused(&clipping, None), "outside the clipping path");
+    assert!(in_region(true, || refused(&clipping, None)));
+
+    let shown = compound_of(12, vec![sq(3, 0.0, Color::BLACK)]);
+    let (s, t) = (["s".to_string()], ["t".to_string()]);
+    in_symbols(&s, || note(&shown, PastBudget::Area));
+    assert!(!refused(&shown, None), "outside the symbol");
+    assert!(!in_symbols(&t, || refused(&shown, None)), "in another symbol");
+    assert!(in_symbols(&s, || refused(&shown, None)));
+}
+
+/// An answer found before the total of placed art was past its limit does not stand after it, and one
+/// found where a limit left members without their own effects does not stand where they get them.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_when_its_members_are_drawn_in_another_way() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node| note_refused(n, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    let refused = |n: &Node| refused_before(n, None, true, &nodes);
+
+    let placed = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    note(&placed);
+    with_placed_room(0, || {
+        assert!(refused(&placed), "a full total");
+        DRAWN_PLACED.set((u64::MAX, (false, false)));
+        assert!(!refused(&placed), "a total past the limit");
+        note(&placed);
+        assert!(refused(&placed));
+    });
+
+    let visited = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    with_members_spent(|| note(&visited));
+    assert!(!refused(&visited), "outside the drawing");
+    assert!(!with_members_left(1, || refused(&visited)), "with a member left to visit");
+    assert!(with_members_spent(|| refused(&visited)));
+    note(&visited);
+    assert!(refused(&visited) && with_members_spent(|| refused(&visited)));
+
+    let (whole, deep, around) =
+        (compound_of(13, vec![sq(4, 0.0, Color::BLACK)]), compound_of(14, vec![sq(5, 0.0, Color::BLACK)]), compound_of(15, vec![]));
+    {
+        let _outer = DrawnFrame::enter().unwrap();
+        note(&whole);
+        // Members nested too deep stay as they are while those of `deep` are gathered.
+        let counted = CountedArt::now(&nodes);
+        let running = DRAWN.replace((vectorcraft_doc::depth::MAX_DEPTH, 0));
+        assert!(DrawnFrame::enter().is_none());
+        DRAWN.set(running);
+        note_refused(&deep, PastBudget::Area, true, &nodes, counted);
+        let _inner = DrawnFrame::enter().unwrap();
+        // So it is for a shape that `deep` is found in again.
+        let counted = CountedArt::now(&nodes);
+        assert!(refused(&deep), "deeper");
+        note_refused(&around, PastBudget::Area, true, &nodes, counted);
+        assert!(refused(&around));
+    }
+    assert!(refused(&whole), "no member was too deep");
+    assert!(!refused(&deep), "less deep");
+    assert!(!refused(&around), "less deep, around it");
+
+    let worked = compound_of(12, vec![sq(3, 0.0, Color::BLACK)]);
+    let made = vectorcraft_doc::live::with_placement_work(&mut 0, || {
+        assert!(!vectorcraft_doc::live::reserve_placement_work(|| 1));
+        note(&worked);
+        assert!(refused(&worked));
+        ((), 0)
+    });
+    assert!(made.is_none());
+    assert!(!refused(&worked), "without the limit on the work");
+}
+
+/// The 3D art of members can have more shapes than the members have, so an answer found while members
+/// take part with it does not stand where they keep their 3D effects, nor the other way round. One found
+/// with less room for that art, or with images built in place of its faces, does not stand either.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_when_its_members_have_other_3d_art() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node| note_refused(n, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    let refused = |n: &Node| refused_before(n, None, true, &nodes);
+
+    let drawn = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    note(&drawn);
+    assert!(refused(&drawn));
+    assert!(!keeping_three_d_members(|| refused(&drawn)), "where members keep their 3D effects");
+    assert!(!three_d::with_three_d_room(0, || refused(&drawn)), "without room for the art");
+    assert!(!drawing_three_d_members(false, || refused(&drawn)), "with images");
+    assert!(!measuring_beside_members(|| refused(&drawn)), "with the members beside the art");
+    assert!(!limiting_dropped_work(|| three_d::with_dropped_room(0, || refused(&drawn))), "after too many dropped tries");
+    assert!(refused(&drawn));
+
+    let kept = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    keeping_three_d_members(|| note(&kept));
+    assert!(!refused(&kept), "where the 3D art takes part");
+    assert!(keeping_three_d_members(|| refused(&kept)));
+    assert!(keeping_three_d_members(|| three_d::with_three_d_room(0, || refused(&kept))), "the room does not matter there");
+}
+
+/// The art of a symbol keeps its ids wherever it is placed, so the answers for its placements are kept
+/// apart by where they lie, and looking one up does not go through those of all the others.
+#[test]
+fn answers_for_the_placements_of_a_shape_past_the_limits_are_kept_apart() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let paths = |i: i32| Node::group(NodeId(2), vec![sq(1, f64::from(i) * 20.0, Color::BLACK)]);
+    let instances = |i: i32| {
+        let xf = craft_geom::Affine::rotate(f64::from(i) * 0.1);
+        Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf })
+    };
+    let mut placements: Vec<Node> = (0..50).flat_map(|i| [paths(i), instances(i)]).map(|n| compound_of(10, vec![Arc::new(n)])).collect();
+    for n in &placements {
+        assert!(!refused_before(n, None, true, &nodes));
+        note_refused(n, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    }
+    // The first square starts at 0, which is the same place as -0.
+    placements.push(compound_of(10, vec![Arc::new(Node::group(NodeId(2), vec![sq(1, -0.0, Color::BLACK)]))]));
+    assert_eq!(placements.len(), 101);
+    assert!(placements.iter().all(|n| refused_before(n, None, true, &nodes)));
+    let most = REFUSED.with_borrow(|refused| refused.as_ref().and_then(|r| r.shapes.values().map(Vec::len).max()));
+    assert_eq!(most, Some(1));
+}
+
+/// A compound shape whose symbol art passes a caller's room is combined where another caller has more
+/// room, also in the evaluation that found it past the smaller one.
+#[test]
+fn a_compound_shape_past_one_callers_room_is_combined_within_a_larger_one() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Squares".into(), xf: craft_geom::Affine::IDENTITY });
+    let shape = compound_of(10, vec![Arc::new(instance)]);
+    let _scope = RefusedScope::enter(Some(&doc));
+    assert!(compound_shape_area_within(Some(&doc), &shape, 3).is_none(), "no room for the instance");
+    let (area, _) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 800.0).abs() < 0.01);
+}
+
+/// The members of nested compound shapes past the limits are visited a few times for each level, so a
+/// nest that visits fewer members than the drawing may gives each of them its own effects.
+#[test]
+fn members_of_nested_compound_shapes_past_the_limits_all_get_their_effects() {
+    let levels = 8;
+    let n = nested_past_the_limits(levels, |id, members| with_effect(compound_of(id, members), moved_by_1()));
+    let visits = 3 * levels * n.count() as u64;
+    let art = with_members_left(visits, || evaluate_container(None, &n).unwrap());
+    let (paths, _, effects) = paths_and_rest(&art);
+    assert_eq!(effects, 0, "every shape's own effect is applied");
+    let moves: Vec<f64> = std::iter::repeat_n(8.0, 200).chain((1..8).rev().map(f64::from)).collect();
+    assert_eq!(paths.len(), moves.len());
+    for (i, (path, x)) in paths.iter().zip(moves).enumerate() {
+        assert!(near(*path, Rect::new(x, 0.0, x + 10.0, 10.0)), "square {i}: {path:?}");
     }
 }
 
