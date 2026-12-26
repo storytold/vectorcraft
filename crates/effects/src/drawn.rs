@@ -107,7 +107,7 @@ impl<'a> Drawn<'a> {
         // A group's or layer's own fills and strokes paint the shapes of its members, unpainted ones too.
         if crate::group::has_own_paint(n)
             && n.children().into_iter().flatten().any(|c| c.visible)
-            && n.appearance.items.iter().any(|i| self.item(n, i))
+            && n.appearance.items.iter().any(|i| !vectorcraft_doc::open_fills::fills_nothing(n, i) && self.item(n, i))
         {
             return true;
         }

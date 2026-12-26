@@ -1,4 +1,4 @@
-use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, node_outline, outline_snap, shape_builder_shapes};
+use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes};
 use super::*;
 
 /// Shape Builder hover hatch colour (neutral grey) and Live Paint highlight red.
@@ -434,19 +434,16 @@ impl BuilderMap {
 
 /// What a merge needs of each input besides the map: its outline as drawn ([`node_outline`]) and
 /// whether its fill closes its open subpaths (Consider Open Filled Paths as Closed, and a fill row
-/// that draws).
+/// that draws there, [`fill_closes`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeInput {
     pub outline: Option<PathData>,
     pub fill_closes: bool,
 }
 
-/// The [`MergeInput`] of each of `leaves`.
-pub fn merge_inputs(leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
-    leaves
-        .iter()
-        .map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && l.appearance.has_drawn_fill() })
-        .collect()
+/// The [`MergeInput`] of each of `leaves`, objects of `doc`.
+pub fn merge_inputs(doc: &Document, leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
+    leaves.iter().map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && fill_closes(doc, l) }).collect()
 }
 
 /// What is left of an input a merge or a delete changes: its faces not touched, united except

@@ -320,6 +320,25 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// With Don't Fill Open Paths on, a fill that is not drawn is no issue, and closing the path would
+/// make it draw. The path stays in the document, since it keeps the fill.
+#[test]
+fn an_open_path_whose_fill_is_hidden_is_neither_closed_nor_removed() {
+    let mut s = session();
+    make_issue(&mut s, "filledOpenPaths");
+    select(&mut s, &[]);
+    assert_eq!(found(&mut s, "filledOpenPaths", "document"), 1);
+    s.execute("document.setup", &json!({"dontFillOpenPaths": true})).unwrap();
+    for kind in ["filledOpenPaths", "unpainted"] {
+        assert_eq!(found(&mut s, kind, "document"), 0, "{kind}");
+    }
+    let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let kinds = json!({"kinds": ["filledOpenPaths", "unpainted"], "scope": "document"});
+    assert_eq!(s.execute("addon.cleanup.fix", &kinds).unwrap()["total"], 0);
+    assert!(s.doc().unwrap().doc.layers == before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
 /// A clip group whose clipping path lies away from its art is needless though the clipping path
 /// also holds a symbol instance over the art, which adds nothing to the region. So is one whose
 /// clipping path is that instance alone.

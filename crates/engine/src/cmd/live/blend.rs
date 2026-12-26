@@ -1,9 +1,11 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::SubPath;
-use vectorcraft_doc::Knockout;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
+use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::flatten::in_clipping_path;
@@ -819,12 +821,32 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// effect builds faces from them ([`settle_object_pieces`]). The knockout is kept too, unless a
 /// visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
-    let mut g = blend_group(n);
+    if !d.node(id).is_some_and(is_blend) {
+        return Ok(());
+    }
+    let (n, kept) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
+    let mut g = blend_group(&n);
+    if let Some(kept) = &kept {
+        settle_blend_art(&mut g, Some(&blend_group(kept)));
+    }
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
+}
+
+/// Blend `id` as it is drawn, and as the document has it when that is another one: Don't Fill Open
+/// Paths takes fills from its keys, and a step has the colors that are drawn.
+fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
+    let kept = d.node(id)?;
+    // A Pathfinder effect around the blend fills its open paths.
+    if !d.hides_open_fill_of(id) {
+        return Some((kept.clone(), None));
+    }
+    Some(match d.with_open_fills_hidden_in(kept) {
+        Cow::Borrowed(_) => (kept.clone(), None),
+        Cow::Owned(drawn) => (drawn, Some(kept.clone())),
+    })
 }
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
@@ -866,8 +888,11 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     blends.retain(|id| d.node(*id).is_some_and(&pick));
     live::with_generation_budget(*left, || {
         for &id in &blends {
-            let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
-            expand_blend_tree(&mut n, left)?;
+            let (mut n, mut kept) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
+            expand_blend_tree(&mut n, left, kept.as_mut())?;
+            if let Some(kept) = &kept {
+                settle_blend_art(&mut n, Some(kept));
+            }
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
@@ -876,7 +901,49 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     })
 }
 
-fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
+/// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
+/// effect into (`bakes`: one of its own, or `around` it) as the group of what it draws, whose open paths
+/// keep fills. A blend that `left` lists stays one, unless an effect around it is baked. `None` when
+/// Don't Fill Open Paths changes none of them. The blends in `n` share one limit on the objects they
+/// make; one that would pass it stays a blend.
+pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
+    let mut room = live::MAX_GENERATED;
+    bake_blends(d, n, around, bakes, left, &mut room)
+}
+
+/// [`with_baked_blends`], whose objects are taken from `room`.
+fn bake_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>, room: &mut usize) -> Option<Node> {
+    if joins_members(n) || (!around && left.contains(&n.id)) {
+        return None;
+    }
+    let baked = around || n.appearance.effects.iter().any(bakes);
+    if is_blend(n) {
+        let Cow::Owned(mut drawn) = d.with_open_fills_hidden_in(n) else { return None };
+        if !baked {
+            return None;
+        }
+        let mut kept = n.clone();
+        live::with_generation_budget(*room, || expand_blend_tree(&mut drawn, room, Some(&mut kept))).ok()?;
+        settle_blend_art(&mut drawn, Some(&kept));
+        fix_ids(d, &mut drawn);
+        return Some(drawn);
+    }
+    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| bake_blends(d, c, baked, bakes, left, room)).collect();
+    if made.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = n.clone();
+    for (c, new) in out.children_mut().into_iter().flatten().zip(made) {
+        if let Some(new) = new {
+            *c = Arc::new(new);
+        }
+    }
+    Some(out)
+}
+
+/// Expand the blends in `n`, whose objects are taken from `left`. `kept`: the same art with the fills
+/// the document has, expanded in step with `n`.
+fn expand_blend_tree(n: &mut Node, left: &mut usize, mut kept: Option<&mut Node>) -> Result<()> {
     if is_blend(n) {
         *n = blend_group(n);
         let made = n.count_with_masks();
@@ -884,9 +951,15 @@ fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
             return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
         }
         *left = left.saturating_sub(made);
+        if let Some(kept) = kept.as_deref_mut() {
+            *kept = blend_group(kept);
+        }
     }
-    for child in n.children_mut().into_iter().flatten() {
-        expand_blend_tree(Arc::make_mut(child), left)?;
+    let Some(children) = n.children_mut() else { return Ok(()) };
+    let mut kept = kept.and_then(Node::children_mut).filter(|k| k.len() == children.len());
+    for (i, child) in children.iter_mut().enumerate() {
+        let kept = kept.as_mut().and_then(|k| k.get_mut(i)).map(Arc::make_mut);
+        expand_blend_tree(Arc::make_mut(child), left, kept)?;
     }
     Ok(())
 }

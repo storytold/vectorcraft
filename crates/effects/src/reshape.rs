@@ -783,10 +783,13 @@ pub(crate) fn counts_apart(n: &Node) -> bool {
 
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], for a live object [`live_total`], and while
 /// the live objects in a group or layer that takes the shapes of its members are evaluated, envelopes
-/// give the shapes of their paths ([`PathShapes`]).
+/// give the shapes of their paths ([`PathShapes`]). The live objects in an object with a 3D effect do
+/// not keep their effects ([`KeptLiveEffects`]).
 fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
     let (later, shapes, total) = (later_effects_of(n), PathShapes::for_members_of(n), live_total(n));
-    (later.is_some() || shapes.is_some() || total.is_some()).then(|| Box::new((later, shapes, total)) as Box<dyn std::any::Any>)
+    let applied = (KEPT_LIVE_EFFECTS.get() && (crate::has_solid(n) || crate::has_revolve(n))).then(|| KeptLiveEffects::set(false));
+    let any = later.is_some() || shapes.is_some() || total.is_some() || applied.is_some();
+    any.then(|| Box::new((later, shapes, total, applied)) as Box<dyn std::any::Any>)
 }
 
 /// While the live objects in `n`, a group, layer or live object, are evaluated, the Transform
@@ -844,6 +847,29 @@ impl MarkedStrokes {
 impl Drop for MarkedStrokes {
     fn drop(&mut self) {
         MARKED_STROKES.set(self.0);
+    }
+}
+
+thread_local! {
+    /// Do live members keep their own geometry effects on their art ([`KeptLiveEffects`])?
+    static KEPT_LIVE_EFFECTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// With `true` and until it is dropped, the art that a live object inside the art being evaluated
+/// gives ([`live_member_art`]) is a group with the object's own geometry effects still on it, for
+/// [`crate::group::members_as_drawn`] to apply. That leaves the members of an object with a 3D effect
+/// alone, so the live objects in one give their ordinary art.
+pub(crate) struct KeptLiveEffects(bool);
+
+impl KeptLiveEffects {
+    pub(crate) fn set(kept: bool) -> Self {
+        Self(KEPT_LIVE_EFFECTS.replace(kept))
+    }
+}
+
+impl Drop for KeptLiveEffects {
+    fn drop(&mut self) {
+        KEPT_LIVE_EFFECTS.set(self.0);
     }
 }
 
@@ -2915,6 +2941,15 @@ fn art_with_own_effects(
     within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
 ) -> Option<Node> {
     let solid = builds_solid(n);
+    let _applied = solid.then(|| KeptLiveEffects::set(false));
+    if KEPT_LIVE_EFFECTS.get() && !solid && needs_outline(n) && !geometry_effects(n).is_empty() {
+        // The art of a distorted Repeater has the boundary's effects on it, to apply before these.
+        let (nodes, shown, reserve) = within;
+        let art = evaluated.cloned().unwrap_or_else(|| resolved(symbols, paint_doc, n, outline, nodes, shown, reserve));
+        let mut kept = Node::group(n.id, vec![Arc::new(art)]);
+        kept.appearance.effects = geometry_effects(n).into_iter().cloned().collect();
+        return Some(kept);
+    }
     let mut art = if !solid && needs_outline(n) && !geometry_effects(n).is_empty() {
         as_art_opts(symbols, paint_doc, n, evaluated, outline, within, (false, None))?
     } else if solid || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) {
@@ -9170,6 +9205,13 @@ fn placed_outside(n: &Node, objects: bool) -> usize {
 /// their own effects ([`evaluated`]), so geometry effects on it reach every member.
 pub(crate) fn outlined_members(doc: Option<&Document>, n: &Node) -> Node {
     outlined_members_with(doc, doc, n, &outline_text, &SymbolNodes::default())
+}
+
+/// [`outlined_members`] with the geometry effects of the live objects in `n` still to apply
+/// ([`KeptLiveEffects`]).
+pub(crate) fn outlined_members_keeping_effects(doc: Option<&Document>, n: &Node) -> Node {
+    let _kept = KeptLiveEffects::set(true);
+    outlined_members(doc, n)
 }
 
 /// [`outlined_members`] with live objects and symbol instances given as art through `outline`

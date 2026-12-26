@@ -8221,6 +8221,119 @@ fn a_groups_fill_leaves_out_the_open_paths_its_own_effects_close() {
     }
 }
 
+/// The region of an open clipping path stays out of the fill around it beside a member that its own
+/// effect reshapes, as it does without one: also when the clipping path has an effect that leaves it
+/// open.
+#[test]
+fn a_groups_fill_leaves_out_an_open_clipping_path_beside_a_member_with_an_effect() {
+    for own in [None, Some("addon.path.split"), Some("addon.path.dashes")] {
+        fill_leaves_out_an_open_clipping_path(own);
+    }
+}
+
+fn fill_leaves_out_an_open_clipping_path(own: Option<&str>) {
+    let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let mut clip = Node::path(NodeId(2), PathData::single(line), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    // One long dash: the first anchors, which enclose an area.
+    clip.appearance.effects.extend(own.map(|id| effect(id, serde_json::json!({"dash1": 35.0, "gap1": 100.0}))));
+    let mut mask = Node::group(NodeId(3), vec![Arc::new(clip), Arc::new(Node::path(NodeId(4), square(60.0), Appearance::default()))]);
+    if let NodeKind::Group { clip, .. } = &mut mask.kind {
+        *clip = true;
+    }
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let first = with_effect(Node::path(NodeId(1), square(0.0), Appearance::default()), offset_10());
+    let mut g = Node::group(NodeId(10), vec![Arc::new(first), Arc::new(mask)]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+    g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+    let mut rights = vec![];
+    drawn.walk(&mut |n| {
+        if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+            && let Some(b) = n.geometric_bounds()
+        {
+            rights.push(b.x1);
+        }
+    });
+    assert!(!rights.is_empty(), "{own:?}: the square is filled");
+    assert!(rights.iter().all(|x| *x < 50.0), "{own:?}: the fill reaches {rights:?}");
+}
+
+/// The fill of a group leaves out the open steps of a blend in it whose own effect closes them, in
+/// a repeat too, and paints them with the setting off.
+#[test]
+fn a_groups_fill_leaves_out_the_open_steps_a_live_members_own_effect_closes() {
+    let bare = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let key = |id, x: f64| {
+        let line = craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 20.0, 0.0), Point::new(x, 20.0)], false);
+        Arc::new(Node::path(NodeId(id), PathData::single(line), bare.clone()))
+    };
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 60.0), key(22, 120.0)], spec: Box::new(spec) });
+    let blend = with_effect(blend, offset_10());
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(30), NodeKind::Repeat(grid));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), bare.clone()));
+    for (what, live) in [("a blend", blend), ("a blend in a repeat", repeat)] {
+        for on in [false, true] {
+            let mut g = Node::group(NodeId(10), vec![square.clone(), Arc::new(live.clone())]);
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+            let mut d = Document::new(200.0, 100.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut rights = vec![];
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    rights.push(b.x1);
+                }
+            });
+            assert!(!rights.is_empty(), "{what}, setting {on}: the square is filled");
+            assert_eq!(rights.iter().all(|x| *x < 50.0), on, "{what}, setting {on}: the fill reaches {rights:?}");
+        }
+    }
+}
+
+/// The fill of a group paints the closed steps of a blend at the size its own effect gives them, also
+/// when the blend is in a group with a 3D effect.
+#[test]
+fn a_groups_fill_paints_the_closed_steps_of_a_blend_with_its_own_effect() {
+    let blend = with_effect(blend_of_squares(), offset_10());
+    let solid = with_effect(Node::group(NodeId(5), vec![Arc::new(blend.clone())]), effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, member) in [("a blend", blend), ("a blend in a solid", solid)] {
+        for on in [false, true] {
+            let mut g =
+                with_effect(Node::group(NodeId(10), vec![Arc::new(member.clone())]), effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            let mut d = Document::new(800.0, 800.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut right = f64::MIN;
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    right = right.max(b.x1);
+                }
+            });
+            // The last square ends at 400 pt, 410 pt with the offset, and moves by 1 pt.
+            assert!((right - 411.0).abs() < 1e-6, "{what}, setting {on}: the fill ends at {right}");
+        }
+    }
+}
+
 /// A path that was closed keeps the fill of its group when the group's own effect opens it.
 #[test]
 fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {

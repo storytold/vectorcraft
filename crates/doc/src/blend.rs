@@ -7951,8 +7951,13 @@ pub(crate) fn blend_expand_measured(
         return None;
     }
     let k = keys.len();
+    let drawn_key = |n: &Arc<Node>| {
+        let mut key = (**n).clone();
+        crate::open_fills::settle_key(&mut key);
+        key
+    };
     if k < 2 {
-        return Some(keys.iter().map(|n| (**n).clone()).collect());
+        return Some(keys.iter().map(drawn_key).collect());
     }
     let CountedBlend { rail, steps: counts, mut pairs } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
     let stored = stored_matches(keys, spec);
@@ -7962,7 +7967,7 @@ pub(crate) fn blend_expand_measured(
     let limited = crate::live::copy_room_limited();
     let mut room = true;
     for (i, a) in keys.iter().enumerate() {
-        let mut key = (**a).clone();
+        let mut key = drawn_key(a);
         if let Some(r) = &rail {
             r.place(&mut key, i, 0.0);
         }

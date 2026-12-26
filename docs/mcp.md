@@ -15202,8 +15202,9 @@ edges. A cut open path with a painted stroke stays open along the longest straig
 unless an explicit segment overlaps that edge. Other closing runs take the stroke. A member of a compound path with a
 painted stroke, a path in a group or layer with a painted stroke, and a stroked path with any subpath enclosing no area
 or with a canceling combined fill are cut where they cross the edges. The tip's size, angle,
-roundness and variations do not apply. A width or height of 0 or less, a value that is not a finite number, or
-`points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
+roundness and variations do not apply. With Don't Fill Open Paths on, a path of open and closed subpaths loses area in
+its closed ones, and its open ones are cut, as are its stroked closed ones that enclose no area. A width or height of 0
+or less, a value that is not a finite number, or `points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its
 larger side, and Escape cancels it.
 
@@ -16462,6 +16463,29 @@ fills: closing the path or turning the setting off shows them again. These rules
   it, and those in the shared art of a symbol, are left out when the file is opened again.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
   setting. The other files hold the art as drawn, without them.
+- The Shape Builder and the Eraser take an open path whose fill the setting hides as a line. The pieces the Eraser leaves
+  of it stay open and keep the fill in the document, and so do those of the open subpaths of a path that also has closed
+  ones. In such a path with a stroke, the Eraser also cuts a closed subpath that encloses no area as a line. An open path
+  that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off. The shape that the Shape
+  Builder merges is closed, so it draws the fill of the object it takes its look from, one that the setting hides on that
+  object too.
+- Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
+  the setting on or off.
+- Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it
+  is; a path with closed subpaths too becomes art of those, with a path of the open ones that keeps the fill below it.
+  Expand Appearance keeps the fill of an open path that stays open, as it does under Dashes to Geometry and Split at
+  Anchors. When an effect closes the path, the hidden fill is left out of the art. A path, group or symbol instance that
+  draws nothing because of the setting stays as it is, in its place and with its fills and effects, when expanding would
+  take a fill away: a blur, for one, makes no empty image of it. An effect that draws without the fill, such as Crop
+  Marks or Rasterize with a white background, still becomes art, but Crop Marks do not where another effect closes a path
+  that draws nothing else: with a visible stroke, for one, they still do. Beside art that draws, a hidden fill loses the
+  blurs, shadows and other raster effects of its own. An expanded blend has the colors it draws.
+- Rasterize without a background leaves an object that draws nothing because of the setting as it is, and is an error
+  when nothing else is selected. The image of a group or of other art that draws holds no hidden fills, and the paths
+  that Flatten Transparency makes have none.
+- Clean Up and Artwork Cleanup do not take an open path that has only a hidden fill for an unpainted object. Artwork
+  Cleanup's `filledOpenPaths` does not list or close a path whose fill is hidden, and Document Info does not count the
+  colors, gradients and patterns of a hidden fill.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
@@ -28372,7 +28396,7 @@ envelopes, graphs, symbols), are left out.
 | `collinearAnchors` | Corner anchors on a straight run (turning by a sine of 0.005 or less) | Removes them |
 | `nearPoints` | Anchors within 0.01 pt of anchors of other paths | Snaps them together |
 | `nearlyClosed` | Open paths whose ends lie within 0.01 pt | Closes them |
-| `filledOpenPaths` | Open paths with a fill and no stroke | Closes them |
+| `filledOpenPaths` | Open paths with a fill and no stroke, except those whose fills Don't Fill Open Paths hides | Closes them |
 | `needlessClipGroups` | Clipping groups whose unpainted clip clips nothing, hides all their art, or is a rectangle round all of it | Removes the group (and the art it hides), or leaves the art |
 | `needlessCompounds` | Compound paths of one path or none | Leaves the path, painted as the compound was |
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |
