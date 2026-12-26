@@ -173,12 +173,17 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
 //!   a mix of two others ([`exact_rounding`]).
+//! - `unseen-move`: a command that moves an object, when the test then only compares what it reads after
+//!   the command, which also agrees when nothing moves ([`unseen_move`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
+//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -204,6 +209,8 @@
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
 //! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
+//!   the test panics or hangs ([`double_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
@@ -276,6 +283,7 @@ mod deep_stack;
 mod default_brush;
 mod default_swatch;
 mod document_date;
+mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
 mod effect_params;
@@ -316,8 +324,10 @@ mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
+mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseen_move;
 mod value_skip;
 mod written_id;
 
@@ -404,8 +414,10 @@ pub enum Rule {
     ValueSkip,
     FittedBounds,
     ExactRounding,
+    UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnknownCommand,
     SessionFonts,
     BareRefusal,
     SetCompare,
@@ -419,6 +431,7 @@ pub enum Rule {
     FixedBytes,
     DroppedParse,
     MessageBorrow,
+    DoubleBorrow,
     DroppedFrame,
     HeldWait,
     UnheldAnswer,
@@ -475,8 +488,10 @@ impl Rule {
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::ExactRounding,
+        Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
         Rule::SetCompare,
@@ -490,6 +505,7 @@ impl Rule {
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
+        Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
         Rule::UnheldAnswer,
@@ -546,8 +562,10 @@ impl Rule {
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::ExactRounding => "exact-rounding",
+            Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
@@ -561,6 +579,7 @@ impl Rule {
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
+            Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
             Rule::UnheldAnswer => "unheld-answer",
@@ -651,6 +670,9 @@ impl Rule {
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
             }
+            Rule::UnseenMove => {
+                "also compare with a value that the test reads before the command, such as `let before = bounds(&s, id);` and then the place that it has to have, or with the place in numbers"
+            }
             Rule::ExactRounding => {
                 "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
             }
@@ -659,6 +681,9 @@ impl Rule {
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::UnknownCommand => {
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -690,6 +715,9 @@ impl Rule {
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DoubleBorrow => {
+                "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
@@ -930,7 +958,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let beside = read_all(root, &helper_files)?;
     let sources = read_all(root, &present)?;
     // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
-    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    // A test of the app can also run a command of the app.
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
@@ -3240,6 +3270,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(exact_rounding::hits(&file));
+    hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
@@ -3255,6 +3286,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
+    hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(unheld_answer::hits(&file));
