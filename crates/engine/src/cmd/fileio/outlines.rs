@@ -246,8 +246,7 @@ impl TypeOutliner {
     ///   with all the type in it, and can be past a limit, so the stories with a frame in one stay
     ///   type, along with the rest of the type there.
     /// - The type that shapes a text wrap, when area type below the wrap stays type ([`Wraps`]): that
-    ///   text goes around the box of type. In a group it goes around the letters of its outlines, and
-    ///   the outlines of type with a wrap of its own have none.
+    ///   text goes around the box of type, and around the letters of its outlines.
     /// - The type in the live objects that clip, `clipping`, beside type that these take out
     ///   ([`Self::keep_regions`]).
     fn keep_layouts(&mut self, doc: &Document, threads: &[Vec<NodeId>], clipping: &Regions, texts: &mut Vec<NodeId>) {

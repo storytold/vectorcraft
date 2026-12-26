@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
+use super::super::textwrap_results::carry_wrap;
 use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
@@ -1049,6 +1050,15 @@ impl Scratch {
         Some(art)
     }
 
+    /// `art`, which object `n` is drawn as, with the text wrap options of `n` ([`carry_wrap`]). Art
+    /// prepared as editable objects keeps those it was made with.
+    fn with_wrap_of(&self, n: &Node, mut art: Node) -> Node {
+        if !self.preparing {
+            carry_wrap(n, &mut art);
+        }
+        art
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -1122,6 +1132,7 @@ impl Scratch {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
+                            let art = self.with_wrap_of(n, art);
                             let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
                             return self.plain_in(&Node { knockout, ..art }, output);
                         }
@@ -1135,6 +1146,7 @@ impl Scratch {
             }
             _ => None,
         };
+        let made = made.map(|m| self.with_wrap_of(n, m));
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
             // The pieces of any object but a blend never knock each other out. Coverage retains a
@@ -1641,10 +1653,12 @@ pub(super) fn draws_faces(n: &Node) -> bool {
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
 /// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
-/// its transparency, opacity mask and raster effects. `faces` is that of [`with_three_d_art`].
+/// its transparency, opacity mask, text wrap options and raster effects. `faces` is that of
+/// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
     with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
         g.set_clipping_path(n.is_clipping_path());
+        g.take_text_wrap(n);
         g
     })
 }
@@ -2429,9 +2443,10 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 }
 
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
-/// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
-/// combine its art, unless its 3D effect builds faces for them ([`effects::take_group_effects`]).
-/// `clipping` tells whether `from`, an object for `doc`, is in a clipping path there.
+/// mask, text wrap options ([`Node::take_text_wrap`]) and effects, without the visible Pathfinder
+/// effects, which do nothing on `from` and would combine its art, unless its 3D effect builds faces
+/// for them ([`effects::take_group_effects`]). `clipping` tells whether `from`, an object for `doc`,
+/// is in a clipping path there.
 pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -2440,6 +2455,7 @@ pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
+    to.take_text_wrap(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     to
 }

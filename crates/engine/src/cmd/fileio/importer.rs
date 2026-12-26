@@ -222,6 +222,12 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
 }
 
+/// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
+/// command `cmd`. `None` without a `path`.
+pub(crate) fn place_bytes(p: &Value, cmd: &str) -> Result<Option<Vec<u8>>> {
+    str_param(p, "path").map(|path| read_path_for(path, p, Mode::Place, cmd)).transpose()
+}
+
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
@@ -347,6 +353,8 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        image_profile: None,
+        inks: None,
         svg_placeholders: vec![],
     })
 }
