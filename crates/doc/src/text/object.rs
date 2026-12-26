@@ -592,20 +592,24 @@ impl TextObject {
             .fold(0.0, f64::max)
     }
     /// Returns the horizontal and vertical margins of the character strokes of type drawn through
-    /// `h`, around the projection of its flat bounds. Under a transform that is not a similarity,
+    /// `h`, around the box it is drawn in there. Under a transform that is not a similarity,
     /// the canvas outlines the strokes in flat space and projects them with the glyphs, so a
     /// projection that enlarges them widens the margins past [`Self::outlined_char_stroke_outset`].
     /// Under a similarity, the margins are that outset. Contour distances stay in document units.
     pub(crate) fn projected_char_stroke_outsets(&self, h: &craft_geom::Homography) -> Vec2 {
         let margin = self.outlined_char_stroke_outset();
         let start = Vec2::new(margin, margin);
-        let Some(flat) = self.bounds().filter(|_| !is_similarity(self.xf)) else { return start };
-        let Some(drawn) = h.map_rect_bbox(flat) else { return start };
+        if is_similarity(self.xf) {
+            return start;
+        }
+        // Measuring the corners walks the whole frame or path, so every run takes the same ones.
+        let Some(corners) = self.flat_corners() else { return start };
+        let Some(drawn) = box_through(corners, h, Vec2::ZERO) else { return start };
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         let (sx, sy) = (a.hypot(c), b.hypot(d));
         self.runs.iter().filter(|r| r.style.has_stroke()).fold(start, |acc, r| {
             let w = r.style.stroke_weight_outset();
-            let Some(reach) = h.map_rect_bbox(flat.inflate(w * sx, w * sy)) else { return acc };
+            let Some(reach) = box_through(corners, h, Vec2::new(w * sx, w * sy)) else { return acc };
             let contour = r.style.stroke.contour_outset();
             Vec2::new(
                 acc.x.max((drawn.x0 - reach.x0).max(reach.x1 - drawn.x1) + contour),
@@ -834,6 +838,36 @@ impl TextObject {
     pub fn local_bounds(&self) -> Rect {
         self.cached_bounds.unwrap_or_else(|| self.estimate_bounds())
     }
+    /// The corners in document space of the type's own box, turned, slanted or mirrored with it: the
+    /// layout of point type ([`Self::local_bounds`]), or the box in text space of area type's frame or
+    /// of the path of type on a path. They are the box's top left, top right, bottom right and bottom
+    /// left in text space, in that order. `None` when the frame or path has no points.
+    pub fn placed_corners(&self) -> Option<[Point; 4]> {
+        let b = match &self.kind {
+            TextKind::Point => self.local_bounds(),
+            TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.bounds()?,
+        };
+        Some([(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| self.xf * Point::new(x, y)))
+    }
+    /// The corners on the flat page of the box that type in perspective is measured by: its own box
+    /// ([`Self::placed_corners`]), or its upright bounds ([`Self::bounds`]) when the empty corners of a
+    /// turned round frame's or curved path's own box stand out of them, and when that of a straight path
+    /// is a line. `None` for type without bounds.
+    pub fn flat_corners(&self) -> Option<[Point; 4]> {
+        let (b, own) = (self.bounds()?, self.placed_corners()?);
+        // The bounds and the corners of one box differ by the rounding of their coordinates.
+        let far = [b.x0, b.y0, b.x1, b.y1].into_iter().fold(1.0_f64, |far, v| far.max(v.abs()));
+        let held = b.inflate(1e-9 * far, 1e-9 * far);
+        let upright = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from);
+        let line = (own[1] - own[0]).cross(own[3] - own[0]) == 0.0;
+        Some(if !line && own.iter().all(|p| held.contains(*p)) { own } else { upright })
+    }
+    /// The box on the page of the type drawn through `h`: around the projection of its
+    /// [`Self::flat_corners`]. `None` when one does not project in front of the viewer, and for type
+    /// without bounds.
+    pub fn projected_box(&self, h: &craft_geom::Homography) -> Option<Rect> {
+        box_through(self.flat_corners()?, h, Vec2::ZERO)
+    }
     /// The baselines in text space (the layout cache): for point type with none cached, the first
     /// one across [`Self::local_bounds`] (down the first column's centre line for vertical type).
     pub fn baselines(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
@@ -1060,6 +1094,13 @@ fn scale_contour(paint: &mut Paint, sx: f64, sy: f64) -> Result<(), &'static str
     }
     g.contour = Some(contour);
     Ok(())
+}
+
+/// The box around the projection through `h` of `corners`, each with margins of `grow` around it on the
+/// flat page. `None` when one does not project in front of the viewer.
+fn box_through(corners: [Point; 4], h: &craft_geom::Homography, grow: Vec2) -> Option<Rect> {
+    let [a, b, c, d] = corners.map(|p| h.map_rect_bbox(Rect::from_points(p, p).inflate(grow.x, grow.y)));
+    Some(a?.union(b?).union(c?).union(d?))
 }
 
 /// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a

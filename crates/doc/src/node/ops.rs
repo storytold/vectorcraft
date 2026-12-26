@@ -694,7 +694,7 @@ impl Node {
                 .iter()
                 .filter(|c| c.visible || !matches!(self.kind, NodeKind::Layer { .. }))
                 .fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols))),
-            NodeKind::Text(t) => self.projected(t.bounds()),
+            NodeKind::Text(t) => self.projected_type_box().or_else(|| t.bounds()),
             // A distorted image is bounded by its corners.
             NodeKind::Image(_) if self.is_distorted_image() => {
                 self.image_corners().map(|q| q[1..].iter().fold(Rect::from_points(q[0], q[0]), |r, p| r.union_pt(*p)))

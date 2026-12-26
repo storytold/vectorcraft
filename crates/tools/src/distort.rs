@@ -20,7 +20,7 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -85,9 +85,10 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
 
 /// The geometric bounds of `n` for an edit in perspective: each symbol instance in it is measured by
 /// its art from `symbols`, or as [`Node::geometric_bounds`] measures it when its projection puts part
-/// of its art behind the viewer.
+/// of its art behind the viewer. An envelope has the bounds of its own shape, also where it draws the
+/// art of an instance past that shape, and a clip group those of its clipping path.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
+    bounds_drawn(n, symbols, &|c| is_behind(c, symbols))
 }
 
 /// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
@@ -97,7 +98,72 @@ fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Opt
         matches!(c.kind, NodeKind::SymbolInstance { .. })
             && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
     };
-    bounds_without_art(n, symbols, &is_past)
+    bounds_drawn(n, symbols, &is_past)
+}
+
+/// [`bounds_in_perspective`] with the symbol instances that `left_out` holds for measured as
+/// [`Node::geometric_bounds`] measures them.
+fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    if let Some(members) = drawn_members(n) {
+        let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
+        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out)));
+    }
+    if matches!(n.kind, NodeKind::Envelope { .. }) { n.geometric_bounds() } else { bounds_without_art(n, symbols, left_out) }
+}
+
+/// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
+/// compound path, a blend (which draws along its [`blend_spine`] as well) and an Intertwine group:
+/// the ones [`Node::geometric_bounds`] measures. `None` for a clip group, which is measured by its
+/// clipping path, and for an object measured as a whole.
+fn drawn_members(n: &Node) -> Option<impl Iterator<Item = &Arc<Node>>> {
+    let holds = matches!(
+        n.kind,
+        NodeKind::Layer { clip: false, .. }
+            | NodeKind::Group { clip: false, .. }
+            | NodeKind::Compound { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Intertwine { .. }
+    );
+    holds.then(|| n.editing_children().iter().filter(move |c| c.visible || !n.is_layer()))
+}
+
+/// The spine a blend with a spine of its own draws along, with the anchor of it each key object sits
+/// on: its stored spine with those anchors moved to the key objects. That is the stored spine as it is
+/// when the blend cannot be laid out. `None` with fewer than two key objects, which have no steps.
+fn blend_spine(n: &Node) -> Option<(craft_geom::PathData, Vec<u32>)> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    spine_of(children, spec)
+}
+
+/// [`blend_spine`] of a blend of `children`.
+fn spine_of(children: &[Arc<Node>], spec: &BlendSpec) -> Option<(craft_geom::PathData, Vec<u32>)> {
+    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine && children.len() > 1)?;
+    Some(match vectorcraft_doc::blend::pin_spine_for_edit(children, spec) {
+        Some(drawn) => (drawn.path, drawn.anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect()),
+        None => (stored.clone(), spec.key_anchors.clone()),
+    })
+}
+
+/// The stored spine of a blend with fewer than two key objects and the anchors for them, which the
+/// blend keeps for the key objects it gets later. `None` when `h` maps part of that spine beyond the
+/// horizon, where it has no place.
+fn unused_spine(n: &Node, h: &Homography) -> Option<(craft_geom::PathData, Vec<u32>)> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine && children.len() < 2)?;
+    let mut points = vec![];
+    collect_path(stored, &mut points);
+    points.iter().all(|p| h.apply(*p).is_some()).then(|| (stored.clone(), spec.key_anchors.clone()))
+}
+
+/// The corners of `b`: top left, top right, bottom right, bottom left.
+fn rect_corners(b: Rect) -> [Point; 4] {
+    [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from)
+}
+
+/// The geometric bounds of `n` as the source box of Free Distort measures them: [`bounds_in_perspective`]
+/// with a blend's own spine where it is stored.
+pub fn bounds_by_art(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
 }
 
 /// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
@@ -139,17 +205,6 @@ fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, 
     }
 }
 
-/// Visits `n` and its descendants as [`Node::walk`] does, without the content of envelopes. An
-/// envelope draws its content squeezed into its own shape, away from where the content is stored.
-fn walk_outside_envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
-    f(n);
-    if !matches!(n.kind, NodeKind::Envelope { .. }) {
-        for c in n.children().into_iter().flatten() {
-            walk_outside_envelopes(c, f);
-        }
-    }
-}
-
 /// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
 fn bounds_in(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
     match symbols {
@@ -173,79 +228,147 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     let bounds = bounds_in(n, symbols);
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
+    // A step from a point in front of the viewer can reach past the horizon, so a projection gives
+    // its own derivative there.
+    let near = |p: Point| h.and_then(|h| h.affine_at(p)).unwrap_or_else(|| affine_near(f, p, eps));
     n.pin_gradients();
+    // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
+    let spine = h.and_then(|h| blend_spine(n).or_else(|| unused_spine(n, h)));
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
-            for sp in &mut path.subpaths {
-                for a in &mut sp.anchors {
-                    a.p = f(a.p);
-                    a.h_in = f(a.h_in);
-                    a.h_out = f(a.h_out);
-                }
-            }
+            warp_path(path, f);
         }
-        NodeKind::Layer { children, .. }
-        | NodeKind::Group { children, .. }
-        | NodeKind::Compound { children, .. }
-        | NodeKind::Blend { children, .. } => {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
             for c in children.iter_mut() {
                 warp_node(Arc::make_mut(c), f, h, symbols);
             }
         }
+        NodeKind::Blend { children, spec } => {
+            for c in children.iter_mut() {
+                warp_node(Arc::make_mut(c), f, h, symbols);
+            }
+            if let Some((mut path, key_anchors)) = spine {
+                warp_path(&mut path, f);
+                spec.spine = Some(path);
+                spec.key_anchors = key_anchors;
+                // The center of a key object's box on the page is not where the center of its flat box
+                // projects to. The stored anchors go where the blend draws them.
+                if let Some((path, key_anchors)) = spine_of(children, spec) {
+                    spec.spine = Some(path);
+                    spec.key_anchors = key_anchors;
+                }
+            }
+        }
         _ => {
             if let Some(b) = bounds {
-                n.transform(affine_near(f, b.center(), eps), false);
+                n.transform(near(b.center()), false);
             }
             return;
         }
     }
-    n.appearance.warp_gradients(&|p| affine_near(f, p, eps));
+    n.appearance.warp_gradients(&near);
+}
+
+/// Apply a point map to every anchor and handle of `path`.
+fn warp_path(path: &mut craft_geom::PathData, f: &dyn Fn(Point) -> Point) {
+    for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+        a.p = f(a.p);
+        a.h_in = f(a.h_in);
+        a.h_out = f(a.h_out);
+    }
 }
 
 pub use vectorcraft_doc::live::affine_near;
 
 /// Every anchor and handle position in `n` (for meshes and bounds).
 pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
-    collect_points_with(n, None, out);
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::Path { path, .. } => collect_path(path, out),
+        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
+        NodeKind::Envelope { .. } => out.extend(c.geometric_bounds().into_iter().flat_map(rect_corners)),
+        _ => {
+            if let Some(b) = c.geometric_bounds() {
+                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
+            }
+        }
+    });
 }
 
-/// [`collect_points`] with symbol instances measured by their symbols' art when `symbols` is given:
-/// the four corners of the box each instance is drawn in ([`Node::projected_corners`]), or the
-/// corners [`collect_points`] gives when the instance's projection puts part of that box behind the
-/// viewer. The content of an envelope then gives no points, only the corners of the envelope's box.
-pub fn collect_points_with(n: &Node, symbols: Option<&SymbolBoxes>, out: &mut Vec<Point>) {
-    let mut collect = |c: &Node| match &c.kind {
-        NodeKind::Path { path, .. } => {
-            for sp in &path.subpaths {
-                for a in &sp.anchors {
-                    out.extend([a.p, a.h_in, a.h_out]);
-                }
+/// The points that [`project_node_with`] needs in front of the viewer. That is every anchor and handle
+/// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
+/// beyond the horizon has no place on the plane, drawn or not. The spine of a blend with a single key
+/// object is left out, because it places no steps. The objects it moves as a whole count by the four
+/// corners of a box around what they draw: type and symbol instances by those of their own box
+/// ([`Node::projected_corners`]), images and placed documents by those of their frame, others by those
+/// of [`bounds_in_perspective`]. Type that Edit Text shows flat counts by the projection it keeps. What
+/// an envelope, a repeat or an Intertwine group is made from is left out.
+pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
+    if let Some((spine, _)) = blend_spine(n) {
+        collect_path(&spine, out);
+    }
+    match &n.kind {
+        NodeKind::Path { path, .. } => collect_path(path, out),
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. } => {
+            for c in children {
+                collect_points_with(c, symbols, out);
             }
         }
-        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        NodeKind::SymbolInstance { .. } => {
-            if let Some(corners) = symbols.and_then(|symbols| c.projected_corners(symbols)) {
-                out.extend(corners);
-            } else if let Some(b) = c.geometric_bounds() {
-                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
+        // Edit Text shows type flat, and its projection still maps with the plane.
+        NodeKind::Text(_) if n.extras().perspective.as_deref().is_some_and(|p| p.editing) => {
+            let mut shown = n.clone();
+            if let Some(p) = shown.extras_mut().perspective.as_deref_mut() {
+                p.editing = false;
             }
+            collect_points_with(&shown, symbols, out);
         }
-        NodeKind::Envelope { .. } => {
-            if let Some(b) = c.geometric_bounds() {
-                out.extend([(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
-            }
+        _ => out.extend(plane_corners(n, symbols).into_iter().flatten()),
+    }
+}
+
+/// The page points that stand for `n` on a plane when it is moved as a whole. Type and a symbol
+/// instance count by the corners of their own box through their projection
+/// ([`Node::projected_corners`]), or by those of their [`Node::geometric_bounds`] when the projection
+/// puts part of that box behind the viewer. An image and a placed document count by the corners of
+/// their frame, turned or slanted with it, and other objects by those of [`bounds_in_perspective`].
+fn plane_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+    match &n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => n.projected_corners(symbols).or_else(|| n.geometric_bounds().map(rect_corners)),
+        NodeKind::Image(_) => n.image_corners(),
+        NodeKind::PlacedDocument(p) => Some(p.corners()),
+        _ => bounds_in_perspective(n, symbols).map(rect_corners),
+    }
+}
+
+/// The points of [`collect_points_with`] apart for each object in `n` that is mapped on its own, in the
+/// same order: an entry for the spine a blend draws along, and one for each object that is not a layer,
+/// a group, a compound path or a blend.
+pub fn points_by_member(n: &Node, symbols: &SymbolBoxes) -> Vec<Vec<Point>> {
+    let mut points = vec![];
+    match &n.kind {
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. } => {
+            let spine = blend_spine(n).map(|(spine, _)| {
+                collect_path(&spine, &mut points);
+                points
+            });
+            spine.into_iter().chain(children.iter().flat_map(|c| points_by_member(c, symbols))).collect()
         }
         _ => {
-            if let Some(b) = bounds_in(c, symbols) {
-                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
-            }
+            collect_points_with(n, symbols, &mut points);
+            vec![points]
         }
-    };
-    match symbols {
-        Some(_) => walk_outside_envelopes(n, &mut collect),
-        None => n.walk(&mut collect),
     }
+}
+
+/// Every anchor and handle position of `path`.
+fn collect_path(path: &craft_geom::PathData, out: &mut Vec<Point>) {
+    out.extend(path.subpaths.iter().flat_map(|sp| &sp.anchors).flat_map(|a| [a.p, a.h_in, a.h_out]));
 }
 
 /// Selection blue used by the distortion tool overlays.
@@ -362,6 +485,145 @@ mod tests {
         let got = affine_near(&|p| a * p, Point::new(3.0, 7.0), 0.5);
         for (x, y) in a.as_coeffs().iter().zip(got.as_coeffs()) {
             assert!((x - y).abs() < 1e-9);
+        }
+    }
+
+    /// A tall image and a tall path with a gradient, 10 pt in front of the horizon, follow the
+    /// projection at their centers. 5% of their height is 50 pt, which reaches past the horizon.
+    #[test]
+    fn a_tall_object_beside_the_horizon_follows_the_projection_at_its_center() {
+        // Points to the right of x = 100 are behind the viewer. At (80, 500) the page point is
+        // (400, 2500), x grows by 25 and y by 125 for each point to the right, and y by 5 for each
+        // point down.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let near = |got: Point, want: (f64, f64)| assert!(got.distance(want.into()) < 1e-6, "{got:?}, not {want:?}");
+        let image = vectorcraft_doc::ImageObject {
+            key: "tall".into(),
+            width: 20,
+            height: 1000,
+            xf: Affine::translate((70.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Image(Box::new(image)));
+        assert!(project_node(&mut n, &h));
+        let NodeKind::Image(image) = &n.kind else { panic!("an image") };
+        near(image.xf * Point::new(0.0, 0.0), (150.0, -1250.0));
+        near(image.xf * Point::new(20.0, 1000.0), (650.0, 6250.0));
+
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let tall = shapes::rectangle(Rect::new(70.0, 0.0, 90.0, 1000.0));
+        let mut n = Node::path(vectorcraft_doc::NodeId(2), tall, Appearance::basic(grad, Paint::None, 0.0));
+        assert!(project_node(&mut n, &h));
+        let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+        let geom = g.geom.expect("pinned before the projection");
+        near(geom.start, (150.0, 1250.0));
+        near(geom.end, (650.0, 3750.0));
+    }
+
+    /// A blend with a single key object left is measured by that object, so its stored spine does not
+    /// keep it off a plane. The spine is projected with the key object while all of it is in front of
+    /// the viewer, and is kept as it is otherwise.
+    #[test]
+    fn the_spine_of_a_blend_with_one_key_object_does_not_count() {
+        // Points to the right of x = 100 are behind the viewer. (50, 20) goes to (100, 40), and
+        // (80, 20) to (400, 100).
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let symbols = d.symbol_boxes();
+        let line = |a: (f64, f64), b: (f64, f64)| PathData::single(craft_geom::SubPath::polyline(&[a.into(), b.into()], false));
+        let start = (50.0, 20.0);
+        for (what, end, projected) in [("in front", (80.0, 20.0), Some((400.0, 100.0))), ("behind", (150.0, 20.0), None)] {
+            let key = shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0));
+            let key = Node::path(vectorcraft_doc::NodeId(1), key, Appearance::default_art());
+            let mut key_points = vec![];
+            collect_points_with(&key, &symbols, &mut key_points);
+            let key_box = key.geometric_bounds();
+            let stored = line(start, end);
+            let spec = BlendSpec { spine: Some(stored.clone()), key_anchors: vec![0, 1], ..Default::default() };
+            let mut n = Node::new(vectorcraft_doc::NodeId(2), NodeKind::Blend { children: vec![Arc::new(key)], spec: Box::new(spec) });
+            let mut points = vec![];
+            collect_points_with(&n, &symbols, &mut points);
+            assert_eq!(points, key_points, "{what}: the points of the key object alone");
+            assert_eq!(bounds_in_perspective(&n, &symbols), key_box, "{what}: the box of the key object alone");
+
+            assert!(project_node_with(&mut n, &h, Some(&symbols)));
+            let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
+            let want = projected.map_or(stored, |end| line((100.0, 40.0), end));
+            let [got, want] = [spec.spine.as_ref().unwrap(), &want].map(|path| {
+                let mut points = vec![];
+                collect_path(path, &mut points);
+                points
+            });
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.distance(*b) < 1e-9, "{what}: {got:?}, not {want:?}");
+            }
+            assert_eq!(spec.key_anchors, vec![0, 1], "{what}: the anchors for later key objects");
+        }
+    }
+
+    /// In a repeat, an instance projected partly behind the viewer is measured as the 20 pt square,
+    /// hidden or shown, and the instance beside it by its art. An instance that a clip group in the
+    /// repeat clips does not count. An envelope of the two is measured by its own shape, also where it
+    /// draws the art past that shape.
+    #[test]
+    fn a_repeat_counts_an_instance_behind_the_viewer_as_a_square_and_an_envelope_as_its_shape() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        // The art reaches 100 pt to each side of the 20 pt square that stands for the symbol.
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-100.0, -10.0, 100.0, 10.0)), Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Long".into(), art: Arc::new(art) });
+        let mut instance = || Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Long".into(), xf: Affine::translate((50.0, 50.0)) });
+        let shown = instance();
+        let mut behind = instance();
+        // Points to the right of x = 100 are behind the viewer.
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]);
+        behind.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+        let id = d.alloc_id();
+        let symbols = d.symbol_boxes();
+        assert!(shown.projected_corners(&symbols).is_some() && behind.projected_corners(&symbols).is_none());
+        for visible in [false, true] {
+            let mut behind = behind.clone();
+            behind.visible = visible;
+            let points = [(40.0, 40.0), (60.0, 40.0), (40.0, 60.0), (60.0, 60.0)].map(Point::from).to_vec();
+            let content = vec![Arc::new(shown.clone()), Arc::new(behind)];
+            let radial = vectorcraft_doc::RepeatKind::Radial {
+                instances: 3,
+                radius: 50.0,
+                center: Point::new(200.0, 200.0),
+                reverse_overlap: false,
+                start_angle: 0.0,
+                end_angle: 360.0,
+            };
+            let repeat = |source| Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind: radial.clone() }));
+            let both = repeat(content.clone());
+            assert_ne!(both.geometric_bounds_with(&symbols), both.geometric_bounds(), "the art is wider than the square");
+            let NodeKind::SymbolInstance { xf, .. } = content[1].kind else { panic!("an instance") };
+            let mut without_art = (*content[1]).clone();
+            without_art.kind = NodeKind::SymbolInstance { symbol: "None".into(), xf };
+            let want = repeat(vec![content[0].clone(), Arc::new(without_art)]).geometric_bounds_with(&symbols);
+            assert_ne!(want, both.geometric_bounds(), "the other instance counts by its art");
+            assert_eq!(bounds_in_perspective(&both, &symbols), want);
+            // Clipped art does not count.
+            let clip = Arc::new(Node::path(id, shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default_art()));
+            let clipped = Node::new(id, NodeKind::Group { children: vec![clip, content[1].clone()], clip: true });
+            let clipped = repeat(vec![content[0].clone(), Arc::new(clipped)]);
+            assert_ne!(clipped.geometric_bounds_with(&symbols), clipped.geometric_bounds(), "the art is wider than the square");
+            assert_eq!(bounds_in_perspective(&clipped, &symbols), clipped.geometric_bounds_with(&symbols));
+            let envelope = NodeKind::Envelope {
+                content,
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                fidelity: 50.0,
+                editing: false,
+                options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let n = Node::new(id, envelope);
+            let surface = Rect::new(40.0, 40.0, 60.0, 60.0);
+            let drawn = n.visual_bounds_with(&symbols).unwrap();
+            assert!(drawn.x0 < surface.x0 - 1.0 && drawn.x1 > surface.x1 + 1.0, "{drawn:?}: the art is drawn past the surface");
+            assert_eq!(bounds_in_perspective(&n, &symbols), Some(surface));
         }
     }
 }
