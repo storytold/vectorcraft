@@ -709,7 +709,7 @@ impl Files {
     /// read is taken off `left`, whether or not a filter can hold it.
     fn filter_file(&self, path: &str, file: &Path, name: Arc<str>, reading: &Reading<'_, '_>, left: &mut usize) -> Option<FilterFile> {
         match reading.by_file.get(path).map(|outcome| &outcome.source) {
-            Some(Ok(Source::Raster(kind, bytes))) => FilterFile::of(*kind, bytes.clone(), name),
+            Some(Ok(Source::Raster(kind, bytes))) if !too_many_pixels(bytes) => FilterFile::of(*kind, bytes.clone(), name),
             Some(_) => None,
             None => {
                 let size = std::fs::metadata(file).ok()?.len();
@@ -2619,12 +2619,14 @@ mod tests {
         let fe = |hrefs: &[&str]| -> String { hrefs.iter().map(|h| format!(r#"<feImage href="{h}"/>"#)).collect() };
         let filter = |hrefs: &[&str]| doc(&format!(r#"<filter id="f">{}</filter>"#, fe(hrefs)));
         let entity = format!(r#"<!DOCTYPE svg [<!ENTITY img "<feImage href='a.png'/>">]>{}"#, doc(r#"<filter id="f">&img;</filter>"#));
+        let beside_image = doc(&format!(r#"<filter id="f">{}</filter><image href="wide.png" width="1" height="1"/>"#, fe(&["wide.png"])));
         for (what, svg, held, read) in [
             ("two files that fit", filter(&["half.png", "a.png"]), 2, vec!["half.png", "a.png"]),
             ("one file twice", filter(&["half.png", "half.png"]), 2, vec!["half.png"]),
             ("too long together", filter(&["half.png", "half.png", "half.png"]), 0, vec!["half.png"]),
             ("too long alone", filter(&["big.png"]), 0, vec!["big.png"]),
             ("too many pixels", filter(&["wide.png"]), 0, vec!["wide.png"]),
+            ("too many pixels in a file an image shows", beside_image, 0, vec!["wide.png"]),
             ("one missing", filter(&["a.png", "none.png"]), 0, vec!["a.png"]),
             ("an SVG file", filter(&["b.svg"]), 0, vec!["b.svg"]),
             ("another computer's", filter(&["https://example.com/a.png"]), 0, vec![]),
