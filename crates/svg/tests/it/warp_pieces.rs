@@ -512,9 +512,9 @@ fn strokes_on_warp_piece_clipping_paths_stay_out_of_knockout_masks() {
         let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
         let mut visible_stroke = false;
         for stroke in xml.descendants().filter(|n| n.attribute("stroke") == Some("#ff00ff")) {
-            let in_mask_art = stroke.ancestors().any(|n| {
-                n.has_tag_name("mask") || n.has_tag_name("g") && n.attribute("id").is_some_and(|id| id.starts_with("knockout-art"))
-            });
+            let in_mask_art = stroke
+                .ancestors()
+                .any(|n| n.has_tag_name("mask") || n.has_tag_name("g") && n.attribute("id").is_some_and(|id| id.starts_with("knockout-art")));
             assert!(!in_mask_art, "beside {beside}: {svg}");
             visible_stroke |= !stroke.ancestors().any(|n| n.has_tag_name("defs"));
         }
