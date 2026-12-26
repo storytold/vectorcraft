@@ -4,6 +4,7 @@
 //! layer, its clipping path a copy of the mask's.
 
 use super::containers::TypePaint;
+use super::document::is_wrap_object;
 use super::types::{Frame, GState, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
@@ -155,6 +156,7 @@ impl Reader<'_> {
             return Err("a group crosses a multi-layer mask".into());
         }
         let (start, clips_start) = (m.start, m.clips);
+        self.take_mask_wraparound_looks(start, clips_start)?;
         let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
         // The clipping paths since `Mb`. Those before it aren't read again for each mask.
         let mut clips: Vec<usize> = f.clips.drain(clips_start.min(f.clips.len())..).collect();
@@ -285,6 +287,28 @@ impl Reader<'_> {
         }
     }
 
+    /// Apply wraparound looks to type and groups that the mask can move. Earlier pairs get their looks when the frame ends.
+    fn take_mask_wraparound_looks(&mut self, start: usize, clips_start: usize) -> Result<(), String> {
+        if self.wrapped_masks.is_empty() {
+            return Ok(());
+        }
+        let Some(f) = self.frames.last_mut() else { return Ok(()) };
+        if start >= f.children.len() {
+            return Ok(());
+        }
+        let clips_start = clips_start.min(f.clips.len());
+        let mut children = f.children.split_off(start);
+        let mut clips: Vec<_> = f.clips[clips_start..].iter().filter_map(|i| i.checked_sub(start)).collect();
+        let result = self.take_wraparound_looks(&mut children, &mut clips);
+        if let Some(f) = self.frames.last_mut() {
+            f.children.append(&mut children);
+            for (index, local) in f.clips[clips_start..].iter_mut().filter(|i| **i >= start).zip(clips) {
+                *index = start + local;
+            }
+        }
+        result
+    }
+
     /// The masked objects in the innermost frame become a clipping group, a copy of the mask first.
     fn wrap_masked(&mut self) -> Result<(), String> {
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
@@ -298,10 +322,11 @@ impl Reader<'_> {
             return Err("a multi-layer mask's operators are out of order".into());
         }
         let (start, clips_start, weight, linked) = (m.start, m.clips, m.weight, m.linked);
-        let Some(f) = self.frames.last_mut() else { return Ok(()) };
-        if start >= f.children.len() {
+        if self.frames.last().is_none_or(|f| start >= f.children.len()) {
             return Ok(());
         }
+        self.take_mask_wraparound_looks(start, clips_start)?;
+        let Some(f) = self.frames.last_mut() else { return Ok(()) };
         // A clipping path painted among the masked objects clips the whole layer or group, as
         // outside a mask: it stays in the frame, outside the masked objects' group.
         let (kept, painted): (Vec<usize>, Vec<usize>) = f.clips.drain(clips_start.min(f.clips.len())..).partition(|i| *i < start);
@@ -326,6 +351,8 @@ impl Reader<'_> {
                 }
                 self.doc.text_threads.push(thread);
             }
+            // Area type below the mask's copy flows around it.
+            let wraps = is_wrap_object(&mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
             let strokes = self.multi_mask.as_ref().map(|m| m.strokes.clone()).unwrap_or_default();
@@ -334,6 +361,7 @@ impl Reader<'_> {
                 self.copy_slots(read, copy);
             }
             if let Some(f) = self.frames.last_mut() {
+                f.wraps |= wraps;
                 f.children.push(group);
                 f.children.extend(copies);
             }

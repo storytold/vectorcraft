@@ -72,8 +72,9 @@ const MAX_TEXT_PATHS: usize = 4096;
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
-/// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
-/// text, type in a compound path past the reader's limits ([`Reader::type_shape`]) or in linked
+/// The warning when type set in a mask rendering mode can't be a clipping path, or not of all the
+/// file clips with it: area type in wraparound text after another one in the same container
+/// ([`Reader::end_wraparound`]), type in a compound path past the reader's limits ([`Reader::type_shape`]) or in linked
 /// areas there, and type in linked areas that can't clip with the letters in all of them, or not
 /// without losing something: the type or a frame is painted (a group used as a clipping path
 /// isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a pattern's
@@ -1659,17 +1660,16 @@ impl Reader<'_> {
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
         // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
-        // story isn't laid out through its frames: they don't clip there. Wraparound text doesn't clip its
-        // objects with type, so type in it doesn't clip either. Type in a compound path, or in groups in
-        // one, is one clipping path with its paths when the compound path ends ([`Reader::type_shape`]);
-        // linked areas there don't clip. The frames up to the clipping group or opacity mask's art are
+        // story isn't laid out through its frames: they don't clip there. Type masks can move out of visible
+        // wraparound text when it ends ([`Reader::end_wraparound`]). Type in a compound path, or in groups in one, is
+        // one clipping path with its paths when the compound path ends ([`Reader::type_shape`]); linked
+        // areas there don't clip. The frames up to the clipping group or opacity mask's art are
         // checked, a group in either included.
-        let around = || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
-        let in_wrap = around().any(|f| matches!(f.kind, Kind::Wrap));
-        let in_compound = around().any(|f| matches!(f.kind, Kind::Compound));
+        let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
+        let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
         let one_clip = frames.len() == 1
             || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
-        let clips = t.clips && one_clip && !areas_left_out && !in_wrap && (!in_compound || (frames.len() == 1 && self.in_plain_compound()));
+        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || (frames.len() == 1 && self.in_plain_compound()));
         if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);
         }
@@ -1719,7 +1719,7 @@ impl Reader<'_> {
 }
 
 /// Does type `n` paint its characters, or its frame?
-fn is_painted(n: &Node) -> bool {
+pub(super) fn is_painted(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
 }
