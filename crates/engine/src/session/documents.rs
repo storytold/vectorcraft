@@ -41,6 +41,7 @@ impl Session {
             let scope = file_access::ScopeHandle::capture();
             Box::new(move |f: &mut dyn FnMut()| scope.run(f))
         });
+        vectorcraft_render::placed_document::set_scope_id(file_access::scope_id);
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
         // Clicks and marquees find the letters that stand out of a type area or off a type path.

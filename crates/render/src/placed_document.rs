@@ -231,7 +231,7 @@ pub(crate) fn mark_unkept(key: &str, step: f64) {
     for mark in [false, true] {
         for (smooth, hard) in [(false, false), (false, true), (true, false), (true, true)] {
             let colors = crate::color_settings_key(&vectorcraft_color::cms::active());
-            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth, hard), colors, trims_inner_lobes()));
+            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth, hard), colors, trims_inner_lobes(), scope_id()));
         }
     }
 }
@@ -266,17 +266,16 @@ impl Bitmaps {
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
     fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
-        let (name, step, images, colors, trim) = key;
+        let (name, step, images, colors, trim, scope) = key;
         let step = f64::from_bits(*step);
-        let candidates = self
-            .map
-            .iter()
-            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim)));
-        if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
+        let candidates = self.map.iter().filter(|((k, _, m, c, t, sc), b)| {
+            k == name && sc == scope && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim))
+        });
+        if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t, _), _)| t != trim) {
             return None;
         }
         let selected = candidates
-            .min_by(|((_, _, _, _, ta), a), ((_, _, _, _, tb), b)| {
+            .min_by(|((_, _, _, _, ta, _), a), ((_, _, _, _, tb, _), b)| {
                 (ta != trim).cmp(&(tb != trim)).then_with(|| (a.step / step).log2().abs().total_cmp(&(b.step / step).log2().abs()))
             })
             .map(|(k, _)| k.clone())?;
@@ -349,6 +348,18 @@ impl Bitmaps {
 pub type Scoped = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
 
 static SCOPE_CAPTURE: std::sync::OnceLock<fn() -> Scoped> = std::sync::OnceLock::new();
+static SCOPE_ID: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// Register how the caller's file-access scope is told apart from another's: two callers with the
+/// same id read the same files. Bitmaps are kept and shown per id, so what a caller with wide
+/// access drew from a file is not shown to a caller without it. Without it every caller is one.
+pub fn set_scope_id(f: fn() -> u64) {
+    let _ = SCOPE_ID.set(f);
+}
+
+fn scope_id() -> u64 {
+    SCOPE_ID.get().map_or(0, |id| id())
+}
 
 /// Register how the scope the caller reads files in is carried to the background workers, which
 /// read placed files too (the first registration stays). The engine registers its automation roots.
@@ -378,6 +389,12 @@ fn preview_density(object: &PlacedDocument, bytes: &[u8]) -> f64 {
 thread_local! {
     /// How deep inside placed documents this thread is drawing.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The placed documents inside placed documents this thread has drawn from their files.
+    pub(crate) static EXPANDED: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1002,6 +1019,17 @@ impl Renderer {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
+        // Placed documents inside placed documents are drawn only within [`MAX_PLACED_EXPANSIONS`]
+        // a frame; past it, from their saved previews, as at the depth limit.
+        let spent = depth() > 0 && {
+            self.placed_expanded = self.placed_expanded.saturating_add(1);
+            self.placed_expanded > MAX_PLACED_EXPANSIONS
+        };
+        #[cfg(test)]
+        if depth() > 0 {
+            EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
+        }
+        let mounted = mounted.filter(|_| !spent);
         // A draft draws the file exactly, read again now when it is no longer kept read, rather
         // than from its bitmap or its preview. A file that could not be read is tried once a draft.
         let read_again = || {
@@ -1191,6 +1219,23 @@ mod tests {
         assert_eq!(step(0.0), None);
     }
 
+    /// A bitmap drawn for a caller that could read a file is never shown to one with another scope:
+    /// neither the bitmap at the same zoom step nor the nearest one.
+    #[test]
+    fn a_bitmap_is_shown_only_in_the_scope_it_was_drawn_in() {
+        let mut b = Bitmaps::default();
+        let limits = (BUDGET, MAX_BYTES);
+        let wide: BitmapKey = ("private".into(), 1f64.to_bits(), (false, true, true), 0, false, 1);
+        let narrow: BitmapKey = (wide.0.clone(), wide.1, wide.2, wide.3, wide.4, 2);
+        assert!(b.insert(wide.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
+        assert!(b.get(&wide).is_some());
+        assert!(b.get(&narrow).is_none(), "not at the same step");
+        let nearer: BitmapKey = (narrow.0.clone(), 2f64.to_bits(), narrow.2, narrow.3, narrow.4, 2);
+        assert!(b.nearest(&nearer, false).is_none(), "not as another step's");
+        let same: BitmapKey = (wide.0.clone(), 2f64.to_bits(), wide.2, wide.3, wide.4, 1);
+        assert!(b.nearest(&same, false).is_some(), "in its own scope it is");
+    }
+
     /// Past the budget, the bitmaps drawn least recently are dropped, but not those drawn since
     /// the frame that asked for the new one began; past the most, the new one is not kept.
     #[test]
@@ -1198,7 +1243,7 @@ mod tests {
         let mut b = Bitmaps::default();
         // 400 bytes each: a budget of 1,000 bytes and at most 2,000.
         let limits = (1000, 2000);
-        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true, true), 0, false);
+        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true, true), 0, false, 0);
         let pm = || (Pixmap::new(10, 10), Inputs::default());
         for name in ["a", "b", "c"] {
             assert!(b.insert(key(name), pm(), 1.0, 0, limits));
@@ -1208,7 +1253,7 @@ mod tests {
         let frame = b.clock;
         assert!(b.get(&key("a")).is_some());
         assert!(b.insert(key("d"), pm(), 1.0, frame, limits));
-        let mut kept: Vec<&str> = b.map.keys().map(|(name, _, _, _, _)| name.as_str()).collect();
+        let mut kept: Vec<&str> = b.map.keys().map(|(name, _, _, _, _, _)| name.as_str()).collect();
         kept.sort_unstable();
         assert_eq!((kept, b.bytes), (vec!["a", "d"], 800), "b and c, not drawn since, are dropped");
         for name in ["e", "f", "g"] {
@@ -1225,12 +1270,12 @@ mod tests {
     fn a_stand_in_bitmap_has_the_same_marks() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true, true), 0, false), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
-        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true, true), 0, false), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
-        let other = ("a".into(), 4f64.to_bits(), (false, true, true), 1, false);
+        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true, true), 0, false, 0), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
+        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true, true), 0, false, 0), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
+        let other = ("a".into(), 4f64.to_bits(), (false, true, true), 1, false, 0);
         assert!(b.insert(other.clone(), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
         let own = b.get(&other).unwrap().0;
-        let mut nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false), false);
+        let mut nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false, 0), false);
         assert_eq!(nearest("a", (false, true, true), 0).map(|n| n.1), Some(1.0));
         assert_eq!(nearest("a", (true, true, true), 0).map(|n| n.1), Some(4.0));
         assert!(nearest("b", (false, true, true), 0).is_none());
@@ -1243,7 +1288,7 @@ mod tests {
     fn displayed_stand_ins_survive_insertions_in_the_same_frame() {
         for exact_preview in [false, true] {
             let mut b = Bitmaps::default();
-            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, true, true), 0, trim);
+            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, true, true), 0, trim, 0);
             let current = key("linked", 1.0, true);
             let other = key("linked", 2.0, !exact_preview);
             let inputs = Inputs { trim: Some(trim_key()), ..Inputs::default() };
@@ -1275,7 +1320,7 @@ mod tests {
     fn an_unread_file_keeps_its_render_across_a_trim_change() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, true, true), 0, trim);
+        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, true, true), 0, trim, 0);
         let current = key(1.0, true);
         let old = Inputs { trim: Some(with_trim_inner_lobes(false, trim_key)), ..Inputs::default() };
         assert!(b.insert(key(1.0, false), (Pixmap::new(10, 10), old), 1.0, 0, limits));
@@ -1292,7 +1337,7 @@ mod tests {
         assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
         assert!(Arc::ptr_eq(&other, &b.for_display(&current).unwrap().0));
-        let preview_only = ("preview".into(), 1f64.to_bits(), (false, true, true), 0, true);
+        let preview_only = ("preview".into(), 1f64.to_bits(), (false, true, true), 0, true, 0);
         assert!(b.insert(preview_only.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         let preview = b.get(&preview_only).unwrap().0;
         assert!(Arc::ptr_eq(&preview, &b.for_display(&preview_only).unwrap().0));
@@ -1328,7 +1373,7 @@ mod tests {
     fn an_unread_file_keeps_its_bitmap_but_a_preview_used_on_purpose_replaces_it() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
+        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false, 0);
         assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };

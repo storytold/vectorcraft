@@ -375,6 +375,16 @@ fn resolved(scope: Option<Scope>, process: Option<&Arc<AutomationRoots>>) -> Sco
 #[derive(Clone, Debug)]
 pub struct ScopeHandle(Option<Scope>, Option<Arc<ScriptGate>>, bool);
 
+/// Tells the calling thread's file-access scope apart from another's by what it allows (its roots
+/// and script gate), for caches whose entries were read under one scope and must not be shown
+/// under another. Equal for scopes that read the same files, so work is still shared.
+pub fn scope_id() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", ScopeHandle::capture_now()).hash(&mut h);
+    h.finish()
+}
+
 impl ScopeHandle {
     /// The scope of the calling thread.
     pub fn capture() -> Self {
