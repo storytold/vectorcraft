@@ -6200,7 +6200,7 @@ fn reshape_linked_leaves(
         let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict, room: copy_room(art) };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
-        let before = masked.then(|| (art.clone(), used));
+        let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
         let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), false, 0);
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
@@ -6212,10 +6212,11 @@ fn reshape_linked_leaves(
             return whole;
         }
         if (ran.masks || ran.short)
-            && let Some((was, cost)) = before
+            && let Some((was, cost, counted)) = before
         {
             *art = was;
             used = cost;
+            crate::member_images::uncount_places(counted);
             if let Some(i) = moving {
                 crate::raster::leave_out(applied.to_mut(), i);
                 whole.skip(i);
@@ -6788,7 +6789,7 @@ impl Step<'_> {
         let stays = skip.kept && holds_kept(n);
         let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
-        let before = (*used, self.room.get());
+        let before = (*used, self.room.get(), crate::member_images::places_counted());
         let mut art = (*m.art).clone();
         let whole = whole.unwrap_or_else(|| copies_whole(&art));
         let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, true, depth + 1));
@@ -6806,6 +6807,7 @@ impl Step<'_> {
             _ => {
                 *used = before.0;
                 self.room.set(before.1);
+                crate::member_images::uncount_places(before.2);
                 true
             }
         }

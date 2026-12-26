@@ -55,6 +55,8 @@ struct Placement {
     list: Vec<(NodeId, Rc<Look>)>,
     /// How many placed paths each object has, including copies.
     counts: HashMap<NodeId, usize>,
+    /// The additions to `counts`, in order, for [`uncount_places`].
+    counted: Vec<(NodeId, usize)>,
     refused: bool,
 }
 
@@ -218,6 +220,27 @@ pub(crate) fn count_places(counts: impl IntoIterator<Item = (NodeId, usize)>) {
         if let Some(places) = places {
             for (id, count) in counts {
                 *places.counts.entry(id).or_default() += count;
+                places.counted.push((id, count));
+            }
+        }
+    });
+}
+
+/// How many additions [`count_places`] has made, for [`uncount_places`].
+pub(crate) fn places_counted() -> usize {
+    PLACES.with_borrow(|places| places.as_ref().map_or(0, |places| places.counted.len()))
+}
+
+/// Take back what [`count_places`] added since [`places_counted`] gave `counted`: the art with those
+/// places was discarded.
+pub(crate) fn uncount_places(counted: usize) {
+    PLACES.with_borrow_mut(|places| {
+        if let Some(places) = places {
+            let from = counted.min(places.counted.len());
+            for (id, count) in places.counted.drain(from..) {
+                if let Some(total) = places.counts.get_mut(&id) {
+                    *total -= count;
+                }
             }
         }
     });
@@ -839,6 +862,28 @@ mod tests {
         let art = drawn_container(None, &g).unwrap();
         let placed = carrying(&art, crate::RASTERIZE).into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
         assert_eq!(placed, MAX_IMAGES);
+    }
+
+    /// Copies under a linked mask that stop short are taken back, and leave the image limit to the copies
+    /// of the next effect.
+    #[test]
+    fn copies_taken_back_under_a_linked_mask_leave_room_for_later_copies() {
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 20}))];
+        let step = crate::distort::MAX_MOVE;
+        let mut g = group(json!({"moveH": step, "copies": 40}), list, fill(), vec![]);
+        g.appearance.effects.push(transform(json!({"moveH": 5, "copies": 30})));
+        let member = g.children_mut().unwrap().remove(0);
+        let mut masked = Node::group(NodeId(3), vec![member]);
+        let shade =
+            Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(fill().paint().clone(), Paint::None, 0.0));
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shade, true)));
+        // Of the 40 copies the last one is past reach, so none of them stay.
+        masked.transform(Affine::translate((crate::distort::MAX_REACH - 39.5 * step, 0.0)), false);
+        g.children_mut().unwrap().push(Arc::new(masked));
+
+        let art = drawn_container(None, &g).unwrap();
+        let placed = carrying(&art, crate::RASTERIZE).into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
+        assert_eq!(placed, 31);
     }
 
     #[test]
