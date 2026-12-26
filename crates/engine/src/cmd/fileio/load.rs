@@ -1656,6 +1656,18 @@ impl InkFile {
     }
 }
 
+/// Whether each image object shows a decoded image, in visiting order. Placeholders and previews are false.
+pub(crate) fn images_read(doc: &Document) -> Vec<bool> {
+    let mut read = Vec::new();
+    doc.visit_images(|_, image| read.push(!crate::cmd::links::previewing(doc, &image.key)));
+    read
+}
+
+/// Whether the reads differ in length or the second read is missing an image the first read had.
+pub(crate) fn lost_images(first: &[bool], second: &[bool]) -> bool {
+    first.len() != second.len() || first.iter().zip(second).any(|(&first, &second)| first && !second)
+}
+
 /// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
 /// RGB → its result, and the colors those inks have, `None` when it turned none.
 pub(crate) fn with_ink_colors<R>(through: &std::sync::Arc<Cms>, decode: impl FnOnce() -> R) -> (R, Option<InkColors>) {
@@ -2229,9 +2241,10 @@ impl ReadFile {
     /// Decode a file whose inks became RGB ([`InkFile`]) again when the color settings they went through
     /// changed, and leave the rest to do as after the first time → whether it did. The answer to its
     /// profile question stays the answer to the question it was given to. A cancel, an error, leaves
-    /// the file as it was. When the file can't be decoded again, such as for lack of memory, or the
-    /// profile its answer assigned is no longer loaded, it keeps the colors it was decoded in, with a
-    /// note ([`OLD_INK_COLORS`]).
+    /// the file as it was. When the file can't be decoded again, such as for lack of memory, or comes
+    /// without an image it had, such as one it links to whose file is gone, or the profile its answer
+    /// assigned is no longer loaded, it keeps the colors it was decoded in, with a note
+    /// ([`OLD_INK_COLORS`]).
     fn decode_again(&mut self) -> Result<bool> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
@@ -2246,13 +2259,28 @@ impl ReadFile {
             }
         });
         vectorcraft_doc::cancel::check()?;
-        let Some(Ok(loaded)) = loaded else {
+        // A read that lost images doesn't replace one that has them. The linked files that the import
+        // didn't find may be found from the document's folder, as after the first read.
+        let had = images_read(&self.loaded.doc);
+        let whole = |read: &Loaded| {
+            !lost_images(&had, &images_read(&read.doc)) || {
+                let (mut doc, base) = (read.doc.clone(), crate::cmd::links::LinkBase::file(self.path.as_deref()));
+                vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, source.rest.update_links, source.rest.low_res_proxy_eps));
+                !lost_images(&had, &images_read(&doc))
+            }
+        };
+        let lost = loaded.as_ref().is_some_and(|read| read.as_ref().is_ok_and(|read| !whole(read)));
+        vectorcraft_doc::cancel::check()?;
+        let Some(Ok(loaded)) = loaded.filter(|_| !lost) else {
             self.source = None;
             self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
             if let Some(decoded) = &mut self.decoded {
                 decoded.warnings.push(OLD_INK_COLORS.to_owned());
             }
-            if let Some(linked) = &mut self.linked {
+            if lost {
+                // Keep the resolved document and its images by skipping another link read.
+                self.linked = None;
+            } else if let Some(linked) = &mut self.linked {
                 linked.warnings.push(OLD_INK_COLORS.to_owned());
             }
             return Ok(false);

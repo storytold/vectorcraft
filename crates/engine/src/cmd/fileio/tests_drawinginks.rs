@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_cdr::synth::{self as cdr_synth, V, chunk, list};
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_affinity::synth::{self as affinity_synth, F, Method, tag};
 use vectorcraft_color::cms;
 
@@ -256,6 +256,148 @@ fn a_placed_file_s_images_take_the_cmyk_profile_of_the_document() {
         s.place_read(read).unwrap();
         assert_eq!(colors(&s.doc().unwrap().doc), BTreeSet::from([SHOWN]), "{name}");
     }
+}
+
+/// An SVG file in `dir` that links to the half transparent TIFF [`tiff`] gives → the paths of both.
+fn linked_svg(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    let (path, image) = (dir.join("linked.svg"), dir.join("ink.tif"));
+    let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image width="40" height="40" href="ink.tif"/></svg>"#;
+    std::fs::write(&image, tiff(true)).unwrap();
+    std::fs::write(&path, art).unwrap();
+    (path.to_string_lossy().into_owned(), image)
+}
+
+/// How many of the warnings of `reply` say that images keep the colors they were read with.
+fn old_color_notes(reply: &Value) -> usize {
+    reply["warnings"].as_array().map_or(0, |all| all.iter().filter(|w| *w == load::OLD_INK_COLORS).count())
+}
+
+/// An SVG, Word or EPS file whose inks became RGB is read again when its document is assigned another
+/// CMYK profile before the art goes in. An image the SVG links to stays as it was first read, with a
+/// note, when its file is gone by then.
+#[test]
+fn a_placed_file_is_read_again_for_the_cmyk_profile_its_document_has_by_then() {
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_drawinginks::a_placed_file_is_read_again_for_the_cmyk_profile_its_document_has_by_then") {
+        return;
+    }
+    let place = |params: &Value, once_read: &dyn Fn()| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let read = s.prepare_place(params).unwrap().read().unwrap();
+        once_read();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        let r = s.place_read(read).unwrap();
+        (colors(&s.doc().unwrap().doc), old_color_notes(&r))
+    };
+    let shown = BTreeSet::from([SHOWN]);
+    for (name, file) in [("picture.svg", svg(true)), ("picture.docx", docx(true)), ("line-art.eps", eps_1_bit())] {
+        let data = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file)});
+        assert_eq!(place(&data, &|| {}), (shown.clone(), 0), "{name}");
+    }
+
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+    let (path, image) = linked_svg(&dir);
+    assert_eq!(place(&json!({"path": path}), &|| {}), (shown.clone(), 0), "the linked file is there");
+    let first = colors(read("picture.svg", &svg(true), under(cms::GENERIC_CMYK)).document());
+    assert_ne!(first, shown);
+    let gone = place(&json!({"path": path}), &|| std::fs::remove_file(&image).unwrap());
+    assert_eq!(gone, (first, 1), "the linked file is gone");
+}
+
+/// An opened SVG file keeps the image it links to, in the colors it was read with and with a note, when
+/// the image's file is gone before the drawing is read again for another working CMYK space.
+#[test]
+fn an_opened_svg_keeps_a_linked_image_whose_file_is_gone_by_the_second_read() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+    let (path, image) = linked_svg(&dir);
+    let file = std::fs::read(&path).unwrap();
+    let open = || read_for_open(&path, &file, Some(path.clone()), &json!({}), false, false);
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+    let first = colors(read.document());
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(!first.contains(&SHOWN), "{first:?}");
+    std::fs::remove_file(&image).unwrap();
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read.read_left(), "to decode again");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "it isn't tried again");
+        assert_eq!(colors(read.document()), first);
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(old_color_notes(&r), 1, "{r}");
+    });
+}
+
+/// The decoded bytes of each image object, in visiting order, with `None` for previews and missing images.
+fn image_bytes(doc: &vectorcraft_doc::Document) -> Vec<Option<Arc<Vec<u8>>>> {
+    let mut bytes = Vec::new();
+    doc.visit_images(|_, image| {
+        bytes.push(doc.images.get(&image.key).filter(|blob| !blob.is_proxy()).map(|blob| Arc::clone(&blob.bytes)));
+    });
+    bytes
+}
+
+/// An opened SVG keeps both images when the linked TIFF found by name is gone before the second read.
+#[test]
+fn an_opened_svg_keeps_a_linked_image_found_by_name_on_the_first_read() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+    let (path, image) = (dir.join("linked.svg"), dir.join("ink.tif"));
+    let path = path.to_str().unwrap();
+    let tiff = tiff(true);
+    let data = vectorcraft_format::base64_encode(&tiff);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+        <image width="40" height="40" href="data:image/tiff;base64,{data}"/>
+        <image x="40" width="40" height="40" href="assets/ink.tif"/>
+    </svg>"#
+    );
+    std::fs::write(path, &svg).unwrap();
+    std::fs::write(&image, tiff).unwrap();
+
+    let open = || read_for_open(path, svg.as_bytes(), Some(path.to_owned()), &json!({}), false, false);
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+    assert_eq!(load::images_read(read.document()), [true, true]);
+    let first = image_bytes(read.document());
+
+    std::fs::remove_file(image).unwrap();
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read.read_left());
+        read.finish_read().unwrap();
+        assert_eq!(image_bytes(read.document()), first);
+        assert!(!read.read_left());
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(old_color_notes(&r), 1, "{r}");
+    });
+}
+
+/// An opened SVG keeps the image it read first when that link goes missing and another becomes available on the second read.
+#[test]
+fn an_opened_svg_keeps_its_first_image_when_a_different_link_becomes_available() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+    let (path, a, b) = (dir.join("linked.svg"), dir.join("a.tif"), dir.join("b.tif"));
+    let path = path.to_str().unwrap();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+        <image width="40" height="40" href="a.tif"/>
+        <image x="40" width="40" height="40" href="b.tif"/>
+    </svg>"#;
+    std::fs::write(path, svg).unwrap();
+    let tiff = tiff(true);
+    std::fs::write(&a, &tiff).unwrap();
+
+    let open = || read_for_open(path, svg, Some(path.to_owned()), &json!({}), false, false);
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+    let first = image_bytes(read.document());
+    assert!(matches!(first.as_slice(), [Some(_), None]));
+
+    std::fs::remove_file(a).unwrap();
+    std::fs::write(b, tiff).unwrap();
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read.read_left());
+        read.finish_read().unwrap();
+        assert_eq!(image_bytes(read.document()), first);
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(old_color_notes(&r), 1, "{r}");
+    });
 }
 
 /// The 1-bit image of an EPS file shows the color a path filled with the same inks does in the working
