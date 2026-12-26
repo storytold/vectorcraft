@@ -27,19 +27,16 @@ use crate::reshape::{
     places_own_image, reshape_path_alone,
 };
 
-/// The hidden effect that names the [`Place`] of a path, by its index, while a group's effects run. No
-/// pass draws it or takes it for an effect it knows.
+/// The hidden effect that holds a path's image map and the index of its image in [`Placement`]. No pass
+/// draws it or takes it for an effect it knows.
 const PLACED: &str = "image.placed";
 
 /// The most images that one object places this way, including copies made by groups around it. If the
 /// evaluated art exceeds this limit for any object, the container is evaluated again without places.
 const MAX_IMAGES: usize = 64;
 
-/// Where the image of a path lies, and what it is made with.
-#[derive(Clone)]
+/// The map and appearance of a placed path's image.
 struct Place {
-    /// The object the path belongs to.
-    id: NodeId,
     /// The map from the coordinates of the image to those of the group.
     map: Affine,
     look: Rc<Look>,
@@ -51,10 +48,12 @@ struct Look {
     items: Vec<AppearanceItem>,
 }
 
+/// The images shared by placed paths and their copies during container evaluation.
 #[derive(Default)]
 struct Placement {
-    list: Vec<Place>,
-    /// How many placed paths each object has. A path that moves is named again and counts once.
+    /// One entry per image made by [`images_of`], with its object's ID and appearance.
+    list: Vec<(NodeId, Rc<Look>)>,
+    /// How many placed paths each object has, including copies.
     counts: HashMap<NodeId, usize>,
     refused: bool,
 }
@@ -62,6 +61,8 @@ struct Placement {
 thread_local! {
     /// The placement state of the running [`drawn_container`], `None` when places are disabled.
     static PLACES: RefCell<Option<Placement>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static ENTRIES_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Until it is dropped, [`PLACES`] holds what it was made with; then what it held before.
@@ -92,24 +93,36 @@ fn refuse_placement() {
     });
 }
 
-/// Keep `place` and give the effect that names it while the container accepts places.
-fn named(place: Place) -> Option<Effect> {
+/// Store the image's object ID and appearance and return the effect that holds its index and map.
+fn named(id: NodeId, look: Rc<Look>, map: Affine) -> Option<Effect> {
     let index = PLACES.with_borrow_mut(|places| {
         let places = places.as_mut()?;
         if places.refused {
             return None;
         }
-        places.list.push(place);
+        places.list.push((id, look));
+        #[cfg(test)]
+        ENTRIES_ADDED.with(|n| n.set(n.get() + 1));
         Some(places.list.len() - 1)
     })?;
-    Some(Effect { id: PLACED.into(), params: json!({"index": index}), visible: false })
+    Some(Effect { id: PLACED.into(), params: json!({"index": index, "map": map.as_coeffs()}), visible: false })
 }
 
-/// The place that the effects of `n` name.
-fn place_of(n: &Node) -> Option<Place> {
-    let e = n.appearance.effects.iter().find(|e| e.id == PLACED)?;
+/// Read the place that `e` names for the object `id`.
+fn place_of(id: NodeId, e: &Effect) -> Option<Place> {
     let index = usize::try_from(e.params.get("index")?.as_u64()?).ok()?;
-    PLACES.with_borrow(|places| places.as_ref()?.list.get(index).cloned()).filter(|place| place.id == n.id)
+    let values = e.params.get("map")?.as_array()?;
+    let mut coeffs = [0.0; 6];
+    if values.len() != coeffs.len() {
+        return None;
+    }
+    for (coeff, value) in coeffs.iter_mut().zip(values) {
+        *coeff = value.as_f64().filter(|value| value.is_finite())?;
+    }
+    PLACES.with_borrow(|places| {
+        let (owner, look) = places.as_ref()?.list.get(index)?;
+        (*owner == id).then(|| Place { map: Affine::new(coeffs), look: Rc::clone(look) })
+    })
 }
 
 /// Run `f` without keeping places: what it makes is not drawn as the paths it is made of.
@@ -280,21 +293,23 @@ pub(crate) fn follow(n: &mut Node, map: Affine) {
         return;
     }
     each_named(n, &mut |leaf| {
-        let Some(place) = place_of(leaf) else {
+        let Some(effect) = leaf.appearance.effects.iter_mut().find(|e| e.id == PLACED) else {
             refuse_placement();
             return;
         };
-        if let Some(effect) = named(Place { map: map * place.map, ..place }) {
-            leaf.appearance.effects.retain(|e| e.id != PLACED);
-            leaf.appearance.effects.push(effect);
-        }
+        let Some(place) = place_of(leaf.id, effect) else {
+            refuse_placement();
+            return;
+        };
+        effect.params["map"] = json!((map * place.map).as_coeffs());
     });
 }
 
 /// Give `leaf`, a path that names a place, the shape its image is made of, and the Transform effects that
 /// take the image to its place. Return whether the place was found and its map could be applied.
 fn put_in_place(leaf: &mut Node) -> bool {
-    let Some(place) = place_of(leaf) else { return false };
+    let Some(effect) = leaf.appearance.effects.iter().find(|e| e.id == PLACED) else { return false };
+    let Some(place) = place_of(leaf.id, effect) else { return false };
     let Some(transforms) = crate::distort::pinned_transforms(place.map, false) else { return false };
     leaf.appearance.effects.retain(|e| e.id != PLACED);
     leaf.transform(place.map.inverse(), true);
@@ -401,7 +416,7 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
             let turn = map.with_translation(Vec2::ZERO);
             crate::raster::follow_contents(&mut placed.appearance.effects, turn, Affine::IDENTITY, n.id.0);
         }
-        placed.appearance.effects.push(named(Place { id: placed.id, map, look: look.clone() })?);
+        placed.appearance.effects.push(named(placed.id, Rc::clone(&look), map)?);
         Some(Arc::new(placed))
     };
     maps.into_iter().map(place).collect()
@@ -619,6 +634,25 @@ mod tests {
             assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"], "{what}");
             assert_near(placed(image, (30.0, 26.0)), at, what);
         }
+    }
+
+    #[test]
+    fn group_moves_share_one_placement_entry() {
+        const MOVES: usize = 100;
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 3}))];
+        let step = json!({"moveH": 2, "moveV": -1});
+        let mut g = group(step.clone(), list, fill(), vec![]);
+        g.appearance.effects = vec![transform(step); MOVES];
+
+        ENTRIES_ADDED.set(0);
+        let art = drawn_container(None, &g).unwrap();
+        assert_eq!(ENTRIES_ADDED.get(), 1);
+        let made = paths(&art);
+        let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
+        assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
+        let origin = image.geometric_bounds().unwrap().origin();
+        assert_near(origin, (10.0, 10.0), "image origin");
+        assert_near(placement_map(image) * origin, (213.0, -90.0), "image after all moves");
     }
 
     /// A Transform effect of the group with Transform Objects off scales the strokes of its members, and
