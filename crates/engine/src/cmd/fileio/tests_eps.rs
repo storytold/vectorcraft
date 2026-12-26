@@ -601,7 +601,37 @@ fn a_sheet_on_the_hole_of_a_clear_image_gives_the_flattening_warning() {
         assert_eq!(flattening_warnings_with(&doc, hole, balance), [true; 3], "on the hole, balance {balance:?}");
         assert_eq!(flattening_warnings_with(&doc, whole, balance), [true; 3], "over the whole group, balance {balance:?}");
     }
-    assert_eq!(flattening_warnings(&doc, Rect::new(200.0, 30.0, 300.0, 130.0)), [false; 3], "beside the hole");
+    let beside = Rect::new(200.0, 30.0, 300.0, 130.0);
+    assert_eq!(flattening_warnings(&doc, beside), [false; 3], "beside the hole");
+    assert_eq!(flattening_warnings_with(&doc, beside, Some(0.0)), [true; 3], "opaque art that becomes pixels");
+}
+
+/// An object in a knockout group erases the art under it where its opacity mask hides the object
+/// itself: a sheet on that hole gives the warning, and one on the opaque art beside the object does not.
+#[test]
+fn a_sheet_on_the_hole_of_an_opacity_mask_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let mut rect = |[x, y, width, height]: [u32; 4], color: &str| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+        id
+    };
+    let (under, object) = (rect([20, 20, 300, 140], "#ffdd00"), rect([180, 40, 120, 100], "#ff0000"));
+    // The mask art is black over the left part of the object, and the rest of it stays visible.
+    let mask = rect([170, 30, 80, 120], "#000000");
+    let masked = s.execute("transparency.makeOpacityMask", &json!({"ids": [object, mask], "clip": false, "invert": false})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, masked["id"]]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    let (hole, whole) = (Rect::new(190.0, 50.0, 240.0, 130.0), Rect::new(10.0, 10.0, 330.0, 170.0));
+    for balance in [None, Some(0.0)] {
+        assert_eq!(flattening_warnings_with(&doc, hole, balance), [true; 3], "on the hole, balance {balance:?}");
+        assert_eq!(flattening_warnings_with(&doc, whole, balance), [true; 3], "over the whole group, balance {balance:?}");
+    }
+    assert_eq!(flattening_warnings(&doc, Rect::new(30.0, 30.0, 150.0, 150.0)), [false; 3], "beside the object");
 }
 
 /// A sheet between the copies of a Repeat whose pattern fill is expanded shows none of them.
