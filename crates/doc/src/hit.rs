@@ -6219,6 +6219,51 @@ fn shape_touches(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest<'_>, p
     }
 }
 
+/// Does `probe` (`Rect` or `ClippedRect`) touch the type path of `t` (its baselines, area frame,
+/// or on-path curve), including when the probe wholly encloses or intersects it?
+fn probe_touches_type_path(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
+    let h = n.projection();
+    let project = |q: Point| h.as_ref().and_then(|h| h.apply(q)).unwrap_or(q);
+    let touches_point = |q: Point| match probe {
+        Probe::Rect(r) => r.contains(q),
+        Probe::ClippedRect { rect, parts, .. } => {
+            rect.contains(q)
+                && parts.iter().try_fold(Probe::Path { segs: Rc::from(vec![(q, q)]), bounds: *rect }, |p, part| probe_in_regions(part, &p)).is_some()
+        }
+        Probe::Path { segs, bounds } => {
+            segs_meet_box(segs, *bounds, Rect::from_points(q, q))
+                && segs.iter().any(|&(sa, sb)| seg_touches_line(PathSeg::Line(Line::new(q, q)), sa, sb))
+        }
+    };
+    let mut baselines = PathData::default();
+    let mut has_baseline = false;
+    for (a, b) in t.baselines() {
+        let (pa, pb) = (project(t.xf * a), project(t.xf * b));
+        if pa == pb {
+            if touches_point(pa) {
+                return true;
+            }
+        } else {
+            has_baseline = true;
+            baselines
+                .subpaths
+                .push(craft_geom::SubPath { anchors: vec![craft_geom::Anchor::corner(pa), craft_geom::Anchor::corner(pb)].into(), closed: false });
+        }
+    }
+    if has_baseline && probe.touches_outline_path(&baselines) {
+        return true;
+    }
+    let (crate::TextKind::Area { frame: path } | crate::TextKind::OnPath { path, .. }) = &t.kind else {
+        return false;
+    };
+    let mut path = path.transformed(t.xf);
+    if h.is_some() {
+        let piece = path.bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
+        path = crate::live::map_nonlinear(&path, piece, project);
+    }
+    probe.touches_outline_path(&path) || path.subpaths.iter().filter(|sp| sp.anchors.len() == 1).any(|sp| touches_point(sp.anchors[0].p))
+}
+
 /// Does a path probe touch text object `t` (in `n`), following [`hit_leaf`] (`type_path_only`
 /// picks baselines/frame/type-path; otherwise area type skips the empty part of its frame)? The
 /// letters that stand out of a frame or away from a path are tested by [`letters_touch`].
@@ -6975,6 +7020,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             NodeKind::Text(t) => {
                 !outline && !rules.type_path_only && type_path_touches(n, s, probe, rules.ignore_fills)
                     || match probe {
+                        Probe::Rect(_) | Probe::ClippedRect { .. } if rules.type_path_only => probe_touches_type_path(n, t, probe),
                         Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),
                         Probe::Path { .. } => path_touches_text(n, t, s, probe, rules),
                     }
