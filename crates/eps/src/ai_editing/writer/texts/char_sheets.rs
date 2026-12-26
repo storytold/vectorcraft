@@ -147,7 +147,9 @@ impl TextDoc {
                 let room = self.style_room(&dict(vec![characters()]), fonts);
                 // A font record sets both the family and the style, so one given alone also sets the inherited other.
                 let fixes_font = d.char_attrs.contains_key("font_style") != d.char_attrs.contains_key("font_family");
-                lost |= !held || !room || fixes_font;
+                // A stroke is written with its weight, so one given without a weight also sets the inherited weight.
+                let fixes_weight = value(&set, 63).is_some() && !d.char_attrs.contains_key("stroke_width");
+                lost |= !held || !room || fixes_font || fixes_weight;
                 if room && !set.is_empty() {
                     self.para_sheets.0.give(at, characters());
                     own = set;

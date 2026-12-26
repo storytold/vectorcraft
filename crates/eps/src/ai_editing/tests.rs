@@ -11172,6 +11172,37 @@ fn a_paragraph_style_with_half_a_font_reports_the_lost_inheritance() {
     }
 }
 
+/// A paragraph style with a stroke and no weight comes back with the inherited weight set too, which the
+/// export reports. One that sets both loses nothing.
+#[test]
+fn a_paragraph_style_with_a_stroke_alone_reports_the_lost_weight_inheritance() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let normal = json!({"stroke": blue, "stroke_width": 3.0});
+    for (set, warnings) in [(json!({"stroke": red}), vec![writer::PARAGRAPH_STYLES]), (json!({"stroke": red, "stroke_width": 3.0}), vec![])] {
+        let line = vectorcraft_doc::TextRun::new("Line", style(12.0, Color::BLACK));
+        let doc = in_type_styles((200.0, 100.0), &[(NORMAL_PARAGRAPH, normal.clone()), ("Body", set.clone())], &[None], vec![line]);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, warnings, "{set}");
+        assert_eq!(type_attributes(&read_back(&doc), "Body")["stroke_width"], json!(r3(3.0)), "{set}");
+    }
+}
+
+/// The line end that closes a story whose type ends in one is in the empty last paragraph: it keeps the
+/// attributes of the last run there, over those that paragraph's style gives.
+#[test]
+fn the_last_line_end_keeps_its_runs_attributes_in_an_empty_last_paragraph() {
+    use serde_json::json;
+    let line = vectorcraft_doc::CharStyle { size: 18.5, ..Default::default() };
+    let styles = [("Body", json!({"size": 18.5})), ("Large", json!({"size": 30.0}))];
+    for (last, count) in [("Body", 1), ("Large", 2)] {
+        let runs = vec![vectorcraft_doc::TextRun::new("Line\n", line.clone())];
+        let doc = in_type_styles((200.0, 100.0), &styles, &[Some("Body"), Some(last)], runs);
+        let decoded = text_document(&program(&doc));
+        assert_eq!(decoded.matches("/1 18.5 ").count(), count, "Body's sheet, and the line end in {last}: {decoded}");
+        assert_eq!(r3(first_type(&read_back(&doc)).runs[0].style.size), r3(18.5), "{last}");
+    }
+}
+
 /// A character style's attributes lie over those of the paragraph style, which come back under them,
 /// and a run over paragraphs in two styles keeps its look in both.
 #[test]
