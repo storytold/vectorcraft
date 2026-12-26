@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use craft::artcraft_account::generate::JobId;
 use egui::ColorImage;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::ImagePolicies;
+use vectorcraft_engine::cmd::place::PlaceRead;
 
 use crate::VectorcraftApp;
 
@@ -14,32 +16,39 @@ const MOST_BYTES: u64 = 256 * 1024 * 1024;
 /// The most bytes one decoded picture takes.
 const MOST_DECODED: u64 = 1024 * 1024 * 1024;
 
-/// A picture the person asked to place, once its file is read.
+/// A picture the person asked to place, once it is decoded.
 pub(super) struct Placing {
     pub(super) id: JobId,
     /// Also trace it.
     pub(super) trace: bool,
     /// The active drawing's ID and revert count when placement was requested.
     pub(super) drawing: (u64, u64),
-    /// `None` while the file is read.
-    pub(super) read: Option<Result<Bytes, String>>,
+    pub(super) step: Step,
 }
 
-/// The bytes of a picture's file, with the name the placed image takes.
-pub(super) struct Bytes {
-    name: String,
-    base64: String,
+/// How far a picture to place is.
+pub(super) enum Step {
+    /// A thread reads its file or decodes it.
+    Running,
+    /// The file as `file.place` takes it, or why it could not be read.
+    Read(Result<Value, String>),
+    /// The decoded picture, or why it could not be decoded.
+    Decoded(Result<Box<PlaceRead>, String>),
 }
+
+/// Decodes a picture, on any thread.
+pub(super) type Decode = Box<dyn FnOnce() -> vectorcraft_engine::Result<PlaceRead> + Send>;
 
 fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     craft_image_codecs::read_bounded(File::open(path)?, MOST_BYTES)
 }
 
-/// Reads the file at `path` for [`place`]. The name has neither the description nor the account in it.
-pub(super) fn bytes(path: &Path) -> Result<Bytes, String> {
+/// Reads the file at `path`, on any thread, and gives it as `file.place` takes it. The name of the placed image has neither
+/// the description nor the account in it.
+pub(super) fn params(path: &Path) -> Result<Value, String> {
     let bytes = read(path).map_err(|error| error.to_string())?;
     let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("png");
-    Ok(Bytes { name: format!("Picture.{extension}"), base64: vectorcraft_format::base64_encode(&bytes) })
+    Ok(json!({"name": format!("Picture.{extension}"), "dataBase64": vectorcraft_format::base64_encode(&bytes)}))
 }
 
 /// The picture at `path`, at most `side` pixels wide and high.
@@ -61,28 +70,54 @@ pub(super) fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
     app.session.active().map(|doc| (doc.uid, doc.reverts))
 }
 
-/// Places the picture embedded in the drawing `drawing`, centered on its first artboard, and as large as that when the
-/// picture is larger. One undo step.
-pub(super) fn place(app: &mut VectorcraftApp, picture: &Bytes, drawing: (u64, u64), trace: bool) -> Result<(), String> {
+/// An error for the person when `drawing` is not the active drawing any more or was reverted since.
+fn check_drawing(app: &VectorcraftApp, drawing: (u64, u64)) -> Result<(), String> {
     match active_drawing(app) {
-        Some(active) if active == drawing => {}
+        Some(active) if active == drawing => Ok(()),
         Some((uid, _)) if uid == drawing.0 => {
-            return Err(tl!("The picture was not placed because the drawing was reverted. It is still in Recent Pictures.").into());
+            Err(tl!("The picture was not placed because the drawing was reverted. It is still in Recent Pictures.").into())
         }
-        _ => return Err(tl!("The picture was not placed because another drawing is open now. It is still in Recent Pictures.").into()),
+        _ => Err(tl!("The picture was not placed because another drawing is open now. It is still in Recent Pictures.").into()),
     }
-    let mut params = json!({"name": picture.name, "dataBase64": picture.base64});
-    let info = app.run("file.place.info", params.clone())?;
+}
+
+/// What to tell the person when `error` kept a picture from being placed.
+fn could_not_read(error: &str) -> String {
+    crate::i18n::fmt(tl!("The picture could not be read: {error}"), &[("error", error)])
+}
+
+/// Goes on from `step` with a picture for the drawing `drawing`: gives what decodes it on another thread, or places it.
+pub(super) fn go_on(app: &mut VectorcraftApp, step: Step, drawing: (u64, u64), trace: bool) -> Result<Option<Decode>, String> {
+    match step {
+        Step::Running => Ok(None),
+        Step::Read(Err(error)) | Step::Decoded(Err(error)) => Err(could_not_read(&error)),
+        Step::Read(Ok(params)) => {
+            check_drawing(app, drawing)?;
+            let job = app.session.prepare_place(&params).map_err(|error| could_not_read(&error.to_string()))?;
+            Ok(Some(Box::new(move || job.read())))
+        }
+        Step::Decoded(Ok(picture)) => {
+            check_drawing(app, drawing)?;
+            // Edit › Color Settings can have changed since the picture was decoded.
+            let policies = app.session.active().map(|open| ImagePolicies::of(&open.doc));
+            if let Some(policies) = policies.filter(|policies| !picture.follows(policies)) {
+                return Ok(Some(Box::new(move || picture.with_policies(policies))));
+            }
+            place(app, *picture, trace)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Places the decoded `picture` in the active drawing, centered on its first artboard, and as large as that when the picture
+/// is larger. One undo step.
+fn place(app: &mut VectorcraftApp, picture: PlaceRead, trace: bool) -> Result<(), String> {
+    crate::font_menu::dismiss_preview(app);
     let board = app.session.active().and_then(|open| open.doc.artboards.first()).map(|board| board.rect);
-    if let Some(board) = board {
-        let larger = |side: &str, room: f64| info[side].as_f64().is_some_and(|length| length > room);
-        if larger("width", board.width()) || larger("height", board.height()) {
-            params["rect"] = json!([board.x0, board.y0, board.width(), board.height()]);
-        } else {
-            params["at"] = json!([board.center().x, board.center().y]);
-        }
-    }
-    app.run("file.place", params)?;
+    let picture = if let Some(board) = board { picture.shrunk_into(board) } else { picture };
+    let placed = app.session.place_read(picture);
+    app.sync_views();
+    placed.map_err(|error| error.to_string())?;
     if !trace {
         app.status(tl!("Picture placed."));
         return Ok(());

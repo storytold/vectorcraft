@@ -930,6 +930,47 @@ fn signing_out_ends_the_session_and_removes_it() {
 }
 
 #[test]
+fn a_sign_out_that_removes_the_descriptions_clears_the_one_in_the_panel() {
+    for (forget, left) in [(false, "A red fox"), (true, "")] {
+        let mut rig = Rig::signed_in();
+        *rig.app.artcraft_generate.description() = "A red fox".to_owned();
+        rig.click("Sign Out...");
+        if forget {
+            rig.click("Also remove this account's descriptions and picture list from this computer");
+        }
+        assert_eq!(rig.app.artcraft_generate.description(), "A red fox", "not before the person confirms");
+        rig.click("Sign Out");
+        rig.jobs_end();
+        assert!(!rig.kept.holds_session());
+        assert_eq!(rig.app.artcraft_generate.description(), left);
+    }
+}
+
+#[test]
+fn use_another_account_asks_first_while_a_picture_is_being_made() {
+    let mut rig = Rig::signed_in();
+    let _approval = rig.service.hold();
+    rig.app.artcraft_generate.set_sending();
+    rig.click("Use Another Account...");
+    assert!(rig.says("A picture is still being made."));
+    rig.escape();
+    assert!(!rig.says("A picture is still being made."));
+    assert!(rig.app.artcraft_account.sign_in.is_none() && rig.app.artcraft_account.switching.is_none());
+
+    rig.click("Use Another Account...");
+    rig.agent_click("Continue");
+    assert!(rig.app.artcraft_account.sign_in.is_none(), "automation starts no sign-in");
+    assert_eq!(rig.service.count(CREATE), 0);
+
+    if rig.app.artcraft_account.switching.is_none() {
+        rig.click("Use Another Account...");
+    }
+    rig.click("Continue");
+    rig.see("Waiting for your approval...");
+    assert_eq!(rig.service.count(CREATE), 1);
+}
+
+#[test]
 fn a_sign_out_without_the_service_offers_to_remove_the_sign_in_here() {
     let mut rig = Rig::signed_in();
     for _ in 0..3 {

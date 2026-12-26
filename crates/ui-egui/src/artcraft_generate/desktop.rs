@@ -23,8 +23,9 @@ use craft::ui::runtime::windows::WindowHost;
 use egui::accesskit::{NodeId, Role};
 use egui::{ColorImage, Context, Rect};
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::place::PlaceRead;
 
-use super::place::{Bytes, Placing};
+use super::place::{Placing, Step};
 use super::{ID, convert, place};
 use crate::VectorcraftApp;
 use crate::artcraft_account::{self, by_person, host};
@@ -116,7 +117,10 @@ enum News {
     Found(JobId, Result<Candidates, Error>),
     Adopted(JobId, Box<Result<Job, Error>>),
     Preview(JobId, u32, Option<ColorImage>),
-    Read(JobId, Result<Bytes, String>),
+    /// The file of a picture to place, as `file.place` takes it.
+    Read(JobId, Result<Value, String>),
+    /// A picture to place, decoded.
+    Decoded(JobId, Result<Box<PlaceRead>, String>),
     /// Whether the browser opened a picture's page.
     Browser(bool),
     /// Nothing to tell.
@@ -289,8 +293,8 @@ pub struct Runtime {
     looks: u32,
     /// The person was told that the app could not check for unfinished pictures.
     looks_told: bool,
-    /// Accounts whose unanswered pictures were reported during an off look.
-    unsure_told: BTreeSet<String>,
+    /// The accounts whose unanswered pictures a look reported, and whether ArtCraft was on then.
+    unsure_told: BTreeSet<(String, bool)>,
     /// The account with a picture without an answer that a look found while the account was not signed in.
     untold: Option<String>,
     /// The account whose records are open or being opened, and its session.
@@ -477,7 +481,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     while let Ok(update) = app.artcraft_generate.updates.1.try_recv() {
         take(app, ctx, update);
     }
-    place_when_free(app);
+    place_when_free(app, ctx);
 }
 
 /// Looks whether the app left a picture unfinished, also while ArtCraft is turned off. Only then the sign-in is read without
@@ -513,23 +517,23 @@ fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
 
 /// Goes on with what the app left in the account `id`. The question about a picture waits for the person, so the sign-in is
 /// not read for it, and while that account is not signed in it is told once its records are opened. What could not be read
-/// is looked at again a few times. With ArtCraft on, the sign-in or the panel can take over the reading.
+/// is looked at again a few times.
 fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
-    let is_off = !app.ui.artcraft.on;
-    if left.unsure && (!is_off || !app.artcraft_generate.unsure_told.contains(id)) {
+    if left.unsure {
         if app.artcraft_account.is_not(id) {
             app.artcraft_generate.untold = Some(id.to_owned());
-        } else {
-            if is_off {
-                app.artcraft_generate.unsure_told.insert(id.to_owned());
-            }
+        } else if app.artcraft_generate.unsure_told.insert((id.to_owned(), app.ui.artcraft.on)) {
             tell_unsure(app, ctx);
         }
     }
-    if is_off && left.unread {
+    if left.unread {
         look_later(app, ctx);
     }
     if app.artcraft_account.account.is_some() {
+        // The account was opened without the rows that could not be read then.
+        if open_of(app, id).is_some_and(|open| open.list.unreadable > 0) {
+            read_list(app, ctx);
+        }
         return;
     }
     if left.unfinished {
@@ -538,42 +542,62 @@ fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
         } else {
             resume(app, ctx, id.to_owned());
         }
-    } else if !is_off && left.unread && !left.unsure {
-        look_later(app, ctx);
     }
 }
 
 /// Opens or rereads the records of `id` to finish its pictures while the app does not use ArtCraft. The account stays
 /// unread, and nothing but the work on those pictures is asked for.
 fn resume(app: &mut VectorcraftApp, ctx: &Context, id: String) {
-    if let Some((account, _)) = &app.artcraft_generate.key {
+    let mut open_with = None;
+    if let Some((account, secret)) = &app.artcraft_generate.key {
         if account == &id {
+            // The pictures go on with that session unless another Craft app has saved a newer one.
+            open_with = Some(secret.clone());
             read_list(app, ctx);
-            return;
-        }
-        if finishing(app) != 0 {
+        } else if finishing(app) != 0 {
             look_later(app, ctx);
             return;
+        } else {
+            leave(app, ctx, false);
         }
-        leave(app, ctx, false);
     }
+    look_for_saved(app, ctx, id, open_with);
+}
+
+/// Opens the records of `id` with the saved sign-in, unless they are open with that session, which is `open_with`.
+fn look_for_saved(app: &VectorcraftApp, ctx: &Context, id: String, open_with: Option<Secret>) {
     let Some(host) = app.services.artcraft.clone() else { return };
     let Some(folders) = host.folders.clone() else { return };
     let failed = News::Resumed(Box::new(Err(lost())));
-    app.artcraft_generate.start(ctx, "", failed, move |_| News::Resumed(Box::new(open_saved(&host, &folders, &id))));
+    app.artcraft_generate.start(ctx, "", failed, move |_| News::Resumed(Box::new(open_saved(&host, &folders, &id, open_with.as_ref()))));
 }
 
-/// Opens the records of the account `id` with the saved sign-in.
-fn open_saved(host: &artcraft_account::ArtCraftHost, folders: &Folders, id: &str) -> Result<Option<Resumed>, Error> {
-    let Some(login) = artcraft_account::saved_login(host)?.filter(|login| login.person.id == id) else { return Ok(None) };
+/// Opens the records of the account `id` with the saved sign-in. `None` when that account is not signed in, or when its
+/// records are open with the saved session, which is `open_with`.
+fn open_saved(host: &artcraft_account::ArtCraftHost, folders: &Folders, id: &str, open_with: Option<&Secret>) -> Result<Option<Resumed>, Error> {
+    let is_wanted = |login: &artcraft_account::Login| login.person.id == id && open_with != Some(&login.secret);
+    let Some(login) = artcraft_account::saved_login(host)?.filter(is_wanted) else { return Ok(None) };
     let opened = open(host, folders, &login)?;
     Ok(Some(Resumed { login, opened }))
 }
 
-fn take_resumed(app: &mut VectorcraftApp, ctx: &Context, resumed: Result<Option<Resumed>, Error>) {
-    // The records can have been opened since, by the reading of an app that uses ArtCraft again.
-    if app.artcraft_generate.key.is_some() {
-        return;
+/// Takes the saved records only if the request is still current. A stale result is handled like a failed read.
+fn take_resumed(app: &mut VectorcraftApp, ctx: &Context, resumed: Result<Option<Resumed>, Error>, is_current: bool) {
+    let resumed = if is_current { resumed } else { Err(lost()) };
+    if let Some((account, secret)) = &app.artcraft_generate.key {
+        let is_newer = |resumed: &Resumed| resumed.login.person.id == *account && resumed.login.secret != *secret;
+        // The records can also have been opened since, by the reading of an app that uses ArtCraft again.
+        if app.ui.artcraft.on || !is_current {
+            return;
+        }
+        if resumed.is_err() {
+            look_later(app, ctx);
+            return;
+        }
+        if !matches!(&resumed, Ok(Some(resumed)) if is_newer(resumed)) {
+            return;
+        }
+        leave(app, ctx, false);
     }
     match resumed {
         Ok(Some(Resumed { login, opened })) => {
@@ -733,7 +757,7 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                 take_opened(app, ctx, account, *opened);
             }
         }
-        News::Resumed(resumed) => take_resumed(app, ctx, *resumed),
+        News::Resumed(resumed) => take_resumed(app, ctx, *resumed, is_current),
         News::Followed(id, error) => {
             let told = app.artcraft_generate.following.remove(&id);
             let is_off = !app.ui.artcraft.on;
@@ -747,6 +771,13 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                     tell_not_finished(app, ctx);
                     // The row can have changed on the disk. Nobody works on the picture until the next look at the list.
                     read_rows(app, ctx);
+                    // Another Craft app can have signed in to the account again.
+                    if is_off
+                        && convert::signed_out(&error)
+                        && let Some((id, secret)) = app.artcraft_generate.key.clone()
+                    {
+                        look_for_saved(app, ctx, id, Some(secret));
+                    }
                 }
             } else if is_off && told == Some(false) && open.job(&id).is_some_and(|job| matches!(job.state, JobState::Finished { why: Some(_) })) {
                 tell_not_saved(app, ctx);
@@ -854,9 +885,7 @@ fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
         runtime.untold = None;
     }
     if is_listed {
-        if !app.ui.artcraft.on {
-            runtime.unsure_told.insert(open.account.clone());
-        }
+        runtime.unsure_told.insert((open.account.clone(), app.ui.artcraft.on));
         tell_unsure(app, ctx);
     }
 }
@@ -916,11 +945,8 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
                 open.previews.insert(id, picture);
             }
         }
-        News::Read(id, read) => {
-            if let Some(placing) = app.artcraft_generate.placing.as_mut().filter(|placing| placing.id == id) {
-                placing.read = Some(read);
-            }
-        }
+        News::Read(id, read) => go_on_placing(app, &id, Step::Read(read)),
+        News::Decoded(id, picture) => go_on_placing(app, &id, Step::Decoded(picture)),
         News::Browser(opened) => {
             if !opened {
                 app.status(tl!("The browser did not open."));
@@ -1466,22 +1492,32 @@ fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Agai
     read_list(app, ctx);
 }
 
-/// Places the picture whose file was read, once no edit is under way and no dialog is open over the drawing.
-fn place_when_free(app: &mut VectorcraftApp) {
-    let read = app.artcraft_generate.placing.as_ref().is_some_and(|placing| placing.read.is_some());
-    if !read || app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+/// Notes that the picture `id` to place got to `step`. [`place_when_free`] does the rest.
+fn go_on_placing(app: &mut VectorcraftApp, id: &JobId, step: Step) {
+    if let Some(placing) = app.artcraft_generate.placing.as_mut().filter(|placing| placing.id == *id) {
+        placing.step = step;
+    }
+}
+
+/// Starts to decode the picture that was read, or places the decoded one, once no edit is under way and no dialog is open
+/// over the drawing.
+fn place_when_free(app: &mut VectorcraftApp, ctx: &Context) {
+    if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
-    let Some(Placing { trace, drawing, read: Some(read), .. }) = app.artcraft_generate.placing.take() else { return };
+    let arrived = |placing: &mut Placing| !matches!(placing.step, Step::Running);
+    let Some(Placing { id, trace, drawing, step }) = app.artcraft_generate.placing.take_if(arrived) else { return };
     if shown_open(app).is_none() {
         return;
     }
-    let placed = match read {
-        Ok(picture) => place::place(app, &picture, drawing, trace),
-        Err(error) => Err(crate::i18n::fmt(tl!("The picture could not be read: {error}"), &[("error", &error)])),
-    };
-    if let Err(error) = placed {
-        app.status(error);
+    match place::go_on(app, step, drawing, trace) {
+        Ok(None) => {}
+        Ok(Some(decode)) => {
+            app.artcraft_generate.placing = Some(Placing { id: id.clone(), trace, drawing, step: Step::Running });
+            let failed = News::Decoded(id.clone(), Err(tl!("the file could not be read").to_owned()));
+            start(app, ctx, failed, move |_, _, _| News::Decoded(id, decode().map(Box::new).map_err(|error| error.to_string())));
+        }
+        Err(error) => app.status(error),
     }
 }
 
@@ -1542,8 +1578,13 @@ pub(crate) fn forbid(app: &mut VectorcraftApp, ctx: &Context) {
     change(app, ctx, failed, Records::forbid);
 }
 
-/// Removes the descriptions and the picture list of `account` from this computer. The pictures stay, and so do the rows
-/// of pictures that are not done. Whether nothing is left. Runs on the thread that signed the account out.
+/// Clears the description in the panel, which the next account would see.
+pub(crate) fn forget_description(app: &mut VectorcraftApp) {
+    app.artcraft_generate.draft.description.clear();
+}
+
+/// Removes the descriptions and the picture list of `account` from this computer. The pictures stay, and so do the
+/// records of pictures that are not done. Whether nothing is left. Runs on the thread that signed the account out.
 pub(crate) fn forget_pictures(folders: &Folders, account: &str) -> bool {
     let Ok(records) = Records::open(folders, &Person::new(account, "")) else { return false };
     let erase = || erase_records(&records, &folders.records, account).unwrap_or_else(|error| error.kind() == std::io::ErrorKind::NotFound);
@@ -1551,7 +1592,8 @@ pub(crate) fn forget_pictures(folders: &Folders, account: &str) -> bool {
     // A record whose file was lost or damaged can still be in memory. Taking its row off the list writes the file, which
     // then goes as well.
     for job in records.jobs().map(|list| list.jobs).unwrap_or_default() {
-        if records.remove(&job.id).is_ok() {
+        let is_done = !matches!(job.state, JobState::Sending | JobState::Unsure | JobState::Making { .. } | JobState::Finished { .. });
+        if is_done && records.remove(&job.id).is_ok() {
             // One that could not be written stays in memory, and a later try can still write it.
             let is_written = records.job(&job.id).is_ok_and(|job| job.is_none_or(|job| !job.unsaved));
             erased = erase() && is_written && erased;
@@ -1561,7 +1603,8 @@ pub(crate) fn forget_pictures(folders: &Folders, account: &str) -> bool {
 }
 
 /// Takes the rows of `account` that are done off the list and deletes their files, which would keep the descriptions for
-/// weeks. Whether none of its files is left. Each account has a folder of its own in `folder`.
+/// weeks. The file of a picture that is not saved yet stays, also when the person took its row off the list. Whether none
+/// of the account's files is left. Each account has a folder of its own in `folder`.
 fn erase_records(records: &Records, folder: &Path, account: &str) -> std::io::Result<bool> {
     let mut gone = true;
     for folder in std::fs::read_dir(folder)? {
@@ -1584,6 +1627,11 @@ fn erase_records(records: &Records, folder: &Path, account: &str) -> std::io::Re
                 }
             };
             if record["account"] != account {
+                continue;
+            }
+            // Without its record a paid picture could not be downloaded after the next sign-in.
+            if matches!(record["stage"].as_str(), Some("sending" | "started" | "finished")) {
+                gone = false;
                 continue;
             }
             let is_off = |record: &Value| record["removed"] == true || record["stage"] == "new_try";

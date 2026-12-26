@@ -21,7 +21,7 @@ use egui::{Context, Ui};
 use serde_json::Value;
 
 use super::{
-    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, ask, balance, change, close_question, look_for, may_ask,
+    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, Step, ask, balance, change, close_question, look_for, may_ask,
     person_may, read_list, read_models, read_price, send, settle_front, shown_open, start, try_again,
 };
 use crate::VectorcraftApp;
@@ -429,9 +429,9 @@ fn start_placing(app: &mut VectorcraftApp, ctx: &Context, id: &PictureId, trace:
     if app.artcraft_generate.placing.is_some() {
         return;
     }
-    app.artcraft_generate.placing = Some(Placing { id: id.clone(), trace, drawing, read: None });
+    app.artcraft_generate.placing = Some(Placing { id: id.clone(), trace, drawing, step: Step::Running });
     let failed = News::Read(id.clone(), Err(tl!("the file could not be read").to_owned()));
-    start(app, ctx, failed, move |_, _, _| News::Read(id, place::bytes(&file)));
+    start(app, ctx, failed, move |_, _, _| News::Read(id, place::params(&file)));
 }
 
 /// Shows the folder of the pictures in the file manager.
