@@ -573,14 +573,18 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
 
 /// [`full_documents`] for a copy whose placed documents become editable groups
 /// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
-/// drawing leaves out of a placed file's art are found too.
-pub(in crate::cmd) fn editable_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::Editable)
+/// drawing leaves out of a placed file's art are found too. Linked images that keep only their
+/// previews give a warning when `image_warnings` is set.
+pub(in crate::cmd) fn editable_documents(d: &Document, image_warnings: bool) -> (Cow<'_, Document>, Vec<String>) {
+    full_documents_for(d, super::super::links::OutputArt::Editable { image_warnings })
 }
 
 fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let base = LinkBase::default();
     let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
+    if !art.warns_of_images() {
+        warnings.clear();
+    }
     recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
 }
@@ -722,7 +726,7 @@ fn recover_placed(
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable) {
+        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. }) {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -807,7 +811,7 @@ fn load_placed_file(
     let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
-    if !matches!(art, super::super::links::OutputArt::Editable) {
+    if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
         opened.doc = match opened.doc.without_template_sublayers() {
             Cow::Borrowed(_) => opened.doc,
             Cow::Owned(drawn) => drawn,
