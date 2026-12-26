@@ -521,3 +521,48 @@ fn the_other_inks_touching_letters_use_the_remaining_near_allowance() {
         assert!(limited.limited && limited.split_letters.is_empty());
     }
 }
+
+#[test]
+fn the_near_keys_of_the_first_inks_cuts_leave_fewer_for_the_other() {
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "T", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let letter = outline_of(&s, g);
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let db = FontDb::global();
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let piece = |path| inks::pieces_of(n, None, 0, std::iter::once(path), &Appearance::default());
+    let mut after_cuts = touching::Room::new(1);
+    let first = piece(touching::tests::touching("do", 36.0));
+    let search = touching::Search { db, d, pieces: &first, fitted: &[vec![]], script: None, tolerance: DEFAULT_TOLERANCE };
+    let (cut, _) = touching::read(&search, &mut after_cuts, faces).unwrap();
+    assert_eq!(cut.len(), 1);
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: None };
+    // One slot is left before the cuts, and the letter needs one.
+    for (room, limited) in [(touching::Room::new(1), false), (after_cuts, true)] {
+        let read = inks::read(&search, piece(letter.clone()), near_with_used(MAX_NEAR_KEYS - 1, &[]), room, faces).unwrap();
+        assert_eq!((read.pieces.len(), read.limited), (1, limited));
+    }
+}
+
+/// Two dark panels on a clear ground, each with a row of 3,000 light squares too low for letters.
+#[test]
+fn a_group_without_letters_takes_its_room_from_the_groups_after_it() {
+    let squares = |x: u32| x % 8 < 4 && (8..24_008).contains(&x);
+    let page = |panels: u32| {
+        Raster::from_fn(24_016, 40, move |x, y| match (y / 20 < panels, y % 20) {
+            (true, 6..10) if squares(x) => WHITE,
+            (true, 2..14) => BLACK,
+            _ => CLEAR,
+        })
+    };
+    for (panels, limited) in [(1, false), (2, true)] {
+        let raster = page(panels);
+        let (parts, ink) = ink_parts(&raster, 128, false).unwrap();
+        assert_eq!(parts.len(), panels as usize);
+        let found = inks::letters(&raster, ink, &outlines(parts), |_| (true, false)).unwrap();
+        assert!(found.groups.is_empty());
+        assert_eq!(found.limited, limited, "{panels} panels");
+    }
+}

@@ -134,12 +134,28 @@ pub(super) struct Room {
     runs: usize,
     /// Letters past the pieces the command has, which count toward [`MAX_PIECES`].
     letters: usize,
+    /// The first ink's near keys looked up so far, at most [`MAX_NEAR_KEYS`]. The other ink gets the slots left.
+    near_keys: Vec<NearKey>,
 }
 
 impl Room {
     /// The room of a command that has `pieces` pieces.
     pub(super) fn new(pieces: usize) -> Self {
-        Self { parts: MAX_CUT_PARTS, runs: MAX_RUNS, letters: MAX_PIECES.saturating_sub(pieces) }
+        Self { parts: MAX_CUT_PARTS, runs: MAX_RUNS, letters: MAX_PIECES.saturating_sub(pieces), near_keys: vec![] }
+    }
+
+    /// The near keys that reading the first ink looked up.
+    pub(super) fn near_keys(&self) -> &[NearKey] {
+        &self.near_keys
+    }
+
+    /// Notes the near keys of one batch of the first ink, each once.
+    fn note_near_keys(&mut self, keys: &[NearKey]) {
+        for key in keys {
+            if self.near_keys.len() < MAX_NEAR_KEYS && !self.near_keys.contains(key) {
+                self.near_keys.push(*key);
+            }
+        }
     }
 
     /// How many of `wanted` more pieces the command can take. They come out of the letters' room.
@@ -177,13 +193,13 @@ pub(super) fn read_with_near(
     while !parts.is_empty() {
         let (count, shared) = with_shared_faces(parts);
         let ((now, later), (now_into, later_into)) = (parts.split_at(count), std::mem::take(&mut into).split_at_mut(count));
-        truncated |= read_in(s, now, shared, now_into, near.as_deref_mut())?;
+        truncated |= read_in(s, room, now, shared, now_into, near.as_deref_mut())?;
         (parts, into) = (later, later_into);
     }
     let mut open_readings: Vec<PartReading> = std::iter::repeat_with(PartReading::default).take(open.len()).collect();
     if !open.is_empty() {
         for group in faces().chunks(MAX_FACES) {
-            truncated |= read_in(s, &open, group.to_vec(), &mut open_readings, near.as_deref_mut())?;
+            truncated |= read_in(s, room, &open, group.to_vec(), &mut open_readings, near.as_deref_mut())?;
         }
     }
     let read = known.iter().chain(&open).zip(readings.into_iter().chain(open_readings));
@@ -226,7 +242,15 @@ fn with_shared_faces(parts: &[Part]) -> (usize, Vec<Arc<FontFace>>) {
 }
 
 /// Reads each part in another batch of faces and reports whether a limit made a search incomplete.
-fn read_in(s: &Search, parts: &[Part], faces: Vec<Arc<FontFace>>, readings: &mut [PartReading], mut near: Option<&mut Near>) -> Result<bool> {
+/// Without `near`, `room` notes the near keys for the other ink.
+fn read_in(
+    s: &Search,
+    room: &mut Room,
+    parts: &[Part],
+    faces: Vec<Arc<FontFace>>,
+    readings: &mut [PartReading],
+    mut near: Option<&mut Near>,
+) -> Result<bool> {
     vectorcraft_doc::cancel::check()?;
     if near.as_ref().is_some_and(|near| near.work == 0) {
         return read_batch(parts, readings, 0, |_| (None, true));
@@ -234,6 +258,9 @@ fn read_in(s: &Search, parts: &[Part], faces: Vec<Arc<FontFace>>, readings: &mut
     let (keys, complete) = near_keys(s, parts, MAX_NEAR_KEYS, near.as_deref_mut());
     if near.is_some() && keys.is_empty() {
         return read_batch(parts, readings, complete, |_| (None, false));
+    }
+    if near.is_none() {
+        room.note_near_keys(&keys);
     }
     let index = RetypeIndex::build_near_in(s.db, faces, &BTreeSet::new(), &keys, s.script);
     let index = if let Some(near) = near.as_ref() { index.with_near_work(near.work) } else { index };

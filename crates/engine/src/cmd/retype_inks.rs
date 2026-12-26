@@ -242,10 +242,10 @@ pub(super) fn letters_within(
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
         let (parts, cut) = kept_parts(parts, room)?;
         out.limited |= cut;
-        let taken = parts.len();
+        // A group that holds no letter takes its room too: grouping its parts is the work this limits.
+        room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
         if letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p)) {
-            room -= taken;
             out.groups.push(reading_order(letters));
         }
     }
@@ -383,6 +383,10 @@ pub(super) fn read(
     let cut = room < all;
     if room == 0 {
         return Ok(OtherInk { limited: cut, ..OtherInk::default() });
+    }
+    // The keys looked up for the cuts of the first ink take their slots.
+    for key in cuts.near_keys() {
+        near.admit(*key);
     }
     // Their ids go past those of the letters cut from the parts of the first ink.
     let last = s.first.iter().chain(&others).filter(|pc| pc.image.is_some()).map(|pc| pc.id.0).max().unwrap_or(0);

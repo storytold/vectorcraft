@@ -25124,8 +25124,9 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order. Letters of an image
-that touch count one each in `shapes`, and the shape they make has one number.
+first. `members` tells which shapes are in the group: each shape has a number, from 0. The outlined
+shapes and the letters in the first ink of every selected image are numbered first, in paint order. The letters in the other
+ink of the images come after all of those. Letters of an image that touch count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
 Of letters that touch, each counts only when its own middle lies in the area too, and none is read when the middle of the
