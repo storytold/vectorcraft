@@ -27,6 +27,8 @@
 //! - a guard that the test moves to another local (`let kept = app;`, `let (app, n) = …`), into a `vec!`
 //!   that a local keeps, out of a block or through a call that gives it back (`RefMut::map(app, …)`), or
 //!   that it drops on one of two paths only;
+//! - a guard that the pattern of a `match`, an `if let`, a `while let` or a `for` gives a name, after the
+//!   first use in any arm that can give away what the pattern names, or one item of a list;
 //! - a `write()` or a `read()` without an `unwrap()`, which can be the one of a file, and the lock that an
 //!   `if let Ok(state) = state.lock()` takes;
 //! - a guard after which an inner block drops another local of the same name, or a condition holds a
@@ -40,9 +42,10 @@ use std::collections::BTreeMap;
 
 use super::flow::{Callable, Span, binding, callables, locals, path_start, plain_let, unborrowed};
 use super::message_borrow::{COMPARING, GUARDS, Guard, guard_end, guards, shared_app};
+use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, closure_body_end, closure_params_end, contains, enclosing_open, in_regions, is_assignment, is_ident, item_at, matching, skip_ws,
-    split_args, statement_end, words,
+    File, Hit, Rule, closure_body_end, closure_params_end, contains, enclosing_open, in_regions, is_assignment, is_ident, item_at, let_pattern_end,
+    matching, skip_ws, split_args, statement_end, words,
 };
 
 /// The macros that drop the temporary values of their condition before they write the message.
@@ -109,6 +112,9 @@ fn held_until(m: &[u8], held: &Guard) -> usize {
     let mut value = (held.span.0, guard_end(m, held));
     let mut at = value.0;
     while let Some(open) = enclosing_open(m, at) {
+        if let Some(until) = released_by_pattern(m, value) {
+            return until;
+        }
         let Some(close) = matching(m, open) else { break };
         let name = macro_name(&m[..open]);
         if m[open] == b'{' && name.is_empty() {
@@ -320,10 +326,11 @@ fn is_word(m: &[u8], at: usize, word: &str) -> bool {
 /// at the end of the block when a `let` keeps it.
 fn kept_by_let(m: &[u8], (start, to): Span, guard: Span, close: usize) -> usize {
     let at = first_word(m, start);
-    let Some((name, value)) = is_word(m, at, "let").then(|| plain_let(m, at)).flatten().filter(|(name, _)| name != "_") else { return to };
+    let Some((name, value)) = is_word(m, at, "let").then(|| plain_let(m, at)).flatten() else { return to };
     let Some(rest) = m.get(guard.1..value.1).map(<[u8]>::trim_ascii) else { return to };
     if value.0 == guard.0 && rest.is_empty() {
-        return given_away(m, &name, value.1, close).unwrap_or(close);
+        // `let _ = panel.app();` keeps nothing, but `let _ = &*panel.app();` keeps the guard behind its borrow.
+        return if name == "_" { to } else { given_away(m, &name, value.1, close).unwrap_or(close) };
     }
     // `let ui = &mut panel.app().ui;`, `let app = &mut *panel.app();`
     let mut place = unborrowed(m, value).0;
@@ -338,23 +345,80 @@ fn kept_by_let(m: &[u8], (start, to): Span, guard: Span, close: usize) -> usize 
 /// assignment to it drops the old guard after its new value has run.
 fn given_away(m: &[u8], name: &str, from: usize, to: usize) -> Option<usize> {
     words(m, name.as_bytes(), from, to).into_iter().find_map(|at| {
-        let head = m[from..at].trim_ascii_end();
+        // `drop(pair.0)` moves the guard out of a tuple.
+        let end = at + name.len();
+        let entry = m.get(end + 1..).filter(|_| m[end] == b'.').map_or(0, |rest| rest.iter().take_while(|c| c.is_ascii_digit()).count());
+        let (start, end) = grouped(m, (at, if entry > 0 { end + 1 + entry } else { end }));
+        let after = skip_ws(m, end);
+        let head = m[from.min(start)..start].trim_ascii_end();
         // A borrow, a member of another value, or a new local of the name, which does not drop this one.
         // `let _ = held;` does not move it.
         let stays = [&b"&"[..], b"*", b".", b"let", b"mut"].iter().any(|end| head.ends_with(end))
             || head.strip_suffix(b"=").is_some_and(|head| last_word(head.trim_ascii_end()) == b"_");
-        // `drop(pair.0)` moves the guard out of a tuple.
-        let end = at + name.len();
-        let entry = m.get(end + 1..).filter(|_| m[end] == b'.').map_or(0, |rest| rest.iter().take_while(|c| c.is_ascii_digit()).count());
-        let after = skip_ws(m, if entry > 0 { end + 1 + entry } else { end });
         // `println!("{:?}", held)` borrows what it writes.
         let written = || {
-            let name = enclosing_open(m, at).map_or("", |open| macro_name(&m[..open]));
+            let name = enclosing_open(m, start).map_or("", |open| macro_name(&m[..open]));
             [CHECKING, COMPARING, FORMATTING, PLAIN].iter().any(|names| names.contains(&name)) && name != "vec"
         };
         let moved = !stays && !matches!(m.get(after), Some(b'.' | b'[')) && !written();
         moved.then(|| if is_assignment(m, after) { statement_end(m, after) } else { at })
     })
+}
+
+/// The value with the parentheses that hold nothing else: `((held))`, but not those of `drop(held)`.
+fn grouped(m: &[u8], mut value: Span) -> Span {
+    while let Some(open) = enclosing_open(m, value.0).filter(|&open| m[open] == b'(' && skip_ws(m, open + 1) == value.0) {
+        let head = m[..open].trim_ascii_end();
+        let call = has_left(m, open) || head.ends_with(b"!") || head.ends_with(b">") && !head.ends_with(b"=>");
+        let Some(close) = matching(m, open).filter(|&close| !call && skip_ws(m, value.1) == close) else { break };
+        value = (open, close + 1);
+    }
+    value
+}
+
+/// The first place where the names that a pattern gives the guard in `value` can move it:
+/// `if let Some(held) = Some(cell.borrow_mut()) { drop(held); … }`. `None` when `value` is not all that a
+/// `match`, an `if let`, a `while let` or a `for` reads, so that the names hold a part or a copy of it.
+fn released_by_pattern(m: &[u8], value: Span) -> Option<usize> {
+    let head = m[..value.0].trim_ascii_end();
+    let next = skip_ws(m, value.1);
+    let block = m.get(next) == Some(&b'{');
+    let release = |pattern: Span, body: Span| {
+        let names = locals(m, pattern).into_iter().filter(|(_, name)| name != "_");
+        names.filter_map(|(_, name)| given_away(m, &name, body.0, body.1)).min()
+    };
+    let word = last_word(head);
+    if block && word == b"match" {
+        let close = matching(m, next)?;
+        let binders = binders(&m[next..=close]);
+        let arms = binders.arms().iter().filter(|arm| arm.owner.is_some_and(|(open, _)| open == 0));
+        let released = arms.filter_map(|arm| {
+            let (from, arrow) = (next + arm.start, next + arm.arrow);
+            // The names after the `if` of an arm are not its own.
+            let pattern = (from, words(m, b"if", from, arrow).first().copied().unwrap_or(arrow));
+            release(pattern, (pattern.1, next + arm.end))
+        });
+        return released.min();
+    }
+    let floor = enclosing_open(m, value.0)?;
+    if block && word == b"in" {
+        let from = words(m, b"for", floor, value.0).pop()?;
+        return release((from + "for".len(), head.len() - "in".len()), (next, matching(m, next)?));
+    }
+    if !head.ends_with(b"=") || !block && !m[next..].starts_with(b"&&") {
+        return None;
+    }
+    let from = words(m, b"let", floor, value.0).pop()?;
+    let lead = m[..from].trim_ascii_end();
+    let condition = lead.ends_with(b"&&") || matches!(last_word(lead), b"if" | b"while");
+    if !condition || let_pattern_end(m, from + "let".len()) + 1 != head.len() {
+        return None;
+    }
+    let mut open = next;
+    while *m.get(open)? != b'{' {
+        open = if matches!(m[open], b'(' | b'[') { matching(m, open)? } else { open } + 1;
+    }
+    release((from + "let".len(), head.len() - 1), (value.1, matching(m, open)?))
 }
 
 /// Whether `again` is in the new value of an assignment to the place of `held`, which runs first, and is
@@ -486,6 +550,11 @@ mod tests {
             "let held = cells[i].borrow_mut();\noptions.i = 2;\ncells[i].borrow();",
             "let held = pair.0.borrow_mut();\npair.1 = 2;\npair.0.borrow_mut().push(1);",
             "let held = cell.borrow_mut();\nlet _ = held;\ncell.borrow();",
+            "let held = cell.borrow_mut();\nlet _ = ((held));\ncell.borrow();",
+            "let _ = &*cell.borrow_mut();\ncell.borrow();",
+            "if let Some(held) = Some(cell.borrow_mut()) {\n    cell.borrow();\n    drop(held);\n}",
+            "if let Some(id) = cell.borrow_mut().picked {\n    drop(id);\n    cell.borrow();\n}",
+            "match Some(cell.borrow_mut()) {\n    Some(held) => {\n        cell.borrow();\n        drop(held);\n    }\n    None => {}\n}",
             "let mut held = cell.borrow_mut();\nheld = cell.borrow_mut();",
             "let held = cell.borrow_mut();\nprintln!(\"{:?}\", held);\ncell.borrow();",
         ] {
@@ -507,6 +576,13 @@ mod tests {
             "let _ = panel.app();\npanel.app().run(\"b\");",
             "let pair = (cell.borrow_mut(), 1);\ndrop(pair.0);\ncell.borrow();",
             "if let Ok(held) = log.lock() {\n    drop(held);\n    log.lock();\n}",
+            "let held = cell.borrow_mut();\ndrop((held));\ncell.borrow();",
+            "let _ = (cell.borrow_mut());\ncell.borrow();",
+            "if let Some(held) = Some(cell.borrow_mut()) {\n    drop(held);\n    cell.borrow();\n}",
+            "if let Some(held) = Some(cell.borrow_mut()) && ready {\n    drop(held);\n    cell.borrow();\n}",
+            "while let Some(held) = Some(cell.borrow_mut()) {\n    drop(held);\n    cell.borrow();\n}",
+            "for held in Some(cell.borrow_mut()) {\n    drop(held);\n    cell.borrow();\n}",
+            "match Some(cell.borrow_mut()) {\n    Some(held) if ready => {\n        drop(held);\n        cell.borrow();\n    }\n    _ => {}\n}",
             "let n = (drop /* the guard */ (cell.borrow_mut()), cell.borrow().len());",
             "drop(panel.app());\npanel.app().run(\"b\");",
             "let n = (drop(Some((cell.borrow_mut(), 1))), cell.borrow().len());",
