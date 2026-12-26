@@ -321,7 +321,11 @@ impl Raster {
         let takes = |name: &String| name.len() <= MAX_NAME && !PROCESS_PLATES.contains(&name.as_str());
         let names: Vec<(String, Option<String>)> =
             self.blob.spot_plates().into_iter().filter_map(|(key, _)| resolve(&key).map(|name| (key, name.filter(takes)))).collect();
-        let Some(image) = self.blob.separated().filter(|_| !names.is_empty()) else { return Ok(()) };
+        if names.is_empty() {
+            return Ok(());
+        }
+        let plates = self.blob.try_separated().map_err(|e| EngineError::Other(e.to_string()))?;
+        let Some(image) = plates else { return Ok(()) };
         let mut kept: Vec<InkPlate> = vec![];
         let mut places: HashMap<String, usize> = HashMap::new();
         for plate in image.spots() {

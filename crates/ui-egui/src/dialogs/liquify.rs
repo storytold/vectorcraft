@@ -135,22 +135,7 @@ mod tests {
     use crate::dialogs::tests::{cancel, confirm, is_open, set};
     use vectorcraft_engine::Session;
 
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        app
-    }
-
-    #[test]
-    fn type_under_the_brush_is_reported_in_the_status_bar() {
-        let mut app = app();
-        app.run("text.create", json!({"x": 100, "y": 100, "text": "Hi"})).unwrap();
-        app.run("select.set", json!({"ids": []})).unwrap();
-        app.select_tool("bloat");
-        let view = app.view_info();
-        crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 105.0, 95.0), view);
-        assert!(app.ui.status.contains("Bloat left 1 object under the brush"), "{}", app.ui.status);
-    }
+    include!("../tests/support/dialogs/liquify/tests.rs");
 
     #[test]
     fn changing_brush_width_preserves_untouched_fractional_percentages() {

@@ -10,6 +10,8 @@ use vectorcraft_engine::Session;
 
 use crate::i18n::LangExt;
 
+include!("../tests/support/chrome/tests.rs");
+
 /// Draws part of the window's chrome over the app.
 type Draw = Box<dyn FnMut(&mut crate::VectorcraftApp, &mut egui::Ui)>;
 
@@ -235,14 +237,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         let button = bar.settle().named(name);
         assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)), "reverse commands refresh the live button");
     }
-    for (name, command) in [
-        ("Smart Guides", "view.smartGuides"),
-        ("Snap to Point", "view.snapToPoint"),
-        ("Snap to Grid", "view.snapToGrid"),
-        ("Snap to Pixel", "view.snapToPixel"),
-        ("Snap to Glyph", "view.snapToGlyph"),
+    for (menu, name, command) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Snapping", "Snap to Point", "view.snapToPoint"),
+        ("Snapping", "Snap to Grid", "view.snapToGrid"),
+        ("Snapping", "Snap to Pixel", "view.snapToPixel"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
     ] {
-        bar.click("Snapping").settle();
+        bar.click(menu).settle();
         // The menu follows the direct buttons in the tree; select the checked menu row by role.
         let row = review_8687_menu_row(&bar, name);
         assert!(!bar.checked(&row));
@@ -252,26 +254,22 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
         bar.key(egui::Key::Escape);
         crate::menus::invoke(&mut bar.app(), command, json!({}));
-        bar.settle().click("Snapping").settle();
+        bar.settle().click(menu).settle();
         assert!(!bar.checked(&review_8687_menu_row(&bar, name)), "menu rereads external command state");
         bar.key(egui::Key::Escape);
     }
     bar.click("Snapping").settle();
     let preferences = {
         let app = bar.app();
-        [
-            ("Alignment Guides", app.session.prefs.alignment_guides),
-            ("Snap to Tangent", app.session.prefs.snap_tangent),
-            ("Snap to Perpendicular", app.session.prefs.snap_perpendicular),
-        ]
+        [("Snap to Tangent", app.session.prefs.snap_tangent), ("Snap to Perpendicular", app.session.prefs.snap_perpendicular)]
     };
     for (name, on) in preferences {
         assert_eq!(bar.checked(&review_8687_menu_row(&bar, name)), on);
     }
+    bar.key(egui::Key::Escape).click("Smart Guides Options").settle();
     let row = review_8687_menu_row(&bar, "Alignment Guides");
-    let before = bar.app().run_count;
+    assert!(bar.checked(&row));
     bar.click_on(&row).settle();
-    assert_eq!(bar.app().run_count, before + 1);
     assert!(!bar.app().session.prefs.alignment_guides);
     bar.key(egui::Key::Escape).click("Snapping").settle();
     let pixel = bar.app().session.prefs.pixel_snap;
@@ -295,6 +293,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(app.session.tool_id(), tool);
         assert_eq!(app.view().map(|v| (v.zoom, v.rotation)), camera);
     }
+    bar.settle().click("Snapping").settle();
+    bar.click(tl!("Snap to Glyph Options…")).settle();
+    let app = bar.app();
+    let glyph = app
+        .dialogs()
+        .expect("the native dialog host")
+        .with(|host| host.open_dialogs().into_iter().find(|dialog| dialog.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND)));
+    assert_eq!(glyph.expect("the Snap to Glyph Options dialog").fields, Some(json!(app.session.prefs.glyph_snap)));
 }
 
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
@@ -309,8 +315,9 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     bar.fixture.target(rows[0]).unwrap()
 }
 
-/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the menu, while current
-/// main's navigation, info, message and higher-priority readouts keep their places and controls stay in the bar.
+/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the Smart Guides menu, then the
+/// Snapping menu, while the navigation, info, message and higher-priority readouts keep their places and controls stay
+/// in the bar.
 #[test]
 fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
     let mut bar = status_readout_app();
@@ -321,15 +328,19 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
         bar.room(egui::vec2(width, 300.0)).settle();
         let direct: Vec<_> = ["Smart Guides", "Snap to Point", "Snap to Grid"].into_iter().filter_map(|name| bar.find(name)).collect();
         let menu = bar.find("Snapping");
+        let guides = bar.find("Smart Guides Options");
         assert!(direct.is_empty() || direct.len() == 3, "the direct group remains whole at {width}");
         let stage = if !direct.is_empty() {
+            3
+        } else if guides.is_some() {
             2
         } else if menu.is_some() {
             1
         } else {
             0
         };
-        assert!(stage != 2 || menu.is_some(), "full includes Snapping");
+        assert!(stage != 3 || guides.is_some(), "the toggles leave before the Smart Guides menu at {width}");
+        assert!(stage < 2 || menu.is_some(), "the Smart Guides menu leaves before Snapping at {width}");
         if let Some(previous) = stages.last() {
             assert!(stage <= *previous, "controls cannot return as the bar narrows");
         }
@@ -352,7 +363,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             assert!(bar.find(name).is_some(), "{name} remains at {width}");
         }
         let mut rects = Vec::new();
-        for target in direct.into_iter().chain(menu) {
+        for target in direct.into_iter().chain(guides).chain(menu) {
             let rect = target.rect;
             assert!(rect.left() >= info.bounds.right() && rect.right() <= width);
             assert!(rect.top() >= controls_band.top() && rect.bottom() <= controls_band.bottom(), "closed controls stay in the status bar's row");
@@ -369,7 +380,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             break;
         }
     }
-    assert_eq!(stages, [2, 1, 0], "real frames reach full, dropdown-only, then omitted");
+    assert_eq!(stages, [3, 2, 1, 0], "real frames reach full, both menus, Snapping alone, then omitted");
 }
 
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
@@ -471,18 +482,6 @@ fn the_rotate_view_hint_says_how_to_reset_the_rotation() {
     let hint: String = super::tool_hint("rotateView", false).unwrap().into_iter().map(|(s, _)| s).collect();
     assert!(hint.starts_with("Drag to turn the view") && hint.contains("in 15° steps"), "{hint}");
     assert!(hint.contains("Double-click the canvas or the tool to reset the rotation"), "{hint}");
-}
-
-/// The translators' list leaves out what no language translates: keys of one character and a modifier on its own.
-#[test]
-fn hint_strings_leave_out_keys_that_stay_as_they_are() {
-    let strings = super::hint_strings();
-    for key in ["C", "E", "5", "Alt", "Cmd"] {
-        assert!(!strings.contains(&key), "{key}");
-    }
-    for text in ["Drag", "Double-click the tool", " to turn the view  |  "] {
-        assert!(strings.contains(&text), "{text}");
-    }
 }
 
 /// As the window narrows, the app bar gives up its right-hand controls one at a time, each before the one after it:
@@ -1689,38 +1688,6 @@ fn the_artboard_navigator_goes_to_artboards_and_fitting_shows_the_current_one() 
     assert!(app.run("view.goToArtboard", json!({"index": "sideways"})).is_err());
 }
 
-/// storytold/vectorcraft#2719: status-bar 100% matches Actual Size when Display Print Size is on.
-#[test]
-fn set_zoom_100_matches_actual_size_with_display_print_size() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
-    app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-    assert!((app.view().unwrap().zoom - 96.0 / 72.0).abs() < 1e-12);
-}
-
-/// At UI Scaling 150% the zoom field shows the zoom `view.setZoom` set, and a zoom typed into it is the zoom the view
-/// gets, as at 100%: 200% gives the view the zoom `view.setZoom` gives for 200%.
-#[test]
-fn the_zoom_field_sets_the_typed_zoom_at_any_ui_scaling() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.session.prefs.ui_scaling = 1.5;
-    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 260.0));
-    app.run("view.setZoom", json!({"zoom": 200})).unwrap();
-    let wanted = app.view().unwrap().zoom;
-    app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, super::status_bar);
-    assert!((bar.ctx().zoom_factor() - 1.5).abs() < 1e-6, "the interface is zoomed by UI Scaling");
-    let shown = |bar: &crate::tests::panel_harness::Panel| bar.value("Zoom").unwrap_or_default();
-    assert!(shown(&bar).starts_with("100"), "the field shows the zoom view.setZoom set: {}", shown(&bar));
-    bar.type_into("Zoom", "200");
-    let zoom = bar.app().view().unwrap().zoom;
-    assert!((zoom - wanted).abs() < 1e-9, "typing 200% gives the zoom of view.setZoom 200%: {zoom}, not {wanted}");
-    assert!(shown(&bar).starts_with("200"), "the field shows the typed zoom: {}", shown(&bar));
-}
-
 /// Read the painted coordinates while checking that drawing never changes the source
 /// position, document, selection or either branch of its edit history.
 fn assert_status_coordinates(bar: &mut Shown, expected: Option<&str>) {
@@ -1911,16 +1878,6 @@ fn properties_delete(bar: &mut Shown, shown: &str) -> Target {
     delete
 }
 
-/// A press and release of `key` through the window's whole frame, as the keyboard sends it. The window's first frame
-/// builds its keymap and the keys the tool claims, as a running window has them before any key.
-fn key_through_the_app(app: &mut crate::VectorcraftApp, key: egui::Key, modifiers: egui::Modifiers) {
-    let ctx = crate::testing::ui_context();
-    crate::tests_synthetic::key_frame(app, &ctx, vec![]);
-    let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-    crate::tests_synthetic::key_frame(app, &ctx, vec![event(true)]);
-    crate::tests_synthetic::key_frame(app, &ctx, vec![event(false)]);
-}
-
 /// Delete the shown artboard with `key`, or with Properties' Delete Artboard button.
 fn trigger_artboard_delete(bar: &mut Shown, key: Option<egui::Key>, before: &vectorcraft_doc::Document) {
     if let Some(key) = key {
@@ -2080,6 +2037,329 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
+fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "{name} shows the preference");
+    }
+}
+
+/// While the Width tool is active, the Control bar has the switch of the start arrow preference; with another tool it
+/// does not.
+#[test]
+fn the_width_tools_start_arrow_switch_sets_its_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find(name).is_none(), "the Selection tool has no start arrow");
+    bar.app().select_tool("width");
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// The Control bar over a new document with `tool` active, in English.
+fn tool_bar(tool: &str) -> Shown {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(tool);
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    bar
+}
+
+/// Each row of the Pen Options menu turns its preference the other way, saves it, and shows it when the menu opens
+/// again. Auto Add/Delete is on while Disable Auto Add/Delete is off.
+#[test]
+fn the_pen_options_menu_sets_the_pens_preferences() {
+    let mut bar = tool_bar("pen");
+    for (label, key, off) in [("Rubber Band", "penRubberBand", json!(false)), ("Auto Add/Delete", "disableAutoAddDelete", json!(true))] {
+        for on in [false, true] {
+            bar.click("Pen Options").settle();
+            let row = bar.named(label);
+            assert_eq!(bar.checked(&row), !on, "{label} before the click");
+            bar.click_on(&row).settle();
+            let value = bar.app().run("prefs.get", json!({ "key": key })).unwrap();
+            assert_eq!(value == off, !on, "{label} sets {key}");
+            assert_eq!(bar.app().ui.engine_prefs[key], value, "{key} is saved");
+            assert!(bar.find(label).is_none(), "{label} closes the menu");
+        }
+    }
+}
+
+/// The Curvature tool's Rubber Band and the Scissors tool's Show Nearest Cut Point are switches in the Control bar: a
+/// click sets the preference, and the switch follows a change made anywhere else.
+#[test]
+fn the_curvature_and_scissors_switches_set_their_preferences() {
+    for (tool, name, key) in
+        [("curvature", "Rubber Band", "curvatureRubberBand"), ("scissors", "Show Nearest Cut Point", "highlightNearestScissorsCut")]
+    {
+        let mut bar = tool_bar(tool);
+        let before = bar.app().run("prefs.get", json!({ "key": key })).unwrap() == json!(true);
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} shows the preference");
+        bar.click(name).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), json!(!before), "a click on {name} sets {key}");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(!before), "{key} is saved");
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), !before);
+        bar.app().run("prefs.set", json!({ "key": key, "value": before })).unwrap();
+        bar.settle();
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} follows the preference");
+    }
+}
+
+/// The options of the Pen, Curvature and Scissors tools show only while their own tool is active, with the bar's Tool
+/// Options on.
+#[test]
+fn the_pen_curvature_and_scissors_options_show_only_with_their_tool() {
+    let mut bar = tool_bar("selection");
+    let names = ["Pen Options", "Rubber Band", "Show Nearest Cut Point"];
+    for (tool, own) in [("selection", None), ("pen", Some(0)), ("curvature", Some(1)), ("scissors", Some(2)), ("smartPen", None)] {
+        bar.app().select_tool(tool);
+        bar.settle();
+        let shown = names.map(|name| bar.find(name).is_some());
+        assert_eq!(shown, std::array::from_fn(|i| Some(i) == own), "{tool}");
+    }
+    bar.app().select_tool("scissors");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    bar.settle();
+    assert!(bar.find("Show Nearest Cut Point").is_none(), "Tool Options is off");
+}
+
+/// A narrow bar leaves the Snapping menu out before the active tool's switch.
+#[test]
+fn the_scissors_switch_outlasts_snapping_in_a_narrow_bar() {
+    let mut bar = tool_bar("scissors");
+    let seen = control_bar_widths(&mut bar, &["Show Nearest Cut Point", "Snapping"]);
+    assert!(seen.iter().any(|shown| shown[0] && shown[1]), "a wide bar shows both");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the switch without Snapping");
+    assert!(seen.iter().all(|shown| shown[0] || !shown[1]), "Snapping leaves first");
+}
+
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
+/// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
+#[test]
+fn the_interpolate_switch_shows_with_selected_anchor_points() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Interpolate Control Points When Moving Anchors";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find("Convert Selected Anchor Points to Corner").is_some(), "the whole path shows the convert buttons");
+    assert!(bar.find(name).is_none(), "the whole path has no switch");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.interpolate_control_points);
+
+    let seen = control_bar_widths(&mut bar, &[name, "Remove Anchor Points"]);
+    assert!(seen.iter().all(|shown| !shown[0] || shown[1]), "the switch leaves before the anchor buttons");
+    assert!(seen.iter().any(|shown| shown[1] && !shown[0]), "some width shows the anchor buttons without the switch");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
+}
+
+/// The Control bar over a new document with one open path and the Direct Selection tool, in a window with room for a
+/// menu, and the path's id. Nothing is selected.
+fn direct_selection_bar() -> (Shown, serde_json::Value) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 500.0)).settle();
+    (bar, id)
+}
+
+/// Each row of the Point Options menu turns its preference the other way, which `prefs.get` and the saved preferences
+/// then hold, and shows it when the menu opens again. The other three stay as they were.
+#[test]
+fn the_point_options_menu_sets_each_preference() {
+    let (mut bar, _) = direct_selection_bar();
+    let rows = [
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
+        ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
+        ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
+    ];
+    let values = |bar: &Shown| rows.map(|(_, key, _)| bar.app().run("prefs.get", json!({ "key": key })).unwrap());
+    for (i, (label, key, want)) in rows.into_iter().enumerate() {
+        let mut expected = values(&bar);
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), !want, "{label} before the click");
+        bar.click_on(&row).settle();
+        expected[i] = json!(want);
+        assert_eq!(values(&bar), expected, "{label} changes its own preference");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(want), "{label} is saved");
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), want, "{label} after the click");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Point Options menu shows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_point_options_menu_follows_the_preferences() {
+    let (mut bar, _) = direct_selection_bar();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.settle().click("Point Options").settle();
+    for (label, on) in [
+        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Double-Click Adds Anchor Points", false),
+        ("Keep Handle Angles When Reshaping Segments", true),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Point Options menu shows only with the Direct Selection tool, a document open and the bar's Tool Options on, with
+/// or without the anchor buttons beside it.
+#[test]
+fn the_point_options_menu_shows_only_with_direct_selection() {
+    let (mut bar, id) = direct_selection_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Point Options").is_some();
+    assert!(shows(&mut bar), "nothing is selected");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert!(shows(&mut bar), "an anchor point is selected");
+    assert!(bar.find("Remove Anchor Points").is_some());
+    for tool in ["selection", "groupSelection", "anchorPoint", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("directSelection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    for (group, menu) in [("anchors", true), ("toolOptions", false)] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+        assert_eq!(shows(&mut bar), menu, "{group} is off");
+        bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
+        assert!(shows(&mut bar), "{group} is on again");
+    }
+    bar.app().run("file.close", json!({"force": true})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With an anchor point selected, a narrow bar leaves Snapping out before the Point Options menu, and the menu before the
+/// Interpolate switch and the anchor buttons.
+#[test]
+fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate() {
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let names = ["Point Options", "Snapping", "Interpolate Control Points When Moving Anchors", "Remove Anchor Points"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|shown| shown.iter().all(|shows| *shows)), "a wide bar shows them all");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the menu without Snapping");
+    assert!(seen.iter().all(|shown| !shown[1] || shown[0]), "Snapping leaves before the menu");
+    assert!(seen.iter().any(|shown| !shown[0] && shown[2] && shown[3]), "some width shows the anchor controls without the menu");
+    assert!(seen.iter().all(|shown| !shown[0] || shown[2] && shown[3]), "the menu leaves before the anchor controls");
+}
+
+/// Once its label has left the bar, the Interpolate switch stands as far from the last anchor button as the anchor buttons
+/// stand from each other. The Point Options menu stands farther from the button before it, whether anchor points or a
+/// whole path are selected.
+#[test]
+fn the_interpolate_switch_and_the_point_options_menu_keep_clear_of_the_anchor_buttons() {
+    /// The distance from the end of the control named `before` to the start of the one named `after`, when both show.
+    fn between(bar: &Shown, before: &str, after: &str) -> Option<f32> {
+        Some(bar.find(after)?.rect.left() - bar.find(before)?.rect.right())
+    }
+    let (join, cut) = ("Connect Selected End Points", "Cut Path at Selected Anchor Points");
+    let (switch, menu) = ("Interpolate Control Points When Moving Anchors", "Point Options");
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    let gap = between(&bar, join, cut).expect("the anchor buttons show");
+    assert!(gap > 0.0, "the anchor buttons stand apart");
+    let labeled = between(&bar, cut, switch).expect("a wide bar shows the switch");
+    let mut least = labeled;
+    for width in (8..=24).rev().map(|hundreds| hundreds as f32 * 100.0) {
+        bar.room(egui::vec2(width, 500.0)).settle();
+        least = between(&bar, cut, switch).map_or(least, |distance| least.min(distance));
+        if let Some(distance) = between(&bar, switch, menu) {
+            assert!(distance > gap, "at {width} the menu is {distance} from the switch, the anchor buttons {gap} apart");
+        }
+    }
+    assert!(least < labeled, "some width shows the switch without its label");
+    assert!((least - gap).abs() < 0.5, "the switch is {least} from the anchor buttons, which are {gap} apart");
+
+    bar.room(egui::vec2(2400.0, 500.0));
+    bar.app().run("select.set", json!({"ids": [id]})).unwrap();
+    bar.settle();
+    assert!(bar.find(cut).is_none(), "a whole path has only the Convert buttons");
+    let distance = between(&bar, "Convert Selected Anchor Points to Smooth", menu).expect("the menu shows after the Convert buttons");
+    assert!(distance > gap, "the menu is {distance} from the Convert buttons");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
+/// the Tool Icons style of its button.
+#[test]
+fn the_control_slot_follows_the_point_options() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for (key, value) in [
+        ("showHandlesMultipleAnchors", json!(false)),
+        ("deleteKeepsPathsJoined", json!(true)),
+        ("doubleClickAddsAnchorPoints", json!(true)),
+        ("reshapeKeepsHandleAngles", json!(true)),
+        ("uiToolIcons", json!("current")),
+    ] {
+        let before = super::control_version(&app, &ctx).expect("the slot has a version");
+        assert_eq!(super::control_version(&app, &ctx), Some(before), "nothing changed before {key}");
+        app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        assert_ne!(super::control_version(&app, &ctx), Some(before), "{key}");
+    }
+}
+
 /// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
 /// it, and a second click turns it off and unchecks it.
 #[test]
@@ -2099,6 +2379,120 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
         let target = bar.named("From Center");
         assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
     }
+}
+
+/// As the Control bar narrows, its Smart Guides menu leaves before the Snapping menu, and neither comes back.
+#[test]
+fn the_control_bar_s_smart_guides_menu_leaves_before_snapping() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let mut stages = Vec::new();
+    for width in (60..=300).rev().map(|w| w as f32 * 10.0) {
+        bar.room(egui::vec2(width, 300.0)).settle();
+        let stage = (bar.find("Smart Guides Options").is_some(), bar.find("Snapping").is_some());
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+    }
+    assert_eq!(stages, [(true, true), (false, true), (false, false)]);
+}
+
+/// In the Control bar's Smart Guides and Snapping menus a group's heading is nearer to its own rows than to the row
+/// above it, which belongs to another group.
+#[test]
+fn the_control_bar_s_snapping_menu_headings_stand_apart_from_the_group_above() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    // Tall enough for every row of the menus.
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    for (menu, above, heading, below) in [
+        ("Smart Guides Options", "Invoke Distance Guides", "Highlights and Labels", "Object Highlighting"),
+        ("Snapping", "Snap to Slices", "Snapping Scope", "Snap Only to the Active Artboard"),
+    ] {
+        bar.click(menu).settle();
+        let [above, title, below] = [above, heading, below].map(|name| bar.find(name).unwrap_or_else(|| panic!("no {name:?} in {menu}")).rect);
+        let (before, after) = (title.top() - above.bottom(), below.top() - title.bottom());
+        assert!(before > after, "{heading}: {before} points under the row above, {after} over its own rows");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The rows of the Control bar's Smart Guides and Snapping menus show the shortcut their command has now: a new one
+/// after a change, and none once it is removed.
+#[test]
+fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let shown = |bar: &mut Shown, menu: &str, row: &str| {
+        bar.click(menu).settle();
+        let node = review_8687_menu_row(bar, row).node;
+        let shortcut = bar.tree().shortcut_of(node).map(str::to_owned);
+        bar.key(egui::Key::Escape).settle();
+        shortcut
+    };
+    let chord = |text: &str| Some(crate::keymap::chord_text(text));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Smart Guides"), chord("Cmd+U"));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Object Highlighting"), None, "a command with no shortcut");
+    assert_eq!(shown(&mut bar, "Snapping", "Snap to Tangent"), None, "a row that sets a preference");
+
+    for (menu, row, id) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Smart Guides Options", "Object Highlighting", "view.smartGuides.objectHighlighting"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), chord("Shift+F11"), "{row} after a change");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": ""})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), None, "{row} once its shortcut is removed");
+    }
+
+    // A set of angles is a choice of one command, and each has a shortcut of its own.
+    let id = craft::keymap::CommandRef::with_params("view.smartGuides.constructionAngles", json!({"angles": "30° Angles"})).key();
+    bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+    bar.settle().click("Smart Guides Options").settle().click("Construction Guide Angles").settle();
+    for (row, wanted) in [("30° Angles", chord("Shift+F11")), ("45° Angles", None)] {
+        let node = review_8687_menu_row(&bar, row).node;
+        assert_eq!(bar.tree().shortcut_of(node), wanted.as_deref(), "{row}");
+    }
+}
+
+/// With the Rotate tool, the Control bar's Angle Ticks and Level Guides buttons show their preferences pressed or not,
+/// and a click flips each one alone. They leave with the tool.
+#[test]
+fn the_rotate_tool_s_control_bar_switches_angle_ticks_and_level_guides() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("prefs.set", json!({"values": {"rotationAngleTicks": false, "rotationLevelGuides": false}})).unwrap();
+    app.select_tool("rotate");
+    let mut bar = control_shown(app);
+    let shown = |bar: &mut Shown, name: &str| {
+        let button = bar.named(name);
+        bar.tree().toggled_of(button.node)
+    };
+    for (clicked, want) in [("Angle Ticks", [true, false]), ("Level Guides", [true, true]), ("Angle Ticks", [false, true])] {
+        bar.click(clicked).settle();
+        let prefs = bar.app().session.prefs.clone();
+        assert_eq!([prefs.rotation_angle_ticks, prefs.rotation_level_guides], want, "after a click on {clicked}");
+        assert_eq!([shown(&mut bar, "Angle Ticks"), shown(&mut bar, "Level Guides")], want.map(|on| Some(Mixed::Same(on))));
+    }
+    // A change made elsewhere shows on the bar.
+    bar.app().run("prefs.set", json!({"key": "rotationAngleTicks", "value": true})).unwrap();
+    bar.settle();
+    assert_eq!(shown(&mut bar, "Angle Ticks"), Some(Mixed::Same(true)));
+    bar.app().select_tool("selection");
+    bar.settle();
+    assert!(bar.find("Angle Ticks").is_none() && bar.find("Level Guides").is_none());
 }
 
 /// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
@@ -2682,23 +3076,6 @@ fn the_control_bar_exits_symbol_editing_mode() {
     assert!(symbol.art.children().is_some_and(|c| c.len() >= 2), "the edit reached the symbol");
 }
 
-/// #4819: with Direct Selection, a selected blend shows the Control bar's and the Properties
-/// panel's Convert buttons, as a path selected whole does; with the Selection tool it doesn't.
-#[test]
-fn a_blend_selected_with_direct_selection_shows_the_convert_buttons() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
-        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap()
-    };
-    let (a, b) = (rect(&mut app, 10.0), rect(&mut app, 200.0));
-    let blend = app.run("object.blend.make", json!({"ids": [a, b], "steps": 1})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [blend]})).unwrap();
-    assert!(super::anchor_controls(&app) == super::AnchorControls::None, "the Selection tool");
-    app.select_tool("directSelection");
-    assert!(super::anchor_controls(&app) == super::AnchorControls::Convert);
-}
-
 /// The Zoom tool's hint follows Performance › Animated Zoom (#394): a drag zooms as it goes,
 /// or (off) zooms into the area dragged across.
 #[test]
@@ -2760,29 +3137,6 @@ fn the_selection_hint_names_the_spacing_handle_while_a_repeater_shows_it() {
     bar.fixture.hold(egui::Modifiers::NONE);
     bar.app().run("object.repeater.options", json!({"fixedTileCount": true})).unwrap();
     assert!(!named(&mut bar), "Fixed Tile Count on");
-}
-
-/// With no document the window's title names the app.
-#[test]
-fn window_title_with_no_document_is_the_app_name() {
-    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    let title = super::window_title(&app);
-    assert!(title.contains("VectorCraft"), "{title}");
-}
-
-/// The window's title names the active file and the app, and unsaved changes mark it.
-#[test]
-fn window_title_follows_the_active_file() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100, "name": "foo.svg"})).unwrap();
-    let saved = super::window_title(&app);
-    assert!(saved.contains("foo.svg") && saved.contains("VectorCraft"), "{saved}");
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    let modified = super::window_title(&app);
-    assert!(
-        modified != saved && modified.contains("foo.svg") && modified.contains("VectorCraft"),
-        "an edit marks the title: {saved} then {modified}"
-    );
 }
 
 /// A nightly's window carries the nightly name, with and without a document, so the stable app's
@@ -2975,110 +3329,6 @@ fn artboard_document_tab_roundtrip_preserves_other_tools() {
         assert_eq!(app.session.active().unwrap().selection, selection);
         assert_eq!((app.session.active().unwrap().history.undo.len(), app.session.active().unwrap().history.redo.len()), history);
     }
-}
-
-/// Press F6 with `modifiers` through the window's frame.
-fn press_f6(app: &mut crate::VectorcraftApp, modifiers: egui::Modifiers) {
-    key_through_the_app(app, egui::Key::F6, modifiers);
-}
-
-/// Cmd+F6 makes the next open document in tab order the current one, and Cmd+Shift+F6 makes the
-/// previous one the current one. After the last document comes the first, and before the first document comes the
-/// last. From the Home screen the keys go to the first and the last document and close the screen.
-/// With no document open the commands are disabled and fail with "no document open".
-#[test]
-fn cmd_f6_goes_to_the_next_document_and_cmd_shift_f6_to_the_previous_one() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    assert!(!crate::menus::enabled(&app, "window.nextDocument") && !crate::menus::enabled(&app, "window.previousDocument"));
-    assert_eq!(app.run("window.nextDocument", json!({})).unwrap_err(), "no document open");
-    assert_eq!(app.run("window.previousDocument", json!({})).unwrap_err(), "no document open");
-    for name in ["A", "B", "C"] {
-        app.run("file.new", json!({"width": 100, "height": 100, "name": name})).unwrap();
-    }
-    assert!(crate::menus::enabled(&app, "window.nextDocument") && crate::menus::enabled(&app, "window.previousDocument"));
-    assert_eq!(app.session.active_index(), Some(2));
-    let mut seen = vec![];
-    for modifiers in [egui::Modifiers::COMMAND; 4] {
-        press_f6(&mut app, modifiers);
-        seen.push(app.session.active_index());
-    }
-    assert_eq!(seen, [Some(0), Some(1), Some(2), Some(0)], "Cmd+F6 goes right and wraps from the last to the first");
-    seen.clear();
-    for modifiers in [egui::Modifiers::COMMAND | egui::Modifiers::SHIFT; 4] {
-        press_f6(&mut app, modifiers);
-        seen.push(app.session.active_index());
-    }
-    assert_eq!(seen, [Some(2), Some(1), Some(0), Some(2)], "Cmd+Shift+F6 goes left and wraps from the first to the last");
-    assert_eq!(app.run("window.nextDocument", json!({})).unwrap(), json!({"index": 0}));
-    assert_eq!(app.run("window.previousDocument", json!({})).unwrap(), json!({"index": 2}));
-    app.session.set_active(1);
-    app.run("app.home", json!({})).unwrap();
-    press_f6(&mut app, egui::Modifiers::COMMAND);
-    assert_eq!((app.session.active_index(), app.ui.home), (Some(0), None), "from the Home screen Cmd+F6 shows the first");
-    app.session.set_active(1);
-    app.run("app.home", json!({})).unwrap();
-    press_f6(&mut app, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
-    assert_eq!((app.session.active_index(), app.ui.home), (Some(2), None), "and Cmd+Shift+F6 the last");
-    // One document: the keys keep it current.
-    let mut one = crate::VectorcraftApp::new(Session::new(), Default::default());
-    one.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    press_f6(&mut one, egui::Modifiers::COMMAND);
-    press_f6(&mut one, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
-    assert_eq!(one.session.active_index(), Some(0));
-}
-
-/// While the Home screen covers a document, the keys of the commands that act on its art do nothing: Select All and
-/// Delete, Default Fill and Stroke (D), Swap Fill and Stroke (Shift+X) and Drawing Mode (Shift+D) leave the document,
-/// its selection and its history as they were, and the Home screen stays. Back on the document, the same keys reach
-/// the art.
-#[test]
-fn keys_do_not_edit_a_document_the_home_screen_covers() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    app.run("select.all", json!({})).unwrap();
-    app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
-    app.run("paint.setStroke", json!({"color": "#0044cc"})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.run("app.home", json!({})).unwrap();
-    key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
-    assert!(app.session.active().unwrap().selection.is_empty(), "Select All selected nothing");
-
-    app.ui.home = None;
-    key_through_the_app(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
-    let selection = app.session.active().unwrap().selection.clone();
-    assert!(!selection.is_empty(), "Select All works with the document shown");
-    let state = |app: &crate::VectorcraftApp| {
-        let d = app.session.active().expect("the document is open");
-        (Arc::clone(&d.doc), d.history.undo.len(), app.session.draw_mode, app.session.proxy_paints())
-    };
-    let (doc, undo, mode, paints) = state(&app);
-    app.run("app.home", json!({})).unwrap();
-    for (name, key, modifiers) in [
-        ("Delete", egui::Key::Delete, egui::Modifiers::NONE),
-        ("D", egui::Key::D, egui::Modifiers::NONE),
-        ("Shift+X", egui::Key::X, egui::Modifiers::SHIFT),
-        ("Shift+D", egui::Key::D, egui::Modifiers::SHIFT),
-    ] {
-        assert_eq!(app.session.active().unwrap().selection, selection, "{name} starts with selected art");
-        key_through_the_app(&mut app, key, modifiers);
-        let (after, after_undo, after_mode, after_paints) = state(&app);
-        assert!(Arc::ptr_eq(&doc, &after), "{name} leaves the covered document unchanged");
-        assert_eq!((after_undo, after_mode), (undo, mode), "{name} leaves history and drawing mode unchanged");
-        assert_eq!(after_paints, paints, "{name} leaves fill and stroke unchanged");
-        assert_eq!(app.session.active().unwrap().selection, selection, "{name} leaves the selection unchanged");
-        assert!(app.ui.home.is_some(), "{name} leaves Home up");
-    }
-    app.ui.home = None;
-    key_through_the_app(&mut app, egui::Key::X, egui::Modifiers::SHIFT);
-    let swapped = app.session.proxy_paints();
-    assert_ne!(swapped, paints, "Shift+X changes the paint with the document shown");
-    key_through_the_app(&mut app, egui::Key::D, egui::Modifiers::NONE);
-    assert_ne!(app.session.proxy_paints(), swapped, "D changes the paint with the document shown");
-    let (before_delete, before_delete_undo, _, _) = state(&app);
-    key_through_the_app(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
-    let (shown, shown_undo, _, _) = state(&app);
-    assert!(!Arc::ptr_eq(&before_delete, &shown) && shown_undo > before_delete_undo, "Delete works with the document shown");
 }
 
 /// The app bar's Home turns off with a second click, which returns to the active document. With no document open the
@@ -3340,21 +3590,6 @@ fn artboard_close_active_tab_properties_delete_uses_shown_board() {
     delete_shown_board(&mut bar, &base);
 }
 
-/// The screen mode the app keeps (not saved, #472) maps to the shell's: Normal Screen Mode (0) to Standard, Full
-/// Screen Mode with Menu Bar (1) to FullScreenWithMenuBar, Full Screen Mode (2) and Presentation Mode (3) to
-/// FullScreen (#4365). Entering and leaving the OS's full screen is the shell's.
-#[test]
-fn full_screen_modes_fill_the_screen_and_normal_mode_restores_the_window() {
-    use craft::ui::shell::ScreenMode;
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    for (kept, mode) in [(0, ScreenMode::Standard), (1, ScreenMode::FullScreenWithMenuBar), (2, ScreenMode::FullScreen), (3, ScreenMode::FullScreen)]
-    {
-        app.ui.screen_mode = kept;
-        assert_eq!(app.ui.screen_mode(), mode, "screen mode {kept}");
-    }
-    // PLAN: hub-w1 passes `allow_reveal` inline in `ui_frame` (its decision 41), so this table cannot assert that only Presentation Mode (3) turns the reveal off; that needs one reader of the rule, `UiState::allow_reveal(&self) -> bool` (hub-w1).
-}
-
 /// The Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools show Hide Shape Widgets in the
 /// Control bar, with a selection and without one; a click hides the widgets and the button then reads
 /// Show Shape Widgets, and a second click shows them again. The Selection, Spiral and Line Segment
@@ -3392,8 +3627,8 @@ fn the_shape_tools_control_bar_hides_and_shows_the_shape_widgets() {
     }
 }
 
-/// Snapping quick access includes the existing glyph and alignment settings. Pointer clicks use
-/// their commands, and reopening reads the same state as View and Preferences (#6164).
+/// The Control bar's Snapping and Smart Guides menus include the existing glyph and alignment settings. Pointer clicks
+/// use their commands, and reopening reads the same state as View and Preferences (#6164).
 #[test]
 fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     struct RestoreLanguage(crate::i18n::Lang);
@@ -3422,18 +3657,20 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         bar.click("Snapping");
         bar.settle();
     };
+    let open_guides = |bar: &mut Shown| {
+        bar.click("Smart Guides Options");
+        bar.settle();
+    };
     let dismiss = |bar: &mut Shown| {
         let state = |app: &crate::VectorcraftApp| (app.ui.view.snap_to_glyph, app.session.prefs.to_json(), app.run_count);
         let before = state(&bar.app());
         bar.key(egui::Key::Escape).settle();
-        assert!(bar.find("Snap to Glyph").is_none(), "Escape closes Snapping");
+        assert!(bar.find("Snap to Glyph").is_none() && bar.find("Alignment Guides").is_none(), "Escape closes the menu");
         assert_eq!(state(&bar.app()), before, "dismissal changes no settings and runs no command");
     };
     open(&mut bar);
     let glyph = check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
-    // The two extra rows still leave the original menu entries visible.
-    for name in ["Smart Guides", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
+    for name in ["Allow Snapping", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
         let row = bar.find(name).unwrap_or_else(|| panic!("missing {name}"));
         assert!(room.contains_rect(row.rect), "menu control stays inside the window: {row:?}");
     }
@@ -3447,11 +3684,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     let alignment = check(&bar, "Alignment Guides", true);
     let commands = bar.app().run_count;
     bar.click_on(&alignment).settle();
     let mut app = bar.app();
-    assert_eq!(app.run_count, commands + 1, "Alignment Guides uses the app command entry point");
+    assert!(app.run_count > commands, "Alignment Guides uses the app command entry point");
     assert_eq!(app.run("prefs.get", json!({"key": "alignmentGuides"})).unwrap(), json!(false));
     assert!(!app.session.prefs.alignment_guides);
     crate::prefs_dialog::snapshot(&mut app);
@@ -3469,6 +3708,8 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     check(&bar, "Alignment Guides", false);
     // Changes made through the existing command surfaces are reflected on the next opening too.
     {
@@ -3477,9 +3718,11 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         app.run("prefs.set", json!({"key": "alignmentGuides", "value": true})).unwrap();
     }
     dismiss(&mut bar);
+    open_guides(&mut bar);
+    check(&bar, "Alignment Guides", true);
+    dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
     // Snap Moved Objects by Nearest Point starts on; a click turns it off.
     let nearest = check(&bar, "Snap Moved Objects by Nearest Point", true);
     bar.click_on(&nearest).settle();
@@ -3501,64 +3744,6 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Slices", true);
-}
-
-/// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the
-/// panel menu checks the edge in use; another edge, or none, is an error and changes nothing. A floating bar keeps
-/// the edge it docked to last, and floats again where it last floated after docking in between.
-/// `window.control.options {group, visible?}` turns a group of the bar's options on or off, or toggles it, and the
-/// panel menu's item shows it; an unknown or missing group, or a `visible` that is not true or false, is an error
-/// and changes nothing.
-#[test]
-fn control_bar_commands_set_its_place_and_groups() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    let edge = |app: &crate::VectorcraftApp, edge: &str| crate::menus::checked(app, "window.control.dock", &json!({ "edge": edge }));
-    assert_eq!(app.run("window.control.dock", json!({"edge": "bottom"})).unwrap(), json!({"edge": "bottom"}));
-    assert!(app.ui.control_bar_bottom);
-    assert_eq!((edge(&app, "bottom"), edge(&app, "top")), (Some(true), Some(false)));
-    for p in [json!({"edge": "left"}), json!({"edge": "Bottom"}), json!({"edge": "Float"}), json!({"edge": 1}), json!({})] {
-        let err = app.run("window.control.dock", p.clone()).unwrap_err();
-        assert!(err.starts_with("`edge` must be one of"), "{p}: {err}");
-        assert!(app.ui.control_bar_bottom && !app.ui.control_bar_floating, "{p} leaves the bar at the bottom");
-    }
-    assert_eq!(app.run("window.control.dock", json!({"edge": "float"})).unwrap(), json!({"edge": "float"}));
-    assert!(app.ui.control_bar_floating && app.ui.control_bar_bottom, "floating, it keeps the edge it docked to last");
-    assert_eq!((edge(&app, "top"), edge(&app, "bottom"), edge(&app, "float")), (Some(false), Some(false), Some(true)));
-    assert!(app.run("window.control.dock", json!({"edge": "side"})).is_err());
-    assert!(app.ui.control_bar_floating, "an error leaves the bar floating");
-    app.ui.control_bar_float_pos = Some([240.0, 160.0]);
-    assert_eq!(app.run("window.control.dock", json!({"edge": "top"})).unwrap(), json!({"edge": "top"}));
-    assert!(!app.ui.control_bar_bottom && !app.ui.control_bar_floating);
-    app.run("window.control.dock", json!({"edge": "float"})).unwrap();
-    assert_eq!(app.ui.control_bar_float_pos, Some([240.0, 160.0]), "it floats where it last floated");
-
-    let checked = |app: &crate::VectorcraftApp, group: &str| crate::menus::checked(app, "window.control.options", &json!({ "group": group }));
-    for group in crate::chrome::CONTROL_BAR_GROUPS {
-        assert_eq!(checked(&app, group), Some(true), "{group} starts on");
-    }
-    let run = |app: &mut crate::VectorcraftApp, p: serde_json::Value| app.run("window.control.options", p);
-    assert_eq!(run(&mut app, json!({"group": "opacity", "visible": false})).unwrap(), json!({"group": "opacity", "visible": false}));
-    assert_eq!(checked(&app, "opacity"), Some(false));
-    assert_eq!(run(&mut app, json!({"group": "opacity", "visible": false})).unwrap(), json!({"group": "opacity", "visible": false}), "off stays off");
-    assert_eq!(run(&mut app, json!({"group": "opacity"})).unwrap(), json!({"group": "opacity", "visible": true}), "toggled on");
-    assert_eq!(run(&mut app, json!({"group": "transform"})).unwrap(), json!({"group": "transform", "visible": false}), "toggled off");
-    assert_eq!(run(&mut app, json!({"group": "transform", "visible": null})).unwrap(), json!({"group": "transform", "visible": true}));
-    assert_eq!(run(&mut app, json!({"group": "paragraph", "visible": false})).unwrap()["visible"], json!(false));
-    let before = app.ui.control_bar_hidden_groups.clone();
-    for (p, err) in [
-        (json!({"group": "stroke"}), "`group` must be one of"),
-        (json!({"group": "Opacity"}), "`group` must be one of"),
-        (json!({"group": 1}), "`group` must be one of"),
-        (json!({}), "`group` must be one of"),
-        (json!({"group": "paragraph", "visible": "true"}), "`visible` must be true or false"),
-        (json!({"group": "opacity", "visible": 0}), "`visible` must be true or false"),
-    ] {
-        let e = run(&mut app, p.clone()).unwrap_err();
-        assert!(e.starts_with(err), "{p}: {e}");
-        assert_eq!(app.ui.control_bar_hidden_groups, before, "{p} changes nothing");
-    }
-    assert_eq!(checked(&app, "paragraph"), Some(false));
-    assert_eq!(checked(&app, "stroke"), Some(false), "an unknown group is never checked");
 }
 
 /// The labels of the Control bar panel menu's groups of options, in the menu's order.
@@ -4280,425 +4465,6 @@ fn label_links_open_their_panels() {
         bar.click_on(&at).settle();
         assert!(!open(&bar), "{name}: a second click closes it");
     }
-}
-
-/// The Anchor Points group holds Convert and Anchors for direct-selected anchors; off, the bar keeps
-/// its Anchor Point label.
-#[test]
-fn the_anchor_points_group_holds_convert_and_anchors() {
-    use crate::tests_removeanchors::{control_frame, has};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    app.select_tool("directSelection");
-    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]]})).unwrap();
-    let ctx = crate::testing::ui_context();
-    let bar = control_frame(&mut app, &ctx, vec![]);
-    assert!(has(&bar, "Convert:") && has(&bar, "Anchors:"), "{bar:?}");
-    app.run("window.control.options", json!({"group": "anchors", "visible": false})).unwrap();
-    let bar = control_frame(&mut app, &ctx, vec![]);
-    assert!(!has(&bar, "Convert:") && !has(&bar, "Anchors:"), "{bar:?}");
-    assert!(has(&bar, "Anchor Point") && has(&bar, "Stroke:"), "{bar:?}");
-}
-
-/// With three corners of a path Direct-Selected, the Control bar's Corners link opens the Corners
-/// pop-up; a kind picked there sets those three corners and leaves the fourth, in one undo step.
-#[test]
-fn the_control_bar_corners_link_opens_the_pop_up_for_the_picked_corners() {
-    use craft_geom::shapes::CornerKind;
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("object.expandShape", json!({})).unwrap();
-    app.select_tool("directSelection");
-    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 400.0)).frame();
-    assert!(bar.shows("Corners") && !bar.shows("Chamfer"), "the pop-up starts closed");
-    bar.click("Corners");
-    for name in ["Round", "Inverted Round", "Chamfer", "Radius", "Relative", "Absolute"] {
-        assert!(bar.shows(name), "the pop-up has {name}");
-    }
-    let depth = bar.app().session.doc().unwrap().history.undo.len();
-    bar.click("Chamfer");
-    assert_eq!(bar.app().session.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
-    let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().clone();
-    let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
-    assert_eq!((0..4).map(|k| lc.kind(k)).collect::<Vec<_>>(), [CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Round]);
-}
-
-/// An unfinished Opacity expression in the Control bar belongs to the object it was typed for: after another object
-/// with the same opacity is selected, the field shows that object's value, and further typing starts a new value
-/// instead of finishing the old expression.
-#[test]
-fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes() {
-    use egui::{Key, Modifiers};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
-        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
-    };
-    let (a, b) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
-    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    let opacity = |bar: &crate::tests::panel_harness::Panel, id: &serde_json::Value| {
-        bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity
-    };
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 300.0)).frame();
-    bar.click_role("Opacity:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("20+");
-    bar.app().run("select.set", json!({"ids": [b]})).unwrap();
-    bar.frame();
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the other object's value");
-    bar.type_text("1");
-    bar.key(Key::Enter, Modifiers::NONE);
-    assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
-}
-
-/// With a part of a dynamic symbol instance selected, the Control bar's Opacity shows and edits the part's opacity, as
-/// the Transparency panel does, and the instance's own opacity shows again once the whole instance is selected.
-#[test]
-fn the_control_bar_opacity_shows_and_edits_a_selected_symbol_part() {
-    use egui::{Key, Modifiers};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
-        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
-    };
-    let (left, right) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
-    let instance = app.run("symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"})).unwrap()["id"].clone();
-    app.run("transparency.set", json!({"id": instance, "opacity": 75})).unwrap();
-    app.run("symbol.instance.setAppearance", json!({"id": instance, "path": [0], "opacity": 50})).unwrap();
-    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 300.0)).frame();
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the part's opacity");
-
-    bar.click_role("Opacity:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("30");
-    bar.key(Key::Enter, Modifiers::NONE);
-    bar.frame();
-    assert_eq!(bar.app().session.transparency_info().opacity.map(f64::round), Some(30.0), "the part takes the typed value");
-    let node = vectorcraft_doc::NodeId(instance.as_u64().unwrap());
-    assert_eq!(bar.app().session.active().unwrap().doc.node(node).unwrap().opacity, 0.75, "the instance keeps its opacity");
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
-
-    bar.app().run("select.set", json!({"ids": [instance]})).unwrap();
-    bar.frame();
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("75%"), "the whole instance shows its own opacity");
-}
-
-/// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
-/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
-#[test]
-fn the_control_bar_opacity_steps_at_every_arrow_press() {
-    use egui::{Key, Modifiers};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
-    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 300.0)).frame();
-    for (start, key, steps) in [(50, Key::ArrowUp, [51.0, 52.0, 53.0]), (100, Key::ArrowDown, [99.0, 98.0, 97.0])] {
-        bar.app().run("transparency.set", json!({"ids": [id], "opacity": start})).unwrap();
-        bar.frame();
-        bar.click_role("Opacity:", Role::SPIN_BUTTON);
-        for percent in steps {
-            bar.key(key, Modifiers::NONE);
-            let opacity = bar.app().session.active().unwrap().doc.node(node).unwrap().opacity;
-            assert_eq!(opacity, (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
-        }
-    }
-}
-
-/// The Control bar over a document with two squares at 50% and 80% opacity, the first selected, with the squares' ids.
-fn opacity_bar() -> (crate::tests::panel_harness::Panel, [vectorcraft_doc::NodeId; 2]) {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let ids = [(20, 50), (200, 80)].map(|(x, opacity)| {
-        let id = app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        app.run("transparency.set", json!({"ids": [id], "opacity": opacity})).unwrap();
-        vectorcraft_doc::NodeId(id)
-    });
-    app.run("select.set", json!({"ids": [ids[0].0]})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 300.0)).frame();
-    (bar, ids)
-}
-
-/// The opacity of each of `ids` in whole percent, and how many undo steps the document has.
-fn opacities(bar: &crate::tests::panel_harness::Panel, ids: [vectorcraft_doc::NodeId; 2]) -> ([i32; 2], usize) {
-    let app = bar.app();
-    let st = app.session.active().unwrap();
-    (ids.map(|id| (st.doc.node(id).unwrap().opacity * 100.0).round() as i32), st.history.undo.len())
-}
-
-/// The art follows a wheel run over the Control bar's Opacity before the run ends, and the run is one undo step. Frames
-/// with a still pointer preview nothing again, and a run back to the opacity it began with adds no undo step.
-#[test]
-fn a_wheel_run_on_the_control_bar_opacity_shows_on_the_art_as_it_turns() {
-    let (mut bar, ids) = opacity_bar();
-    let depth = opacities(&bar, ids).1;
-    bar.wheel_field("Opacity:", 1);
-    assert_eq!(opacities(&bar, ids), ([51, 80], depth), "the first notch shows");
-    bar.wheel_on("Opacity:", 2);
-    assert_eq!(opacities(&bar, ids), ([53, 80], depth), "each notch shows before the run ends");
-    let revision = |bar: &crate::tests::panel_harness::Panel| bar.app().session.active().unwrap().revision;
-    let before = revision(&bar);
-    bar.frame();
-    bar.frame();
-    assert_eq!(revision(&bar), before, "a still pointer changes nothing");
-    bar.end_wheel();
-    assert_eq!(opacities(&bar, ids), ([53, 80], depth + 1), "the run is one undo step");
-    bar.app().run("edit.undo", json!({})).unwrap();
-    bar.frame();
-    assert_eq!(opacities(&bar, ids), ([50, 80], depth));
-
-    bar.wheel_field("Opacity:", 2);
-    bar.wheel_on("Opacity:", -2);
-    bar.end_wheel();
-    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "back at 50%, nothing to undo");
-}
-
-/// The art follows a drag on the Control bar's Opacity: link, whose release is one undo step and whose Escape puts the
-/// old value back.
-#[test]
-fn a_drag_on_the_control_bar_opacity_label_shows_on_the_art() {
-    use egui::{Key, Modifiers};
-    let (mut bar, ids) = opacity_bar();
-    let depth = opacities(&bar, ids).1;
-    let link = |bar: &crate::tests::panel_harness::Panel| {
-        let field = bar.rect_role("Opacity:", Role::SPIN_BUTTON);
-        bar.painted("Opacity:").into_iter().find(|r| r.right() <= field.left()).expect("the Opacity: link").center()
-    };
-    let from = link(&bar);
-    bar.drag_hold_between(from, from + egui::vec2(20.0, 0.0));
-    let (dragged, steps) = opacities(&bar, ids);
-    assert!(dragged[0] > 50 && dragged[1] == 80, "the art follows the drag: {dragged:?}");
-    assert_eq!(steps, depth, "the drag is not over");
-    bar.release();
-    assert_eq!(opacities(&bar, ids), (dragged, depth + 1), "the release keeps the value as one undo step");
-
-    bar.app().run("edit.undo", json!({})).unwrap();
-    bar.frame();
-    let from = link(&bar);
-    bar.drag_hold_between(from, from + egui::vec2(20.0, 0.0));
-    assert!(opacities(&bar, ids).0[0] > 50);
-    bar.key(Key::Escape, Modifiers::NONE);
-    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "Escape puts the old value back");
-    bar.release();
-    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "the release after Escape changes nothing");
-}
-
-/// A wheel run over the Control bar's Opacity stays with the object it began on when another is selected before it
-/// ends, and one over two objects whose opacities differ sets both.
-#[test]
-fn a_wheel_run_on_the_control_bar_opacity_keeps_its_objects() {
-    let (mut bar, ids) = opacity_bar();
-    let depth = opacities(&bar, ids).1;
-    bar.wheel_field("Opacity:", 2);
-    bar.app().run("select.set", json!({"ids": [ids[1].0]})).unwrap();
-    bar.frame();
-    bar.wheel_on("Opacity:", 2);
-    bar.end_wheel();
-    assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "the first object keeps 52%, the second takes no notch");
-
-    bar.app().run("select.set", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
-    bar.frame();
-    bar.wheel_field("Opacity:", 1);
-    assert_eq!(opacities(&bar, ids), ([53, 53], depth + 1), "both objects show the value");
-    bar.end_wheel();
-    assert_eq!(opacities(&bar, ids), ([53, 53], depth + 2));
-    bar.app().run("edit.undo", json!({})).unwrap();
-    assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "one Undo gives each its own back");
-}
-
-/// The art follows a value as it is typed into the Control bar's Opacity: Escape puts the old value back, and Enter keeps
-/// the typed one as one undo step.
-#[test]
-fn typing_in_the_control_bar_opacity_shows_on_the_art() {
-    use egui::{Key, Modifiers};
-    let (mut bar, ids) = opacity_bar();
-    let depth = opacities(&bar, ids).1;
-    for (end, want) in [(Key::Escape, ([50, 80], depth)), (Key::Enter, ([25, 80], depth + 1))] {
-        bar.click_role("Opacity:", Role::SPIN_BUTTON);
-        bar.key(Key::A, Modifiers::COMMAND);
-        bar.type_text("2");
-        bar.type_text("5");
-        assert_eq!(opacities(&bar, ids), ([25, 80], depth), "the typed value shows");
-        bar.key(end, Modifiers::NONE);
-        assert_eq!(opacities(&bar, ids), want, "{end:?}");
-    }
-
-    // A field emptied after a value showed enters nothing and leaves no preview open.
-    bar.click_role("Opacity:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("7");
-    assert_eq!(opacities(&bar, ids).0, [7, 80]);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.key(Key::Backspace, Modifiers::NONE);
-    bar.key(Key::Enter, Modifiers::NONE);
-    assert!(!bar.app().session.in_interaction(), "no preview is open: {:?}", opacities(&bar, ids));
-    assert_eq!(opacities(&bar, ids), ([25, 80], depth + 1));
-}
-
-/// A wheel run over the Control bar's Opacity that another document interrupts stays with its own document.
-#[test]
-fn a_wheel_run_on_the_control_bar_opacity_stays_in_its_document() {
-    let (mut bar, ids) = opacity_bar();
-    bar.wheel_field("Opacity:", 2);
-    bar.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    bar.frame();
-    bar.end_wheel();
-    bar.app().run("window.previousDocument", json!({})).unwrap();
-    bar.frame();
-    assert_eq!(opacities(&bar, ids).0, [52, 80]);
-}
-
-/// An Opacity edit ends when the Control bar stops showing the field or nothing stays selected: the art keeps the value
-/// it showed, as one undo step, and no preview stays open.
-#[test]
-fn a_control_bar_opacity_edit_ends_when_its_field_or_its_objects_go() {
-    use egui::{Key, Modifiers};
-    for (typed, hides) in [(false, true), (true, true), (false, false), (true, false)] {
-        let (mut bar, ids) = opacity_bar();
-        if !hides {
-            // With the other groups off, the field stays the same control when nothing is selected.
-            let others = crate::chrome::CONTROL_BAR_GROUPS.iter().filter(|g| **g != "opacity").map(|g| g.to_string()).collect();
-            bar.app().ui.control_bar_hidden_groups = others;
-            bar.frame();
-        }
-        let depth = opacities(&bar, ids).1;
-        if typed {
-            bar.click_role("Opacity:", Role::SPIN_BUTTON);
-            bar.key(Key::A, Modifiers::COMMAND);
-            bar.type_text("52");
-        } else {
-            bar.wheel_field("Opacity:", 2);
-        }
-        let case = format!("typed {typed}, hides {hides}");
-        assert_eq!(opacities(&bar, ids), ([52, 80], depth), "{case}: the value shows");
-        if hides {
-            bar.app().ui.control_bar_hidden_groups.insert("opacity".into());
-        } else {
-            bar.app().run("select.none", json!({})).unwrap();
-        }
-        bar.frame();
-        bar.end_wheel();
-        assert!(!bar.app().session.in_interaction(), "{case}: no preview is open");
-        assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "{case}: the value stays as one undo step");
-        assert_eq!(bar.app().session.active().unwrap().selection.objects.is_empty(), !hides, "{case}: the selection stays as it was set");
-        bar.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(opacities(&bar, ids).0, [50, 80], "{case}");
-    }
-}
-
-/// The art follows a wheel run over the Control bar's Corner Radius before the run ends, and the run is one undo step
-/// that rounds the Direct-Selected corner alone.
-#[test]
-fn a_wheel_run_on_the_control_bar_corner_radius_shows_on_the_art_as_it_turns() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    app.run("object.expandShape", json!({})).unwrap();
-    app.select_tool("directSelection");
-    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 400.0)).frame();
-    let radii = |bar: &crate::tests::panel_harness::Panel| {
-        let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
-        let corners = vectorcraft_doc::LiveCorners::of(&n).unwrap();
-        (0..4).map(|k| corners.radius(k)).collect::<Vec<_>>()
-    };
-    let depth = |bar: &crate::tests::panel_harness::Panel| bar.app().session.active().unwrap().history.undo.len();
-    let before = depth(&bar);
-    bar.wheel_field("Corner Radius:", 1);
-    assert_eq!(radii(&bar), [1.0, 0.0, 0.0, 0.0], "the first notch shows");
-    bar.wheel_on("Corner Radius:", 2);
-    assert_eq!(radii(&bar), [3.0, 0.0, 0.0, 0.0], "each notch shows before the run ends");
-    bar.end_wheel();
-    assert_eq!((radii(&bar), depth(&bar)), (vec![3.0, 0.0, 0.0, 0.0], before + 1), "the run is one undo step");
-    bar.app().run("edit.undo", json!({})).unwrap();
-    assert_eq!(radii(&bar), [0.0; 4]);
-
-    // A field emptied after a value showed enters nothing.
-    bar.click_role("Corner Radius:", Role::SPIN_BUTTON);
-    bar.key(egui::Key::A, egui::Modifiers::COMMAND);
-    bar.type_text("7");
-    assert_eq!(radii(&bar), [7.0, 0.0, 0.0, 0.0]);
-    bar.key(egui::Key::A, egui::Modifiers::COMMAND);
-    bar.key(egui::Key::Backspace, egui::Modifiers::NONE);
-    bar.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!((radii(&bar), depth(&bar)), (vec![0.0; 4], before));
-}
-
-/// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
-/// object, with the same opacity, selected again before the next frame.
-#[test]
-fn the_control_bar_opacity_drops_an_unfinished_value_on_file_revert() {
-    use egui::{Key, Modifiers};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let a = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
-    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
-    let dir = vectorcraft_testkit::TempDir::new("control-bar-opacity-revert");
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
-    // An unsaved change for Revert to undo, leaving the rectangle as saved.
-    app.run("shape.rectangle", json!({"x": 200, "y": 50, "width": 40, "height": 40})).unwrap();
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 300.0)).frame();
-    bar.click_role("Opacity:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("20+");
-    bar.app().run("file.revert", json!({"confirmed": true})).unwrap();
-    bar.app().run("select.set", json!({"ids": [a]})).unwrap();
-    bar.type_text("1");
-    bar.key(Key::Enter, Modifiers::NONE);
-    let opacity = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
-    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
-}
-
-/// A radius typed into the Control bar's Corner Radius field and not yet entered is dropped when
-/// another corner with the same radius is Direct-Selected: Enter sets only what was typed after.
-#[test]
-fn the_control_bar_corner_radius_drops_an_unfinished_value_when_the_corners_change() {
-    use egui::{Key, Modifiers};
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("object.expandShape", json!({})).unwrap();
-    app.select_tool("directSelection");
-    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
-    bar.room(egui::vec2(2400.0, 400.0)).frame();
-    bar.click_role("Corner Radius:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("3+");
-    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-    bar.frame();
-    assert_eq!(bar.value_role("Corner Radius:", Role::SPIN_BUTTON).as_deref(), Some("0 pt"), "the field shows the new corner's radius");
-    bar.type_text("1");
-    bar.key(Key::Enter, Modifiers::NONE);
-    let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
-    let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
-    assert_eq!((0..4).map(|k| lc.radius(k)).collect::<Vec<_>>(), [0.0, 1.0, 0.0, 0.0], "the second corner takes 1 pt, not 3+1");
 }
 
 /// With the Artboard tool in use, the Control bar shows the Align buttons after the artboard

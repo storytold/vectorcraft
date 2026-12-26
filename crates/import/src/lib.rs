@@ -47,7 +47,9 @@ mod tests_avifread;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_freehand;
-#[cfg(all(test, feature = "heif"))]
+// Clippy takes a module as tests, which may unwrap, only with a plain `cfg(test)`.
+#[cfg(test)]
+#[cfg(feature = "heif")]
 mod tests_heifread;
 #[cfg(test)]
 mod tests_jp2read;

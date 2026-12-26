@@ -1918,7 +1918,6 @@ mod tests {
                         if !symbol {
                             let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5 + next(60), "height": 5 + next(60)})).unwrap();
                             s.execute("symbol.new", &json!({"name": "Mark", "ids": [r["id"]]})).unwrap();
-                            s.execute("object.delete", &json!({"ids": [r["id"]]})).ok();
                             symbol = true;
                         }
                         s.execute("symbol.place", &json!({"name": "Mark", "x": x, "y": y})).unwrap()["id"].as_u64().unwrap()

@@ -1,6 +1,6 @@
 //! Swatches panel: a row of the proxy, the find field and the view buttons, Recent Colors (hidden by
 //! the panel menu's Show Recent Colors), thumbnail grid or list, color groups inline (each folder row followed by
-//! its swatches; as folders to open with Open Swatch Color Groups as Folders), None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
+//! its swatches; as folders to open with the panel menu's Open Swatch Color Groups as Folders), None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
 //! [`SwatchesPanel`]; this file feeds it the document's swatches and runs what it reports.
 //!
 //! Swatches drag to reorder, into and out of colour groups (`swatch.move`) and onto art (the active
@@ -324,7 +324,7 @@ pub(crate) struct BodyInputs {
     #[memo_props(hash = "the Show Swatch Kinds filter")]
     kind: Kind,
     show_find: bool,
-    /// Whether color groups open as folders (Preferences › User Interface › Open Swatch Color Groups as Folders).
+    /// Whether color groups open as folders (the panel menu's Open Swatch Color Groups as Folders).
     folders: bool,
     open_group: Option<String>,
     focus: (bool, Option<egui::Id>),
@@ -1092,10 +1092,11 @@ pub(super) fn paint_swatch(
     }
 }
 
-/// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`]); `false` when the pattern
-/// renders nothing.
+/// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`], and drawn again while it
+/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing.
 fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    type Images = HashMap<PatternKey, (Option<egui::TextureHandle>, Rc<PatternUses>)>;
+    // Each image with which making of it this is: one made again takes the place of the one before.
+    type Images = HashMap<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>)>;
     thread_local! {
         static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
     }
@@ -1104,17 +1105,20 @@ fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, pai
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();
     let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
-    let tex = CACHE.with(|c| c.borrow().get(&key).map(|(tex, _)| tex.clone())).unwrap_or_else(|| {
+    let kept = crate::ink_retry::KeptPicture::new(ctx, "pattern-swatches", &key);
+    let tries = kept.tries();
+    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone())).unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
-        let tex = pattern_image(doc, pattern, px)
+        let tex = kept
+            .draw(|| pattern_image(doc, pattern, px))
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() > 256 {
                 c.clear();
             }
-            c.insert(key, (tex.clone(), uses));
+            c.insert(key, (tries, tex.clone(), uses));
         });
         tex
     });

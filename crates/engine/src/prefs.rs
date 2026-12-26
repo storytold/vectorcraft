@@ -72,18 +72,18 @@ pub struct Prefs {
     /// General › Double-Click Adds Anchor Points: on, a plain double-click on a path segment with
     /// Direct Selection adds an anchor there. Off (the default), the double-click adds nothing.
     pub double_click_adds_anchor_points: bool,
-    /// General › Ease Arc Ends Toward the Chord: the default of the `easeEnds` param of
+    /// Arc Segment Tool Options › Ease Arc Ends Toward the Chord: the default of the `easeEnds` param of
     /// `shape.arc` (the Arc tool's drag and its dialog). On, an open arc with a slope between 0 and
     /// 100 (either sign) is its quarter-ellipse arc blended with the straight chord between its ends,
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
-    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// Ellipse Tool Options › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
     /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
     /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
     /// plain path.
     pub keep_ellipse_anchors_live: bool,
-    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// Paintbrush Tool Options › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
@@ -97,9 +97,6 @@ pub struct Prefs {
     /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
     /// with this off. Call options apply over any starting settings.
     pub repeater_last_settings: bool,
-    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
-    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
-    pub repeat_preview_radial_mirror: bool,
     /// Resize Repeater Grids by Changing the Copy Count (off by default): what new Repeaters start with as their own
     /// Resize Changes Copy Count option in the Repeater panel
     /// ([`vectorcraft_doc::repeater::RepeaterGrid::resize_changes_count`]). The panel sets it while no Repeater is
@@ -201,7 +198,7 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
-    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// 3D and Materials panel › Trace Strokes as Single Lines, beside Expand as Wireframes: on, a stroked shape gives its
     /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
     /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
     /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
@@ -463,7 +460,6 @@ pub struct Prefs {
     /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
     /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
     pub plugin_zip_archives: bool,
-    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -488,12 +484,12 @@ pub struct Prefs {
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
     /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
-    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus.
     pub hide_status_bar_snapping: bool,
     /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
     /// panel leaves out the Snap Options section it shows with nothing selected.
     pub hide_properties_snap_options: bool,
-    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// Swatches panel menu › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
     pub swatch_group_folders: bool,
@@ -570,7 +566,7 @@ pub struct Prefs {
     pub background_export: bool,
     /// File Handling › Show Raster Options in Export As. Off by default.
     pub export_as_raster_options: bool,
-    /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
+    /// Export for Screens › More Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
@@ -1027,7 +1023,6 @@ impl Default for Prefs {
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
-            repeat_preview_radial_mirror: false,
             repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
@@ -1186,7 +1181,6 @@ impl Default for Prefs {
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,
-            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),

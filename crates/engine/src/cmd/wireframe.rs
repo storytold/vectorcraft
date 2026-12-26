@@ -68,7 +68,7 @@ pub(super) fn check_params(p: &Value) -> Result<()> {
     switch_or(p, SINGLE_LINES, false, C).map(|_| ())
 }
 
-/// What the strokes give: the `singleLineStrokes` param, else General › Expand as Wireframes Traces
+/// What the strokes give: the `singleLineStrokes` param, else the 3D and Materials panel's Trace
 /// Strokes as Single Lines. Noted in the journal, so a replay gives the same edges whatever the
 /// preference is at the time. A saved step without the param was recorded before the preference
 /// existed, so its strokes are outlined.

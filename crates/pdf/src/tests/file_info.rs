@@ -271,6 +271,25 @@ fn an_unreadable_xmp_packet_leaves_the_information_dictionary() {
     assert_eq!(file_info(b"%PDF-1.7\nnot a PDF", None), None);
 }
 
+/// The Producer in an XMP packet tells a file that this app wrote under its present name or its first one,
+/// and not where the packet names it only in a comment or for the file that this one came from.
+#[test]
+fn the_producer_in_an_xmp_packet_is_a_name_of_this_app() {
+    let element = |name: &str| format!("<pdf:Producer>{name}</pdf:Producer>");
+    let ours = element("VectorCraft");
+    let from = format!("<h:From xmlns:h=\"urn:example:history\"><rdf:Description>{ours}</rdf:Description></h:From>");
+    for (case, body, here) in [
+        ("the present name", ours.clone(), true),
+        ("the first name", element("DrawCraft"), true),
+        ("another app", element("Another App"), false),
+        ("a comment alone", format!("<!-- {ours} -->"), false),
+        ("the file it came from", from, false),
+    ] {
+        let file = crate::pages::open(&pdf(None, Some(&packet(&description("", &body)))), None).unwrap();
+        assert_eq!(crate::file_info::written_here(&file), here, "{case}");
+    }
+}
+
 #[test]
 fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
     // The creator's `rdf:li` is 6 deep (`x:xmpmeta`, `rdf:RDF`, `rdf:Description`, `dc:creator`,

@@ -1,5 +1,6 @@
 use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 
 use super::invoke::open_menu_dialog;
@@ -452,8 +453,9 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "usePreciseCursors", on)).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "usePreciseCursors", on)).map(|()| json!(on))
         }
+        id if let Some(option) = super::grid_options::option(id) => super::grid_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
@@ -461,8 +463,10 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "saveToFileAutomatically", on)).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
+        id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch, p),
+        id if let Some(option) = super::point_options::option(id) => super::point_options::run(app, option, p),
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),
@@ -535,6 +539,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
+        super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
+        super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
+        id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
         super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
@@ -651,6 +658,27 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
             Ok(Value::Null)
         }
+        "view.printSize" | "view.resetConstrainAngle" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err(format!("{id} takes no parameters"))
+        }
+        // The preferences themselves (Display Print Size at 100% Zoom and Constrain Angle, both on the General page), so the
+        // status bar, the dialog and the saved preferences share one value.
+        "view.printSize" => {
+            let on = !app.session.prefs.display_print_size;
+            app.run("prefs.set", json!({"key": "displayPrintSize", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
+        "view.resetConstrainAngle" if app.session.prefs.constrain_angle == 0.0 => Ok(Value::Null),
+        "view.resetConstrainAngle" => app.run("prefs.set", json!({"key": "constrainAngle", "value": 0.0})).map(|_| {
+            crate::prefs_dialog::snapshot(app);
+            // The status bar's button leaves with the angle, so a live region tells a screen reader.
+            if let Some(ctx) = &app.ui_ctx {
+                announce(ctx, tl!("Constrain Angle set to 0°."), Politeness::Polite);
+            }
+            Value::Null
+        }),
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
@@ -862,6 +890,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(ctx) => {
                 let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
+                crate::panel_docking::note_tab(app);
                 crate::panel_docking::invalidate_visibility(app);
                 Ok(json!(hidden))
             }

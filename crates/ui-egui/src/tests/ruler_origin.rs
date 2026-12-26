@@ -8,55 +8,7 @@ use vectorcraft_engine::Session;
 
 use crate::{VectorcraftApp, canvas, chrome, panels};
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.ui.view.rulers = true;
-    app.ui.control_bar = true;
-    app
-}
-
-fn context() -> egui::Context {
-    crate::testing::ui_context()
-}
-
-/// One frame of `draw` with `events`: the texts it painted and where. The window is wide enough for the Control bar to
-/// keep its inline X/Y/W/H fields beside the align strip.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
-    let raw = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2200.0, 900.0))),
-        time: Some(ctx.input(|i| i.time) + 0.05),
-        events,
-        ..Default::default()
-    };
-    let out = crate::testing::part_frame(app, ctx, raw, draw);
-    crate::tests_labels::text_shapes(&out)
-        .into_iter()
-        .map(|(t, transform)| (t.galley.text().to_string(), transform * Rect::from_min_size(t.pos, t.galley.size())))
-        .collect()
-}
-
-/// How many fields show `v` points: painted as one run, or as its number with the unit as the next run on its row.
-fn shown(texts: &[(String, Rect)], v: f64) -> usize {
-    let whole = Unit::Points.format(v);
-    let Some((number, unit)) = whole.rsplit_once(' ') else { return texts.iter().filter(|(t, _)| *t == whole).count() };
-    let unit_next = |r: &Rect| {
-        texts
-            .iter()
-            .filter(|(_, u)| u.left() >= r.right() && (u.center().y - r.center().y).abs() < 4.0)
-            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()))
-            .is_some_and(|(t, _)| t == unit)
-    };
-    texts.iter().filter(|(t, r)| *t == whole || (t == number && unit_next(r))).count()
-}
-
-fn press(at: Pos2, pressed: bool) -> Event {
-    Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-fn key(key: Key) -> Event {
-    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
-}
+include!("../tests/support/tests/ruler_origin.rs");
 
 /// The middle of the rulers' corner. The view starts one strip thickness in from the corner of the canvas area, which
 /// is the screen's, so the corner's middle is half of the view's start.
@@ -203,66 +155,6 @@ fn ruler_origin_cancelled_drags_do_not_modify_either_document() {
 }
 
 #[test]
-fn ruler_origin_position_fields_show_relative_values_and_edit_absolute_positions() {
-    for draw in [panels::properties::show as fn(&mut VectorcraftApp, &mut Ui), panels::transform::show, chrome::control_bar] {
-        for (label, arrow) in [("X", (1.0, 0.0)), ("Y", (0.0, 1.0))] {
-            let mut app = app();
-            let id = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
-            app.run("document.setRulerOrigin", json!({"x": 120, "y": 50})).unwrap();
-            let ctx = context();
-            frame(&mut app, &ctx, vec![], draw);
-            let texts = frame(&mut app, &ctx, vec![], draw);
-            assert!(shown(&texts, 20.0) >= 2, "{texts:?}");
-            let label = texts.iter().find(|(t, _)| t == label).unwrap().1;
-            let at = pos2(label.right() + 40.0, label.center().y);
-            frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(at, true)], draw);
-            frame(&mut app, &ctx, vec![press(at, false)], draw);
-            frame(&mut app, &ctx, vec![key(Key::ArrowUp)], draw);
-            let bounds = app.session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
-            assert_eq!((bounds.x0, bounds.y0), (100.0 + arrow.0, 50.0 + arrow.1));
-            assert_eq!((bounds.width(), bounds.height()), (80.0, 40.0));
-            app.run("edit.undo", json!({})).unwrap();
-            assert_eq!(app.session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0, 100.0);
-        }
-    }
-}
-
-#[test]
-fn ruler_origin_artboard_fields_preserve_the_absolute_reference_point() {
-    for draw in [panels::properties::show as fn(&mut VectorcraftApp, &mut Ui), panels::transform::show] {
-        for label in ["X", "Y"] {
-            let mut app = app();
-            app.run("document.setRulerOrigin", json!({"x": 120, "y": 50})).unwrap();
-            app.select_tool("artboard");
-            let ctx = context();
-            frame(&mut app, &ctx, vec![], draw);
-            let texts = frame(&mut app, &ctx, vec![], draw);
-            let label_rect = texts.iter().find(|(t, _)| t == label).unwrap().1;
-            let at = pos2(label_rect.right() + 40.0, label_rect.center().y);
-            frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(at, true)], draw);
-            frame(&mut app, &ctx, vec![press(at, false)], draw);
-            frame(&mut app, &ctx, vec![key(Key::ArrowUp)], draw);
-            let ab = app.session.doc().unwrap().doc.artboards[0].rect;
-            assert_eq!((ab.x0, ab.y0), if label == "X" { (1.0, 0.0) } else { (0.0, 1.0) });
-            assert_eq!((ab.width(), ab.height()), (400.0, 300.0));
-        }
-    }
-}
-
-// View › Rulers › Change to Global / Artboard Rulers (public documentation:
-// https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/about-rulers.html):
-// artboard rulers, a new document's, count from the active artboard's top-left corner; global
-// rulers from one zero point for the whole document.
-
-/// A document with a second artboard at (700, -250) and a rectangle on it at (720, -230).
-fn two_boards() -> (VectorcraftApp, NodeId) {
-    let mut app = app();
-    app.run("artboard.new", json!({"x": 700, "y": -250, "width": 200, "height": 150})).unwrap();
-    let id = NodeId(app.run("shape.rectangle", json!({"x": 720, "y": -230, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
-    (app, id)
-}
-
-#[test]
 fn artboard_rulers_position_fields_count_from_the_active_artboard() {
     for draw in [panels::properties::show as fn(&mut VectorcraftApp, &mut Ui), panels::transform::show, chrome::control_bar] {
         let (mut app, id) = two_boards();
@@ -314,35 +206,4 @@ fn ruler_origin_drag_with_artboard_rulers_sets_the_active_artboards_origin() {
     assert!(app.ruler_origin().distance(goal) < 1e-4);
     app.view_mut().unwrap().artboard = 0;
     assert_eq!(app.ruler_origin(), Point::ZERO);
-}
-
-#[test]
-fn change_to_global_rulers_menu_item_toggles_and_names_the_other_mode() {
-    let (mut app, _) = two_boards();
-    assert_eq!(crate::menus::dynamic_label(&app, "view.globalRulers", "Change to Global Rulers"), "Change to Global Rulers");
-    app.run("view.globalRulers", json!({})).unwrap();
-    assert_eq!(app.session.doc().unwrap().doc.rulers, vectorcraft_doc::RulerMode::Global);
-    assert_eq!(crate::menus::dynamic_label(&app, "view.globalRulers", "Change to Global Rulers"), "Change to Artboard Rulers");
-    app.run("view.globalRulers", json!({})).unwrap();
-    assert_eq!(app.session.doc().unwrap().doc.rulers, vectorcraft_doc::RulerMode::Artboard);
-}
-
-/// #2849: View › Rulers › Show Video Rulers shows the rulers in video pixels (what they read is
-/// `canvas::rulers::tests`). The item then reads Hide Video Rulers, which puts the rulers back in
-/// points from the ruler origin, and hiding the rulers names the item Show Video Rulers again.
-#[test]
-fn show_video_rulers_command_state_follows_the_rulers() {
-    let (mut app, _) = two_boards();
-    app.ui.view.rulers = false;
-    let label = |app: &VectorcraftApp| crate::menus::dynamic_label(app, "view.videoRulers", "Show Video Rulers");
-    assert_eq!(label(&app), "Show Video Rulers");
-    assert_eq!(app.run("view.videoRulers", json!({})).unwrap(), json!(true));
-    assert!(app.ui.view.rulers && app.ui.view.video_rulers, "the rulers show");
-    assert_eq!(label(&app), "Hide Video Rulers");
-    assert_eq!(app.run("view.videoRulers", json!({})).unwrap(), json!(false));
-    assert!(app.ui.view.rulers && !app.ui.view.video_rulers, "the rulers stay");
-    assert_eq!(label(&app), "Show Video Rulers");
-    app.run("view.videoRulers", json!({})).unwrap();
-    app.run("view.rulers", json!({})).unwrap();
-    assert_eq!(label(&app), "Show Video Rulers", "hidden with Show Rulers, the item offers to show them again");
 }

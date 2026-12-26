@@ -1395,7 +1395,7 @@ fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
 /// through `sel.objects`.
 /// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
 /// leaving it selected.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
+pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }

@@ -164,7 +164,7 @@ pub(crate) fn prepare_noting(
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
     if let Some(flat) = &mut flat {
-        vectorcraft_pdf::separate_flattened_images(flat, &printed, set);
+        vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
     }
     output.images_flattened = format.level().is_some() && images_flattened(&printed, &o, &notes);
     let spots_in_process = notes.spots;

@@ -14,7 +14,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             let env = Env::of(ui);
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
@@ -190,42 +190,6 @@ fn the_crosshairs_lines_cover_whole_pixels_at_every_display_scale() {
         assert!((0..hy).any(|y| ink(hx, y)) && (hy + 1..h).any(|y| ink(hx, y)), "{scale}: visible vertical arms");
         assert!(!partly(&image), "{scale}: a line covers part of a pixel");
     }
-}
-
-/// One tool switches between these looks as the pointer moves (the Curvature pen over an anchor, the
-/// Selection arrow over a corner handle, the Hand while it pans, a tool that has nothing to act on, the
-/// type tools). The app draws all of them at its own cursor size, so none comes from the desktop's
-/// cursor theme at another size; only the window-wide wait pointer of a long operation does.
-#[test]
-fn a_tools_move_resize_grab_and_not_allowed_cursors_are_drawn_like_its_own() {
-    use craft::ui::primitives::{painted_image, register_app_icons};
-    use craft::ui::runtime::env::Env;
-    crate::icons::register();
-    register_app_icons(&CURSOR_ICONS);
-    let pairs = [
-        (Cursor::Curvature, Cursor::Move),
-        (Cursor::Arrow, Cursor::ResizeNwSe),
-        (Cursor::Arrow, Cursor::ResizeH),
-        (Cursor::Hand, Cursor::HandGrab),
-        (Cursor::Smooth, Cursor::NotAllowed),
-        (Cursor::TypeArea, Cursor::Text),
-        (Cursor::TypeArea, Cursor::TypeVertical),
-    ];
-    crate::testing::ui_context()
-        .run_ui(Default::default(), |ui| {
-            let env = Env::of(ui);
-            for (own, other) in pairs {
-                for c in [own, other] {
-                    let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} beside {own:?} comes from the desktop's cursor theme") };
-                    let (one, two) = (painted_image(&env, &painted, 1.0), painted_image(&env, &painted, 2.0));
-                    let (Some(one), Some(two)) = (one, two) else { panic!("{c:?} has no image") };
-                    assert!(two.size[0] > one.size[0] && two.size[1] > one.size[1], "{c:?} grows with the cursor scale");
-                }
-            }
-        })
-        .textures_delta
-        .clear();
-    assert!(matches!(tool_cursor(Cursor::Busy), cb::Cursor::System(_)), "the wait pointer stays the system's");
 }
 
 /// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
@@ -442,7 +406,7 @@ fn a_tools_states_keep_its_point_and_change_its_badge() {
 fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
-    for c in GLYPHS {
+    for &c in GLYPHS {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
@@ -563,7 +527,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
                 if matches!(painted, PaintedCursor::Badged { .. }) {
                     continue;

@@ -60,6 +60,11 @@ pub fn symbols_note() -> String {
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
 /// ([`crate::source_icc::watch_inks`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
+    // The memory a test leaves for images on this thread is left on that one too.
+    #[cfg(any(test, feature = "image-room"))]
+    let room = crate::cmyk::image_room();
+    #[cfg(any(test, feature = "image-room"))]
+    let f = move || crate::cmyk::with_image_room(room, &f);
     #[cfg(not(target_arch = "wasm32"))]
     {
         use crate::source_icc::Handed;

@@ -1900,6 +1900,10 @@ fn an_envelope_around_an_instance_counts_as_its_own_shape_in_perspective() {
         let own_box = |s: &Session| node(s, envelope).geometric_bounds().unwrap();
         assert_same_box(own_box(&s), PLACED, symbol);
         s.execute("perspective.attach", &json!({"ids": [envelope.0], "plane": "right"})).unwrap();
+        let before = own_box(&s);
+        s.execute("perspective.move", &json!({"ids": [envelope.0], "from": [500, 380], "to": [505, 380]})).unwrap();
+        assert_ne!(own_box(&s), before, "{symbol} moves");
+        assert_eq!(attached(&s, envelope), Some((Plane::Right, 0.0)), "{symbol}");
         let g = grid(&s);
         let center = |s: &Session| g.to_plane(Plane::Right, own_box(s).center()).unwrap();
         let (before, size) = (center(&s), own_box(&s).size());

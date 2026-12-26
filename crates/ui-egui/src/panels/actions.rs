@@ -127,7 +127,10 @@ impl ActionsHost for ActionHost {
             STOP_STEP => crate::i18n::fmt(tl!("Stop: {message}"), &[("message", first_line("message"))]),
             SELECT_PATH_STEP => tl!("Select Path").to_string(),
             SELECT_OBJECT_STEP => crate::i18n::fmt(tl!("Select Object: {note}"), &[("note", first_line("note"))]),
-            id => vectorcraft_engine::find_command(id).map_or_else(|| id.to_string(), |c| crate::i18n::t_id(id, c.label).to_string()),
+            id => vectorcraft_engine::find_command(id)
+                .map(|c| crate::i18n::t_id(id, c.label).to_string())
+                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), id, &step.params))
+                .unwrap_or_else(|| id.to_string()),
         }
     }
 
@@ -536,8 +539,8 @@ mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{ActionSelection, BUTTON_MODE, START_RECORDING, STOP_RECORDING, flip, restore, show, tests_support};
-    use crate::{UiState, VectorcraftApp};
+    use super::{ActionSelection, flip, restore, show, tests_support};
+    use crate::VectorcraftApp;
 
     const ORIGINAL: [[bool; 3]; 3] = [[true, false, true], [false, true, true], [true, false, false]];
 
@@ -728,28 +731,5 @@ mod tests {
         assert_eq!(includes(&app), moved, "Escape leaves the reordered steps and their flags intact");
         assert_eq!(app.borrow().ui.actions.action(0).unwrap().steps[2].command, "First step");
         fixture.release_at(to);
-    }
-
-    #[test]
-    fn button_mode_switches_the_view_and_is_kept_with_the_preferences() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        assert!(!app.ui.actions_panel.settings.button_mode);
-        assert_eq!(app.run(BUTTON_MODE, json!({})).unwrap(), json!({"enabled": true}));
-        assert!(app.ui.actions_panel.settings.button_mode);
-        // The saved key stays a bool, as earlier versions wrote it.
-        let saved = serde_json::to_value(&app.ui).unwrap();
-        assert_eq!(saved["action_button_mode"], json!(true));
-        let read: UiState = serde_json::from_value(saved.clone()).unwrap();
-        assert!(read.actions_panel.settings.button_mode);
-        // Preferences saved before the key existed read as off.
-        let mut older = saved;
-        older.as_object_mut().unwrap().remove("action_button_mode");
-        assert!(!serde_json::from_value::<UiState>(older).unwrap().actions_panel.settings.button_mode);
-        // Turning it on is refused while an action records, and the view stays.
-        app.run(BUTTON_MODE, json!({"enabled": false})).unwrap();
-        app.run(START_RECORDING, json!({})).unwrap();
-        assert!(app.run(BUTTON_MODE, json!({"enabled": true})).is_err());
-        assert!(!app.ui.actions_panel.settings.button_mode);
-        app.run(STOP_RECORDING, json!({})).unwrap();
     }
 }

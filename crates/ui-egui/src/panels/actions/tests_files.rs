@@ -53,67 +53,6 @@ fn browser_picks_load_and_replace_action_sets_without_a_file_reader() {
     }
 }
 
-/// Each built-in action plays on a selection it applies to (text for Outline Text, two
-/// overlapping rectangles otherwise) and edits the drawing, so its commands and their
-/// parameters are ones the engine accepts.
-#[test]
-fn built_in_actions_play_and_edit_the_drawing() {
-    for (idx, a) in default_sets().actions.iter().enumerate() {
-        let mut app = new_app();
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let ids: Vec<Value> = if a.steps.iter().any(|s| s.command.starts_with("type.")) {
-            vec![app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab"})).unwrap()["id"].clone()]
-        } else {
-            [10, 30].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone()).collect()
-        };
-        app.run("select.set", json!({ "ids": ids })).unwrap();
-        app.ui.actions = default_list();
-        let before = undo_steps(&app);
-        play(&mut app, 0, idx).unwrap_or_else(|e| panic!("{}: {e}", a.name));
-        assert!(undo_steps(&app) > before, "{} edits the drawing", a.name);
-    }
-}
-
-/// The built-in Delete Unused Panel Items deletes the unused swatches, brushes, symbols and graphic
-/// styles in one undo step, and played again records none.
-#[test]
-fn the_built_in_delete_unused_is_one_undo_step() {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.ui.actions = default_list();
-    let idx = default_sets().actions.iter().position(|a| a.name == "Delete Unused Panel Items").unwrap();
-    let has_orange = |app: &VectorcraftApp| app.session.doc().unwrap().doc.swatches_iter().any(|w| w.name == "Orange");
-    assert!(has_orange(&app));
-    let before = undo_steps(&app);
-    play(&mut app, 0, idx).unwrap();
-    assert!(!has_orange(&app));
-    assert_eq!(undo_steps(&app), before + 1);
-    play(&mut app, 0, idx).unwrap();
-    assert_eq!(undo_steps(&app), before + 1, "nothing unused is left");
-}
-
-/// The built-in Reflect Horizontal reflects a rotated object across its bounding box's own axis,
-/// as the Reflect dialog does, so the box keeps its angle; a saved step without a basis, recorded
-/// before Reflect followed the box, still reflects across the page's axis.
-#[test]
-fn the_built_in_reflect_follows_the_turned_box() {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id =
-        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap());
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    app.run("object.rotate", json!({"angle": 30})).unwrap();
-    let angle = |app: &VectorcraftApp| app.session.active().unwrap().doc.bbox_angle(&[id]);
-    let reflect = default_sets().actions.iter().position(|a| a.name == "Reflect Horizontal").unwrap();
-    app.ui.actions = default_list();
-    play(&mut app, 0, reflect).unwrap();
-    assert!((angle(&app) - 30.0).abs() < 1e-6, "{}", angle(&app));
-    app.ui.actions = ActionList::new();
-    push_set(&mut app, "Old", vec![action("Reflect", &[("object.reflect", json!({"axis": "vertical"}))])]);
-    play(&mut app, 0, 0).unwrap();
-    assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
-}
-
 /// A set file saved by an older version, whose step gives an optional switch as null, still plays:
 /// the null reads as the key left out. Run live, the same params are refused.
 #[test]
@@ -1093,6 +1032,42 @@ fn a_saved_view_step_survives_as_version_6() {
     let nested = json!({"commands": [{"command": "view.outline", "params": {}}]});
     let set = [action("A", &[("command.batch", nested)])];
     assert_eq!(serde_json::from_str::<Value>(&files::write_set("Nested", &set)).unwrap()["version"], json!(6), "a step in a recorded batch counts");
+}
+
+/// An action set with a Window menu step saves as version 12, excluded, in a recorded batch or next to
+/// a step that shows its dialog too, and loads back with the step and no unknown command; one whose Window menu step has params that
+/// are not an object is not an action set file.
+#[test]
+fn a_saved_window_step_survives_as_version_12() {
+    let layers = json!({"panel": "layers", "toggle": true});
+    let mut excluded = action("Excluded", &[("window.panel", layers.clone())]);
+    excluded.disabled.insert(0);
+    let nested = action("Nested", &[("command.batch", json!({"commands": [{"command": "window.workspace", "params": {"name": "Painting"}}]}))]);
+    let mut asks = action("Asks", &[("object.move", json!({"dx": 1, "dy": 0})), ("window.panel", layers.clone())]);
+    asks.dialogs.insert(0);
+    let plain = action("Plain", &[("window.panel", layers), ("view.outline", json!({}))]);
+    for a in [plain, excluded, nested, asks] {
+        let saved = files::write_set("Windows", std::slice::from_ref(&a));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], json!(12), "older builds must refuse the step: {}", a.name);
+        let (_, loaded) = files::read_set(&saved, "Test").unwrap();
+        assert_eq!((&loaded[0].steps, &loaded[0].disabled, &loaded[0].dialogs), (&a.steps, &a.disabled, &a.dialogs), "{}", a.name);
+        let r = new_app().run(LOAD_SET, json!({"data": saved})).unwrap();
+        assert!(r.get("unknownCommands").is_none(), "{r}");
+    }
+    // A file saved before Window menu commands were steps can hold one with no params.
+    let old = json!({"format": "vcactions", "version": 1, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "window.control"}]}]});
+    let mut app = new_app();
+    app.run("file.new", json!({})).unwrap();
+    let set = app.run(LOAD_SET, json!({"data": old.to_string()})).unwrap()["set"].as_u64().unwrap() as usize;
+    let shown = app.ui.control_bar;
+    play(&mut app, set, 0).unwrap();
+    assert_eq!(app.ui.control_bar, !shown, "the step plays as the item runs");
+    files::read_set(&set_file(&app, set), "Test").expect("and the set loads again after a save");
+    for params in [json!(5), json!(["layers"])] {
+        let steps = json!([{"command": "window.panel", "params": params}]);
+        let bad = json!({"format": "vcactions", "version": 12, "name": "Bad", "actions": [{"name": "A", "steps": steps}]});
+        assert_eq!(files::read_set(&bad.to_string(), "Test").unwrap_err(), "not an action set file", "{steps}");
+    }
 }
 
 #[test]

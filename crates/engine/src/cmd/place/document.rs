@@ -208,8 +208,9 @@ fn loaded_art(
     if let Some(base) = base
         && let Some(_reading) = Reading::enter(bytes)
     {
-        super::super::links::resolve(&mut l.doc, base, false, false);
+        let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
+        l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
@@ -480,7 +481,7 @@ fn read_source(
             let (doc, art) = doc.read_with_open_fills_hidden(art);
             Ok((doc, art, a.frame, a.warnings, a.editing_data))
         });
-        let (doc, art, frame, warnings, editing_data) = art?;
+        let (doc, art, frame, mut warnings, editing_data) = art?;
         let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
         let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
         let shown = PlacedDocument {
@@ -497,7 +498,14 @@ fn read_source(
         // Drawing it needn't read it again. The preview shows what drawing it does.
         vectorcraft_doc::cancel::check()?;
         let read = vectorcraft_doc::placed_document::prime_with_inks(&shown, blob.bytes.clone(), inks, (doc, art, frame));
+        let failed = vectorcraft_render::decode_failures();
         blob.proxy = preview(&read.doc, &read.art, frame).map(Arc::new);
+        // A preview without a CMYK image, for want of memory for its inks, isn't kept: it would stand
+        // in for the file. The file isn't remembered then either, so the next read makes its preview.
+        if vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() {
+            blob.proxy = None;
+            warnings.push(NO_PREVIEW_INKS.into());
+        }
         vectorcraft_doc::cancel::check()?;
         Ok((Source { blob, key, page_box, frame, warnings, color_mode, editing_data }, unread))
     });
@@ -507,7 +515,10 @@ fn read_source(
     let (s, unread) = read?;
     // When a file that this one links to can't be read any more, the read that shows it stays
     // remembered.
-    if !confined && kept_unread.is_none_or(|kept| unread <= kept) {
+    // A file with a placed file read without a preview isn't remembered either: the warning would
+    // come back with every later read, when there is memory again.
+    let lacks_preview = s.warnings.iter().any(|w| says_no_preview(w));
+    if !confined && !lacks_preview && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
         m.retain(|m| !m.is_of(&s.key, path, &scope));
@@ -517,6 +528,16 @@ fn read_source(
         m.push(Remembered { path: path.map(str::to_string), scope, inks, unread, source: s.clone() });
     }
     Ok(s)
+}
+
+/// The warning for a placed file read without making a preview of it ([`read_source`]). The document
+/// may hold one from an earlier read, which it keeps ([`store`]).
+pub(crate) const NO_PREVIEW_INKS: &str = "no preview of the placed file was made: there isn't enough memory for the inks of a CMYK image in it";
+
+/// Whether `warning` is [`NO_PREVIEW_INKS`], of the file read itself or, after its file's name, of a
+/// file placed in it.
+pub(crate) fn says_no_preview(warning: &str) -> bool {
+    warning.strip_suffix(NO_PREVIEW_INKS).is_some_and(|name| name.is_empty() || name.ends_with(": "))
 }
 
 /// The most files remembered.
@@ -599,9 +620,13 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
     }
 }
 
-/// `s` stored in `d` (objects showing the same thing share one blob).
+/// `s` stored in `d` (objects showing the same thing share one blob). A file stored without a
+/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has.
 pub(crate) fn store(d: &mut Document, s: &Source) {
-    d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    let blob = d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    if blob.proxy.is_none() {
+        blob.proxy.clone_from(&s.blob.proxy);
+    }
 }
 
 /// A new placed document of `d` showing `s` at 100%, where its art lies in the file.

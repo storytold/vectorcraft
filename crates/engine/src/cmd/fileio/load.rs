@@ -3272,6 +3272,9 @@ fn open_loaded(
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
+    // The linked files are whole: what is said of them is no loss of this file's content.
+    warnings.extend(links.warnings.iter().cloned());
+    // A template opens as a new untitled document.
     if template {
         doc.template = false;
         doc.title = s.next_untitled();

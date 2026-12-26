@@ -4,11 +4,7 @@ use super::*;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    app
-}
+include!("../../tests/support/canvas/marks/tests.rs");
 
 /// An upright view of 800 × 600 points on the document's middle at zoom 1.
 fn view() -> CanvasView {
@@ -755,18 +751,6 @@ fn a_plug_in_change_lays_the_slices_out_again() {
     assert!(!Arc::ptr_eq(&before, &after));
     // The part of the key that counts the plug-ins, not the placed files read meanwhile.
     assert_ne!(inputs_before, inputs(&app));
-}
-
-/// The menu item runs the engine's toggle, and its label follows it.
-#[test]
-fn the_missing_links_menu_item_uses_the_engine_toggle() {
-    let mut app = app();
-    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Show Missing Links");
-    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
-    assert!(app.session.active().unwrap().show_missing_links);
-    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Hide Missing Links");
-    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
-    assert!(!app.session.active().unwrap().show_missing_links);
 }
 
 #[test]

@@ -82,6 +82,9 @@ pub(crate) struct Exporter<'a> {
     /// While art that shows nothing is drawn ([`Exporter::with_unseen`]), the art of the opacity masks
     /// in it included: what of it is left out changes nothing in the picture.
     unseen_art: bool,
+    /// Whether a CMYK image of the page's own art ([`Exporter::on_page`]) was left out, or written
+    /// in RGB or without its spot plates, because there isn't enough memory for its inks.
+    pub(crate) lacks_inks: bool,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
     /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
     shared_masks: nodes::SharedMasks,

@@ -11,9 +11,10 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
-use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
     TextRun,
@@ -189,6 +190,9 @@ enum ImageKey {
     Glyph(String),
 }
 
+/// The pixels [`Scene::encode_inks`] takes, with their width and height.
+type InkSamples = (Vec<u8>, u32, u32);
+
 /// What the walk wrote: definitions for the setup, the page, the spot colours it uses (name and
 /// CMYK equivalent) and the warnings.
 pub(crate) struct Page {
@@ -203,6 +207,9 @@ pub(crate) struct Page {
     pub has_image_arrays: bool,
     /// The glyphs shown through the print job's fonts ([`Scene::with_fonts`]).
     pub fonts: UsedGlyphs,
+    /// There wasn't enough memory for the inks of an image, and the art stops before it
+    /// ([`Scene::in_rip`]).
+    pub no_plate_memory: bool,
 }
 
 /// The colour spaces process colours are written in.
@@ -442,9 +449,10 @@ pub(crate) struct Scene<'a> {
     separates_cmyk_images: bool,
     /// The ink amounts of the CMYK images ([`Self::cmyk_samples`]), made for the first one.
     cmyk_images: OnceCell<CmykImages>,
-    /// The job was canceled while the plates of an image were read: nothing more is drawn, and
-    /// [`crate::print::print`] discards the page.
-    canceled: bool,
+    /// Why the plates or the ink amounts of an image weren't read: the job was canceled, or there
+    /// wasn't enough memory for them. Nothing more is drawn, and [`crate::print::print`] discards
+    /// the page.
+    stopped: Option<PlatesStopped>,
     /// The gradient being painted overprints on a plate, or in one ink of a page that the output
     /// device separates: where it is paper white it puts none of the plate's ink down, and the
     /// plate below it is left as it is ([`Self::inked_spans`]).
@@ -508,7 +516,7 @@ impl<'a> Scene<'a> {
             in_rip: false,
             separates_cmyk_images: false,
             cmyk_images: OnceCell::new(),
-            canceled: false,
+            stopped: None,
             keep_below: false,
             process_rgb_mixes: false,
             overprinting: false,
@@ -635,7 +643,8 @@ impl<'a> Scene<'a> {
         }
         let custom = self.spots.iter().filter(|s| s.name != vectorcraft_color::swatch::REGISTRATION).map(|s| (s.colorant.clone(), s.cmyk)).collect();
         let spots = self.spots.into_iter().map(|s| s.name).collect();
-        Page { setup: self.setup, body: self.body, custom, spots, warnings: self.warnings, has_image_arrays, fonts: self.used }
+        let no_plate_memory = self.stopped == Some(PlatesStopped::TooLarge);
+        Page { setup: self.setup, body: self.body, custom, spots, warnings: self.warnings, has_image_arrays, fonts: self.used, no_plate_memory }
     }
 
     fn warn(&mut self, w: &str) {
@@ -868,7 +877,7 @@ impl<'a> Scene<'a> {
     // ---------- objects ----------
 
     fn node(&mut self, n: &Node, force: bool) {
-        if self.canceled || (!force && !n.visible) {
+        if self.stopped.is_some() || (!force && !n.visible) {
             return;
         }
         // An object at opacity 0 draws nothing; EPS has no opacity, so writing it would paint it.
@@ -2777,9 +2786,14 @@ impl<'a> Scene<'a> {
                 let spotted = blob.is_some_and(|b| self.has_spot_ink(b));
                 // A plain page writes the plates apart only where it can keep a spot ink.
                 let apart = |_: &&ImageBlob| self.in_rip || (self.cmyk && self.o.level == Level::Three && spotted);
-                let Ok(plates) = blob.filter(apart).map_or(Ok(None), ImageBlob::separated_cancellable) else {
-                    self.canceled = true;
-                    return;
+                let plates = match blob.filter(apart).map_or(Ok(None), ImageBlob::separated_cancellable) {
+                    Ok(plates) => plates,
+                    // A plain page draws the image's composite instead, and says so below.
+                    Err(PlatesStopped::TooLarge) if !self.in_rip => None,
+                    Err(stopped) => {
+                        self.stopped = Some(stopped);
+                        return;
+                    }
                 };
                 let spot_code = plates.as_ref().and_then(|p| self.encode_spot_plates(p));
                 let lost_spots = match &plates {
@@ -2791,7 +2805,17 @@ impl<'a> Scene<'a> {
                     self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
                 }
                 let plates = plates.filter(|_| self.in_rip && spot_code.is_none());
-                let inks = if plates.is_none() && spot_code.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
+                let own_inks = blob.filter(|_| plates.is_none() && spot_code.is_none());
+                let inks = match own_inks.map_or(Ok(None), |b| self.cmyk_samples(b)) {
+                    Ok(inks) => inks,
+                    // Only a page that the output device separates needs the amounts:
+                    // [`Self::decode_image`] reads the image on others, or reports it.
+                    Err(TooLarge) if !self.in_rip => None,
+                    Err(TooLarge) => {
+                        self.stopped = Some(PlatesStopped::TooLarge);
+                        return;
+                    }
+                };
                 let code = match (plates, inks) {
                     _ if spot_code.is_some() => spot_code,
                     (Some(plates), _) => self.encode_plates(&plates),
@@ -2820,19 +2844,20 @@ impl<'a> Scene<'a> {
     /// CMYK image `blob` in CMYK output, as the pixels of [`Self::encode_inks`] with their width and
     /// height: as screen colors, its inks would be separated again, black into all four. `None` in
     /// RGB output, and for images that hold no ink amounts or are too large, which
-    /// [`Self::decode_image`] reads or reports.
-    fn cmyk_samples(&mut self, blob: &ImageBlob) -> Option<(Vec<u8>, u32, u32)> {
-        let (w, h) = if self.cmyk { blob.header_size()? } else { return None };
+    /// [`Self::decode_image`] reads or reports; an error when there isn't enough memory for the
+    /// amounts.
+    fn cmyk_samples(&mut self, blob: &ImageBlob) -> Result<Option<InkSamples>, TooLarge> {
+        let Some((w, h)) = self.cmyk.then(|| blob.header_size()).flatten() else { return Ok(None) };
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-            return None;
+            return Ok(None);
         }
         let images = self.cmyk_images.get_or_init(|| CmykImages::new(self.cms.clone(), self.cms.settings().intent, self.separates_cmyk_images));
-        let (inks, warning) = images.read(blob)?;
+        let Some((inks, warning)) = images.read(blob)? else { return Ok(None) };
         if let Some(w) = warning {
             self.warn(w);
         }
         let samples = inks.data.as_chunks::<4>().0.iter().flat_map(|[c, m, y, k]| [*c, *m, *y, *k, 255]).collect();
-        Some((samples, inks.width, inks.height))
+        Ok(Some((samples, inks.width, inks.height)))
     }
 
     /// Whether image `blob` lists a plate for a spot swatch of the document. When its plates can't be

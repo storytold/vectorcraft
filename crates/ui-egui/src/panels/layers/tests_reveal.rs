@@ -3,7 +3,6 @@
 
 use craft::behavior::{EditEvent, Mixed, SelectionChange};
 use craft::keymap::{CommandRef, Mods};
-use craft::layers::ui::filter::FilterObject;
 use craft::layers::ui::panel::{LayerColumn, LayerDrop, LayerMove, LayerPosition, LayerSelect, LayersEvent};
 use craft::layers::ui::tree::{LayerRowKey, LayerTree};
 use craft::ui::contract::ReorderMove;
@@ -16,47 +15,12 @@ use vectorcraft_engine::{LayersReveal, Session};
 use super::tests::{listed_ids, nested, rows_of, two_rects, undo_len};
 use super::*;
 
-/// One pass of the panel in a 300 × 800 window, one second after the previous one.
-fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    pass_then(app, ctx, |_| ());
-}
-
-/// [`pass`], then `read` at the end of the pass: what it returns. A frame may run more than one pass; the last one's
-/// reading counts.
-fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl Fn(&egui::Context) -> T) -> T {
-    let time = ctx.input(|i| i.time) + 1.0;
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 800.0));
-    let mut got = None;
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
-        show(app, ui);
-        got = Some(read(ui.ctx()));
-    });
-    out.textures_delta.clear();
-    got.expect("the pass ran")
-}
+include!("../../tests/support/panels/layers/tests_reveal.rs");
 
 /// The uploads of document `uid`'s Layers thumbnails in one [`pass`]. The store counts the uploads of the frame that
 /// runs, so they are read at the end of the pass, before the next frame starts.
 fn pass_uploads(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64) -> usize {
     pass_then(app, ctx, |ctx| stored(ctx, uid).1)
-}
-
-/// The active document's pending reveal request.
-fn reveal_of(app: &VectorcraftApp) -> Option<LayersReveal> {
-    app.session.active().and_then(|st| st.layers_reveal)
-}
-
-/// The panel options of the app.
-fn options(app: &mut VectorcraftApp) -> &mut PanelOptions {
-    &mut app.ui.layers_panel
-}
-
-fn is_open(app: &VectorcraftApp, id: NodeId) -> bool {
-    app.session.active().is_some_and(|st| st.layers_open.contains(id))
-}
-
-fn parent(app: &VectorcraftApp, id: NodeId) -> Option<NodeId> {
-    app.session.active().and_then(|st| st.doc.parent_of(id))
 }
 
 fn node_count(app: &VectorcraftApp) -> usize {
@@ -707,45 +671,6 @@ fn a_repeated_locate_reveals_the_row_it_already_highlighted() {
     assert_eq!(rows_of(&app), vec![b]);
 }
 
-/// A layer of `n` groups of one path each, with only the layer open, as a document opens → (app, layer, the paths in
-/// stacking order, so the first is in the bottom row). The path in group `i` is named `Path {i}`.
-fn groups_of_one(n: usize) -> (VectorcraftApp, NodeId, Vec<NodeId>) {
-    use craft_geom::{Rect, shapes};
-    use vectorcraft_doc::Appearance;
-    let mut d = Document::new(1000.0, 1000.0);
-    let mut groups = vec![];
-    let mut paths = vec![];
-    for i in 0..n {
-        let r = Rect::new(0.0, i as f64, 1.0, i as f64 + 1.0);
-        let mut path = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default());
-        path.name = Some(format!("Path {i}"));
-        paths.push(path.id);
-        groups.push(Arc::new(Node::group(d.alloc_id(), vec![Arc::new(path)])));
-    }
-    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = groups;
-    let layer = d.layers[0].id;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.add_document(d, None);
-    (app, layer, paths)
-}
-
-/// Without Locate Selected Objects (the default), an object selected outside the panel leaves the open rows as they
-/// were; the request is taken and ignored. (The scroll offset is the framework panel's.)
-#[test]
-fn without_the_option_a_selection_leaves_the_rows_and_the_scroll_as_they_were() {
-    let (mut app, layer, paths) = groups_of_one(500);
-    let ctx = crate::testing::ui_context();
-    pass(&mut app, &ctx);
-    app.session.execute("select.set", &json!({"ids": [paths[0].0]})).unwrap();
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(paths[0])));
-    for _ in 0..2 {
-        pass(&mut app, &ctx);
-    }
-    assert_eq!(reveal_of(&app), None, "the pass took the request");
-    let group = parent(&app, paths[0]).unwrap();
-    assert!(is_open(&app, layer) && !is_open(&app, group));
-}
-
 /// With Locate Selected Objects on, an object selected outside the panel is located as Locate Object locates it: the
 /// layer and the group around it open. The highlighted row stays as it was.
 #[test]
@@ -885,25 +810,6 @@ fn with_the_option_a_selection_made_during_a_drag_is_located_when_it_ends() {
     assert_eq!(listed_ids(&app).len(), 7, "Sub and the group open on the copy's row");
 }
 
-/// With Locate Selected Objects on, art selected outside the panel in another layer is located as the art, not as its
-/// active layer. (The scroll offset is the framework panel's.)
-#[test]
-fn with_the_option_the_located_object_is_revealed_instead_of_its_active_layer() {
-    let (mut app, layer, paths) = groups_of_one(500);
-    options(&mut app).locate_selected = true;
-    app.session.execute("layer.new", &json!({})).unwrap();
-    assert_ne!(app.session.active().unwrap().current_layer(), Some(layer));
-    let ctx = crate::testing::ui_context();
-    pass(&mut app, &ctx);
-    app.session.execute("select.set", &json!({"ids": [paths[0].0]})).unwrap();
-    assert_eq!(app.session.active().unwrap().current_layer(), Some(layer), "the path's layer is the active one");
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(paths[0])), "the art, not the layer");
-    for _ in 0..4 {
-        pass(&mut app, &ctx);
-    }
-    assert!(is_open(&app, parent(&app, paths[0]).unwrap()), "the group opens");
-}
-
 /// With Locate Selected Objects and Show Layers Only on, art selected outside the panel has no row, so the request
 /// is for the layer that the selection makes the active one.
 #[test]
@@ -928,37 +834,6 @@ fn with_the_option_and_show_layers_only_the_active_layer_is_revealed() {
     assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(NodeId(bottom))));
     assert_eq!(reveal_for(&mut app), Some(bottom_layer), "the panel reveals the active layer");
     assert_eq!(reveal_of(&app), None, "the panel took the request");
-}
-
-/// With Locate Selected Objects on, art selected outside the panel that Show Layers Only or the filter leaves without a
-/// row opens nothing, so its group stays closed once the panel lists every row again. Art the filter keeps has its
-/// group opened.
-#[test]
-fn with_the_option_art_the_panel_does_not_list_opens_nothing() {
-    let (mut app, _, paths) = groups_of_one(500);
-    options(&mut app).locate_selected = true;
-    let ctx = crate::testing::ui_context();
-    let open = |app: &VectorcraftApp, i: usize| is_open(app, parent(app, paths[i]).unwrap());
-    let locate = |app: &mut VectorcraftApp, i: usize| {
-        app.session.execute("select.set", &json!({"ids": [paths[i].0]})).unwrap();
-        for _ in 0..4 {
-            pass(app, &ctx);
-        }
-    };
-    pass(&mut app, &ctx);
-    options(&mut app).layers_only = true;
-    locate(&mut app, 0);
-    options(&mut app).layers_only = false;
-    pass(&mut app, &ctx);
-    assert!(!open(&app, 0), "Show Layers Only: the group stays closed");
-    // The panel's filter, of the one type it offers (Objects).
-    app.ui.layers_ui.filter = LayersUi::default().filter;
-    app.ui.layers_ui.filter.objects = vec![FilterObject::Text];
-    locate(&mut app, 1);
-    assert!(!open(&app, 1), "a filter that leaves the path out: the group stays closed");
-    app.ui.layers_ui.filter.objects = vec![FilterObject::Paths];
-    locate(&mut app, 2);
-    assert!(open(&app, 2), "a filter that keeps the path: the group opens");
 }
 
 /// Selecting art on the canvas makes its layer the active one and asks to reveal it, but not while a row is

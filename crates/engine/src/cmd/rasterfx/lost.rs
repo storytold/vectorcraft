@@ -52,8 +52,18 @@ impl LostImages {
     /// pieces that the flattening cannot attribute to an object of `art`.
     fn no_room(&self, art: &Document, images: &[PrintedImage], objects: &HashSet<NodeId>) -> bool {
         // An object that lost only unreadable images doesn't need the search through the images.
-        let mut no_room = self.written(art, objects).filter(|lost| lost.any_no_room());
-        no_room.any(|lost| {
+        self.written_loss(art, images, objects, DecodeFailures::any_no_room)
+    }
+
+    /// Whether [`Self::no_room`] holds for a raster effect that lost an image for want of memory for
+    /// its inks or plates.
+    pub fn no_inks(&self, art: &Document, images: &[PrintedImage], objects: &HashSet<NodeId>) -> bool {
+        self.written_loss(art, images, objects, DecodeFailures::no_memory_for_inks)
+    }
+
+    /// [`Self::no_room`], for the objects whose failures `counts` takes.
+    fn written_loss(&self, art: &Document, images: &[PrintedImage], objects: &HashSet<NodeId>, counts: fn(&DecodeFailures) -> bool) -> bool {
+        self.written(art, objects).filter(|lost| counts(lost)).any(|lost| {
             images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
                 || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
                 || lost.no_room_outside(art.images.values())

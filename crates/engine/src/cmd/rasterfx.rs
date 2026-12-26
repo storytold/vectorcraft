@@ -40,7 +40,7 @@ pub(crate) use vectorcraft_render::effects::raster_fx_below;
 use vectorcraft_render::effects::{self, RasterFx, effect_mode};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
+use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 
 mod inks;
 mod lost;
@@ -257,6 +257,16 @@ pub const UNDECODED: &str = "an image couldn't be decoded and is missing from th
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
+}
+
+/// An error when the pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`
+/// lack an image whose inks there isn't enough memory for: for commands that would replace the art
+/// with those pixels or read its colors from them.
+pub(crate) fn refuse_without_inks(failed: u64) -> Result<()> {
+    if vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() {
+        return Err(EngineError::Other("there isn't enough memory for the inks of a CMYK image in the art".into()));
+    }
+    Ok(())
 }
 
 /// Reports white strokes left in halftone dots since the count was `before`.
