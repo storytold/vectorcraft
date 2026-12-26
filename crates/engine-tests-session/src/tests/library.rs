@@ -2687,6 +2687,8 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a}), "missing `to`"),
         (json!({"library": from, "items": a, "to": "Nope"}), "no library `Nope`"),
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
+        // The current library, `To`, has the item.
+        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` is a library's id or name"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),

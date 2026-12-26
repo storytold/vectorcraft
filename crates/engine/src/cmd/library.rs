@@ -1428,8 +1428,12 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The library `p` names (`library`: id or name), else the current one.
+/// The library `p` names (`library`: id or name), else the current one. A `library` that is not text
+/// is an error.
 fn library_id(s: &Session, p: &Value, cmd: &str) -> Result<String> {
+    if p.get("library").is_some_and(|v| !v.is_string() && !v.is_null()) {
+        return Err(bad(cmd, "`library` is a library's id or name"));
+    }
     match str_param(p, "library") {
         Some(key) => s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`"))),
         None => s.libraries.current().map(str::to_string).ok_or_else(|| bad(cmd, "there is no library: create one first")),
