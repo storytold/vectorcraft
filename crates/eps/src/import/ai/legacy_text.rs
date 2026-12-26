@@ -1603,6 +1603,14 @@ impl Reader<'_> {
                 self.warn(JAPANESE_LAYOUT_LEFT_OUT);
             }
         }
+        // A story that ends with a paragraph break has an empty last paragraph, which no character
+        // started: it takes the attributes in force at the overflow break that ends it, else here.
+        if !t.para_taken {
+            match t.pending_break.take().and_then(|b| b.para) {
+                Some((mut para, tabs_version)) => t.begin_para(&mut para, tabs_version),
+                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version),
+            }
+        }
         let mut paras = std::mem::take(&mut t.paras);
         if paras.is_empty() {
             paras.push(ParaRun { style: self.type_state.para.clone(), count: 1, tabs_version: 0 });
