@@ -11,6 +11,10 @@ use super::tests_strings::after;
 const LONG: usize = 1 << 20;
 /// The operations counted for [`LONG`] bytes or values.
 const LONG_OPS: u64 = (LONG / 256) as u64;
+/// Bytes in the name of a swatch that a [`LONG`] name is shortened to.
+const SHORT: usize = 1024;
+/// The operations counted for [`SHORT`] bytes.
+const SHORT_OPS: u64 = (SHORT / 256) as u64;
 
 /// Runs `setcolorspace` on the operand `src` leaves: the error raised, if any, and the operations
 /// and the bytes it counted.
@@ -40,10 +44,11 @@ fn selecting_a_color_space_counts_what_it_reads() {
         ("[s]", (Some("undefined"), LONG_OPS, text)),
         ("[n]", (Some("undefined"), LONG_OPS, 0)),
         ("n", (Some("undefined"), LONG_OPS, 0)),
-        // The paint names a single ink's swatch: a second copy of its name.
-        ("[/Separation s /DeviceGray {}]", (None, 2 * LONG_OPS, text)),
-        ("[/Separation n /DeviceGray {}]", (None, 2 * LONG_OPS, 0)),
-        ("[/DeviceN [s n] /DeviceGray {}]", (None, 2 * LONG_OPS, text)),
+        // An ink's long name is shortened, which takes a copy. The paint names a single ink's swatch:
+        // a second copy of the short name.
+        ("[/Separation s /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, text + SHORT)),
+        ("[/Separation n /DeviceGray {}]", (None, LONG_OPS + SHORT_OPS, SHORT)),
+        ("[/DeviceN [s n] /DeviceGray {}]", (None, 2 * LONG_OPS, text + 2 * SHORT)),
         ("[/DeviceN 1048576 array /DeviceGray {}]", (None, LONG_OPS, 0)),
         // 33 inks are one too many: none of their names is read.
         ("[/DeviceN [33 { s } repeat] /DeviceGray {}]", (Some("limitcheck"), 0, 0)),

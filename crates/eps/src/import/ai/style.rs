@@ -215,10 +215,11 @@ pub(super) struct ArtStyle {
     /// paints: what a path or compound path is read with when each gradient and pattern is placed as
     /// its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
-    /// It is one Warp on the whole object, under fills and strokes that paint nothing and have no
-    /// effects of their own: what an image is read with when its live warp draws as its drawn look
-    /// (`read::ops`' `styled`).
-    pub image_warp: bool,
+    /// It is one Warp, or one or several Transforms (with copies too), on the whole object, alone or
+    /// with [`RASTER_EFFECTS`] in the order VectorCraft draws a blur in ([`style`]), over fills and
+    /// strokes that paint nothing and have no effects of their own: what an image is read with when
+    /// it draws with its Warp or its Transforms as its drawn look (`read::ops`' `styled`).
+    pub image_shape: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
     /// Each item's own visibility, transparency and effects, in the order of [`Self::items`].
@@ -253,6 +254,11 @@ pub(super) struct ArtStyle {
     /// instance, a pattern that names none, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
+    /// One of its fills or strokes overprints (`1 O`, `1 R`), which its items don't say.
+    pub overprint: bool,
+    /// Its opacity and mask, or those of one of its items, define the knockout shape, which
+    /// [`Self::transparency`] and [`Self::looks`] don't say.
+    pub knockout_shape: bool,
 }
 
 impl ArtStyle {
@@ -380,6 +386,10 @@ struct Filter {
     dash: Option<Dash>,
     /// `stroke fill Xd`.
     paints: (bool, bool),
+    /// The stroke's `R` and the fill's `O`.
+    overprint: (bool, bool),
+    /// The fifth number of its `Xy`: its opacity and mask define the knockout shape.
+    knockout_shape: bool,
     gradient: bool,
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
@@ -427,6 +437,8 @@ impl Default for Filter {
             miter: 10.0,
             dash: None,
             paints: (false, false),
+            overprint: (false, false),
+            knockout_shape: false,
             gradient: false,
             gradient_of: None,
             pattern: None,
@@ -440,6 +452,13 @@ impl Default for Filter {
             xy_group: None,
             data: None,
         }
+    }
+}
+
+impl Filter {
+    /// Does a fill or stroke it turns on overprint?
+    fn overprints(&self) -> bool {
+        (self.paints.0 && self.overprint.0) || (self.paints.1 && self.overprint.1)
     }
 }
 
@@ -506,7 +525,7 @@ fn closes(data: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`art_styles`] has parsed a section on this thread.
+    /// How many times [`art_styles_at`] has parsed a section on this thread.
     pub(crate) static ART_STYLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -521,11 +540,17 @@ fn blur_radius_per_unit(ppi: f64) -> f64 {
     2.0 * 72.0 / ppi
 }
 
-/// [`art_styles_in`], names read in the default encoding and [`DEFAULT_PPI`] the resolution.
+/// [`art_styles_at`] with [`DEFAULT_PPI`] the resolution.
+#[cfg(test)]
 pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
+    art_styles_at(data, DEFAULT_PPI)
+}
+
+/// [`art_styles_in`], names read in the default encoding.
+pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(test)]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), DEFAULT_PPI)
+    art_styles_in(data, &mut Names::default(), ppi)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
@@ -570,6 +595,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 st.named.extend(one.paint.named.iter().cloned());
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
+                (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -891,6 +917,8 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                 (f.stroke, f.stroke_pattern) = (Some(p), None);
             }
         }
+        "O" => f.overprint.1 = last == Some(1.0),
+        "R" => f.overprint.0 = last == Some(1.0),
         "w" => f.width = last.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(f.width),
         "J" => {
             f.cap = match last.map(|v| v as i64) {
@@ -939,13 +967,14 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                     _ => Knockout::Off,
                 };
                 f.xy_group = Some((rest.first().is_some_and(|v| *v != 0.0), knockout));
+                f.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
             }
         }
         // `flag (name) x y angle length a b c d tx ty Bg`.
         "Bg" => {
             (f.gradient, f.fill_last) = (true, LastPaint::Gradient);
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
-            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.text(v));
+            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             f.gradient_of = Some((name, angle));
@@ -965,7 +994,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
 /// finite numbers) and the numbers between the name and the matrix. `None` without a name.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
-    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))?;
+    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
     let matrix = vals.iter().rev().find_map(|v| match v {
         V::Arr(a) => {
             let n: Vec<f64> = a.iter().filter_map(V::num).collect();
@@ -2078,7 +2107,8 @@ impl Builder<'_> {
 }
 
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
-/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing, Free
+/// effects: Transform (Random is never read; with copies, on objects other than type only where it
+/// draws as the drawn look: `read::ops`' `style_marker`), Twist, a Tweak that moves nothing, Free
 /// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
 /// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
 /// aside: `read::ops`' `styled`). Gaussian Blur blurs what the object paints, a group's members
@@ -2099,15 +2129,26 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.outlineObject"
         | "path.outlineStroke"
         | "distort.puckerBloat"
+        | "distort.transform"
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag"
         | "blur.gaussian" => true,
-        // Copies are drawn as one path, its fills under all its strokes, where the file paints each
-        // copy's fill and stroke in turn.
-        "distort.transform" => e.params["copies"].as_i64() == Some(0),
         "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
+    }
+}
+
+/// The effects that leave an image's pixels and place as they are: an image with only these is read
+/// with them whatever its drawn look, which is drawn without them.
+pub(crate) const RASTER_EFFECTS: [&str; 5] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather", "blur.gaussian"];
+
+/// Are `effects` one Warp, or one or several Transforms, with any number of [`RASTER_EFFECTS`]?
+fn reshapes_images(effects: &[Effect]) -> bool {
+    let shapes: Vec<&Effect> = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).collect();
+    match shapes.as_slice() {
+        [e] if e.id.starts_with("warp.") => true,
+        shapes => !shapes.is_empty() && shapes.iter().all(|e| e.id == "distort.transform"),
     }
 }
 
@@ -2143,7 +2184,13 @@ fn affine(p: &serde_json::Value) -> bool {
 }
 
 fn style(filters: &[Filter]) -> ArtStyle {
-    let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
+    let mut st = ArtStyle {
+        named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
+        plain: true,
+        overprint: filters.iter().any(Filter::overprints),
+        knockout_shape: filters.iter().any(|f| f.knockout_shape),
+        ..ArtStyle::default()
+    };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;
@@ -2224,8 +2271,9 @@ fn style(filters: &[Filter]) -> ArtStyle {
         // one file a Scribble over a pattern fill drew unlike its look, its tiles placed as the
         // look's are (why isn't established).
         && (st.effects.is_empty() || !st.items.iter().any(|i| matches!(i, StyleItem::Pattern { .. })));
-    st.image_warp = st.plain
-        && matches!(st.effects.as_slice(), [e] if e.id.starts_with("warp."))
+    st.image_shape = st.plain
+        && blur_as_drawn
+        && reshapes_images(&st.effects)
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());
     st

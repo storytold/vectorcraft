@@ -170,6 +170,79 @@ fn png(rgb: [u8; 3]) -> Vec<u8> {
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
+/// The bytes of the only image of the document in front, a PNG, and whether it has an ICC profile.
+fn only_png(app: &VectorcraftApp) -> (Vec<u8>, bool) {
+    use image::ImageDecoder as _;
+    let images = &app.session.doc().unwrap().doc.images;
+    assert_eq!(images.len(), 1);
+    let bytes = images.values().next().unwrap().bytes.to_vec();
+    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+    let tagged = decoder.icc_profile().unwrap().is_some();
+    (bytes, tagged)
+}
+
+/// An image file asks about the profile it embeds: the question starts on what the policy does with
+/// it, Cancel opens nothing, and OK opens the image as chosen, for that file only. One that embeds
+/// the working space opens at once. The box for a mismatch is on, the RGB policy is Convert to
+/// Working Space, and the working space is sRGB.
+fn an_image_file_asks_about_the_profile_it_embeds(app: &mut VectorcraftApp) {
+    use image::ImageEncoder as _;
+    let tagged = |name: &str| {
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder.set_icc_profile(cms::icc_bytes(name).unwrap().to_vec()).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([100, 160, 100])).write_with_encoder(encoder).unwrap();
+        png
+    };
+    let wide = tagged(cms::WIDE_GAMUT_RGB);
+    let docs = app.session.documents().len();
+    let ask = |app: &mut VectorcraftApp| {
+        let r = crate::io::open_bytes(app, "wide.png", &wide, None).unwrap();
+        assert_eq!(r, json!({ "dialog": OPEN_KIND }));
+        let id = open_id::<ProfileMismatchDialog>(app);
+        assert_eq!(fields(app, id)["action"], "convertToWorking", "the policy's choice comes first");
+        id
+    };
+    let id = ask(app);
+    answer_cancel(app, id);
+    assert!(app.pending_profile_open.is_none() && !is_open::<ProfileMismatchDialog>(app));
+    assert_eq!(app.session.documents().len(), docs, "Cancel opens nothing");
+
+    let id = ask(app);
+    set_field(app, id, "action", json!("useEmbedded")).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    assert!(only_png(app).0 == wide, "kept as the file has it, though the policy converts");
+
+    let id = ask(app);
+    set_field(app, id, "action", json!("discard")).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 2);
+    let (discarded, has_profile) = only_png(app);
+    assert!(!has_profile && discarded != wide, "opened without its profile");
+
+    let r = crate::io::open_bytes(app, "own.png", &tagged(cms::SRGB), None).unwrap();
+    assert!(r.get("index").is_some() && !is_open::<ProfileMismatchDialog>(app), "nothing to ask: {r}");
+    assert_eq!(app.session.documents().len(), docs + 3);
+}
+
+/// An image file without a profile asks about that, and the profile it is assigned goes to the
+/// document and to the image. The box for a missing profile is on, and the RGB policy is Preserve
+/// Embedded Profiles.
+fn an_image_file_without_a_profile_asks_about_it(app: &mut VectorcraftApp) {
+    let docs = app.session.documents().len();
+    let r = crate::io::open_bytes(app, "plain.png", &png([100, 160, 100]), None).unwrap();
+    assert_eq!(r, json!({ "dialog": OPEN_KIND }));
+    let id = open_id::<ProfileMismatchDialog>(app);
+    assert_eq!(fields(app, id)["action"], "leaveAsIs");
+    set_field(app, id, "action", json!("assignProfile")).unwrap();
+    set_field(app, id, "profile", json!(cms::canonical_name(cms::DISPLAY_P3))).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    assert_eq!(rgb_profile(app).as_deref(), Some(cms::DISPLAY_P3));
+    assert!(only_png(app).1, "the image has the profile too");
+}
+
 /// The linked files of a document asked about under automation roots, and confirmed outside them,
 /// are read under those roots, apart from where the document is installed: of two linked files
 /// changed since the save, the one inside the roots updates, and the one outside keeps the picture
@@ -521,14 +594,13 @@ fn paste_asked_before_its_drawing_is_reverted(app: &mut VectorcraftApp) {
     assert!(app.pending_paste.is_none());
 }
 
-/// A drag of the art of the document assigned Display P3 into the active one asks as Paste does:
-/// Cancel drops nothing, and OK drops it as chosen. When the source document's profile changes while
-/// the question is open, OK drops nothing and asks again about the new profile. `count` counts the
-/// active document's objects.
-fn drop_asks_as_paste_does(app: &mut VectorcraftApp, count: impl Fn(&VectorcraftApp) -> usize) {
-    let p3 = Some(cms::DISPLAY_P3);
+/// A drag of the art of the document `source`, which has RGB colors and is assigned Display P3, into
+/// the active one asks as Paste does: Cancel drops nothing, and OK drops it as chosen. When the
+/// source document's profile changes while the question is open, OK drops nothing and asks again
+/// about the new profile. `count` counts the active document's objects.
+fn drop_asks_as_paste_does(app: &mut VectorcraftApp, source: u64, count: impl Fn(&VectorcraftApp) -> usize) {
     let docs = app.session.documents();
-    let at = docs.iter().position(|st| vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc).0.as_deref() == p3).unwrap();
+    let at = docs.iter().position(|st| st.uid == source).unwrap();
     let source = &docs[at];
     let ids: Vec<u64> = source.doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
     let n = ids.len();
@@ -750,9 +822,11 @@ fn opening_and_pasting_ask_about_profiles() {
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
     files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
     a_replaced_context_releases_profile_questions(&tagged);
+    an_image_file_asks_about_the_profile_it_embeds(&mut app);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();
+    an_image_file_without_a_profile_asks_about_it(&mut app);
     crate::io::open_bytes(&mut app, "plain.vectorcraft", &plain, None).unwrap();
     let id = open_id::<ProfileMismatchDialog>(&app);
     assert_eq!(fields(&app, id)["action"], "leaveAsIs");
@@ -763,6 +837,7 @@ fn opening_and_pasting_ask_about_profiles() {
     answer_ok(&mut app, id);
     assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
     assert!(app.session.doc().unwrap().is_dirty(), "assigning changed the document");
+    let assigned = app.session.active().unwrap().uid;
 
     // Profile Mismatches: Ask When Pasting.
     app.run("edit.colorSettings", json!({"askMissingOpen": false, "askMismatchPaste": true})).unwrap();
@@ -784,7 +859,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
     a_drop_approval_does_not_copy_source_art_replaced_after_undo();
-    drop_asks_as_paste_does(&mut app, count);
+    drop_asks_as_paste_does(&mut app, assigned, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();
     let r = app.run("edit.paste", json!({})).unwrap();

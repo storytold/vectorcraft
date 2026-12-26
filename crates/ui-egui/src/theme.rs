@@ -1,7 +1,8 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
-use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::theme::{AppSizes, Contrast, ContrastChoice, ModeChoice, Rgba, ThemeId};
 use craft::ui::buttons::ActiveLook;
+use craft::ui::runtime::env::system_appearance;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
@@ -146,16 +147,30 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
     }
 }
 
-/// Whether User Interface › Contrast is High. Any other saved value is Standard.
-pub(crate) fn high_contrast(prefs: &Prefs) -> bool {
-    prefs.ui_contrast == "high"
+/// User Interface › Contrast. Any saved value that is not one of its choices is Standard.
+pub(crate) fn contrast_choice(prefs: &Prefs) -> ContrastChoice {
+    match prefs.ui_contrast.as_str() {
+        "high" => ContrastChoice::High,
+        "system" => ContrastChoice::System,
+        _ => ContrastChoice::Standard,
+    }
+}
+
+/// Whether the interface shows High contrast: User Interface › Contrast is High, or it is System and the reader
+/// installed on `ctx` says the system asks for more contrast. System is Standard without a context or an answer.
+pub(crate) fn high_contrast(prefs: &Prefs, ctx: Option<&egui::Context>) -> bool {
+    match contrast_choice(prefs) {
+        ContrastChoice::Standard => false,
+        ContrastChoice::High => true,
+        ContrastChoice::System => ctx.is_some_and(|ctx| system_appearance(ctx).appearance.contrast == Some(Contrast::High)),
+    }
 }
 
 /// How an icon button that is on (the current tool, Snap, Guides, a panel toggle) shows it: production's pressed fill
-/// with no edge, or with Contrast: High the accent's fill and edge. The picked segment of a segmented control takes the
-/// pressed fill, or with High the selection fill, and keeps its neutral edge.
-pub(crate) fn active_look(prefs: &Prefs) -> ActiveLook {
-    if high_contrast(prefs) { ActiveLook::Accent } else { ActiveLook::Pressed }
+/// with no edge, or with High contrast ([`high_contrast`]) the accent's fill and edge. The picked segment of a segmented
+/// control takes the pressed fill, or with High the selection fill, and keeps its neutral edge.
+pub(crate) fn active_look(prefs: &Prefs, ctx: Option<&egui::Context>) -> ActiveLook {
+    if high_contrast(prefs, ctx) { ActiveLook::Accent } else { ActiveLook::Pressed }
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners

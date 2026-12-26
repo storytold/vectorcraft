@@ -318,7 +318,7 @@ impl Builder {
         }
         if px.iter().all(|p| p[4] == 255) {
             let inks = px.iter().flat_map(|p| [p[0], p[1], p[2], p[3]]).collect();
-            if let Some(blob) = vectorcraft_doc::cmyk::Inks::new(width, height, inks).and_then(|i| vectorcraft_doc::ImageBlob::cmyk_tiff(&i)) {
+            if let Some(blob) = vectorcraft_doc::cmyk::Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)) {
                 return Some(Arc::unwrap_or_clone(blob.bytes));
             }
         }
@@ -326,8 +326,9 @@ impl Builder {
         let lut = self
             .working_cmyk
             .get_or_insert_with(|| {
-                Arc::new(vectorcraft_color::cms::CmykLut::build(|[c, m, y, k]| {
-                    let [r, g, b] = Color::cmyk(c, m, y, k).to_rgb();
+                let cms = vectorcraft_doc::source_icc::cmyk_source(None);
+                Arc::new(vectorcraft_color::cms::CmykLut::build(|inks| {
+                    let [r, g, b] = cms.cmyk_to_srgb(inks, false);
                     [r, g, b, 0.0]
                 }))
             })

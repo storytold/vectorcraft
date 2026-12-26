@@ -5,14 +5,14 @@
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, TextObject, TextRun};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::clipboard::SwatchChoices;
 use super::super::textedit::{clear_param, editing_range, editing_story, offset_given, selection_scope, text_mut, text_ref};
 use super::super::typecmd::refresh_bounds;
 use super::super::{EngineError, Result, Session, bad, ids_param, object_param, text_param};
-use super::{DEFAULT_TEXT, LibraryText, clip, place_center, stored_art};
+use super::{DEFAULT_TEXT, LibraryText, clip, document_notes, place_center, stored_art};
 use crate::Clipboard;
 
 /// Characters of the type an item is named after.
@@ -24,11 +24,23 @@ const INLINE_LABEL: &str = "Place Inline";
 pub(super) const LOSES_LOOK: &str =
     "The text was added without its object's effects, transparency, fills and strokes. Add it as a graphic to keep them.";
 
-/// Whether type object `n` has a look that a text item does not keep.
+/// Whether type object `n`, or a group or layer around one, has a look that a text item does not keep.
 fn has_look(n: &Node) -> bool {
     let type_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|a| !a.items.is_empty()));
     let look = &n.appearance;
-    type_path || !look.items.is_empty() || !look.effects.is_empty() || n.opacity != 1.0 || n.blend != BlendMode::Normal || n.extras().mask.is_some()
+    let transparency = n.opacity != 1.0
+        || n.blend != BlendMode::Normal
+        || n.isolate
+        || n.knockout != Knockout::Neutral
+        || n.knockout_shape
+        || n.extras().mask.is_some();
+    type_path || transparency || !look.items.is_empty() || !look.effects.is_empty()
+}
+
+/// Whether `n` is on a perspective plane or has attributes of its own (a URL, a note, an image map,
+/// SVG events), which a text item does not keep.
+fn has_attributes(n: &Node) -> bool {
+    n.extras().perspective.is_some() || n.extras().attrs.is_some()
 }
 
 /// The type `library.add` adds, and whether it leaves a look of its object behind ([`has_look`]):
@@ -64,7 +76,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
         let len = edit::runs_len(&source.runs);
         (a.min(b).min(len), a.max(b).min(len), len)
     });
-    let (mut t, name) = match picked {
+    let (t, name) = match picked {
         Some((a, b, len)) if a < b && b - a < len => {
             let copied = Clipboard::of_type_in(doc, st.uid, first, Some(a..b)).ok_or_else(empty)?;
             let mut t = only_text(copied.nodes).ok_or_else(empty)?;
@@ -77,32 +89,98 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
                 return Err(one());
             }
             let head = frames.first().copied().unwrap_or(first);
-            let mut t = text_in(doc, head)?.ok_or_else(one)?.clone();
-            let all = Clipboard::of_type_in(doc, st.uid, head, None).and_then(|c| c.type_range).ok_or_else(empty)?;
-            let all = t.fragment_from_document((*all).clone());
-            t.runs = all.runs;
-            t.ruby = all.ruby;
-            t.set_paragraph_styles(all.paras);
-            t.file_fonts = None;
-            (t, doc.node(head).and_then(|n| n.name.clone()))
+            (threaded_text(doc, head).ok_or_else(empty)?, doc.node(head).and_then(|n| n.name.clone()))
         }
         _ => (source.clone(), doc.node(first).and_then(|n| n.name.clone())),
     };
-    if t.runs.iter().all(|r| r.text.is_empty()) {
+    if !has_characters(&t) {
         return Err(empty());
     }
-    // What the type has from its place in the document.
+    let name = item_name(name.as_deref(), &t);
+    Ok((stored_text(doc, t, name, cmd)?, loses_look))
+}
+
+/// All the text of the thread that starts with frame `head` of `doc`, in the shape of that frame;
+/// `None` when it has no characters.
+fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
+    let mut t = text_in(doc, head).ok()??.clone();
+    // Only the characters of the copy are taken, so it needs no source document.
+    let all = Clipboard::of_type_in(doc, 0, head, None)?.type_range?;
+    let all = t.fragment_from_document((*all).clone());
+    t.runs = all.runs;
+    t.ruby = all.ruby;
+    t.set_paragraph_styles(all.paras);
+    t.file_fonts = None;
+    Some(t)
+}
+
+/// Type `t` of `doc` as the text item called `name`, without what the type has from its place in the
+/// document and without the paint of its path.
+fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Result<LibraryText> {
     t.first_para_continues = false;
     t.first_para_lead = None;
     t.list_count = 0;
     t.list_level_counts.clear();
     t.wrap.clear();
     t.type_path_paint = None;
-    let name = item_name(name.as_deref(), &t);
     measure(doc, &mut t);
     let kept = Clipboard::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-    let art = stored_art(&kept, "the type draws nothing", cmd)?;
-    Ok((LibraryText { name, data: art.data, thumbnail: art.thumbnail }, loses_look))
+    let art = stored_art(&kept, doc.color_mode, "the type draws nothing", cmd)?;
+    Ok(LibraryText { name, data: art.data, thumbnail: art.thumbnail })
+}
+
+/// Whether type `t` has characters.
+fn has_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.text.is_empty())
+}
+
+/// Whether `doc` is what a library keeps of a text item: one type object with characters.
+pub(super) fn is_text_item(doc: &Document) -> bool {
+    only_text(Clipboard::from_document(doc).nodes).is_some_and(|t| has_characters(&t))
+}
+
+/// The text of `doc`, which `library.editText` opened, as the text item called `name`, with a note
+/// in `warnings` for each thing the item does not keep. The document must hold one text: a type
+/// object, or the frames of one threaded text. Guides, type without characters and the groups and
+/// layers around the text do not count.
+pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<String>, cmd: &str) -> Result<LibraryText> {
+    let mut texts = vec![];
+    let mut other = false;
+    doc.walk(|n| match &n.kind {
+        // The members of a compound path or an Intertwine group count: they can all be guides.
+        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Intertwine { .. } => {}
+        NodeKind::Text(t) => {
+            if has_characters(t) {
+                texts.push(n.id);
+            }
+        }
+        _ => other |= !n.is_guide(),
+    });
+    let first = *texts.first().ok_or_else(|| bad(cmd, "the text item has no characters: type some before saving it"))?;
+    let frames = doc.story_of(first);
+    if other || texts.iter().any(|id| !frames.contains(id)) {
+        return Err(bad(cmd, "a text item holds one text: delete the other objects, or save the document to a file of its own"));
+    }
+    // The text's own look and that of the groups and layers it is in.
+    let around: Vec<&Node> = frames.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter_map(|id| doc.node(id)).collect();
+    let look = around.iter().any(|n| has_look(n));
+    let attributes = around.iter().any(|n| has_attributes(n));
+    let shown = |n: &Node| n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Layer { printable: false, .. });
+    let hidden = !around.iter().all(|n| shown(n));
+    let head = frames.first().copied().unwrap_or(first);
+    let t = if frames.len() > 1 { threaded_text(doc, head) } else { text_in(doc, head)?.cloned() };
+    let t = t.ok_or_else(|| bad(cmd, "the text item has no characters: type some before saving it"))?;
+    if look {
+        warnings.push("the text item does not keep the effects, transparency, fills and strokes of its object, groups and layers".into());
+    }
+    if attributes {
+        warnings.push("the text item does not keep the perspective and attributes, such as a URL or note, of its object, groups and layers".into());
+    }
+    if hidden {
+        warnings.push("the text, which is hidden or does not print in the document, shows and prints as a text item".into());
+    }
+    document_notes(doc, "text item", warnings);
+    stored_text(doc, t, name, cmd)
 }
 
 /// `library.use` of the text item `data` (`{data}`), as its `place` param says.
@@ -143,7 +221,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
 /// Put the text of `kept`, its formatting and the styles and other resources it uses included, into
 /// a type object: `id` at `start`..`end`, else the one the Type tool edits, over its selection or at
 /// its caret, which the journal records as `selectedText` for a replay. The range is replaced and the caret goes after the text. The text takes the scale of
-/// the object, so it keeps its size in the document.
+/// the object, so it keeps its size in the document. While the Type tool edits another frame of the same threaded text,
+/// text put in at a caret moves the tool's caret with the characters around it ([`keep_editing_place`]).
 fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     const C: &str = "library.use";
     let recorded = crate::cmd::given(p, "selectedText").cloned();
@@ -192,8 +271,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let (converted, _) = super::super::colormgmt::paste_profiles(kept, &s.doc()?.doc, None, true, false);
     let kept = converted.as_ref().unwrap_or(kept);
     // Where the text of `id` starts in its story once the frames in `clear` are empty.
-    let story_start: usize =
-        super::super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
+    let frames = super::super::panelcmds::story_frames(s, id);
+    let story_start: usize = frames.iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
+    let elsewhere = if a == b && clear.is_empty() { editing_elsewhere(s, id, &frames) } else { None };
     let at = s.edit(INLINE_LABEL, |d, _| {
         let mut imported = kept.import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
@@ -207,9 +287,12 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             edit::replace_text(t, 0, len, "", None);
             refresh_bounds(t);
         }
-        // The last paragraph goes on in the next frame of the story, unless its text goes.
-        let next = if clear.is_empty() { d.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-        let continues = next.is_some_and(|f| matches!(d.node(f).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.first_para_continues));
+        // The last paragraph goes on in the later frames of the story, unless their text went.
+        let later = d.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter_map(|f| match &d.node(f)?.kind {
+            NodeKind::Text(t) => Some(&**t),
+            _ => None,
+        });
+        let continues = vectorcraft_text::thread::joins_later(later);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
@@ -217,6 +300,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         refresh_bounds(t);
         Ok(at)
     })?;
+    if let Some(editing) = elsewhere {
+        keep_editing_place(s, id, editing, &frames, (story_start + a, at.saturating_sub(a)));
+    }
     // Threaded text flows on in the edit: the caret goes to the frame its place is in.
     let at = story_start + at;
     let (frame, local) = story_place(s, id, at);
@@ -227,6 +313,44 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
     Ok(json!({ "id": frame.0, "caret": local }))
+}
+
+/// The frame the Type tool edits, its anchor and its caret, when that is another of the `frames` of the story of `id`.
+/// `None` after Select All in threaded text, whose selection is no range in one frame.
+fn editing_elsewhere(s: &Session, id: NodeId, frames: &[(NodeId, usize)]) -> Option<(NodeId, usize, usize)> {
+    let (edited, start, end, story) = selection_scope(s)?;
+    if edited == id || story || !frames.iter().any(|(f, _)| *f == edited) {
+        return None;
+    }
+    let options = s.tool_options();
+    let at = |k: &str| options.get(k).and_then(Value::as_u64);
+    Some(if at("anchor") > at("caret") { (edited, end, start) } else { (edited, start, end) })
+}
+
+/// After `len` bytes went into the story of `id` at its byte `put`, the anchor and caret of `editing`
+/// ([`editing_elsewhere`]) move with the characters around them, from their places in the frames as they were
+/// (`before`). The Type tool goes on editing the same frame, so the selection stays as it is: a place whose
+/// characters flowed out of that frame goes to the frame's nearer end.
+fn keep_editing_place(
+    s: &mut Session,
+    id: NodeId,
+    (edited, anchor, caret): (NodeId, usize, usize),
+    before: &[(NodeId, usize)],
+    (put, len): (usize, usize),
+) {
+    let after = super::super::panelcmds::story_frames(s, id);
+    let start_of = |frames: &[(NodeId, usize)]| frames.iter().take_while(|(f, _)| *f != edited).map(|(_, n)| n).sum::<usize>();
+    let (old_start, start) = (start_of(before), start_of(&after));
+    let held = after.iter().find(|(f, _)| *f == edited).map_or(0, |(_, n)| *n);
+    let last = anchor.max(caret);
+    let moved = |at: usize| {
+        // Text put in right after the selected characters stays out of the selection.
+        let after_range = anchor != caret && at == last;
+        let at = old_start + at;
+        let passes = if after_range { put < at } else { put <= at };
+        (if passes { at + len } else { at }).saturating_sub(start).min(held)
+    };
+    s.set_tool_option("select", &json!({"start": moved(anchor), "end": moved(caret)}));
 }
 
 /// The frame that holds byte `at` of the story of type object `id`, and the byte's place in it. A

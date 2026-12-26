@@ -465,6 +465,12 @@ fn own_paint(text: &str, fill: f32, stroke: f32) -> TypeLook {
     (text.to_string(), 1.0, (false, false), vec![("fill", fill), ("stroke", stroke)])
 }
 
+/// `text` as one object at `opacity`, whose own opaque stroke is over its characters' fill: the
+/// stroke replaces the fill below it.
+fn one_opacity(text: &str, opacity: f32) -> TypeLook {
+    (text.to_string(), opacity, (true, false), vec![("stroke", 1.0)])
+}
+
 /// A glyph filled at one opacity and stroked at another (`ca` and `CA` differ) is one type object
 /// whose fill and stroke have those opacities. Two such operators are two objects, the second
 /// glyph's fill over the first one's stroke.
@@ -478,11 +484,12 @@ fn a_glyph_stroked_at_another_opacity_than_its_fill_keeps_both_opacities() {
     }
 }
 
-/// Type filled and stroked at less than full opacity is one type object with a fill and a stroke at
-/// the file's opacities, in the file's colors and stroke width: the file composites the two apiece
-/// (darker where they overlap), as an object's own fill and stroke are. With an opaque fill the
-/// characters keep it, and an opaque stroke over a translucent fill stays opaque. Opaque, the
-/// characters are filled and stroked (#8015).
+/// Type filled and stroked at less than full opacity is one type object in the file's colors and
+/// stroke width. The fill and stroke of one operator are a knockout group, so that the fill doesn't
+/// show through a stroke that isn't opaque (PDF Reference 1.7, section 7.6.3, "Special
+/// Path-Painting Considerations"): at one opacity for both, that is the object's. At two, the fill
+/// and the stroke each keep theirs. With an opaque fill the characters keep it, and an opaque stroke
+/// over a translucent fill stays opaque. Opaque, the characters are filled and stroked (#8015).
 #[test]
 fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
     const HALF: f32 = 128.0 / 255.0;
@@ -490,7 +497,7 @@ fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
         let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 2 Tr 1 0 0 1 10 20 Tm ({text}) Tj 0 Tr ET");
         let look = |characters, own| vec![(text.to_string(), 1.0, characters, own)];
         for (state, want) in [
-            ("/ca 0.5 /CA 0.5", vec![own_paint(text, HALF, HALF)]),
+            ("/ca 0.5 /CA 0.5", vec![one_opacity(text, HALF)]),
             ("/ca 0.5 /CA 1", vec![own_paint(text, HALF, 1.0)]),
             ("/ca 1 /CA 0.5", look((true, false), vec![("stroke", HALF)])),
             ("/ca 1 /CA 1", look((true, true), vec![])),
@@ -499,6 +506,10 @@ fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
             assert_eq!(type_looks(&d), want, "{state}: {content}");
             let art = d.layers[0].children().unwrap();
             assert_eq!(art.len(), 1, "{state}: {art:?}");
+            let NodeKind::Text(t) = &art[0].kind else { panic!("{state}: {art:?}") };
+            if want[0].2.0 {
+                assert_eq!(t.first_style().fill.color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{state}");
+            }
             for item in &art[0].appearance.items {
                 match item {
                     AppearanceItem::Fill(f) => assert_eq!(f.paint.color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{state}"),
@@ -512,6 +523,31 @@ fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
     }
 }
 
+/// A stroke replaces the fill of the same type below it where one operator draws both, with text
+/// knockout on or off, and where both are of one text object with text knockout on. It composites
+/// with the fill of another text object, and of its own with text knockout off (PDF Reference 1.7,
+/// sections 5.2.7 and 7.6.3).
+#[test]
+fn a_see_through_stroke_replaces_the_fill_of_its_operator_or_text_object() {
+    const HALF: f32 = 128.0 / 255.0;
+    let place = "1 0 0 1 10 20 Tm (A) Tj";
+    let one = format!("BT /F1 20 Tf 2 Tr {place} ET");
+    let two = format!("BT /F1 20 Tf 0 Tr {place} 1 Tr {place} ET");
+    let apart = format!("BT /F1 20 Tf 0 Tr {place} ET BT /F1 20 Tf 1 Tr {place} ET");
+    for (show, knockout, want) in [
+        (&one, "", one_opacity("A", HALF)),
+        (&one, "/TK false", one_opacity("A", HALF)),
+        (&two, "", one_opacity("A", HALF)),
+        (&two, "/TK false", own_paint("A", HALF, HALF)),
+        (&apart, "", own_paint("A", HALF, HALF)),
+    ] {
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w {show}");
+        let state = format!("/ca 0.5 /CA 0.5 {knockout}");
+        let d = import(&crate::tests::reader_compat::text_pdf_with(&state, &content)).unwrap();
+        assert_eq!(type_looks(&d), [want], "{state}: {content}");
+    }
+}
+
 /// Type filled and stroked by several text-showing operators at the same see-through opacity is one
 /// object for each: the next operator's fill doesn't go on the line of strokes over the one before,
 /// nor do glyphs filled only or stroked only. Type filled only and type stroked only after it, at
@@ -520,7 +556,7 @@ fn translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each() {
 #[test]
 fn translucent_type_of_several_operators_is_one_object_for_each() {
     const HALF: f32 = 128.0 / 255.0;
-    let own = |text| own_paint(text, HALF, HALF);
+    let own = |text| one_opacity(text, HALF);
     let plain = |text: &str, fill, stroke| (text.to_string(), HALF, (fill, stroke), vec![]);
     for (show, want) in [
         ("2 Tr (AB) Tj (C) Tj", vec![own("AB"), own("C")]),
@@ -546,7 +582,7 @@ fn translucent_type_of_several_operators_is_one_object_for_each() {
 fn narrow_translucent_type_filled_and_stroked_is_not_doubled() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     const HALF: f32 = 128.0 / 255.0;
-    let own = |text| own_paint(text, HALF, HALF);
+    let own = |text| one_opacity(text, HALF);
     let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ca 0.5 /CA 0.5 >> >>";
     for (show, want) in [
         ("(i) Tj", vec![own("i")]),
@@ -586,7 +622,7 @@ fn rebuilt(d: &mut Document, lines: Vec<(Node, crate::import_text::LineFacts)>, 
     let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
     group(&mut g);
     let mut nodes = vec![std::sync::Arc::new(g)];
-    crate::import_lines::rebuild(&mut nodes, &facts, &Default::default());
+    crate::import_lines::rebuild(&mut nodes, &facts, &Default::default(), &Default::default());
     nodes[0].children().unwrap().to_vec()
 }
 
@@ -678,7 +714,7 @@ fn a_joined_translucent_fill_and_stroke_draw_as_the_two_did() {
 #[test]
 fn slanted_translucent_type_is_one_object_where_the_files_pen_is_round() {
     const HALF: f32 = 128.0 / 255.0;
-    let one = vec![own_paint("A", HALF, HALF)];
+    let one = vec![one_opacity("A", HALF)];
     let two = vec![("A".to_string(), HALF, (true, false), vec![]), ("A".to_string(), HALF, (false, true), vec![])];
     for (ctm, text_matrix, width, want) in [
         ("1 0 0 1 0 0", "1 0 0.3 1 10 20", 2, &one),
@@ -703,7 +739,7 @@ fn translucent_type_past_the_pages_edge_is_one_object_clipped_to_the_page() {
     for (y, clipped) in [(20.0, false), (5.5, true), (1.0, true)] {
         let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 2 Tr 1 0 0 1 10 {y} Tm (AB) Tj 0 Tr ET");
         let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
-        assert_eq!(type_looks(&d), [own_paint("AB", HALF, HALF)], "{content}");
+        assert_eq!(type_looks(&d), [one_opacity("AB", HALF)], "{content}");
         let art = d.layers[0].children().unwrap();
         assert_eq!(art.len(), 1, "{content}: {art:?}");
         let NodeKind::Group { children, clip: true } = &art[0].kind else {
@@ -836,15 +872,15 @@ fn a_stroked_tj_whose_kerning_starts_a_new_line_stays_stroke_only() {
 }
 
 /// Translucent type filled and stroked by a `TJ` whose kerning starts a new line is one object for
-/// each part, its fill and stroke at the file's opacities, though the file fills both parts before
-/// it strokes the first (#8015, #8543).
+/// each part at the file's opacity, its stroke replacing its fill, though the file fills both parts
+/// before it strokes the first (#8015, #8543).
 #[test]
 fn a_translucent_tj_whose_kerning_starts_a_new_line_is_one_object_for_each_part() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ca 0.5 /CA 0.5 >> >>";
     let content = "/G gs 0 0 0 RG 1 1 0.8 rg 3 w BT 2 Tr /F1 48 Tf 20 80 Td [(AB) -3500 (CD)] TJ 0 Tr ET";
     let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None);
-    let part = |text| own_paint(text, 128.0 / 255.0, 128.0 / 255.0);
+    let part = |text| one_opacity(text, 128.0 / 255.0);
     assert_eq!(type_looks(&import(&bytes).unwrap()), [part("AB"), part("CD")], "{content}");
 }
 
