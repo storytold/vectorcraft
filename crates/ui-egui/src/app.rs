@@ -311,6 +311,7 @@ impl VectorcraftApp {
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            plate_reads: Default::default(),
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
@@ -525,6 +526,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        crate::panels::separations::reads::poll(self);
         // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
         crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);

@@ -1,0 +1,214 @@
+//! Reads the files placed in the front document off the UI thread while Separations Preview is on,
+//! so that the inks only they have get their plates as the files are read. The files stay in the
+//! cache of read files, where the panel, the canvas and the commands look for them: a read holds no
+//! list of its own, so one that ends after another document came to the front changes nothing in
+//! that document.
+
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use vectorcraft_color::cms;
+use vectorcraft_doc::placed_document::reads_revision;
+use vectorcraft_engine::cancel::{self, CancelToken};
+use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_render::proof;
+
+use crate::VectorcraftApp;
+
+#[cfg(test)]
+mod tests;
+
+/// The reads running and those asked for since Separations Preview was turned on.
+#[derive(Default)]
+pub(crate) struct PlateReads {
+    /// At most one for each document. A canceled one stays until its job ends.
+    running: Vec<Reading>,
+    /// The files asked for in each open document and whether each has been seen as read.
+    asked: HashMap<u64, HashMap<u64, bool>>,
+    /// The document last looked at, with its revision and [`reads_revision`] then.
+    seen: Option<(u64, u64, u64)>,
+    /// The front document once its new read requests can be considered.
+    front: Option<u64>,
+    /// The spot plates shown in the last full pass while the preview was on.
+    shown: Option<ShownPlates>,
+    /// Counts one redraw per reading that brings at least one file between calls to `collect`
+    /// ([`crate::CacheKey::placed_inks`]).
+    pub(crate) redraws: u64,
+}
+
+struct ShownPlates {
+    document: u64,
+    revision: u64,
+    catalog: Rc<proof::PlacedPlates>,
+    names: HashSet<String>,
+}
+
+struct Reading {
+    document: u64,
+    /// The files it reads.
+    files: Vec<u64>,
+    token: CancelToken,
+    /// The number of a file read in full, if any, and whether the placed-file cache revision changed.
+    brought: Receiver<(Option<u64>, bool)>,
+}
+
+impl PlateReads {
+    pub(super) fn clear_shown(&mut self) {
+        self.shown = None;
+    }
+
+    /// Records the list and returns new spot names in the displayed order for the same document and revision.
+    pub(super) fn added(&mut self, document: u64, revision: u64, catalog: &Rc<proof::PlacedPlates>) -> Vec<String> {
+        let previous = self.shown.as_ref().filter(|shown| shown.document == document && shown.revision == revision);
+        if previous.is_some_and(|shown| Rc::ptr_eq(&shown.catalog, catalog)) {
+            return Vec::new();
+        }
+        let spots = || catalog.plates.iter().filter(|plate| plate.spot).map(|plate| &plate.name);
+        let added = previous.map_or_else(Vec::new, |shown| spots().filter(|name| !shown.names.contains(*name)).cloned().collect());
+        let names = spots().cloned().collect();
+        self.shown = Some(ShownPlates { document, revision, catalog: Rc::clone(catalog), names });
+        added
+    }
+
+    /// Whether files are being read for `document`.
+    pub(crate) fn reads(&self, document: u64) -> bool {
+        self.running.iter().any(|reading| reading.document == document && !reading.token.is_cancelled())
+    }
+
+    /// Records files read in full, counts redraws, and removes readings that have ended.
+    fn collect(&mut self) {
+        let before = self.running.len();
+        let mut redraws = 0;
+        self.running.retain(|reading| {
+            let mut brought = false;
+            let keep = loop {
+                match reading.brought.try_recv() {
+                    Ok((file, changed)) => {
+                        if let Some(file) = file
+                            && let Some(asked) = self.asked.get_mut(&reading.document).and_then(|asked| asked.get_mut(&file))
+                        {
+                            *asked = true;
+                        }
+                        brought |= changed;
+                    }
+                    Err(TryRecvError::Empty) => break true,
+                    Err(TryRecvError::Disconnected) => break false,
+                }
+            };
+            redraws += u64::from(brought);
+            keep
+        });
+        self.redraws += redraws;
+        if self.running.len() < before {
+            // A file that waited for the read to end can be asked for now.
+            self.seen = None;
+        }
+    }
+
+    /// Stops the reads of the documents that `keep` leaves out, and forgets what was asked for them.
+    fn keep(&mut self, keep: impl Fn(u64) -> bool) {
+        for reading in self.running.iter().filter(|reading| !keep(reading.document)) {
+            reading.token.cancel();
+        }
+        self.asked.retain(|document, _| keep(*document));
+        self.seen = self.seen.filter(|(document, ..)| keep(*document));
+        self.front = self.front.filter(|document| keep(*document));
+    }
+
+    /// When a document returns to the front, ask again for previously read files that are now unread.
+    /// Cancel and forget a running read if none of its files is unread. Wait for it to end before asking for more files.
+    fn ask(&mut self, document: u64, unread: &[u64], shown_again: bool) -> Vec<u64> {
+        let asked = self.asked.entry(document).or_default();
+        let unread_files: HashSet<_> = unread.iter().copied().collect();
+        for (file, read) in asked.iter_mut() {
+            *read |= !unread_files.contains(file);
+        }
+        if let Some(reading) = self.running.iter().find(|reading| reading.document == document) {
+            if !reading.files.iter().any(|file| unread_files.contains(file)) {
+                reading.token.cancel();
+                for file in &reading.files {
+                    asked.remove(file);
+                }
+            }
+            return Vec::new();
+        }
+        // Keep a return pending while a read is running so its evicted files can be retried when the read ends.
+        self.front = Some(document);
+        if shown_again {
+            asked.retain(|_, read| !*read);
+        }
+        unread
+            .iter()
+            .copied()
+            .filter(|file| {
+                let Entry::Vacant(entry) = asked.entry(*file) else { return false };
+                entry.insert(false);
+                true
+            })
+            .collect()
+    }
+}
+
+/// Reads the front document's placed files on a worker while Separations Preview is on and one of
+/// them has not been read, and takes the reads that ended. Turning the preview off, or closing a
+/// document, stops its read after the file being read.
+pub(crate) fn poll(app: &mut VectorcraftApp) {
+    app.plate_reads.collect();
+    if proof::view().separations.is_none() {
+        app.plate_reads.clear_shown();
+        app.plate_reads.keep(|_| false);
+        return;
+    }
+    let open: Vec<u64> = app.session.documents().iter().map(|st| st.uid).collect();
+    app.plate_reads.keep(|document| open.contains(&document));
+    if crate::canvas::edit_in_progress(app) {
+        return;
+    }
+    let Some((document, revision, doc)) = app.session.active().map(|st| (st.uid, st.revision, st.doc.clone())) else { return };
+    let state = Some((document, revision, reads_revision()));
+    if app.plate_reads.seen == state {
+        return;
+    }
+    let plates = super::panel_plates(app, &doc, revision, true);
+    app.plate_reads.seen = state;
+    let shown_again = app.plate_reads.front != Some(document);
+    if shown_again {
+        // A switch away counts even when the new front document already has a read running.
+        app.plate_reads.front = None;
+    }
+    let files = app.plate_reads.ask(document, &plates.unread, shown_again);
+    if files.is_empty() {
+        return;
+    }
+    let (tx, brought) = channel();
+    let token = CancelToken::new();
+    app.plate_reads.running.push(Reading { document, files: files.clone(), token: token.clone(), brought });
+    let scope = ScopeHandle::capture();
+    let color = cms::active();
+    let ctx = app.ui_ctx.clone();
+    app.jobs().spawn(
+        "vectorcraft-plate-inks",
+        Box::new(move || {
+            let _ = vectorcraft_engine::guard::catch_panic(|| {
+                let mut previous = reads_revision();
+                let mut each = |id, complete: bool| {
+                    let revision = reads_revision();
+                    let changed = revision != previous;
+                    previous = revision;
+                    if complete || changed {
+                        let _ = tx.send((complete.then_some(id), changed));
+                    }
+                    if changed && let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                };
+                scope.run(|| cancel::scope(&token, None, || cms::with_active(color, || proof::read_placed_files(&doc, &files, &mut each))))
+            });
+            drop(tx);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        }),
+    );
+}

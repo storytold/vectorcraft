@@ -725,6 +725,29 @@ fn removing_the_placed_file_that_defines_an_ink_redraws_everything() {
     assert!(matches!(other, Changed::Area(_)), "the ink stays the same: {other:?}");
 }
 
+#[test]
+fn removing_an_unread_placed_file_changes_placed_inks_without_swatches() {
+    let _serial = serial();
+    let first = "unread-placed-inks-first";
+    let second = "unread-placed-inks-second";
+    let one = preview_only_doc(first);
+    let mut both = one.clone();
+    both.images.insert(second.into(), one.images[first].clone());
+    let layer = both.layers[0].id;
+    both.insert(Some(layer), 1, placed_node(51, second, 40.0, 20.0, Affine::translate((10.0, 70.0)))).unwrap();
+
+    for (doc, count) in [(&both, 2), (&one, 1)] {
+        let found = doc.placed_swatches(proof::PlacedFiles::Held);
+        assert_eq!(found.unread.len(), count);
+        assert!(found.swatches.is_empty());
+    }
+
+    let proof = proof::ProofSetup { separations: Some(vec![]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), ..Default::default() };
+    assert!(proof::placed_inks_changed(&both, &one, &opts));
+    assert!(!proof::placed_inks_changed(&both, &both, &opts));
+}
+
 /// The spot plate of an image in a placed file marks no process plate, also when an effect on the
 /// placed file draws the image. With a process swatch of its name in the document it prints that
 /// swatch's color on the process plates.

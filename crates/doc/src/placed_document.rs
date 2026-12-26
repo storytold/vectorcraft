@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -1572,8 +1573,14 @@ const MAX_LINK_PATHS: usize = 16;
 /// Which placed files [`Document::placed_swatches`] looks in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacedFiles {
-    /// Those read already.
+    /// Those read already. While none of the document's images is a file read already, the art is not
+    /// looked through and the scan is not complete.
     Read,
+    /// Those read already, with the art always looked through, so that the scan is complete when
+    /// every placed file is one of them. No file is read or parsed: a file whose art the cache let go
+    /// of uses the results of an earlier complete scan of [`Self::Held`] or [`Self::Every`].
+    /// A partial scan of [`Self::Every`] can also supply the inks it found.
+    Held,
     /// Those the canvas can draw: the files read already, the files whose bytes are at hand
     /// ([`full_bytes_cached`]), and the files placed in either.
     Drawn,
@@ -1585,11 +1592,13 @@ pub enum PlacedFiles {
 #[derive(Clone, Debug, Default)]
 pub struct PlacedSwatches {
     pub swatches: Vec<Swatch>,
-    /// False if a placed file could not be read or was past the limits on nested files.
+    /// False if a placed file could not be read or was past the limits on nested files, or the scan
+    /// was canceled.
     pub complete: bool,
-    /// The keys of the placed files that could not be read, nested ones by their keys in the file
-    /// that places them.
-    pub unread: Vec<String>,
+    /// A number for each file placed in the document itself that was not read in full, with the files
+    /// placed in it. Another file, or one linked by other paths, has another number. Empty when the art
+    /// was not looked through.
+    pub unread: Vec<u64>,
     pub sources: PlacedSources,
 }
 
@@ -1669,6 +1678,62 @@ fn holds<T>(held: &Weak<T>, now: &Arc<T>) -> bool {
     std::ptr::eq(held.as_ptr(), Arc::as_ptr(now))
 }
 
+/// What [`Document::placed_swatches`] finds in one file that the scanned document places, with the
+/// files placed in it.
+#[derive(Clone, Default)]
+struct FileScan {
+    /// The first swatch of each name, in the order found.
+    swatches: Vec<Swatch>,
+    /// For each file placed in it, the paths that it can be read again from; none when it is stored.
+    nested: Vec<Vec<String>>,
+    complete: bool,
+}
+
+impl FileScan {
+    /// For an incomplete scan, keep the earlier scan's swatches first, followed by swatches with new names.
+    fn include_earlier_inks(&mut self, earlier: Option<Self>) {
+        if let Some(mut earlier) = earlier.filter(|_| !self.complete) {
+            let names: HashSet<&str> = earlier.swatches.iter().map(|w| w.name.as_str()).collect();
+            self.swatches.retain(|w| !names.contains(w.name.as_str()));
+            earlier.swatches.append(&mut self.swatches);
+            self.swatches = earlier.swatches;
+        }
+    }
+}
+
+/// The most files whose [`FileScan`] is kept.
+const MAX_SCANS: usize = 1024;
+
+/// Complete and partial scans of [`PlacedFiles::Every`] and complete scans of [`PlacedFiles::Held`],
+/// indexed by file key and whether they looked for files that brushes place. Each scan tracks the
+/// bytes it read. The scans stay when the cache lets go of the file's art.
+type Scans = HashMap<(String, bool), Arc<(Weak<Vec<u8>>, FileScan)>>;
+
+static SCANS: std::sync::LazyLock<Mutex<Scans>> = std::sync::LazyLock::new(Default::default);
+
+fn scans() -> MutexGuard<'static, Scans> {
+    // Entries are only inserted and removed: a panic while held leaves it whole.
+    SCANS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keep `scan` of the file `key` read from `bytes`. A kept scan of the same bytes stays when it found
+/// as much.
+fn keep_scan(key: (String, bool), bytes: Weak<Vec<u8>>, scan: &FileScan) {
+    let mut scans = scans();
+    let as_much = |kept: &FileScan| kept.complete || (!scan.complete && scan.swatches.len() <= kept.swatches.len());
+    if scans.get(&key).is_some_and(|kept| Weak::ptr_eq(&kept.0, &bytes) && as_much(&kept.1)) {
+        return;
+    }
+    if scans.len() >= MAX_SCANS {
+        // Those of files that nothing holds any more go first.
+        scans.retain(|_, kept| kept.0.strong_count() > 0);
+    }
+    if scans.len() < MAX_SCANS || scans.contains_key(&key) {
+        scans.insert(key, Arc::new((bytes, scan.clone())));
+        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A file that [`Document::placed_swatches`] has still to look in: its placements, one for each path
 /// they link it by, its blob, the read that the document placing it keeps, and how many files it is
 /// placed in.
@@ -1682,7 +1747,7 @@ struct PlacedFile {
 impl PlacedFile {
     fn read(&self, files: PlacedFiles) -> Option<Arc<ReadDocument>> {
         let of_link = |p: &PlacedDocument| match files {
-            PlacedFiles::Read => read_cached_file(p, &full_bytes_cached(p, &self.blob)?),
+            PlacedFiles::Read | PlacedFiles::Held => read_cached_file(p, &full_bytes_cached(p, &self.blob)?),
             PlacedFiles::Drawn if self.depth == 0 => read(p, &full_bytes_cached(p, &self.blob)?),
             PlacedFiles::Drawn | PlacedFiles::Every => read(p, &full_bytes(p, &self.blob)?),
         };
@@ -1692,6 +1757,75 @@ impl PlacedFile {
         }
         // The file that one path no longer leads to can still be at another.
         self.links.iter().find_map(of_link)
+    }
+
+    /// A number for this file and the paths it is linked by: another file, or other paths, has another.
+    fn id(&self) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        for link in &self.links {
+            (&link.key, &link.link.path).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    /// Look in this file, which the scanned document places, and in the files placed in it. `looked` is
+    /// how many files placed in others the scan has looked in before.
+    fn scan(self, files: PlacedFiles, dependencies: Option<PlacementDependencies>, looked: usize) -> FileScan {
+        let key = (self.links[0].key.clone(), dependencies.is_some());
+        let unkept = self.kept.is_none();
+        let earlier = if files == PlacedFiles::Held && unkept { self.scanned(&key, looked) } else { None };
+        if let Some(earlier) = earlier.as_ref().filter(|earlier| earlier.complete) {
+            return earlier.clone();
+        }
+        let mut scan = FileScan { complete: true, ..FileScan::default() };
+        let mut bytes = None;
+        let mut names = HashSet::new();
+        let mut left = vec![self];
+        while let Some(file) = left.pop() {
+            if files == PlacedFiles::Every && crate::cancel::is_cancelled() {
+                scan.complete = false;
+                break;
+            }
+            if file.depth > 0 {
+                if file.depth >= MAX_DEPTH || looked + scan.nested.len() >= MAX_PLACED_READS {
+                    scan.complete = false;
+                    continue;
+                }
+                let linked = file.blob.is_proxy() && file.kept.is_none();
+                scan.nested.push(if linked { file.links.iter().map(|link| link.link.path.clone()).collect() } else { Vec::new() });
+            }
+            let Some(e) = file.read(files) else {
+                scan.complete = false;
+                continue;
+            };
+            bytes.get_or_insert_with(|| Arc::downgrade(&e.bytes));
+            scan.swatches.extend(e.doc.swatches_iter().filter(|w| names.insert(w.name.clone())).cloned());
+            let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
+            Self::push_all(&e.doc, &art, dependencies, file.depth + 1, &mut left);
+        }
+        match bytes {
+            // The file's art is not at hand: what an earlier scan found in it counts, complete or not.
+            None => earlier.unwrap_or(scan),
+            Some(bytes) => {
+                scan.include_earlier_inks(earlier);
+                if unkept && (files == PlacedFiles::Every || (files == PlacedFiles::Held && scan.complete)) && !crate::cancel::is_cancelled() {
+                    keep_scan(key, bytes, &scan);
+                }
+                scan
+            }
+        }
+    }
+
+    /// What an earlier scan of this file found, while its bytes are at hand and the caller may read
+    /// each file placed in it. `None` when those files are past the limit after `looked` others.
+    /// On a cache hit, files placed in this file are skipped because drawing reads them from disk as needed.
+    fn scanned(&self, key: &(String, bool), looked: usize) -> Option<FileScan> {
+        let kept = scans().get(key).cloned()?;
+        let at_hand = |link: &PlacedDocument| full_bytes_cached(link, &self.blob).is_some_and(|bytes| holds(&kept.0, &bytes));
+        let allowed = |path: &String| READ_CHECK.get().is_none_or(|ok| ok(path));
+        let readable = |paths: &Vec<String>| paths.is_empty() || paths.iter().any(allowed);
+        (looked + kept.1.nested.len() <= MAX_PLACED_READS && self.links.iter().any(at_hand) && kept.1.nested.iter().all(readable))
+            .then(|| kept.1.clone())
     }
 
     /// Try the path that `p`, another placement of this file, links it by too.
@@ -1779,7 +1913,11 @@ impl Document {
     /// Other hidden objects count, as they do there. Files on the layers that print leaves out by
     /// default come last: template layers, layers with Print turned off, and the template layers in a
     /// symbol that an appearance reads ([`Self::without_template_sublayers`]).
-    /// [`Self::scope_placed_brushes`] adds the files that brushes place.
+    /// [`Self::scope_placed_brushes`] adds the files that brushes place. Unless `files` is
+    /// [`PlacedFiles::Every`], a file whose full bytes are no longer cached at the end of the scan
+    /// brings none, with the files placed in it: the canvas draws its preview. A scan of
+    /// [`PlacedFiles::Every`] ends early, and is not complete, when the work around it is canceled
+    /// ([`crate::cancel`]).
     pub fn placed_swatches(&self, files: PlacedFiles) -> PlacedSwatches {
         let mut found = PlacedSwatches { complete: true, ..PlacedSwatches::default() };
         if self.images.is_empty() {
@@ -1789,82 +1927,118 @@ impl Document {
             found.complete = false;
             return found;
         }
-        let dependencies = self.placed_reads.brush_dependencies;
-        let mut left = Vec::new();
-        {
-            let mut layers = self.layers.clone();
-            drop_layers(&mut layers, &|n| !n.visible, &Node::is_layer);
-            // Print leaves out the layers with Print turned off among the layers and their sublayers,
-            // and template layers anywhere. In symbols, masks and the other art it leaves out the
-            // template layers that an appearance reads.
-            let print_off = |n: &Node| matches!(n.kind, NodeKind::Layer { printable: false, .. });
-            let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
-            let mut templates = false;
-            shown.iter().for_each(|root| walk_all(root, &mut |n| templates |= n.is_template()));
-            let printing = (templates || layers.iter().any(|n| holds_layer(n, &print_off, &Node::is_layer))).then(|| {
-                let mut printing = Self { layers: layers.clone(), ..self.clone() };
-                drop_layers(&mut printing.layers, &print_off, &Node::is_layer);
-                drop_layers(&mut printing.layers, &Node::is_template, &|_| true);
-                match printing.without_template_sublayers() {
-                    Cow::Borrowed(_) => printing,
-                    Cow::Owned(emptied) => emptied,
-                }
-            });
-            let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| roots(printing).map(Arc::as_ref).collect());
-            PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, 0, &mut left);
-            if printed.is_some() {
-                let mut others = Vec::new();
-                PlacedFile::push_all(self, &shown, dependencies, 0, &mut others);
-                let at: HashMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
-                others.retain(|file| {
-                    let Some(&i) = at.get(&file.links[0].key) else { return true };
-                    for link in &file.links {
-                        left[i].add_link(link);
-                    }
-                    false
-                });
-                // The scan pops files from the end, so files on layers that do not print go first here.
-                others.append(&mut left);
-                left = others;
-            }
-            let at: BTreeMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
-            self.visit_placed(|_, p| {
-                if let Some(&i) = at.get(&p.key) {
-                    left[i].add_link(p);
-                }
-            });
-        }
-        let mut names: HashSet<String> = self.swatches_iter().map(|w| w.name.clone()).chain([REGISTRATION.to_string()]).collect();
+        // What each file placed in this document brings, and its place in `found.sources` when it is
+        // tracked there.
+        let mut brought: Vec<(u64, Option<usize>, FileScan)> = Vec::new();
         let mut nested = 0;
-        while let Some(file) = left.pop() {
-            if file.depth > 0 {
-                if file.depth >= MAX_DEPTH || nested >= MAX_PLACED_READS {
-                    found.complete = false;
-                    continue;
-                }
-                nested += 1;
-            }
-            let read = file.read(files);
-            let (key, depth) = (file.links.first().map(|p| p.key.clone()), file.depth);
+        let dependencies = self.placed_reads.brush_dependencies;
+        for file in self.files_to_scan() {
             // Drawing reads the files placed in other files from disk again when it needs them.
-            if depth == 0 && file.blob.is_proxy() && file.kept.is_none() {
-                found.sources.0.push(PlacedSource { links: file.links, blob: file.blob, cached: false });
+            let tracked = file.blob.is_proxy() && file.kept.is_none();
+            let at = tracked.then_some(found.sources.0.len());
+            if tracked {
+                found.sources.0.push(PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
             }
-            let Some(e) = read else {
-                found.complete = false;
-                found.unread.extend(key);
-                continue;
-            };
-            found.swatches.extend(e.doc.swatches_iter().filter(|w| names.insert(w.name.clone())).cloned());
-            let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
-            PlacedFile::push_all(&e.doc, &art, dependencies, depth + 1, &mut left);
+            let id = file.id();
+            let scan = file.scan(files, dependencies, nested);
+            nested += scan.nested.len();
+            brought.push((id, at, scan));
         }
         for source in &mut found.sources.0 {
             source.cached = source.full_bytes_available();
+        }
+        let mut names: HashSet<String> = self.swatches_iter().map(|w| w.name.clone()).chain([REGISTRATION.to_string()]).collect();
+        for (id, at, scan) in brought {
             // Drawing and cached reads require full bytes even for a file read earlier in the scan.
-            found.complete &= files == PlacedFiles::Every || source.cached;
+            let shows = files == PlacedFiles::Every || at.and_then(|at| found.sources.0.get(at)).is_none_or(|source| source.cached);
+            if !(shows && scan.complete) {
+                found.complete = false;
+                found.unread.push(id);
+            }
+            if shows {
+                found.swatches.extend(scan.swatches.into_iter().filter(|w| names.insert(w.name.clone())));
+            }
         }
         found
+    }
+
+    /// Read the placed `files` ([`PlacedSwatches::unread`]) as a scan of [`PlacedFiles::Every`] does,
+    /// and count nested files in earlier unrequested files using [`PlacedFiles::Held`].
+    /// Call `each` after scanning each requested file with its number and whether it was read in full.
+    pub fn read_placed_files(&self, files: &[u64], each: &mut dyn FnMut(u64, bool)) {
+        let mut files: HashSet<u64> = files.iter().copied().collect();
+        if files.is_empty() {
+            return;
+        }
+        let mut nested = 0;
+        let dependencies = self.placed_reads.brush_dependencies;
+        for file in self.files_to_scan() {
+            if crate::cancel::is_cancelled() {
+                break;
+            }
+            let id = file.id();
+            if files.remove(&id) {
+                let source = (file.blob.is_proxy() && file.kept.is_none())
+                    .then(|| PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
+                let scan = file.scan(PlacedFiles::Every, dependencies, nested);
+                nested += scan.nested.len();
+                each(id, scan.complete && source.is_none_or(|source| source.full_bytes_available()));
+                if files.is_empty() {
+                    break;
+                }
+            } else {
+                nested += file.scan(PlacedFiles::Held, dependencies, nested).nested.len();
+            }
+        }
+    }
+
+    /// The files that this document places, in the order [`Self::placed_swatches`] looks in them.
+    fn files_to_scan(&self) -> Vec<PlacedFile> {
+        let dependencies = self.placed_reads.brush_dependencies;
+        let mut files = Vec::new();
+        let mut layers = self.layers.clone();
+        drop_layers(&mut layers, &|n| !n.visible, &Node::is_layer);
+        // Print leaves out the layers with Print turned off among the layers and their sublayers,
+        // and template layers anywhere. In symbols, masks and the other art it leaves out the
+        // template layers that an appearance reads.
+        let print_off = |n: &Node| matches!(n.kind, NodeKind::Layer { printable: false, .. });
+        let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
+        let mut templates = false;
+        shown.iter().for_each(|root| walk_all(root, &mut |n| templates |= n.is_template()));
+        let printing = (templates || layers.iter().any(|n| holds_layer(n, &print_off, &Node::is_layer))).then(|| {
+            let mut printing = Self { layers: layers.clone(), ..self.clone() };
+            drop_layers(&mut printing.layers, &print_off, &Node::is_layer);
+            drop_layers(&mut printing.layers, &Node::is_template, &|_| true);
+            match printing.without_template_sublayers() {
+                Cow::Borrowed(_) => printing,
+                Cow::Owned(emptied) => emptied,
+            }
+        });
+        let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| roots(printing).map(Arc::as_ref).collect());
+        PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, 0, &mut files);
+        if printed.is_some() {
+            let mut others = Vec::new();
+            PlacedFile::push_all(self, &shown, dependencies, 0, &mut others);
+            let at: HashMap<String, usize> = files.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
+            others.retain(|file| {
+                let Some(&i) = at.get(&file.links[0].key) else { return true };
+                for link in &file.links {
+                    files[i].add_link(link);
+                }
+                false
+            });
+            // The order is reversed below, so files on layers that do not print go first here.
+            others.append(&mut files);
+            files = others;
+        }
+        let at: BTreeMap<String, usize> = files.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
+        self.visit_placed(|_, p| {
+            if let Some(&i) = at.get(&p.key) {
+                files[i].add_link(p);
+            }
+        });
+        files.reverse();
+        files
     }
 
     /// Resolve a writer's linked brushes in their own files and mount the placements they use.
@@ -2457,7 +2631,7 @@ mod tests {
         host.insert(Some(layer), 0, Node::group(NodeId(80), children)).unwrap();
 
         let want = [swatch("Last", 0.6), swatch("Shared", 0.6), swatch("Inner", 0.7), swatch("First", 0.5)];
-        for files in [PlacedFiles::Read, PlacedFiles::Drawn, PlacedFiles::Every] {
+        for files in [PlacedFiles::Read, PlacedFiles::Held, PlacedFiles::Drawn, PlacedFiles::Every] {
             let found = host.placed_swatches(files);
             assert_eq!(found.swatches, want, "{files:?}");
             assert!(found.complete, "{files:?}");
@@ -2532,6 +2706,272 @@ mod tests {
         read.keep_placed_read(&placed("inputs"), d.images["inputs"].bytes.clone(), file);
         assert!(!inputs.are_of(&read), "a kept read");
         assert!(inputs.are_of(&d));
+    }
+
+    /// Reads the files of the tests below again by their key, and no other. Reading `scan-inner` drops
+    /// the full bytes of `scan-outer`, as the size limit of the files kept read does.
+    fn read_scan_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+        match p.key.as_str() {
+            "scan-inner" => full().retain(|(key, _, _)| key != "scan-outer"),
+            "scan-unread" | "scan-budget-extra" => {}
+            _ => return None,
+        }
+        Some(p.key.as_bytes().to_vec())
+    }
+
+    /// The image of a file of which only the preview is stored.
+    fn preview_only() -> ImageBlob {
+        let mut blob = ImageBlob::new("image/png", vec![0]);
+        blob.proxy = Some(blob.bytes.clone());
+        blob
+    }
+
+    /// A 40 x 20 file with `swatches`.
+    fn inks_file(swatches: Vec<Swatch>) -> Document {
+        let mut d = Document::new(40.0, 20.0);
+        d.layers.clear();
+        (d.swatches, d.swatch_groups) = (swatches.into(), Default::default());
+        d
+    }
+
+    /// A file whose full bytes are dropped while the files placed in it are read is drawn from its
+    /// preview, so it brings no swatch and does not define an ink that another file uses.
+    #[test]
+    fn a_file_dropped_while_its_nested_files_are_read_brings_no_swatch() {
+        set_file_reader(read_scan_files_again);
+        let swatch = |name: &str, k: f32| Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id: u64, key: &str| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+
+        let mut outer = inks_file(vec![swatch("Dropped", 0.6), swatch("Shared", 0.6)]);
+        outer.images.insert("scan-inner".into(), preview_only());
+        let bytes = Arc::new(b"scan-outer".to_vec());
+        prime(&placed("scan-outer"), bytes.clone(), (outer, Node::group(NodeId(60), vec![shown(61, "scan-inner")]), frame));
+        full().push(("scan-outer".into(), placed("scan-outer").link.path, bytes));
+
+        let mut host = Document::new(100.0, 100.0);
+        let other = ImageBlob::new("application/json", b"scan-other".to_vec());
+        let read = (inks_file(vec![swatch("Shared", 0.5)]), Node::group(NodeId(62), vec![]), frame);
+        host.keep_placed_read(&placed("scan-other"), other.bytes.clone(), read);
+        host.images.insert("scan-other".into(), other);
+        host.images.insert("scan-outer".into(), preview_only());
+        let layer = host.layers[0].id;
+        // The scan looks in the file placed last first.
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, "scan-other"), shown(82, "scan-outer")])).unwrap();
+
+        let found = host.placed_swatches(PlacedFiles::Drawn);
+        assert!(!full().iter().any(|(key, _, _)| key == "scan-outer"), "the nested read dropped the file");
+        assert_eq!(found.swatches, [swatch("Shared", 0.5)]);
+        assert!(!found.complete);
+    }
+
+    /// A scan of the files held reads none and is complete only when each is held; one of a document
+    /// whose images are no placed file is complete.
+    #[test]
+    fn a_scan_of_the_held_files_reads_none_and_tells_whether_one_is_missing() {
+        set_file_reader(read_scan_files_again);
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert("photo".into(), ImageBlob::new("image/png", vec![1]));
+        assert!(host.placed_swatches(PlacedFiles::Held).complete, "no placed file");
+        host.images.insert("scan-unread".into(), preview_only());
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::new(NodeId(80), NodeKind::PlacedDocument(Box::new(placed("scan-unread"))))).unwrap();
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert!(!found.complete, "the file has not been read");
+        assert_eq!(found.sources.cached(), [false]);
+        assert!(!full().iter().any(|(key, _, _)| key == "scan-unread"), "the scan read no file");
+    }
+
+    /// A canceled scan of every file stops before the next file and is not complete. A scan that
+    /// reads no file from disk is not stopped.
+    #[test]
+    fn a_canceled_scan_reads_no_further_file() {
+        let swatch = Swatch { name: "Held Ink".into(), paint: Paint::solid(Color::gray(0.5)), global: true, spot: true };
+        let mut host = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("application/json", b"scan-canceled".to_vec());
+        let read = (inks_file(vec![swatch.clone()]), Node::group(NodeId(60), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        host.keep_placed_read(&placed("scan-canceled"), blob.bytes.clone(), read);
+        host.images.insert("scan-canceled".into(), blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::new(NodeId(80), NodeKind::PlacedDocument(Box::new(placed("scan-canceled"))))).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        let scan = |files| crate::cancel::scope(&token, None, || host.placed_swatches(files));
+        let every = scan(PlacedFiles::Every);
+        assert!(every.swatches.is_empty() && !every.complete);
+        let held = scan(PlacedFiles::Held);
+        assert_eq!(held.swatches, [swatch]);
+        assert!(held.complete);
+    }
+
+    /// The inks of a file scanned in full stay in a scan of the held files after the cache lets go of
+    /// the file's art and of the files placed in it, while the file's bytes are the ones scanned.
+    #[test]
+    fn a_held_scan_keeps_the_inks_of_a_file_whose_art_was_let_go() {
+        let swatch = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::gray(0.5)), global: true, spot: true };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id: u64, key: &str| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        let blob = |bytes: &[u8]| ImageBlob::new("application/json", bytes.to_vec());
+        let (inner, outer) = (blob(b"scan-let-go-inner"), blob(b"scan-let-go"));
+        prime(&placed("scan-let-go-inner"), inner.bytes.clone(), (inks_file(vec![swatch("Inner")]), Node::group(NodeId(61), vec![]), frame));
+        let mut file = inks_file(vec![swatch("Outer"), swatch("Own")]);
+        file.images.insert("scan-let-go-inner".into(), inner);
+        let art = Node::group(NodeId(60), vec![shown(62, "scan-let-go-inner")]);
+        prime(&placed("scan-let-go"), outer.bytes.clone(), (file, art, frame));
+
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert("scan-let-go".into(), outer);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, "scan-let-go")])).unwrap();
+        let let_go = || ["scan-let-go", "scan-let-go-inner"].iter().for_each(|key| cache().remove(key, false));
+        assert!(host.placed_swatches(PlacedFiles::Every).complete);
+        let_go();
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches, [swatch("Outer"), swatch("Own"), swatch("Inner")]);
+        assert!(found.complete && found.unread.is_empty());
+
+        host.swatches.push(swatch("Own"));
+        assert_eq!(host.placed_swatches(PlacedFiles::Held).swatches, [swatch("Outer"), swatch("Inner")], "the document's own ink");
+        host.images.insert("scan-let-go".into(), blob(b"scan-let-go"));
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert!(found.swatches.is_empty(), "other bytes");
+        assert_eq!(found.unread.len(), 1);
+    }
+
+    #[test]
+    fn a_complete_held_scan_keeps_inks_after_the_art_is_let_go() {
+        let key = "scan-held-let-go";
+        let swatch = Swatch { name: "Held Ink".into(), paint: Paint::solid(Color::gray(0.5)), global: true, spot: true };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        let read = (inks_file(vec![swatch.clone()]), Node::group(NodeId(60), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        prime(&placed(key), blob.bytes.clone(), read);
+
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(key.into(), blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::new(NodeId(80), NodeKind::PlacedDocument(Box::new(placed(key))))).unwrap();
+        let first = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(first.swatches, [swatch]);
+        assert!(first.complete);
+
+        cache().remove(key, false);
+        let second = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(second.swatches, first.swatches);
+        assert!(second.complete);
+    }
+
+    /// The inks of a file that places one which cannot be read stay too, in a scan that is not complete.
+    /// Reading the files that one scan names reads no other.
+    #[test]
+    fn a_held_scan_keeps_the_inks_of_a_file_that_was_read_in_part() {
+        set_file_reader(read_scan_files_again);
+        let swatch = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::gray(0.5)), global: true, spot: true };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id: u64, key: &str| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        let mut file = inks_file(vec![swatch("Read")]);
+        file.images.insert("scan-gone".into(), preview_only());
+        let blob = ImageBlob::new("application/json", b"scan-part".to_vec());
+        prime(&placed("scan-part"), blob.bytes.clone(), (file, Node::group(NodeId(60), vec![shown(61, "scan-gone")]), frame));
+
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert("scan-part".into(), blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, "scan-part")])).unwrap();
+        let unread = host.placed_swatches(PlacedFiles::Held).unread;
+        assert_eq!(unread.len(), 1);
+        host.read_placed_files(&[], &mut |_, _| {});
+        cache().remove("scan-part", false);
+        assert!(host.placed_swatches(PlacedFiles::Held).swatches.is_empty(), "no file was named");
+
+        let blob = host.images["scan-part"].clone();
+        let mut file = inks_file(vec![swatch("Read")]);
+        file.images.insert("scan-gone".into(), preview_only());
+        prime(&placed("scan-part"), blob.bytes, (file, Node::group(NodeId(60), vec![shown(61, "scan-gone")]), frame));
+        host.read_placed_files(&unread, &mut |_, _| {});
+        cache().remove("scan-part", false);
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches, [swatch("Read")]);
+        assert_eq!((found.complete, found.unread), (false, unread));
+    }
+
+    #[test]
+    fn reading_a_requested_file_counts_nested_files_in_earlier_held_files() {
+        set_file_reader(read_scan_files_again);
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id, p: PlacedDocument| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)));
+        let blob = ImageBlob::new("application/json", b"leaf".to_vec());
+        let mut first = inks_file(vec![]);
+        let mut children = Vec::new();
+        for i in 0..MAX_PLACED_READS {
+            let p = placed(&format!("scan-budget-child-{i}"));
+            first.images.insert(p.key.clone(), blob.clone());
+            first.keep_placed_read(&p, blob.bytes.clone(), (inks_file(vec![]), Node::group(NodeId(0), vec![]), frame));
+            children.push(Arc::new(shown(i as u64 + 1, p)));
+        }
+
+        let extra = placed("scan-budget-extra");
+        let preview = preview_only();
+        let mut second = inks_file(vec![]);
+        second.images.insert(extra.key.clone(), preview.clone());
+
+        let mut host = Document::new(100.0, 100.0);
+        let first_file = placed("scan-budget-first");
+        let second_file = placed("scan-budget-second");
+        host.images.insert(first_file.key.clone(), blob.clone());
+        host.images.insert(second_file.key.clone(), blob.clone());
+        host.keep_placed_read(&first_file, blob.bytes.clone(), (first, Node::group(NodeId(0), children), frame));
+        host.keep_placed_read(&second_file, blob.bytes, (second, shown(1, extra.clone()), frame));
+        let layer = host.layers[0].id;
+        // The scan visits the last placement first.
+        let group = Node::group(NodeId(80), vec![Arc::new(shown(81, second_file)), Arc::new(shown(82, first_file))]);
+        host.insert(Some(layer), 0, group).unwrap();
+
+        let unread = host.placed_swatches(PlacedFiles::Held).unread;
+        assert_eq!(unread.len(), 1);
+        let mut scanned = Vec::new();
+        host.read_placed_files(&unread, &mut |id, complete| scanned.push((id, complete)));
+        assert_eq!(scanned, [(unread[0], false)]);
+        assert!(full_bytes_cached(&extra, &preview).is_none());
+    }
+
+    #[test]
+    fn a_partial_held_scan_keeps_nested_inks_after_the_nested_art_is_let_go() {
+        let outer_key = "scan-part-outer-stored";
+        let nested_key = "scan-part-nested-stored";
+        let other_key = "scan-part-nested-other";
+        let missing_key = "scan-part-nested-missing";
+        let ink = |gray| Swatch { name: "Nested Ink".into(), paint: Paint::solid(Color::gray(gray)), global: true, spot: true };
+        let swatch = ink(0.5);
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id, key| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        let nested = ImageBlob::new("application/json", nested_key.as_bytes().to_vec());
+        let read = (inks_file(vec![swatch.clone()]), Node::group(NodeId(60), vec![]), frame);
+        prime(&placed(nested_key), nested.bytes.clone(), read);
+        let other = ImageBlob::new("application/json", other_key.as_bytes().to_vec());
+        let read = (inks_file(vec![ink(0.25)]), Node::group(NodeId(61), vec![]), frame);
+        prime(&placed(other_key), other.bytes.clone(), read);
+
+        let mut outer = inks_file(vec![]);
+        outer.images.insert(nested_key.into(), nested);
+        outer.images.insert(other_key.into(), other);
+        outer.images.insert(missing_key.into(), preview_only());
+        let blob = ImageBlob::new("application/json", outer_key.as_bytes().to_vec());
+        // The scan visits the last placement first, so its ink wins.
+        let art = Node::group(NodeId(70), vec![shown(71, other_key), shown(72, missing_key), shown(73, nested_key)]);
+        prime(&placed(outer_key), blob.bytes.clone(), (outer, art, frame));
+
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(outer_key.into(), blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, outer_key)])).unwrap();
+        let first = host.placed_swatches(PlacedFiles::Every);
+        assert_eq!(first.swatches, [swatch]);
+        assert!(!first.complete);
+
+        cache().remove(nested_key, false);
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches, first.swatches);
+        assert!(!found.complete);
     }
 
     /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the

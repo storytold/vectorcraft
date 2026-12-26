@@ -1223,6 +1223,11 @@ pub(super) fn cache_key(
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
         trim_inner_stroke_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes(),
         placed,
+        placed_inks: if !st.doc.images.is_empty() && vectorcraft_render::proof::view().separations.is_some() {
+            app.plate_reads.redraws
+        } else {
+            0
+        },
         plugins,
         fonts,
         pixel,
