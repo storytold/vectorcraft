@@ -299,11 +299,11 @@ fn spot_gradients_export_as_separation_shadings() {
     assert!(pdf.contains("/C0[0.8]/C1[0.4]") && pdf.contains("/C0[0.4]/C1[0]"), "the tints through the midpoint: {functions:?}");
     let bounds: Vec<_> = pdf.match_indices("/Bounds").filter_map(|(i, _)| pdf.get(i..i + 16)).collect();
     assert!(pdf.contains("/Bounds[0.3]"), "the midpoint stop sits at 30 %: {bounds:?}");
-    // Mixing the spot ink with an RGB color writes the gradient without the spot ink, with a warning.
+    // Mixing the spot ink with an RGB color writes that color in process inks, with a warning.
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]}));
     let (pdf, warnings) = pdf_of(&s);
-    assert!(!pdf.contains("/Separation") && !pdf.contains("/DeviceN"), "no spot ink for a gradient with an RGB stop");
-    assert!(warnings.iter().any(|w| w.contains("spot")), "{warnings:?}");
+    assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading with Ink");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
 }
 
 #[test]
@@ -570,10 +570,11 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
     let (mut s, id) = setup();
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}], "method": "perceptual"}));
     assert!(gradient(&s, id).gradient.stops.iter().any(|st| matches!(st.color, Color::Rgb { .. })), "an RGB stop");
-    let (pdf, _) = pdf_of(&s);
-    assert!(pdf.contains("/Subtype/Image"), "an image in an RGB document");
-    // A CMYK document, or a conversion to a CMYK destination, writes the RGB stop in CMYK: a
-    // DeviceN shading, not an image.
+    let (pdf, warnings) = pdf_of(&s);
+    assert!(!pdf.contains("/Subtype/Image") && pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading in an RGB document");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
+    // A CMYK document, or a conversion to a CMYK destination, writes every RGB color in CMYK: no
+    // warning.
     let mut cmyk = doc(&s).clone();
     cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let plain = vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() };
@@ -590,8 +591,7 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
         assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN shading with Ink");
         assert!(!r.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", r.warnings);
     }
-    // A conversion to an RGB destination keeps the RGB stop in RGB, in a CMYK document too: an
-    // image, with the spot warning.
+    // A conversion to an RGB destination keeps the ink too, with the warning.
     let mut to_rgb = plain.clone();
     to_rgb.settings.output = vectorcraft_pdf::OutputSettings {
         conversion: vectorcraft_pdf::ColorConversion::Destination,
@@ -599,8 +599,9 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
         ..Default::default()
     };
     let r = vectorcraft_pdf::export_with_report(&cmyk, &to_rgb).unwrap();
-    assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "RGB destination: an image");
-    assert!(r.warnings.iter().any(|w| w.contains("spot")), "RGB destination: {:?}", r.warnings);
+    let pdf = String::from_utf8_lossy(&r.bytes);
+    assert!(!pdf.contains("/Subtype/Image") && pdf.contains("/Ink]/DeviceCMYK"), "RGB destination: a DeviceN shading with Ink");
+    assert!(r.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "RGB destination: {:?}", r.warnings);
 }
 
 #[test]
@@ -608,9 +609,10 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
     let (mut s, _) = setup();
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]}));
     let (pdf, warnings) = pdf_of(&s);
-    assert!(!pdf.contains("/DeviceN") && warnings.iter().any(|w| w.contains("spot")), "an RGB document drops the ink: {warnings:?}");
-    // A CMYK document, or a conversion to a CMYK destination, writes the RGB stop in CMYK: a
-    // DeviceN shading that keeps the ink.
+    assert!(pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading in an RGB document");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
+    // A CMYK document, or a conversion to a CMYK destination, writes every RGB color in CMYK: no
+    // warning.
     let mut cmyk = doc(&s).clone();
     cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let plain = vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() };
@@ -626,7 +628,7 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
         assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN shading with Ink");
         assert!(!r.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", r.warnings);
     }
-    // A conversion to an RGB destination keeps the RGB stop in RGB, in a CMYK document too.
+    // A conversion to an RGB destination keeps the ink too, with the warning.
     let mut to_rgb = plain.clone();
     to_rgb.settings.output = vectorcraft_pdf::OutputSettings {
         conversion: vectorcraft_pdf::ColorConversion::Destination,
@@ -634,33 +636,46 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
         ..Default::default()
     };
     let r = vectorcraft_pdf::export_with_report(&cmyk, &to_rgb).unwrap();
-    assert!(!String::from_utf8_lossy(&r.bytes).contains("/DeviceN"), "RGB destination: no DeviceN shading");
-    assert!(r.warnings.iter().any(|w| w.contains("spot")), "RGB destination: {:?}", r.warnings);
+    assert!(String::from_utf8_lossy(&r.bytes).contains("/Ink]/DeviceCMYK"), "RGB destination: a DeviceN shading with Ink");
+    assert!(r.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "RGB destination: {:?}", r.warnings);
 }
 
+/// A spot gradient that has no shading in its inks (a dithered fill, a conic one with too many
+/// stops, a diamond with a translucent stop, a Perceptual one with a long curve) is an image in
+/// them, without the warning that its spot colors are written in process colors.
 #[test]
-fn spot_gradients_drawn_as_images_warn() {
+fn spot_gradients_drawn_as_images_keep_the_ink() {
     let (mut s, _) = setup();
     let spot_warning = |w: &[String]| w.iter().any(|w| w.contains("spot colors in gradients exported as images"));
     let ink_to_green = json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]});
-    // More stops than the export finds tints for: an image, as before.
+    // More stops than a Perceptual shading holds.
     let n = 4097;
     let stops: Vec<Value> = (0..n)
         .map(|i| {
-            let offset = i as f64 / (n - 1) as f64;
-            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#ffffff"}) }
+            let offset = f64::from(i) / f64::from(n - 1);
+            json!({"offset": offset, "swatch": "Ink", "tint": 100.0 - 100.0 * offset})
         })
         .collect();
+    let conic_stops: Vec<Value> = (0..98)
+        .map(|i| {
+            let offset = f64::from(i) / 97.0;
+            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#00ff00"}) }
+        })
+        .collect();
+    let translucent = json!([{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00", "opacity": 0.5}]);
     for (what, edit) in [
-        ("Perceptual Ink → RGB green", with(ink_to_green, json!({"method": "perceptual"}))),
+        ("Classic conic Ink and RGB green, 98 stops", json!({"kind": "conic", "stops": conic_stops, "method": "classic"})),
+        ("Perceptual diamond Ink → translucent RGB green", json!({"kind": "diamond", "stops": translucent, "method": "perceptual"})),
+        ("dithered Perceptual Ink → RGB green", with(ink_to_green, json!({"kind": "linear", "dither": true, "method": "perceptual"}))),
         ("dithered Classic Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "classic"}))),
         ("dithered Perceptual Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "perceptual"}))),
-        ("Perceptual Ink and paper, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
+        ("Perceptual tints of Ink, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
     ] {
         run(&mut s, "paint.editGradient", edit);
         let (pdf, warnings) = pdf_of(&s);
-        assert!(pdf.contains("/Subtype/Image"), "{what}: an image");
-        assert!(spot_warning(&warnings), "{what}: {warnings:?}");
+        assert!(pdf.contains("/Subtype/Image") && !pdf.contains("/ShadingType"), "{what}: an image");
+        assert!(pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN space with Ink");
+        assert!(!spot_warning(&warnings), "{what}: {warnings:?}");
     }
     // A Perceptual gradient without spot inks is an image, without the warning.
     let blue_yellow = json!({"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]});

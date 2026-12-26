@@ -216,7 +216,7 @@ impl Exporter<'_> {
     /// Whether the file holds a fraction of a point only up to [`MAX_PDF14_REAL`] from the origin, as
     /// PDF 1.3, PDF 1.4 and PDF/A files do.
     pub(super) fn limits_reals(&self) -> bool {
-        !self.sixteen_bit || !self.sweeps
+        !self.sixteen_bit || !self.calculators
     }
 
     /// Whether the file can't hold a fraction of a point somewhere in `b`, as where parts meet

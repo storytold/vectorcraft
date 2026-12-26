@@ -216,6 +216,8 @@ impl Exporter<'_> {
         let image_left_out = self.image_left_out.replace(false);
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        // What the mask hides is the luminance of its colors as they show.
+        let shown_colors = std::mem::replace(&mut self.shown_colors, true);
         // Blending in the art doesn't reach the backdrop. An isolated group keeps it in, also where no
         // backdrop is drawn: `crate::import_mask::mask_spec` takes a rectangle under art that blends
         // outside such a group for the backdrop.
@@ -227,6 +229,7 @@ impl Exporter<'_> {
         if apart {
             ms.pop();
         }
+        self.shown_colors = shown_colors;
         (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
@@ -1340,7 +1343,8 @@ impl Exporter<'_> {
     /// [`Self::area`] draws as art: a pattern swatch or a gradient drawn as pixels
     /// ([`vectorcraft_color::GradientPaint::draws_as_pixels`]), but not a Perceptual one of spot
     /// inks ([`Self::perceptual_spot`]), a conic gradient that can't be a sweep shading (in
-    /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops), a diamond gradient
+    /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops on its own curve or on the
+    /// curve that shows the overlap when its spot inks cannot be kept), a diamond gradient
     /// (four linear gradients, [`Self::diamond`]), or a linear or radial gradient that repeats or
     /// reflects (its stops repeated over the area, [`Self::padded`])? A missing pattern is one on a
     /// separation's plate, where [`Self::area`] draws nothing for it: its gray would be plate ink.
@@ -1348,9 +1352,8 @@ impl Exporter<'_> {
         match p {
             Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
-                let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
-                    || (g.gradient.kind == GradientKind::Conic && sweep_unwritable())
+                    || (g.gradient.kind == GradientKind::Conic && self.sweep_unwritable(&g.gradient))
                     || g.gradient.kind == GradientKind::Diamond
                     || (g.gradient.is_spread() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial))
             }
@@ -1823,8 +1826,14 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
+        // Each slice of a gradient along or across the stroke gets a paint of its own piece below.
+        let sliced = st.path_gradient().filter(|_| matches!(&w.shape, WrittenShape::Fill(_)));
+        let paint = if sliced.is_some() { None } else { self.paint(s, &st.paint, st.paint_bounds(bounds)) };
+        // A gradient without stops draws nothing.
+        if sliced.map_or(paint.is_none(), |g| g.gradient.stops.is_empty()) {
+            return;
+        }
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1856,8 +1865,8 @@ impl Exporter<'_> {
             }
             _ => {}
         }
-        match &w.shape {
-            WrittenShape::Stroke { width } => {
+        match (&w.shape, paint) {
+            (WrittenShape::Stroke { width }, Some(paint)) => {
                 let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
@@ -1888,7 +1897,7 @@ impl Exporter<'_> {
                 };
                 self.draw_stroke(s, (bp, path), written, opaque_paint(&st.paint), page);
             }
-            WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
+            (WrittenShape::Fill(outlines), None) => {
                 // A gradient along or across the stroke: slices clipped to its outlines, under
                 // the stroke's opacity as a group.
                 if let Some(ws) = stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement)
@@ -1900,6 +1909,8 @@ impl Exporter<'_> {
                         pushes += 1;
                     }
                     self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
+                    // The slices meet at colors that are no ink's.
+                    let outer = std::mem::replace(&mut self.shown_colors, true);
                     for (shape, slice) in &ws.slices {
                         let b = shape.bounding_box();
                         if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
@@ -1907,11 +1918,12 @@ impl Exporter<'_> {
                             self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                         }
                     }
+                    self.shown_colors = outer;
                     s.set_fill(None);
                     s.pop();
                 }
             }
-            WrittenShape::Fill(outlines) => {
+            (WrittenShape::Fill(outlines), Some(paint)) => {
                 // The line and its arrowheads overlap: they take the opacity once, as a group.
                 let grouped = outlines.len() > 1 && st.opacity < 1.0;
                 if grouped {
@@ -1927,6 +1939,7 @@ impl Exporter<'_> {
                 }
                 s.set_fill(None);
             }
+            (WrittenShape::Stroke { .. }, None) => {}
         }
         for _ in 0..pushes {
             s.pop();

@@ -2000,6 +2000,43 @@ fn ink_pixels_stop_at_the_ink_mixes_limit() {
     assert!(GradientPaint::new(classic).ink_pixels(b, b, 2, 1, false).is_some());
 }
 
+/// A cell's tints are the ramp's at its center, ink by ink, with the opacity apart: dither's noise
+/// moves each by a level at most, puts no ink where the ramp has none, and leaves the opacity.
+#[test]
+fn tint_pixels_follow_the_ramp_with_noise_on_its_own_inks() {
+    let ramp = InkRamp::new(3, [(0.0, vec![0.25, 0.0, 1.0], 1.0), (1.0, vec![0.75, 0.0, 0.0], 0.5)]).expect("three inks");
+    let mut paint = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, vec![]) });
+    let b = Rect::new(0.0, 0.0, 64.0, 2.0);
+    let (noisy, alpha) = paint.tint_pixels(&ramp, b, b, 64, 2, true);
+    let (plain, _) = paint.tint_pixels(&ramp, b, b, 64, 2, false);
+    paint.gradient.dither = false;
+    assert_eq!(paint.tint_pixels(&ramp, b, b, 64, 2, true), (plain.clone(), alpha.clone()), "a stroke has no noise");
+    assert_eq!((plain.len(), noisy.len(), alpha.len()), (64 * 2 * 3, 64 * 2 * 3, 64 * 2));
+    let cells = plain.as_chunks::<3>().0.iter().zip(noisy.as_chunks::<3>().0).zip(&alpha).zip(0u16..);
+    for (((plain, noisy), alpha), cell) in cells {
+        let t = (f32::from(cell % 64) + 0.5) / 64.0;
+        let want = [0.25 + 0.5 * t, 0.0, 1.0 - t].map(|v| (v * 255.0).round() as u8);
+        assert_eq!((*plain, *alpha), (want, ((1.0 - 0.5 * t) * 255.0).round() as u8), "cell {cell}");
+        assert!(noisy[1] == 0 && noisy[0].abs_diff(want[0]) <= 1 && noisy[2].abs_diff(want[2]) <= 1, "cell {cell}: {noisy:?}, {want:?}");
+    }
+    assert_ne!(noisy, plain, "the noise");
+    // Two inks of one tint don't get the same noise.
+    paint.gradient.dither = true;
+    let even = InkRamp::new(2, [(0.0, vec![0.5, 0.5], 1.0)]).expect("two inks");
+    let (tints, _) = paint.tint_pixels(&even, b, b, 64, 2, true);
+    assert_eq!(tints.len(), 64 * 2 * 2);
+    assert!(tints.as_chunks::<2>().0.iter().any(|[a, b]| a != b), "{tints:?}");
+}
+
+/// A ramp needs a stop, and as many tints at each stop as it has inks.
+#[test]
+fn an_ink_ramp_needs_a_tint_for_every_ink() {
+    assert!(InkRamp::new(2, [(0.0, vec![0.1, 0.2], 1.0)]).is_some());
+    assert!(InkRamp::new(2, [(0.0, vec![0.1, 0.2], 1.0), (1.0, vec![0.1], 1.0)]).is_none());
+    assert!(InkRamp::new(0, [(0.0, vec![], 1.0)]).is_none());
+    assert!(InkRamp::new(1, []).is_none());
+}
+
 /// A conic placed at `center` with its vector `dx` long to the right and aspect `aspect`.
 fn conic_at(center: Point, dx: f64, aspect: f64) -> GradientGeom {
     GradientGeom { start: center, end: center + Vec2::new(dx, 0.0), aspect, focal: None }
