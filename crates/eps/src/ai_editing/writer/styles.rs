@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 };
 
 use super::copies::{MAX_TRIES, long_text};
-use super::{ImageEffects, ImageRoom, Writer, Xy, blend_code, compound_path, hide, texts};
+use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
@@ -1450,43 +1450,61 @@ impl Writer<'_> {
         false
     }
 
-    /// A lower bound on the objects in `orig`'s opacity mask, and the data of its images, embedded as
-    /// [`Self::mask`] writes them. A plain root group counts only where it is written as a group.
+    /// An estimate, made before it is written, of the objects and embedded image data in `orig`'s
+    /// opacity mask, including masks in its art that [`Self::mask`] writes within the nesting limit. A
+    /// plain root group counts only where it is written as a group, and each image counts whole.
     /// Art whose size is known only when written (type, live objects, and art cut by a clipping
     /// object other than a path) counts as less than it takes.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
-        fn room(w: &mut Writer<'_>, n: &Node) -> ImageRoom {
+        fn room(w: &mut Writer<'_>, n: &Node, include_masks: bool) -> ImageRoom {
             let with_points = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
             let objects = match &n.kind {
                 NodeKind::Group { children, clip } => {
-                    let (objects, members) = if *clip {
-                        let Some((first, rest)) = children.split_first() else { return ImageRoom { objects: 1, bytes: 0 } };
-                        let Some((path, _)) = super::clip_path(first) else { return ImageRoom { objects: 1, bytes: 0 } };
+                    let mask = if include_masks { w.mask_room(n) } else { ImageRoom::default() };
+                    let group = ImageRoom { objects: 1, bytes: 0 }.plus(mask);
+                    let (group, members) = if *clip {
+                        let Some((first, rest)) = children.split_first() else { return group };
+                        let Some((path, _)) = super::clip_path(first) else { return group };
                         let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-                        (1 + super::clip_object_count(&subpaths, None, None), rest)
+                        let objects = super::clip_object_count(&subpaths, None, None);
+                        let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
+                        (group.plus(ImageRoom { objects, bytes: 0 }).plus(mask), rest)
                     } else {
-                        (1, children.as_slice())
+                        (group, children.as_slice())
                     };
-                    return members.iter().fold(ImageRoom { objects, bytes: 0 }, |total, c| total.plus(room(w, c)));
+                    return members.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
                 }
                 NodeKind::Path { path, guide: true, .. } => with_points(path),
                 NodeKind::Path { path, .. } => super::object_count(with_points(path)),
                 NodeKind::Compound { .. } => super::object_count(with_points(&compound_path(n))),
                 NodeKind::Image(_) if !n.is_distorted_image() => 1,
-                NodeKind::SymbolInstance { symbol, .. } if w.doc.symbols.iter().any(|s| &s.name == symbol) => 1,
+                NodeKind::SymbolInstance { symbol, .. } if w.doc.symbol(symbol).is_some() => 1,
                 _ => 0,
             };
             let bytes = if let NodeKind::Image(im) = &n.kind {
                 w.written_image_bytes(n, &w.doc.shown_image(n, im)).map_or(0, |(bytes, _)| bytes)
             } else {
-                n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c).bytes))
+                // Only count image data in art that may be written through a different structure.
+                n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c, false).bytes))
             };
-            ImageRoom { objects, bytes }
+            let art = ImageRoom { objects, bytes };
+            if include_masks
+                && (objects > 0 || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. }))
+            {
+                art.plus(w.mask_room(n))
+            } else {
+                art
+            }
         }
 
+        if self.nest >= MAX_NEST {
+            return ImageRoom::default();
+        }
         let Some(mask) = &orig.extras().mask else { return ImageRoom::default() };
         self.hidden += 1;
-        let mut needed = room(self, &mask.art);
+        self.nest += 1;
+        let mut needed = room(self, &mask.art, true);
+        self.nest -= 1;
         self.hidden -= 1;
         if self.plain_mask_root(&mask.art) && mask.art.children().is_some_and(|c| c.len() != 1) {
             needed.objects = needed.objects.saturating_sub(1);

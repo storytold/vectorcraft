@@ -19454,7 +19454,7 @@ fn a_warped_image_with_an_ink_and_an_alpha_channel_takes_no_check() {
 }
 
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,
-/// whose opacity mask takes the room, or would cost it a shadow of its own.
+/// whose opacity mask or a nested mask takes the room, or would cost it a shadow of its own.
 #[test]
 fn a_transform_that_saves_no_shadow_stays_live() {
     let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
@@ -19466,6 +19466,15 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     above.appearance.effects = vec![drop_shadow()];
     let art = image_node(&mut masked, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None);
     put(&mut masked, with_mask(above, art));
+    let mut nested = Document::new(200.0, 200.0);
+    let below = warped_photo(&mut nested, vec![moved.clone()]);
+    put(&mut nested, below);
+    let mut above = speckled_photo(&mut nested);
+    above.appearance.effects = vec![drop_shadow()];
+    let at = Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]);
+    let art = image_node(&mut nested, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), at, None);
+    let outer_art = masked_square(&mut nested, art);
+    put(&mut nested, with_mask(above, outer_art));
     let mut shadowed = Document::new(200.0, 200.0);
     for effects in [vec![moved, drop_shadow()], vec![drop_shadow()]] {
         let mut n = speckled_photo(&mut shadowed);
@@ -19485,6 +19494,8 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     put(&mut tinted, with_mask(above, art));
     let cases = [
         ("a mask", masked, 2 * large + small, [1, 0]),
+        // Two copies of the shadowed image and one of the moved image fill the limit before the nested mask.
+        ("a nested mask", nested, 2 * large + small, [1, 0]),
         ("an ink's mask", tinted, 2 * large + small + 3 * 2 + 2 - 1, [1, 0]),
         ("its own shadow", shadowed, 4 * large - 1, [2, 0]),
     ];

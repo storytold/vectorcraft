@@ -1335,12 +1335,12 @@ pub(super) fn take_attributes(look: &mut Node, object: &Node) {
     }
 }
 
-/// The opacity mask of `object`, an image whose drawn look `look` stands for it, goes to the look when
-/// nothing in the look has one: the file can have it on the image alone. The alpha channels of
-/// `alpha_masked`, which are opacity masks too, are apart from it ([`written_mask`]).
+/// The opacity mask of an image `object` goes to its drawn look unless written masks cover the whole
+/// look. The file can have a mask on the image alone or on only some pieces of the look. Alpha
+/// channels are handled separately ([`written_mask`]).
 fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
     let image = matches!(object.kind, NodeKind::Image(_));
-    let mask = written_mask(object, alpha_masked).filter(|_| image && !holds_written_mask(look, alpha_masked, 0));
+    let mask = written_mask(object, alpha_masked).filter(|_| image && !covered_by_written_masks(look, alpha_masked, 0));
     let Some(mask) = mask.cloned().map(Box::new) else { return };
     let own_alpha = alpha_masked.contains(&look.id);
     let mut extras = look.extras_mut();
@@ -1357,11 +1357,14 @@ fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a v
     if alpha_masked.contains(&n.id) { mask?.art.extras().mask.as_deref() } else { mask }
 }
 
-/// Does `n` or anything in it have a [`written_mask`]? Deeper than [`MAX_DEPTH`] counts as yes.
-fn holds_written_mask(n: &Node, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
+/// A node is covered when it has a [`written_mask`] or is a group whose drawn members are all
+/// covered. The clipping path is skipped, so a group with no drawn members counts as covered.
+/// Art deeper than [`MAX_DEPTH`] also counts as covered.
+fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
     depth > MAX_DEPTH
         || written_mask(n, alpha_masked).is_some()
-        || n.children().into_iter().flatten().any(|c| holds_written_mask(c, alpha_masked, depth + 1))
+        || matches!(&n.kind, NodeKind::Group { children, clip }
+            if children.iter().skip(usize::from(*clip)).all(|c| covered_by_written_masks(c, alpha_masked, depth + 1)))
 }
 
 /// Whether `look`'s paths don't all paint the same.
@@ -3486,9 +3489,9 @@ mod tests {
         }
     }
 
-    /// The drawn look kept for an image takes the image's opacity mask, unless something in the look has
-    /// one. An alpha channel, in the image or in the look, isn't that mask: the look takes only the
-    /// one on the channel's art, and has it beside its own channel.
+    /// The drawn look kept for an image takes the image's opacity mask unless written masks cover it
+    /// entirely. The look takes the written mask on the image's alpha channel art, if present, and
+    /// puts it beside its own alpha channel.
     #[test]
     fn the_look_kept_for_an_image_takes_its_opacity_mask() {
         // GUARDS: the opacity mask of an image went with it when its drawn look was kept.
@@ -3508,6 +3511,7 @@ mod tests {
             n
         };
         let look_of = |member: Arc<Node>| Node::group(NodeId(1), vec![member]);
+        let two_pieces = |other_mask| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), Arc::new(image(6, other_mask))]);
         let pieces = || look_of(square(2, Paint::None));
         let mut path = Node::clone(&square(3, Paint::None));
         path.extras_mut().mask = mask(20, None);
@@ -3523,6 +3527,8 @@ mod tests {
             ("alpha in the look", image(10, mask(20, Some(21))), look_of(Arc::new(image(11, mask(30, None)))), (Some(21), None)),
             ("alpha on the look", image(10, mask(20, Some(21))), image(11, mask(30, None)), (Some(30), Some(21))),
             ("a path", path, pieces(), (None, None)),
+            ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
+            ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
         ];
         for (what, object, mut look, want) in cases {
             take_image_mask(&mut look, &object, &alpha_masked);
