@@ -8,7 +8,7 @@ this file describes what is committed. Day-to-day rules (clean-room, never crash
 
 ## Shape
 
-On 2026-12-22, the workspace contains 28 crate manifests under `crates/`, six app manifests under `apps/` and `xtask`. The same engine runs the desktop app, browser build (WASM), headless CLI and MCP server. The additional app packages provide plug-in worker and system preview or thumbnail integration.
+On 2026-12-26, the workspace contains 41 crate manifests under `crates/`, six app manifests under `apps/` and `xtask`. The same engine runs the desktop app, browser build (WASM), headless CLI and MCP server. The additional app packages provide plug-in worker and system preview or thumbnail integration.
 
 ## Layers
 
@@ -20,10 +20,12 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L0 | `color`; `affinity`, `freehand`, `scriptcheck`, `js`, `apischema` (standalone) | Color models and conversion; standalone file readers, script analysis, JavaScript runtime and command schema |
 | L1 | `doc` | the document model: artboards, layers, objects, appearance, text, symbols; pure data + serde, structural sharing |
 | L2 | `brush`, `trace`, `text`, `effects`, `plugins`, `three-d` | Brushes; Image Trace; fonts, shaping (HarfRust, skrifa), bidi and layout; live effects and raster filters; WebAssembly plug-ins (wasmi); 3D geometry, projection and shading |
+| L2 | `engine-base` | the engine's error type and panic guard, for the crates below the engine that return its errors |
 | L3 | `render`, `svg`, `pdf`, `format`, `eps-read`, `eps`, `cad`, `metafile`, `cut` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (`eps-read` holds the reader with its own interpreter, `eps` the writers), DXF, EMF/WMF readers and writers |
 | L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
+| L4 | `import` | image files and foreign drawings to art: PSD and its layers, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA, Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
-| L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O, the panic guard |
+| L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O |
 | L6 | `ui-egui`, `ui-dialogs`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); dialogs that reach the front end only through the `HostApp` trait; the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
 | Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
