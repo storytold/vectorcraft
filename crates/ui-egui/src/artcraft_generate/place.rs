@@ -19,8 +19,8 @@ pub(super) struct Placing {
     pub(super) id: JobId,
     /// Also trace it.
     pub(super) trace: bool,
-    /// The drawing that was active when the person pressed.
-    pub(super) drawing: u64,
+    /// The active drawing's ID and revert count when placement was requested.
+    pub(super) drawing: (u64, u64),
     /// `None` while the file is read.
     pub(super) read: Option<Result<Bytes, String>>,
 }
@@ -56,16 +56,20 @@ pub(super) fn preview(path: &Path, side: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, small.as_raw()))
 }
 
-/// The active drawing.
-pub(super) fn active_drawing(app: &VectorcraftApp) -> Option<u64> {
-    app.session.doc().ok().map(|doc| doc.uid)
+/// The active drawing's ID and revert count.
+pub(super) fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    app.session.active().map(|doc| (doc.uid, doc.reverts))
 }
 
 /// Places the picture embedded in the drawing `drawing`, centered on its first artboard, and as large as that when the
 /// picture is larger. One undo step.
-pub(super) fn place(app: &mut VectorcraftApp, picture: &Bytes, drawing: u64, trace: bool) -> Result<(), String> {
-    if active_drawing(app) != Some(drawing) {
-        return Err(tl!("The picture was not placed because another drawing is open now. It is still in Recent Pictures.").into());
+pub(super) fn place(app: &mut VectorcraftApp, picture: &Bytes, drawing: (u64, u64), trace: bool) -> Result<(), String> {
+    match active_drawing(app) {
+        Some(active) if active == drawing => {}
+        Some((uid, _)) if uid == drawing.0 => {
+            return Err(tl!("The picture was not placed because the drawing was reverted. It is still in Recent Pictures.").into());
+        }
+        _ => return Err(tl!("The picture was not placed because another drawing is open now. It is still in Recent Pictures.").into()),
     }
     let mut params = json!({"name": picture.name, "dataBase64": picture.base64});
     let info = app.run("file.place.info", params.clone())?;

@@ -41,7 +41,7 @@ const SMALL: u32 = 160;
 const LARGE: u32 = 1024;
 /// How long a picture waits before it goes on after its record could not be read or written.
 const RECORD_PAUSE: Duration = Duration::from_secs(10);
-/// How many times a start looks at records that cannot be read, [`RECORD_PAUSE`] apart.
+/// How many times a start looks at records that cannot be read or whose account changed, [`RECORD_PAUSE`] apart.
 const LOOKS: u32 = 6;
 
 /// The rows of the list and what the account has saved beside them.
@@ -69,6 +69,12 @@ struct Opened {
     unfinished: Vec<JobId>,
 }
 
+/// The sign-in and the records that were opened to finish pictures while the app does not use ArtCraft.
+struct Resumed {
+    login: artcraft_account::Login,
+    opened: Opened,
+}
+
 /// What is tried again for a finished picture.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Again {
@@ -92,6 +98,8 @@ enum News {
     /// What the app left, and the identifier of the account it left it in; empty when that is not known.
     AtStart(String, Left),
     Opened(Box<Result<Opened, Error>>),
+    /// `None` when the account of the pictures is not signed in.
+    Resumed(Box<Result<Option<Resumed>, Error>>),
     /// The list after a change, and what to say when the change could not be made.
     Listed(Result<Listing, Error>, Option<&'static str>),
     Unfinished(Vec<JobId>),
@@ -153,8 +161,7 @@ impl Drop for Last {
     }
 }
 
-/// What goes on with a picture that was started. It outlives the panel's state, so a picture is finished after ArtCraft
-/// was turned off in this app.
+/// What goes on with a picture that was started.
 #[derive(Clone)]
 struct Following {
     generator: Generator,
@@ -191,12 +198,13 @@ enum Asked {
     Done,
 }
 
-/// The records and the generator of the signed-in account.
+/// The records and the generator of the signed-in account. It stays while ArtCraft is turned off, so that the pictures that
+/// were paid for are finished and told of.
 struct Open {
     account: String,
     records: Records,
     following: Following,
-    /// Cancelled when the account or this state goes.
+    /// Cancelled when the account or this state goes, and when ArtCraft is turned off.
     reads: CancelToken,
     models: Vec<Model>,
     models_read: Asked,
@@ -234,6 +242,19 @@ impl Open {
     fn job(&self, id: &JobId) -> Option<&Job> {
         self.list.jobs.iter().find(|job| job.id == *id)
     }
+
+    /// Gives up every reading and what only the panel shows. The list and the work on the pictures stay.
+    fn rest(&mut self) {
+        self.reads.cancel();
+        self.reads = CancelToken::new();
+        self.models.clear();
+        self.models_read = Asked::No;
+        self.price = Price::None;
+        (self.quote, self.pricing, self.price_was) = (None, None, None);
+        (self.readings, self.stale) = (0, false);
+        (self.question, self.large) = (None, None);
+        self.previewing = false;
+    }
 }
 
 /// What stands at the top of the panel.
@@ -266,17 +287,24 @@ pub struct Runtime {
     next_look: Option<f64>,
     /// How many looks were made.
     looks: u32,
+    /// The person was told that the app could not check for unfinished pictures.
+    looks_told: bool,
+    /// Accounts whose unanswered pictures were reported during an off look.
+    unsure_told: BTreeSet<String>,
     /// The account with a picture without an answer that a look found while the account was not signed in.
     untold: Option<String>,
     /// The account whose records are open or being opened, and its session.
     key: Option<(String, Secret)>,
-    /// How many times an account was left, so that news from before the last time can be told apart.
+    /// How many times an account was left or ArtCraft was turned off, so that news from before the last time can be told
+    /// apart.
     opening: u64,
     open: Option<Open>,
     /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
     work: CancelToken,
-    /// The pictures that are being finished.
-    following: BTreeSet<JobId>,
+    /// Stops an unsent request when the account changes, ArtCraft is turned off, or permission is revoked.
+    unsent: CancelToken,
+    /// The pictures being finished and whether a save failure was reported during that work.
+    following: BTreeMap<JobId, bool>,
     /// The requests under way.
     sending: u32,
     front: Front,
@@ -314,12 +342,15 @@ impl Default for Runtime {
             updates: channel(),
             next_look: Some(0.0),
             looks: 0,
+            looks_told: false,
+            unsure_told: BTreeSet::new(),
             untold: None,
             key: None,
             opening: 0,
             open: None,
             work: CancelToken::new(),
-            following: BTreeSet::new(),
+            unsent: CancelToken::new(),
+            following: BTreeMap::new(),
             sending: 0,
             front: Front::Form,
             draft: Draft::default(),
@@ -337,6 +368,18 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Stops a request that has not gone out. One that has gone out goes on, since only its answer tells what was spent.
+    fn stop_unsent(&mut self) {
+        self.unsent.cancel();
+        self.unsent = CancelToken::new();
+    }
+
+    /// Has the next frame look for what the app left.
+    fn look_now(&mut self, ctx: &Context) {
+        self.next_look = Some(ctx.input(|input| input.time));
+        ctx.request_repaint();
+    }
+
     /// Runs `work` on a thread of its own and reports what it gives, or `lost` when it does not come to its end.
     fn start(&self, ctx: &Context, account: &str, lost: News, work: impl FnOnce(&Reporter) -> News + Send + 'static) {
         let reporter = Reporter { account: account.to_owned(), opening: self.opening, updates: self.updates.0.clone(), ctx: ctx.clone() };
@@ -351,9 +394,10 @@ impl Runtime {
 
     /// Finishes the picture `id`: waits for it, has it made private and saves it.
     fn follow(&mut self, ctx: &Context, account: &str, with: &Following, id: JobId) {
-        if with.work.is_cancelled() || !self.following.insert(id.clone()) {
+        if with.work.is_cancelled() || self.following.contains_key(&id) {
             return;
         }
+        self.following.insert(id.clone(), false);
         let with = with.clone();
         self.start(ctx, account, News::Followed(id.clone(), None), move |report| {
             let mut told = false;
@@ -436,11 +480,11 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     place_when_free(app);
 }
 
-/// Looks whether the app left a picture unfinished. Only then the sign-in is read without the person opening the panel or
-/// the account page. Nobody signed in means nothing is read or sent.
+/// Looks whether the app left a picture unfinished, also while ArtCraft is turned off. Only then the sign-in is read without
+/// the person opening the panel or the account page. Nobody signed in means nothing is read or sent.
 fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(due) = app.artcraft_generate.next_look else { return };
-    let Some(host) = host(app) else { return };
+    let Some(host) = app.services.artcraft.clone() else { return };
     let rest = due - ctx.input(|input| input.time);
     if rest > 0.0 {
         ctx.request_repaint_after(Duration::from_secs_f64(rest));
@@ -469,32 +513,110 @@ fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
 
 /// Goes on with what the app left in the account `id`. The question about a picture waits for the person, so the sign-in is
 /// not read for it, and while that account is not signed in it is told once its records are opened. What could not be read
-/// is looked at again a few times, unless the account was read since or the person was told to open the panel, which reads
-/// it.
+/// is looked at again a few times. With ArtCraft on, the sign-in or the panel can take over the reading.
 fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
-    if host(app).is_none() {
-        return;
-    }
-    if left.unsure {
+    let is_off = !app.ui.artcraft.on;
+    if left.unsure && (!is_off || !app.artcraft_generate.unsure_told.contains(id)) {
         if app.artcraft_account.is_not(id) {
             app.artcraft_generate.untold = Some(id.to_owned());
         } else {
+            if is_off {
+                app.artcraft_generate.unsure_told.insert(id.to_owned());
+            }
             tell_unsure(app, ctx);
         }
+    }
+    if is_off && left.unread {
+        look_later(app, ctx);
     }
     if app.artcraft_account.account.is_some() {
         return;
     }
     if left.unfinished {
-        artcraft_account::start_reading(app, ctx, false);
-    } else if left.unread && !left.unsure && app.artcraft_generate.looks < LOOKS {
-        app.artcraft_generate.next_look = Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64());
+        if host(app).is_some() {
+            artcraft_account::start_reading(app, ctx, false);
+        } else {
+            resume(app, ctx, id.to_owned());
+        }
+    } else if !is_off && left.unread && !left.unsure {
+        look_later(app, ctx);
+    }
+}
+
+/// Opens or rereads the records of `id` to finish its pictures while the app does not use ArtCraft. The account stays
+/// unread, and nothing but the work on those pictures is asked for.
+fn resume(app: &mut VectorcraftApp, ctx: &Context, id: String) {
+    if let Some((account, _)) = &app.artcraft_generate.key {
+        if account == &id {
+            read_list(app, ctx);
+            return;
+        }
+        if finishing(app) != 0 {
+            look_later(app, ctx);
+            return;
+        }
+        leave(app, ctx, false);
+    }
+    let Some(host) = app.services.artcraft.clone() else { return };
+    let Some(folders) = host.folders.clone() else { return };
+    let failed = News::Resumed(Box::new(Err(lost())));
+    app.artcraft_generate.start(ctx, "", failed, move |_| News::Resumed(Box::new(open_saved(&host, &folders, &id))));
+}
+
+/// Opens the records of the account `id` with the saved sign-in.
+fn open_saved(host: &artcraft_account::ArtCraftHost, folders: &Folders, id: &str) -> Result<Option<Resumed>, Error> {
+    let Some(login) = artcraft_account::saved_login(host)?.filter(|login| login.person.id == id) else { return Ok(None) };
+    let opened = open(host, folders, &login)?;
+    Ok(Some(Resumed { login, opened }))
+}
+
+fn take_resumed(app: &mut VectorcraftApp, ctx: &Context, resumed: Result<Option<Resumed>, Error>) {
+    // The records can have been opened since, by the reading of an app that uses ArtCraft again.
+    if app.artcraft_generate.key.is_some() {
+        return;
+    }
+    match resumed {
+        Ok(Some(Resumed { login, opened })) => {
+            let id = login.person.id;
+            if !app.artcraft_account.is_not(&id) {
+                app.artcraft_generate.key = Some((id.clone(), login.secret));
+                if opened.list.unreadable > 0 {
+                    look_later(app, ctx);
+                }
+                take_opened(app, ctx, id, Ok(opened));
+            }
+        }
+        Err(_) if host(app).is_some() => artcraft_account::start_reading(app, ctx, false),
+        // If the sign-in changed, the next look uses the account that is there then.
+        Ok(None) | Err(_) => look_later(app, ctx),
+    }
+}
+
+/// Schedules another check or tells the person when the checks run out with ArtCraft off.
+fn look_later(app: &mut VectorcraftApp, ctx: &Context) {
+    let runtime = &mut app.artcraft_generate;
+    if runtime.looks < LOOKS {
+        runtime.next_look = Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64());
         ctx.request_repaint_after(RECORD_PAUSE);
+    } else if !app.ui.artcraft.on && !runtime.looks_told {
+        runtime.looks_told = true;
+        tell(app, ctx, tl!("The app could not check for unfinished pictures. Turn on ArtCraft in Preferences to see more.").to_owned());
+    }
+}
+
+/// Tells of a picture that the app gave up while it does not use ArtCraft. Otherwise the panel shows why.
+fn tell_not_finished(app: &mut VectorcraftApp, ctx: &Context) {
+    if host(app).is_none() {
+        tell_when_hidden(app, ctx, tl!("The app could not finish a picture. Turn on ArtCraft in Preferences to see more.").to_owned());
     }
 }
 
 fn is_unfinished(job: &Job) -> bool {
-    matches!(job.state, JobState::Making { .. } | JobState::Finished { .. }) || is_not_private(job)
+    match job.state {
+        JobState::Making { .. } | JobState::Finished { .. } => true,
+        JobState::Ready { .. } | JobState::FileMissing { .. } => job.private != Privacy::Private,
+        _ => false,
+    }
 }
 
 /// It is not known whether the picture was started.
@@ -514,8 +636,10 @@ fn follow_login(app: &mut VectorcraftApp, ctx: &Context) {
     let key = app.artcraft_generate.key.as_ref();
     let same = match (login, key) {
         (Some(login), Some((id, secret))) => login.person.id == *id && login.secret == *secret,
+        // Until a reading tells who is signed in, as after ArtCraft was turned off, the pictures of the account go on.
+        (None, Some((id, _))) => !app.artcraft_account.is_not(id),
         (None, None) => true,
-        _ => false,
+        (Some(_), None) => false,
     };
     if same {
         return;
@@ -543,18 +667,43 @@ fn open(host: &artcraft_account::ArtCraftHost, folders: &Folders, login: &artcra
     Ok(Opened { records, generator, list, unfinished })
 }
 
-/// Forgets the open account and closes the question about it. The description stays. A request under way and, after
-/// ArtCraft was only turned off, the pictures being finished go on.
+/// Turns the panel off with ArtCraft: closes it and its question, and stops a request that has not gone out. The pictures
+/// that were paid for are still finished and told of. The description stays.
+pub(crate) fn turn_off(app: &mut VectorcraftApp, ctx: &Context) {
+    close_question(app, ctx);
+    let runtime = &mut app.artcraft_generate;
+    runtime.stop_unsent();
+    runtime.reach = Reach::Online;
+    runtime.reconnecting = false;
+    runtime.placing = None;
+    let had_trouble = runtime.trouble.take().is_some();
+    if let Some(open) = &mut runtime.open {
+        open.rest();
+        runtime.opening += 1;
+        // It takes the place of a reading that was given up.
+        read_list(app, ctx);
+    } else {
+        if had_trouble {
+            runtime.key = None;
+        }
+        if runtime.key.is_none() {
+            // The reading of the sign-in ended, and it can have been for a picture that a start found.
+            runtime.look_now(ctx);
+        }
+    }
+    close_panel(app);
+}
+
+/// Forgets the open account and closes the question about it. The description stays, and so does a request that has gone
+/// out.
 fn leave(app: &mut VectorcraftApp, ctx: &Context, signed_out: bool) {
     close_question(app, ctx);
-    let on = app.ui.artcraft.on;
     let runtime = &mut app.artcraft_generate;
-    if on {
-        runtime.work.cancel();
-        runtime.work = CancelToken::new();
-    }
+    runtime.stop_unsent();
+    runtime.work.cancel();
+    runtime.work = CancelToken::new();
     let gone = runtime.open.take();
-    if signed_out && on {
+    if signed_out {
         let visible = |job: &Job| is_not_private(job) || job.private == Privacy::Failed;
         runtime.left_visible = gone.is_some_and(|open| open.list.jobs.iter().any(visible));
     }
@@ -584,19 +733,23 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                 take_opened(app, ctx, account, *opened);
             }
         }
+        News::Resumed(resumed) => take_resumed(app, ctx, *resumed),
         News::Followed(id, error) => {
-            app.artcraft_generate.following.remove(&id);
-            if open_of(app, &account).is_some()
-                && let Some(error) = error
-            {
+            let told = app.artcraft_generate.following.remove(&id);
+            let is_off = !app.ui.artcraft.on;
+            let Some(open) = open_of(app, &account) else { return };
+            if let Some(error) = error {
                 if error.kind == ErrorKind::Cancelled {
                     // The account left and came back while its thread was still stopping.
                     read_list(app, ctx);
                 } else {
                     note_error(app, ctx, &error);
+                    tell_not_finished(app, ctx);
                     // The row can have changed on the disk. Nobody works on the picture until the next look at the list.
                     read_rows(app, ctx);
                 }
+            } else if is_off && told == Some(false) && open.job(&id).is_some_and(|job| matches!(job.state, JobState::Finished { why: Some(_) })) {
+                tell_not_saved(app, ctx);
             }
         }
         News::Sent(sent) => {
@@ -605,8 +758,21 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
             if let Ok(Submitted::Started(job)) = &result {
                 app.artcraft_generate.follow(ctx, &account, &with, job.id.clone());
             }
+            let nothing_spent = match &result {
+                // [`lost`]: the thread stopped, and the list tells whether the request had gone out.
+                Err(NotSent::Unreachable(error)) => error.kind != ErrorKind::Internal,
+                Err(_) | Ok(Submitted::NotEnoughCredits | Submitted::SignInEnded) => true,
+                Ok(_) => false,
+            };
+            let seen = shown_open(app).is_some_and(|open| open.account == account) && !matches!(result, Err(NotSent::Cancelled));
             if open_of(app, &account).is_some() {
                 take_sent(app, ctx, result);
+            } else if matches!(result, Ok(Submitted::Unsure(_))) {
+                app.artcraft_generate.untold = Some(account);
+            }
+            // The panel says why only while it shows the account that the request was for.
+            if nothing_spent && !seen {
+                tell(app, ctx, tl!("The picture was not started, and no credits were used.").to_owned());
             }
         }
         news => {
@@ -635,9 +801,16 @@ fn take_late(app: &mut VectorcraftApp, ctx: &Context, news: News) {
 }
 
 fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened: Result<Opened, Error>) {
+    let is_off = host(app).is_none();
     let runtime = &mut app.artcraft_generate;
     let opened = match opened {
         Ok(opened) => opened,
+        Err(_) if is_off => {
+            // Nobody sees the panel, so a new look finds out whether a picture is left and tells of it.
+            runtime.key = None;
+            runtime.look_now(ctx);
+            return;
+        }
         Err(error) => {
             runtime.trouble = Some(convert::trouble(&error));
             return;
@@ -681,6 +854,9 @@ fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
         runtime.untold = None;
     }
     if is_listed {
+        if !app.ui.artcraft.on {
+            runtime.unsure_told.insert(open.account.clone());
+        }
         tell_unsure(app, ctx);
     }
 }
@@ -751,7 +927,7 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
             }
         }
         // [`take`] has the others.
-        News::Quiet | News::AtStart(..) | News::Opened(..) | News::Sent(_) | News::Followed(..) => {}
+        News::Quiet | News::AtStart(..) | News::Opened(..) | News::Resumed(_) | News::Sent(_) | News::Followed(..) => {}
     }
 }
 
@@ -819,8 +995,24 @@ fn settle_front(app: &mut VectorcraftApp, ctx: &Context) {
     }
 }
 
+/// Whether the panel may ask ArtCraft for something: ArtCraft is on, and the open account is the one that is signed in and
+/// shown. After ArtCraft was turned on again that is not known until the sign-in was read.
+fn may_ask(app: &VectorcraftApp) -> bool {
+    shown_open(app).zip(app.artcraft_account.login.as_ref()).is_some_and(|(open, login)| open.account == login.person.id)
+}
+
+/// The open records of the account on screen.
+fn shown_open(app: &VectorcraftApp) -> Option<&Open> {
+    let open = app.artcraft_generate.open.as_ref()?;
+    (host(app).is_some() && app.artcraft_account.shows(&open.account)).then_some(open)
+}
+
 /// Looks in the account for the picture of the open question. `was` is the balance before the request, when it is known.
+/// Asks for nothing while the panel may not ([`may_ask`]).
 fn look_for(app: &mut VectorcraftApp, ctx: &Context, id: JobId, was: Option<u64>) {
+    if !may_ask(app) {
+        return;
+    }
     let Some(open) = &mut app.artcraft_generate.open else { return };
     let question = open.question.take().filter(|question| question.id == id);
     let mut question = question.unwrap_or_else(|| Asking { id: id.clone(), looking: false, searched: false, was, now: None, found: Vec::new() });
@@ -857,6 +1049,9 @@ fn take_found(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, found: Result
 
 /// Reads the models once, for the person who looks at the panel.
 fn read_models(app: &mut VectorcraftApp, ctx: &Context) {
+    if !may_ask(app) {
+        return;
+    }
     let Some(open) = &mut app.artcraft_generate.open else { return };
     if open.models_read == Asked::Running {
         return;
@@ -884,9 +1079,15 @@ fn take_models(app: &mut VectorcraftApp, ctx: &Context, models: Result<Vec<Model
 
 /// Asks what a picture with the chosen settings costs. An earlier price is not good any more.
 fn read_price(app: &mut VectorcraftApp, ctx: &Context) {
+    let may_ask = may_ask(app);
     let runtime = &mut app.artcraft_generate;
     let Some(open) = &mut runtime.open else { return };
     open.quote = None;
+    if !may_ask {
+        // The panel asks once it may ([`panel::show`]).
+        (open.pricing, open.price) = (None, Price::Checking);
+        return;
+    }
     convert::complete(&mut runtime.draft, &open.models);
     open.pricing = convert::settings(&runtime.draft, &open.models);
     let Some(settings) = open.pricing.clone() else {
@@ -924,17 +1125,23 @@ fn take_price(app: &mut VectorcraftApp, ctx: &Context, settings: &Settings, quot
 
 /// Sends one request for the picture `description` at the price of `quote`, which the person saw. `term` is what the
 /// person answered to the question whether it may be sent; without it a saved permission is needed. Nothing is sent
-/// while the app is quitting.
+/// while the app is quitting, or when the account that pays is not the one the panel shows.
 fn send(app: &mut VectorcraftApp, ctx: &Context, quote: Quote, description: String, term: Option<Term>) {
     if crate::unsaved::quitting(app) {
         app.status(tl!("VectorCraft is quitting, so nothing was sent."));
         return;
     }
+    let may_ask = may_ask(app);
     let runtime = &mut app.artcraft_generate;
     let Some(open) = &runtime.open else { return };
     if runtime.front == Front::Sending || runtime.sending > 0 {
         return;
     }
+    if !may_ask {
+        app.status(tl!("Your ArtCraft account is still being checked, so nothing was sent. Try again in a moment."));
+        return;
+    }
+    let unsent = runtime.unsent.clone();
     let (account, with, records) = (open.account.clone(), open.following.clone(), open.records.clone());
     runtime.front = Front::Sending;
     runtime.sending += 1;
@@ -944,12 +1151,24 @@ fn send(app: &mut VectorcraftApp, ctx: &Context, quote: Quote, description: Stri
     let failed = News::Sent(Box::new((Err(failed), with.clone())));
     runtime.start(ctx, &account, failed, move |_| {
         let permission = term.map(|term| convert::permission(term, SystemTime::now()));
-        let sent = submit(&with.generator, &records, &quote, &description, permission);
+        let sent = submit(&with.generator, &records, &quote, &description, permission, &unsent);
         News::Sent(Box::new((sent, with)))
     });
 }
 
-fn submit(generator: &Generator, records: &Records, quote: &Quote, description: &str, permission: Option<Permission>) -> Result<Submitted, NotSent> {
+/// Sends the request, unless `unsent` is cancelled before it goes out. After that only the answer tells whether credits were
+/// spent, so nothing stops it.
+fn submit(
+    generator: &Generator,
+    records: &Records,
+    quote: &Quote,
+    description: &str,
+    permission: Option<Permission>,
+    unsent: &CancelToken,
+) -> Result<Submitted, NotSent> {
+    if unsent.is_cancelled() {
+        return Err(NotSent::Cancelled);
+    }
     let once = match permission {
         Some(Permission::Once) => permission,
         Some(lasting) => {
@@ -959,8 +1178,7 @@ fn submit(generator: &Generator, records: &Records, quote: &Quote, description: 
         None => None,
     };
     let approval = quote.approve(description, once, Actor::Person)?;
-    // Nothing cancels it: only the answer tells whether credits were spent.
-    generator.submit(approval, &CancelToken::new())
+    generator.submit(approval, unsent)
 }
 
 fn take_sent(app: &mut VectorcraftApp, ctx: &Context, sent: Result<Submitted, NotSent>) {
@@ -1000,7 +1218,7 @@ fn take_sent(app: &mut VectorcraftApp, ctx: &Context, sent: Result<Submitted, No
     read_list(app, ctx);
 }
 
-/// Nothing was sent and nothing was spent.
+/// Reports why the request stopped.
 fn take_not_sent(app: &mut VectorcraftApp, ctx: &Context, not_sent: NotSent) {
     match not_sent {
         NotSent::Automation => app.status(tl!("Only the person using the app can spend ArtCraft credits.")),
@@ -1030,7 +1248,11 @@ fn take_not_sent(app: &mut VectorcraftApp, ctx: &Context, not_sent: NotSent) {
         NotSent::Record(error) => app.artcraft_generate.trouble = Some(convert::trouble(&error)),
         NotSent::Unreachable(error) => {
             note_error(app, ctx, &error);
-            app.status(tl!("ArtCraft could not be reached, so nothing was sent."));
+            app.status(if error.kind == ErrorKind::Internal {
+                tl!("The request stopped, and it is not known whether a picture was started. Look in Recent Pictures.")
+            } else {
+                tl!("ArtCraft could not be reached, so nothing was sent.")
+            });
         }
         _ => {}
     }
@@ -1038,6 +1260,9 @@ fn take_not_sent(app: &mut VectorcraftApp, ctx: &Context, not_sent: NotSent) {
 
 /// Asks whether the description may be sent, for the price the person pressed.
 fn ask_to_send(app: &mut VectorcraftApp) {
+    if !may_ask(app) {
+        return;
+    }
     let runtime = &app.artcraft_generate;
     let Some(quote) = runtime.open.as_ref().and_then(|open| open.quote.clone()) else { return };
     let dialog = SendDialog::new(crate::os_window::name(), quote.credits());
@@ -1100,10 +1325,18 @@ impl Known {
 /// Tells that the picture `job`, of which `before` was known, is ready, was not made or saved, stays visible to other
 /// people, or needs the person's answer.
 fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job) {
+    // Without ArtCraft there is no panel to look at.
+    let is_on = host(app).is_some();
+    let say = move |on: &'static str, off: &'static str| if is_on { on } else { off }.to_owned();
     let runtime = &mut app.artcraft_generate;
     let Some(open) = &mut runtime.open else { return };
     let was_made = |state: &JobState| matches!(state, JobState::Ready { .. } | JobState::FileMissing { .. });
-    let not_private = || tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more.").to_owned();
+    let not_private = || {
+        say(
+            tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more."),
+            tl!("Your picture is ready, but ArtCraft could not make it private. Turn on ArtCraft in Preferences to try again."),
+        )
+    };
     match &job.state {
         JobState::Ready { .. } if !was_made(&before.state) => {
             open.previews.remove(&job.id);
@@ -1120,32 +1353,67 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
             if runtime.front == Front::Job(job.id.clone()) {
                 runtime.front = Front::Failed(convert::why_failed(*why), Some(job.price));
             }
-            tell_when_hidden(app, ctx, tl!("ArtCraft did not make the picture. Window > Generate Image tells more.").to_owned());
+            let text = say(
+                tl!("ArtCraft did not make the picture. Window > Generate Image tells more."),
+                tl!("ArtCraft did not make the picture. Turn on ArtCraft in Preferences to see more."),
+            );
+            tell_when_hidden(app, ctx, text);
             artcraft_account::read_after_charge(app, ctx);
         }
         JobState::Finished { why: Some(_) } if !matches!(before.state, JobState::Finished { why: Some(_) }) => {
-            tell_when_hidden(app, ctx, tl!("Your picture is not saved on this computer yet. Window > Generate Image tells more.").to_owned());
+            if tell_not_saved(app, ctx)
+                && let Some(told) = app.artcraft_generate.following.get_mut(&job.id)
+            {
+                *told = true;
+            }
         }
         JobState::Unsure if before.state != JobState::Unsure => tell_unsure(app, ctx),
         _ => {}
     }
 }
 
-fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
-    tell_when_hidden(app, ctx, tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.").to_owned());
+fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
+    let text = if host(app).is_some() {
+        tl!("Your picture is not saved on this computer yet. Window > Generate Image tells more.")
+    } else {
+        tl!("Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.")
+    };
+    tell_when_hidden(app, ctx, text.to_owned())
 }
 
-/// Says `text` in the status bar when the person does not see the panel. The account page shows no pictures.
-fn tell_when_hidden(app: &mut VectorcraftApp, ctx: &Context, text: String) {
-    if crate::panel_docking::visible(app, ID) {
-        return;
+fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
+    let text = if host(app).is_some() {
+        tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.")
+    } else {
+        tl!("ArtCraft did not answer about your picture. Turn on ArtCraft in Preferences to find it.")
+    };
+    tell_when_hidden(app, ctx, text.to_owned());
+}
+
+fn panel_shown(app: &VectorcraftApp) -> bool {
+    host(app).is_some() && crate::panel_docking::visible(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
+}
+
+/// Says `text` in the status bar when the panel is hidden.
+fn tell_when_hidden(app: &mut VectorcraftApp, ctx: &Context, text: String) -> bool {
+    if !panel_shown(app) {
+        tell(app, ctx, text);
+        return true;
     }
+    false
+}
+
+/// Says `text` in the status bar and to a screen reader.
+fn tell(app: &mut VectorcraftApp, ctx: &Context, text: String) {
     announce(ctx, text.clone(), Politeness::Polite);
     app.status(text);
 }
 
 /// Tries again to download the finished picture `id`, into `folder` when the person chose one, or to make it private.
 fn try_again(app: &mut VectorcraftApp, ctx: &Context, id: JobId, again: Again, folder: Option<PathBuf>) {
+    if !may_ask(app) {
+        return;
+    }
     let Some(open) = &mut app.artcraft_generate.open else { return };
     if let Some(running) = open.again.get(&id) {
         if *running != again {
@@ -1166,7 +1434,7 @@ fn try_again(app: &mut VectorcraftApp, ctx: &Context, id: JobId, again: Again, f
 }
 
 fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Again, result: Result<Job, Error>) {
-    let shown = app.artcraft_generate.front == Front::Job(id.clone());
+    let shown = app.artcraft_generate.front == Front::Job(id.clone()) && panel_shown(app);
     let Some(open) = &mut app.artcraft_generate.open else { return };
     open.again.remove(id);
     match result {
@@ -1183,7 +1451,14 @@ fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Agai
             match (again, error.kind) {
                 (Again::Private, ErrorKind::RateLimited) => app.status(tl!("ArtCraft is busy. The app tries again to make the picture private.")),
                 (Again::Private, _) => app.status(tl!("The picture could not be made private now.")),
-                (Again::Download, _) if !shown => app.status(tl!("The picture could not be downloaded.")),
+                (Again::Download, _) if !shown => {
+                    let text = if host(app).is_some() {
+                        tl!("The picture could not be downloaded.")
+                    } else {
+                        tl!("The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.")
+                    };
+                    tell(app, ctx, text.to_owned());
+                }
                 _ => {}
             }
         }
@@ -1198,6 +1473,9 @@ fn place_when_free(app: &mut VectorcraftApp) {
         return;
     }
     let Some(Placing { trace, drawing, read: Some(read), .. }) = app.artcraft_generate.placing.take() else { return };
+    if shown_open(app).is_none() {
+        return;
+    }
     let placed = match read {
         Ok(picture) => place::place(app, &picture, drawing, trace),
         Err(error) => Err(crate::i18n::fmt(tl!("The picture could not be read: {error}"), &[("error", &error)])),
@@ -1244,12 +1522,16 @@ pub(crate) fn asks_to_quit(app: &mut VectorcraftApp) -> bool {
 /// The permission to send descriptions, for the account page. `None` while it is not known.
 pub(crate) fn permission(app: &VectorcraftApp) -> Option<PermissionShown> {
     let now = SystemTime::now();
-    let open = app.artcraft_generate.open.as_ref()?;
+    let open = shown_open(app)?;
     Some(convert::permission_shown(open.list.permission.filter(|permission| !convert::is_over(*permission, now))))
 }
 
-/// Takes back the permission to send descriptions.
+/// Takes back the permission to send descriptions and stops any unsent request.
 pub(crate) fn forbid(app: &mut VectorcraftApp, ctx: &Context) {
+    if shown_open(app).is_none() {
+        return;
+    }
+    app.artcraft_generate.stop_unsent();
     if let Some(open) = &mut app.artcraft_generate.open {
         open.list.permission = None;
     }
@@ -1314,7 +1596,7 @@ fn erase_records(records: &Records, folder: &Path, account: &str) -> std::io::Re
 }
 
 /// Closes the panel, which goes with the setting.
-pub(crate) fn close_panel(app: &mut VectorcraftApp) {
+fn close_panel(app: &mut VectorcraftApp) {
     if crate::panel_docking::open(&app.ui, ID)
         && let Err(error) = app.run("window.panel.close", json!({"panel": ID}))
     {
@@ -1356,9 +1638,9 @@ fn balance(app: &VectorcraftApp) -> Option<u64> {
     }
 }
 
-/// Whether the person is acting on a panel that belongs to an open account.
+/// Whether the person is acting on a panel that belongs to an open account, with ArtCraft on.
 fn person_may(app: &VectorcraftApp) -> bool {
-    by_person(app) && app.artcraft_generate.open.is_some()
+    by_person(app) && shown_open(app).is_some()
 }
 
 #[cfg(test)]

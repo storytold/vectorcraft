@@ -3,8 +3,8 @@
 //! to.
 //!
 //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
-//! is on at first and applies at once. While it is off nothing is read or sent. While it is on, nothing is sent before
-//! the person presses Sign In with Browser.
+//! is on by default and applies at once. When enabled, opening the page or Generate Image panel reads the balance
+//! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off.
 //!
 //! Window › ArtCraft Library shows the pictures of the signed-in account and places one in the document.
 //!
@@ -25,12 +25,14 @@ use crate::VectorcraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use desktop::turn;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
     Login, Place, Reach, act_from_panel, answers, by_person, host, led_by, library_comes_by_automation, library_reach, not_read, opened_by_person,
-    panels_begin, panels_drawn, read_after_charge, read_anew, read_when_due, relays, show_library, start_reading, tick,
+    panels_begin, panels_drawn, read_after_charge, read_anew, read_when_due, relays, saved_login, show_library, start_reading, tick,
 };
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.

@@ -560,6 +560,21 @@ fn a_closed_panel_and_another_drawing_lose_no_picture() {
     assert!(rig.says(DESCRIPTION) && file.is_file());
 }
 
+#[test]
+fn a_picture_is_not_placed_after_revert() {
+    let mut rig = Rig::started(Service::start());
+    let folder = rig.service.folder.path();
+    let file = folder.join("small.png");
+    std::fs::write(&file, picture()).unwrap();
+    rig.app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rig.app.session.execute("document.save", &json!({"path": folder.join("drawing.vectorcraft")})).unwrap();
+    rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    rig.app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let error = place::place(&mut rig.app, &place::bytes(&file).unwrap(), drawing, false).unwrap_err();
+    assert!(error.contains("the drawing was reverted") && rig.images().is_empty());
+}
+
 /// A picture larger than the artboard is placed as large as the artboard allows.
 #[test]
 fn a_large_picture_is_placed_inside_the_artboard() {
@@ -704,6 +719,25 @@ fn a_second_try_for_a_picture_does_not_replace_the_one_that_runs() {
     rig.app.artcraft_generate.reach = Reach::NotResponding;
     take_retried(&mut rig.app, &ctx, &job.id.clone(), Again::Download, Ok(job));
     assert!(rig.app.artcraft_generate.reach == Reach::Online);
+}
+
+#[test]
+fn a_failed_download_retry_for_the_front_picture_is_reported_with_artcraft_off() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let runtime = &mut rig.app.artcraft_generate;
+    let open = runtime.open.as_mut().unwrap();
+    open.list.jobs[0].state = JobState::Finished { why: Some(SaveProblem::Disk) };
+    let job = open.list.jobs[0].clone();
+    open.again.insert(job.id.clone(), Again::Download);
+    turn(&mut rig, false);
+    assert!(rig.app.artcraft_generate.front == Front::Job(job.id.clone()));
+
+    let notices = rig.app.ui.status_sets;
+    take_retried(&mut rig.app, &ctx, &job.id, Again::Download, Err(Error::new(ErrorKind::Storage, "disk full")));
+    assert_eq!(rig.app.ui.status, "The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.");
+    take_job(&mut rig.app, &ctx, job);
+    assert_eq!(rig.app.ui.status_sets, notices + 1);
 }
 
 #[test]
@@ -963,6 +997,477 @@ fn turned_off_the_panel_asks_for_nothing() {
     rig.app.ui.artcraft.on = false;
     assert!(rig.says("This app does not use ArtCraft now."));
     assert_eq!(rig.service.total(), asked);
+}
+
+/// Turns ArtCraft on or off, as the checkbox in Preferences does.
+fn turn(rig: &mut Rig, on: bool) {
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    artcraft_account::turn(&mut rig.app, &ctx, on);
+}
+
+#[test]
+fn permission_belongs_to_the_account_on_screen() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.permission = Some(Permission::Always);
+    turn(&mut rig, false);
+    turn(&mut rig, true);
+    artcraft_account::Runtime::show_listed(&mut rig.app, &ctx, "user_1", "mira");
+    assert!(rig.app.artcraft_account.login.is_none());
+    assert!(permission(&rig.app).is_some());
+
+    turn(&mut rig, false);
+    turn(&mut rig, true);
+    artcraft_account::Runtime::show_listed(&mut rig.app, &ctx, "user_2", "noor");
+    let readings = rig.app.artcraft_generate.open.as_ref().unwrap().readings;
+    forbid(&mut rig.app, &ctx);
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.list.permission.is_some());
+    assert_eq!(open.readings, readings);
+    assert!(permission(&rig.app).is_none());
+}
+
+#[test]
+fn only_the_shown_accounts_records_appear_and_take_actions() {
+    use craft::artcraft_ui::{CreditNewsKind, GenerateAction, Work};
+
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig, false);
+    turn(&mut rig, true);
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.permission = Some(Permission::Always);
+    rig.app.artcraft_generate.used = Some((5, None));
+    artcraft_account::Runtime::show_listed(&mut rig.app, &ctx, "user_1", "mira");
+    let view = panel::view(&rig.app);
+    assert!(!view.recent.is_empty() && !view.first_time && view.credit.is_some());
+    assert!(person_may(&rig.app));
+    assert!(!may_ask(&rig.app));
+
+    turn(&mut rig, false);
+    turn(&mut rig, true);
+    artcraft_account::Runtime::show_listed(&mut rig.app, &ctx, "user_2", "noor");
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    open.list.permission = None;
+    let mut job = open.list.jobs[0].clone();
+    job.state = JobState::Finished { why: Some(SaveProblem::Disk) };
+    let view = panel::view(&rig.app);
+    assert!(view.recent.is_empty() && matches!(view.work, Work::Idle) && view.credit.is_none() && !view.first_time);
+    assert!(!person_may(&rig.app));
+    panel::act(&mut rig.app, &ctx, GenerateAction::Dismissed(CreditNewsKind::Used));
+    assert!(rig.app.artcraft_generate.used.is_some());
+
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    assert!(crate::panel_docking::visible(&rig.app, ID));
+    let opening = rig.app.artcraft_generate.opening;
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news: News::Job(Box::new(job)) });
+    assert!(rig.app.ui.status.contains("Your picture is not saved"));
+}
+
+/// Another Craft app signs noor in, and this app reads that. Her balance does not arrive while the returned sender lives.
+fn sign_in_noor(rig: &mut Rig) -> Sender<Reply> {
+    rig.until("the balance", |rig| balance(&rig.app) == Some(512) && rig.app.artcraft_account.balance_is_current());
+    let credits = rig.service.hold(CREDITS);
+    let noor = SavedSignIn::new(Person::new("user_2", "noor"), Secret::new("other-session.signed_value"));
+    rig.app.services.artcraft.as_ref().unwrap().store.set(&noor).unwrap();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    artcraft_account::start_reading(&mut rig.app, &ctx, false);
+    rig.until("the other session", |rig| rig.app.artcraft_account.login.as_ref().is_some_and(|login| login.person.id == "user_2"));
+    credits
+}
+
+#[test]
+fn the_account_that_pays_is_shown_before_its_balance_is_read() {
+    let mut rig = Rig::ready();
+    let _credits = sign_in_noor(&mut rig);
+    let Some(Account::SignedIn(shown)) = &rig.app.artcraft_account.account else { panic!("somebody is signed in") };
+    assert_eq!(shown.name.as_str(), "@noor");
+    assert_eq!(balance(&rig.app), None, "the credits of the account before are not hers");
+}
+
+#[test]
+fn nothing_is_sent_for_an_account_that_is_not_the_one_shown() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let quote = rig.app.artcraft_generate.open.as_ref().unwrap().quote.clone().unwrap();
+    // As while the sign-in of another account is being saved.
+    rig.app.artcraft_account.login = None;
+    send(&mut rig.app, &ctx, quote, DESCRIPTION.to_owned(), Some(Term::ThisTime));
+    assert!(rig.app.artcraft_generate.front != Front::Sending && rig.app.artcraft_generate.sending == 0);
+    assert!(rig.app.ui.status.contains("nothing was sent"), "{}", rig.app.ui.status);
+}
+
+#[test]
+fn a_request_that_has_not_gone_out_stops_with_artcraft_or_its_account() {
+    for turned_off in [true, false] {
+        let mut rig = Rig::ready();
+        // The app asks whose session it is before it sends the request.
+        let asked = rig.service.count(CHECK);
+        let session = rig.service.hold(CHECK);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the question about the session", |rig| rig.service.count(CHECK) == asked + 1);
+        let _credits = if turned_off {
+            turn(&mut rig, false);
+            None
+        } else {
+            Some(sign_in_noor(&mut rig))
+        };
+        // The stopped request no longer waits for it.
+        let _ = session.send(rig.service.usual(CHECK));
+        rig.until("the end of the request", |rig| rig.app.artcraft_generate.sending == 0);
+        assert_eq!(rig.service.count(GENERATE), 0, "turned off: {turned_off}");
+        assert!(rig.app.ui.status.contains("no credits were used"), "{}", rig.app.ui.status);
+    }
+}
+
+#[test]
+fn revoking_permission_stops_an_unsent_request() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let asked = rig.service.count(CHECK);
+    let session = rig.service.hold(CHECK);
+    let quote = rig.app.artcraft_generate.open.as_ref().unwrap().quote.clone().unwrap();
+    send(&mut rig.app, &ctx, quote, DESCRIPTION.to_owned(), Some(Term::ThisTime));
+    rig.until("the session check", |rig| rig.service.count(CHECK) == asked + 1);
+    forbid(&mut rig.app, &ctx);
+    let _ = session.send(rig.service.usual(CHECK));
+    rig.until("the end of the request", |rig| rig.app.artcraft_generate.sending == 0);
+    assert_eq!(rig.service.count(GENERATE), 0);
+}
+
+#[test]
+fn a_canceled_submission_saves_no_permission() {
+    let rig = Rig::ready();
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    let unsent = CancelToken::new();
+    unsent.cancel();
+    let sent = submit(&open.following.generator, &open.records, open.quote.as_ref().unwrap(), DESCRIPTION, Some(Permission::Always), &unsent);
+    assert!(matches!(sent, Err(NotSent::Cancelled)));
+    assert!(open.records.permission(SystemTime::now()).is_none());
+}
+
+#[test]
+fn a_request_that_went_out_before_artcraft_was_turned_off_is_finished_and_told() {
+    let mut rig = Rig::ready();
+    let answer = rig.service.hold(GENERATE);
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
+    turn(&mut rig, false);
+    let asked = [COST, MODELS, CREDITS, RECENT].map(|path| rig.service.count(path));
+    answer.send(rig.service.usual(GENERATE)).unwrap();
+    rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    assert_eq!((rig.service.pictures().len(), rig.service.count(PRIVATE), rig.service.count(GENERATE)), (1, 1, 1));
+    assert_eq!([COST, MODELS, CREDITS, RECENT].map(|path| rig.service.count(path)), asked, "nothing else is asked for");
+}
+
+#[test]
+fn what_came_of_a_picture_is_told_also_with_artcraft_turned_off() {
+    let (mut rig, state) = Rig::making();
+    turn(&mut rig, false);
+    state.send(failed()).unwrap();
+    rig.until("the failure", |rig| rig.app.ui.status.contains("ArtCraft did not make the picture. Turn on ArtCraft"));
+
+    let (mut rig, _state) = Rig::making();
+    turn(&mut rig, false);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let making = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
+    let steps = [
+        (JobState::Finished { why: Some(SaveProblem::Disk) }, Privacy::NotYet, "is not saved"),
+        (JobState::Unsure, Privacy::NotYet, "did not answer"),
+        (JobState::Ready { file: PathBuf::from("picture.png") }, Privacy::Failed, "could not make it private"),
+    ];
+    for (state, private, says) in steps {
+        rig.app.ui.status.clear();
+        let mut job = making.clone();
+        (job.state, job.private) = (state, private);
+        take_job(&mut rig.app, &ctx, job);
+        let status = &rig.app.ui.status;
+        assert!(status.contains(says) && status.contains("Turn on ArtCraft in Preferences"), "{status}");
+    }
+
+    // The sign-in ended, or the picture's record is gone.
+    rig.app.ui.status.clear();
+    let news = News::Followed(making.id, Some(Error::new(ErrorKind::Auth, "the sign-in has ended")));
+    let opening = rig.app.artcraft_generate.opening;
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert!(rig.app.ui.status.contains("could not finish a picture"), "{}", rig.app.ui.status);
+}
+
+#[test]
+fn a_start_with_artcraft_turned_off_finishes_a_picture_that_was_paid_for() {
+    let (mut rig, state) = Rig::making();
+    rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
+    turn(&mut rig, false);
+    let service = Arc::clone(&rig.service);
+    rig.app.artcraft_generate.work.cancel();
+    drop(state);
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    drop(rig);
+
+    let asked = [COST, MODELS, CREDITS].map(|path| service.count(path));
+    let mut rig = Rig::started(service);
+    rig.app.ui.artcraft.on = false;
+    rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
+    assert_eq!((rig.service.pictures().len(), rig.service.count(GENERATE)), (1, 1));
+    assert_eq!([COST, MODELS, CREDITS].map(|path| rig.service.count(path)), asked);
+    assert!(rig.app.artcraft_account.account.is_none(), "the account page has read nothing");
+}
+
+#[test]
+fn a_saved_picture_with_failed_privacy_is_unfinished_at_start() {
+    let (rig, _state) = Rig::making();
+    let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
+    let file = PathBuf::from("picture.png");
+    job.private = Privacy::Failed;
+    for state in [JobState::Ready { file: file.clone() }, JobState::FileMissing { file }] {
+        job.state = state;
+        assert!(is_unfinished(&job));
+    }
+}
+
+#[test]
+fn a_partial_look_with_artcraft_off_checks_open_records_again() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig, false);
+    let runtime = &mut rig.app.artcraft_generate;
+    (runtime.next_look, runtime.looks) = (None, 1);
+    let readings = runtime.open.as_ref().unwrap().readings;
+    let left = Left { unsure: true, unread: true, ..Left::default() };
+    take_left(&mut rig.app, &ctx, "user_1", left);
+    assert!(rig.app.artcraft_generate.next_look.is_some());
+    assert!(rig.app.ui.status.contains("did not answer about your picture"));
+
+    rig.app.ui.status.clear();
+    let runtime = &mut rig.app.artcraft_generate;
+    (runtime.next_look, runtime.looks) = (None, 2);
+    take_left(&mut rig.app, &ctx, "user_1", Left { unfinished: true, ..left });
+    let runtime = &rig.app.artcraft_generate;
+    assert!(runtime.next_look.is_some());
+    assert!(runtime.open.as_ref().unwrap().readings > readings);
+    assert!(rig.app.ui.status.is_empty());
+}
+
+#[test]
+fn a_save_failure_after_a_retry_with_artcraft_off_is_reported_once() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.ui.artcraft.on = false;
+    let runtime = &mut rig.app.artcraft_generate;
+    let opening = runtime.opening;
+    let row = &mut runtime.open.as_mut().unwrap().list.jobs[0];
+    let making = row.clone();
+    row.state = JobState::Finished { why: Some(SaveProblem::Disk) };
+    let failed = row.clone();
+    let report = |app: &mut VectorcraftApp, news| take(app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    let done = || News::Followed(failed.id.clone(), None);
+    let notice = "Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.";
+
+    rig.app.ui.status.clear();
+    report(&mut rig.app, News::Job(Box::new(failed.clone())));
+    assert!(rig.app.ui.status.is_empty());
+    report(&mut rig.app, done());
+    assert!(rig.app.ui.status.contains(notice));
+
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.open.as_mut().unwrap().list.jobs[0] = making;
+    runtime.following.insert(failed.id.clone(), false);
+    rig.app.ui.status.clear();
+    report(&mut rig.app, News::Job(Box::new(failed.clone())));
+    assert!(rig.app.ui.status.contains(notice));
+    rig.app.ui.status.clear();
+    report(&mut rig.app, done());
+    assert!(rig.app.ui.status.is_empty());
+}
+
+#[test]
+fn a_start_with_artcraft_off_retries_unsuccessful_resumes_until_looks_run_out() {
+    for (first, last) in [(Ok(None), Ok(None)), (Err(lost()), Err(lost()))] {
+        let mut rig = Rig::started(Service::start());
+        let ctx = rig.app.ui_ctx.clone().unwrap();
+        rig.app.ui.artcraft.on = false;
+        let runtime = &mut rig.app.artcraft_generate;
+        (runtime.next_look, runtime.looks) = (None, 1);
+        take_resumed(&mut rig.app, &ctx, first);
+        assert!(rig.app.artcraft_generate.next_look.is_some());
+
+        let runtime = &mut rig.app.artcraft_generate;
+        (runtime.next_look, runtime.looks) = (None, LOOKS);
+        take_resumed(&mut rig.app, &ctx, last);
+        assert!(rig.app.ui.status.contains("could not check for unfinished pictures"));
+    }
+}
+
+#[test]
+fn unreadable_rows_in_resumed_records_schedule_another_look() {
+    let mut rig = Rig::started(Service::start());
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.ui.artcraft.on = false;
+    rig.app.artcraft_generate.next_look = None;
+    let host = rig.app.services.artcraft.as_ref().unwrap();
+    let mut resumed = open_saved(host, host.folders.as_ref().unwrap(), "user_1").unwrap().unwrap();
+    resumed.opened.list.unreadable = 1;
+    take_resumed(&mut rig.app, &ctx, Ok(Some(resumed)));
+    assert!(rig.app.artcraft_generate.next_look.is_some());
+}
+
+#[test]
+fn resuming_another_account_waits_for_the_current_request() {
+    let mut rig = Rig::started(Service::start());
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.ui.artcraft.on = false;
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.key = Some(("user_2".to_owned(), Secret::new(SESSION)));
+    runtime.sending = 1;
+    runtime.next_look = None;
+    let work = runtime.work.clone();
+
+    resume(&mut rig.app, &ctx, "user_1".to_owned());
+    let runtime = &mut rig.app.artcraft_generate;
+    assert!(runtime.next_look.is_some() && !work.is_cancelled());
+    (runtime.sending, runtime.next_look) = (0, None);
+    resume(&mut rig.app, &ctx, "user_1".to_owned());
+    assert!(work.is_cancelled());
+    rig.until("the saved records", |rig| rig.app.artcraft_generate.open.as_ref().is_some_and(|open| open.account == "user_1"));
+}
+
+#[test]
+fn the_last_unsuccessful_look_is_told_once_with_artcraft_off() {
+    let reports: [fn(&mut VectorcraftApp, &Context); 2] = [
+        |app: &mut VectorcraftApp, ctx: &Context| take_left(app, ctx, "", Left { unread: true, ..Left::default() }),
+        |app: &mut VectorcraftApp, ctx: &Context| take_resumed(app, ctx, Ok(None)),
+    ];
+    for report in reports {
+        let mut rig = Rig::started(Service::start());
+        let ctx = rig.app.ui_ctx.clone().unwrap();
+        (rig.app.artcraft_generate.next_look, rig.app.artcraft_generate.looks) = (None, LOOKS);
+        rig.app.ui.status.clear();
+        report(&mut rig.app, &ctx);
+        assert!(rig.app.ui.status.is_empty());
+
+        rig.app.ui.artcraft.on = false;
+        rig.app.artcraft_generate.looks -= 1;
+        report(&mut rig.app, &ctx);
+        assert!(rig.app.artcraft_generate.next_look.is_some());
+        assert!(rig.app.ui.status.is_empty());
+
+        (rig.app.artcraft_generate.next_look, rig.app.artcraft_generate.looks) = (None, LOOKS);
+        report(&mut rig.app, &ctx);
+        assert!(rig.app.artcraft_generate.next_look.is_none());
+        assert!(rig.app.ui.status.contains("could not check for unfinished pictures"));
+        rig.app.ui.status.clear();
+        report(&mut rig.app, &ctx);
+        assert!(rig.app.ui.status.is_empty());
+    }
+}
+
+#[test]
+fn turning_artcraft_off_and_on_does_not_interrupt_a_picture() {
+    let (mut rig, state) = Rig::making();
+    let work = rig.app.artcraft_generate.work.clone();
+    turn(&mut rig, false);
+    rig.settle();
+    turn(&mut rig, true);
+    rig.settle();
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    rig.until("the balance", |rig| balance(&rig.app) == Some(512));
+    assert!(!work.is_cancelled());
+    assert!(rig.says("Making your picture..."));
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.see("Your picture is ready.");
+    assert_eq!((rig.service.pictures().len(), rig.service.count(GENERATE)), (1, 1));
+}
+
+#[test]
+fn turned_on_again_the_panel_asks_nothing_until_the_sign_in_was_read() {
+    let mut rig = Rig::ready();
+    rig.until("the balance", |rig| balance(&rig.app) == Some(512));
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig, false);
+    turn(&mut rig, true);
+    let asked = [COST, MODELS].map(|path| rig.service.count(path));
+    // The records of the account are still open, and nobody has read who is signed in now.
+    assert!(rig.app.artcraft_generate.open.is_some() && rig.app.artcraft_account.login.is_none());
+    assert!(!person_may(&rig.app), "an answer to a file dialog from before starts nothing");
+    read_models(&mut rig.app, &ctx);
+    read_price(&mut rig.app, &ctx);
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.models_read == Asked::No && open.pricing.is_none() && open.quote.is_none());
+    assert_eq!([COST, MODELS].map(|path| rig.service.count(path)), asked);
+
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    rig.see("Generate for 5 credits");
+}
+
+#[test]
+fn an_unanswered_request_is_asked_about_after_artcraft_is_turned_back_on() {
+    for stopped_before in [true, false] {
+        let mut rig = Rig::ready();
+        let answer = rig.service.hold(GENERATE);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+        if !stopped_before {
+            turn(&mut rig, false);
+        }
+        answer.send(None).unwrap();
+        if stopped_before {
+            rig.see("Did ArtCraft start this picture?");
+            rig.until("the first search", |rig| rig.service.count(RECENT) == 1);
+            turn(&mut rig, false);
+        } else {
+            rig.until("the notice", |rig| rig.app.ui.status.contains("did not answer about your picture. Turn on ArtCraft"));
+        }
+        let searches = usize::from(stopped_before);
+        assert_eq!(rig.service.count(RECENT), searches);
+
+        turn(&mut rig, true);
+        rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+        rig.see("Did ArtCraft start this picture?");
+        rig.until("one more search", |rig| rig.service.count(RECENT) == searches + 1);
+        assert_eq!(rig.service.count(GENERATE), 1);
+    }
+}
+
+#[test]
+fn records_that_do_not_open_after_artcraft_was_turned_off_are_looked_at_again() {
+    let mut rig = Rig::started(Service::start());
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.until("the first look", |rig| rig.app.artcraft_generate.looks == 1);
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.key = Some(("user_1".to_owned(), Secret::new(SESSION)));
+    let opening = runtime.opening;
+    turn(&mut rig, false);
+    let news = News::Opened(Box::new(Err(lost())));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    let runtime = &rig.app.artcraft_generate;
+    assert!(runtime.key.is_none() && runtime.next_look.is_some() && runtime.trouble.is_none());
+}
+
+#[test]
+fn a_request_without_an_answer_is_told_once_the_account_that_left_is_back() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    let (mut job, following) = (open.list.jobs[0].clone(), open.following.clone());
+    job.state = JobState::Unsure;
+    let news = News::Sent(Box::new((Ok(Submitted::Unsure(job)), following)));
+    take(&mut rig.app, &ctx, Update { account: "user_2".to_owned(), opening: 0, news });
+    assert_eq!(rig.app.artcraft_generate.untold.as_deref(), Some("user_2"));
+
+    // A thread that stopped does not tell whether its request had gone out, so nothing is said about credits.
+    let following = rig.app.artcraft_generate.open.as_ref().unwrap().following.clone();
+    let news = News::Sent(Box::new((Err(NotSent::Unreachable(lost())), following.clone())));
+    take(&mut rig.app, &ctx, Update { account: "user_2".to_owned(), opening: 0, news });
+    assert!(!rig.app.ui.status.contains("no credits were used"), "{}", rig.app.ui.status);
+
+    let opening = rig.app.artcraft_generate.opening;
+    let news = News::Sent(Box::new((Err(NotSent::Unreachable(lost())), following)));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert!(rig.app.ui.status.contains("it is not known whether a picture was started"), "{}", rig.app.ui.status);
 }
 
 #[test]

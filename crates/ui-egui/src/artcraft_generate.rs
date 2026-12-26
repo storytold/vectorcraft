@@ -9,6 +9,8 @@
 //! controls, which hold the descriptions.
 //!
 //! The panel uses the account of Preferences › ArtCraft Account ([`crate::artcraft_account`]) and goes with its setting.
+//! Turning the setting off stops a request that has not gone out. Pictures that were paid for are still finished, also
+//! after the next start, and the status bar tells what came of them.
 //! The web build makes no pictures: the panel leads to the desktop app.
 
 use egui::Ui;
@@ -27,7 +29,7 @@ pub use desktop::Runtime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use desktop::tests::open_sample;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{asks_to_quit, close_panel, finishing, forbid, forget_pictures, hides, permission, pump, tick, unfinished};
+pub(crate) use desktop::{asks_to_quit, finishing, forbid, forget_pictures, hides, permission, pump, tick, turn_off, unfinished};
 
 /// The panel's id.
 pub const ID: &str = "generateImage";

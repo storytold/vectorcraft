@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex};
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
 use craft::suite_account::Memory;
-use egui::accesskit::TreeUpdate;
+use egui::accesskit::{Action, NodeId, TreeUpdate};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session as Engine;
@@ -21,6 +21,16 @@ use crate::Services;
 use crate::state::UiState;
 
 mod library;
+
+impl Runtime {
+    /// Shows the listed account before its sign-in is read.
+    pub(crate) fn show_listed(app: &mut VectorcraftApp, ctx: &Context, id: &str, name: &str) {
+        let job = app.artcraft_account.last_job;
+        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false });
+        take(app, None, ctx, Update { job, news: News::Listed(Who::new(id.to_owned(), name).unwrap()) });
+        app.artcraft_account.read = None;
+    }
+}
 
 const SESSION: &str = "needle-session.signed_value";
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
@@ -401,13 +411,32 @@ impl Rig {
         }
     }
 
-    /// The person's own click on the control named `name`.
+    /// `tree` with only the nodes of the dialog that takes the input, which leaves out what the dialog covers.
+    fn on_top(&self, mut tree: TreeUpdate) -> TreeUpdate {
+        let ctx = self.app.ui_ctx.as_ref().expect("a window context");
+        let dialog = craft::ui::runtime::overlay::top(ctx).expect("a dialog is open");
+        let mut inside = vec![NodeId(dialog.value())];
+        let mut next = 0;
+        while let Some(id) = inside.get(next) {
+            let children = tree.nodes.iter().filter(|(node, _)| node == id).flat_map(|(_, node)| node.children());
+            inside.extend(children.copied().collect::<Vec<_>>());
+            next += 1;
+        }
+        tree.nodes.retain(|(id, _)| inside.contains(id));
+        tree
+    }
+
+    /// The person's own click on the control named `name` of the dialog on top.
     #[track_caller]
     fn click(&mut self, name: &str) {
         let tree = self.settle();
-        // A dialog is drawn after what it covers.
-        let found = named(&tree).into_iter().rfind(|(label, _)| label == name);
-        let Some((_, at)) = found else { panic!("nothing is named `{name}`: {:?}", self.words()) };
+        let mut dialog = self.on_top(tree);
+        // The text beside a checkbox has the checkbox's name.
+        dialog.nodes.retain(|(_, node)| node.supports_action(Action::Click));
+        let shown = named(&dialog);
+        let found: Vec<Pos2> = shown.iter().filter(|(label, _)| label == name).map(|(_, at)| *at).collect();
+        assert_eq!(found.len(), 1, "one control on top is named `{name}`: {shown:?}");
+        let at = found[0];
         // Past the moment in which a new dialog's buttons take no press.
         self.frame(2.0, true, vec![Event::PointerMoved(at)]);
         self.settle();
@@ -1100,6 +1129,27 @@ fn the_account_before_is_not_signed_in_while_another_ones_sign_in_is_saved() {
         stopped: false,
     });
     assert!(runtime.is_not("user_1"));
+}
+
+#[test]
+fn the_previous_account_is_hidden_while_a_replacement_sign_in_is_saved() {
+    let account = |name| Some(Account::SignedIn(SignedIn::new(AccountName::new(name).unwrap(), Balance::Loading)));
+    let mut runtime = Runtime { shown: Some("user_1".to_owned()), account: account("mira"), ..Runtime::default() };
+    assert!(runtime.shows("user_1"));
+
+    runtime.sign_in = Some(SignIn {
+        job: 1,
+        cancel: CancelToken::new(),
+        answer: None,
+        link: None,
+        dialog: None,
+        name: None,
+        no_browser: false,
+        interrupted: false,
+        stopped: false,
+    });
+    runtime.account = account("noor");
+    assert!(!runtime.shows("user_1"));
 }
 
 #[test]

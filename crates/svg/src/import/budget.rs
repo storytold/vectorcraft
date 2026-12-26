@@ -861,11 +861,6 @@ fn sheet_copies(css: &str) -> usize {
     }
 }
 
-/// Refuses `xml` when its styles have more than [`MAX_STYLE_PARTS`] parts, as [`check`] does first.
-pub(super) fn check_parts(xml: &roxmltree::Document) -> Result<(), SvgError> {
-    if has_too_many_parts(xml, MAX_STYLE_PARTS) { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
-}
-
 /// Refuses styles that `simplecss` cut short: `sheet` has more rules and declarations, each counted for
 /// every selector of its rule, than it keeps, and the rest of them are missing from it.
 pub(super) fn check_whole(sheet: &simplecss::StyleSheet) -> Result<(), SvgError> {
