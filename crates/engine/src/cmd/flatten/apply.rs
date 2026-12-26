@@ -686,7 +686,7 @@ fn reads_backdrop(n: &Node) -> bool {
         || blends(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
         || (!n.isolate && !walks_members && n.blends_through_with(&mut |_| false));
-    (blends_here && holds_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
+    (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
@@ -3586,7 +3586,7 @@ fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
 /// steps draw with their opacity and blend modes.
 fn setting_changes_art(n: &Node) -> bool {
     let members = || n.children().into_iter().flatten();
-    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, &|m| counts(m) && holds_objects(m)));
+    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, &|m| counts(m) && holds_visible_objects(m)));
     (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
         || (n.knockout == Knockout::On && holds(&|m| m.shows_own_transparency() || m.knockout_outline().is_some() || draws_other_art(m)))
 }
@@ -3645,7 +3645,7 @@ fn draws_other_art(n: &Node) -> bool {
 /// Whether `n` is a visible object or holds one: an empty layer or group and a guide draw nothing.
 /// Compound paths, blends, envelopes and repeats draw art made from the objects in them, which can
 /// show when those are hidden or guides.
-fn holds_objects(n: &Node) -> bool {
+fn holds_visible_objects(n: &Node) -> bool {
     fn has_object(n: &Node) -> bool {
         n.children().is_none_or(|members| members.iter().any(|c| has_object(c)))
     }
@@ -3735,7 +3735,7 @@ fn painted_apart(d: &Document, n: &Node, o: &FlattenOptions, art: Vec<Arc<Node>>
         let mut painted = Node::group(n.id, vec![c.clone()]);
         painted.appearance = n.appearance.clone();
         let b = vectorcraft_render::painted_bounds_with(&symbols, &painted).filter(finite).map(|b| b.inflate(1.0, 1.0));
-        if b.is_none() && holds_objects(c) {
+        if b.is_none() && holds_visible_objects(c) {
             return vec![art];
         }
         boxes.push(b);
