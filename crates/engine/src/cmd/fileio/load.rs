@@ -3422,6 +3422,7 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 
 /// Some files that are there, resolved once so that many others can be compared with them as
 /// [`same_file`] does.
+#[derive(Default)]
 pub(crate) struct KnownFiles {
     paths: std::collections::HashSet<std::path::PathBuf>,
     /// The [`file_id`] of each.
@@ -3433,6 +3434,14 @@ impl KnownFiles {
         let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| real_file(f.as_ref())).collect();
         let ids = paths.iter().filter_map(|p| file_id(p)).collect();
         Self { paths, ids }
+    }
+
+    /// Adds the file `file`, when it is there.
+    pub(crate) fn add(&mut self, file: &str) {
+        if let Some(path) = real_file(file.as_ref()) {
+            self.ids.extend(file_id(&path));
+            self.paths.insert(path);
+        }
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have

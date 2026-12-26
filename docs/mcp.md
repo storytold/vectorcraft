@@ -4055,8 +4055,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
   the one the image has. The preview kept of a linked image, which shows while its file is missing, has the colors of the
   choice its file was last read with. An embedded CMYK profile that can't convert leaves the document's CMYK profile in
-  use, with a warning. `links.embed`, `links.update` and `document.open` with automatic link updates name each linked
-  file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
+  use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
+  link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
   as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
   `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
   can't be used, an RGB one in a CMYK TIFF included. A CMYK image with transparency becomes RGB when it is read (below): it keeps

@@ -2524,7 +2524,8 @@ fn a_cmyk_profile_that_cant_show_the_inks_is_reported_once() {
 }
 
 /// Two files of one name in different folders, each with a profile that can't convert: a data set and
-/// Relink warn of both, named by their paths, and of a file that two objects show once.
+/// Relink warn of both, named by their paths, and once of a file that several objects show, also through
+/// another spelling of its path and another name of it (a hard link).
 #[test]
 fn unusable_cmyk_profiles_of_files_of_one_name_are_reported_for_each_file() {
     let _g = settings();
@@ -2539,15 +2540,17 @@ fn unusable_cmyk_profiles_of_files_of_one_name_are_reported_for_each_file() {
     });
     // The second file, spelled otherwise.
     let again = dir.join("a").join("..").join("b").join("photo.tif").to_str().unwrap().to_owned();
+    let alias = dir.join("b").join("alias.tif").to_str().unwrap().to_owned();
+    std::fs::hard_link(&paths[1], &alias).unwrap();
     let mut s = session();
     exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
-    for _ in 0..3 {
+    for _ in 0..4 {
         exec(&mut s, "file.place", json!({"name": "photo.tif", "dataBase64": b64(&bytes)}));
     }
     let ids: Vec<u64> = image_nodes(&s).iter().map(|n| n.id.0).collect();
-    let files = [&paths[0], &paths[1], &again];
+    let files = [&paths[0], &paths[1], &again, &alias];
     let mut values = serde_json::Map::new();
-    for ((id, path), name) in ids.iter().zip(files).zip(["One", "Two", "Three"]) {
+    for ((id, path), name) in ids.iter().zip(files).zip(["One", "Two", "Three", "Four"]) {
         exec(&mut s, "variable.define", json!({"name": name, "kind": "image"}));
         exec(&mut s, "variable.bind", json!({"variable": name, "ids": [id]}));
         values.insert(name.into(), json!(path));
@@ -2728,6 +2731,36 @@ fn updating_a_link_reports_a_cmyk_profile_that_cant_show_the_inks_any_more() {
         images.sort_unstable();
         assert_eq!(images, [(20, false), (20, own)], "both read again, each with its choice");
     }
+}
+
+/// A recovered document that updates its links says that an image's CMYK profile can't be used any more.
+#[test]
+fn recovering_updates_a_link_and_reports_its_unusable_cmyk_profile() {
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let image = fresh_dir("unusable-cmyk-recovered").join("magenta.tif");
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    std::fs::write(&image, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+    let store = std::sync::Arc::new(MemoryStore::default());
+    let mut s = session();
+    s.recovery.set_store(store.clone());
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "cmykPolicy": "preserveEmbedded"}));
+    exec(&mut s, "file.place", json!({"path": image, "link": true}));
+    assert_eq!(shown_through_own(&s), [true]);
+    exec(&mut s, "file.recovery.save", json!({}));
+    drop(s);
+    std::fs::write(&image, cmyk_tiff(320, [0, 255, 0, 0], Some(&broken_cmyk_icc()))).unwrap();
+
+    let mut s = session();
+    s.recovery.set_store(store);
+    exec(&mut s, "prefs.set", json!({"key": "updateLinks", "value": "automatically"}));
+    let r = exec(&mut s, "file.recovery.restore", json!({}));
+    let restored = &r["restored"][0];
+    assert_eq!(restored["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+    let warnings = restored["warnings"].as_array().unwrap();
+    let notes = warnings.iter().filter(|w| w.as_str().unwrap().starts_with("magenta.tif: the CMYK profile the image embeds can't be used"));
+    assert_eq!(notes.count(), 1, "{r}");
 }
 
 /// Automatic link updates report an unusable CMYK profile once, even after a second read.

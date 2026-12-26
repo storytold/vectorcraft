@@ -2514,16 +2514,19 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
 /// The image files a command read whose embedded CMYK profile can't be used, each once, with the
 /// note that says so ([`fileio::ImagePolicies::choose_shown_profile`]).
 #[derive(Default)]
-pub(crate) struct ProfileNotes(Vec<(String, String)>);
+pub(crate) struct ProfileNotes {
+    /// Each file's path and note.
+    notes: Vec<(String, String)>,
+    files: fileio::KnownFiles,
+}
 
 impl ProfileNotes {
     /// Add the file at `path` with its `note`, unless it is there already, also through another
-    /// spelling of its path.
+    /// spelling of its path or another name of the file (a symbolic or hard link).
     fn add(&mut self, path: &str, note: String) {
-        let name = fileio::file_name(path);
-        let same = |known: &str| known == path || (fileio::file_name(known).eq_ignore_ascii_case(&name) && fileio::same_file(known, path));
-        if !self.0.iter().any(|(known, _)| same(known)) {
-            self.0.push((path.to_owned(), note));
+        if !self.notes.iter().any(|(known, _)| known == path) && !self.files.contains(path.as_ref()) {
+            self.files.add(path);
+            self.notes.push((path.to_owned(), note));
         }
     }
 
@@ -2531,14 +2534,14 @@ impl ProfileNotes {
     /// folders are named by their paths, as far as a reply may show them ([`fileio::shown_path`]).
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut named: BTreeMap<String, usize> = BTreeMap::new();
-        for (path, _) in &self.0 {
+        for (path, _) in &self.notes {
             *named.entry(fileio::file_name(path)).or_default() += 1;
         }
         let shown = |path: &str| {
             let name = fileio::file_name(path);
             if named.get(&name).is_some_and(|files| *files > 1) { fileio::shown_path(path).into_owned() } else { name }
         };
-        self.0.iter().map(|(path, note)| format!("{}: {note}", shown(path))).collect()
+        self.notes.iter().map(|(path, note)| format!("{}: {note}", shown(path))).collect()
     }
 }
 
