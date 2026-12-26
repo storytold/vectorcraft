@@ -2978,7 +2978,7 @@ mod tests {
         doc.char_styles = def(json!({"language": "de"})).into();
         doc.para_styles = def(json!({"tabs": set.tabs, "hyphenation": set.hyphenation, "justification": set.justification})).into();
         let styled = || {
-            let mut w = TextDoc::for_setup(&doc.setup);
+            let mut w = TextDoc::for_document(&doc);
             w.set_para_styles(&doc, 1.0);
             w.set_char_styles(&doc);
             w
@@ -3064,7 +3064,7 @@ mod tests {
         doc.para_styles = def(crate::import::NORMAL_PARA_STYLE, json!({"hyphenation": normal})).into();
         let german = CharStyle { language: Some("de".into()), ..CharStyle::default() };
         for (words, lost) in [(8, false), (9, true)] {
-            let mut w = TextDoc::for_setup(&doc.setup);
+            let mut w = TextDoc::for_document(&doc);
             w.set_para_styles(&doc, 1.0);
             w.set_char_styles(&doc);
             w.options_dropped = true;
