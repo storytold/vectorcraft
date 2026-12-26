@@ -1735,7 +1735,8 @@ pub(crate) struct Specs {
     color_growth: f32,
     /// The Swatch Strip's least `[width, height]` under the theme ([`crate::panels::swatch_strip::least_size`]).
     strip_least: [f32; 2],
-    /// The widest minimum of the panels that share the Swatch Strip's floating window, 0 where there are none.
+    /// The widest minimum of the panels that share the Swatch Strip's floating window, 0 where there are none and while
+    /// the window is collapsed to icons: a flyout shows one group.
     strip_beside: f32,
     /// The panels of the Swatch Strip's group, the strip included, while its column is collapsed to icons: their flyout
     /// may have kept the width of a slim strip.
@@ -1777,6 +1778,7 @@ impl Specs {
             .collect();
         let strip = crate::panels::swatch_strip::ID;
         let strip_beside = floating_window(layout, strip)
+            .filter(|window| !window.column.iconic)
             .map_or(0.0, |window| window.panels().filter(|panel| *panel != strip).fold(0.0, |widest: f32, panel| widest.max(least_width(panel))));
         let strip_id = strip.to_owned();
         let strip_group = layout.place(&strip_id).filter(|_| layout.opens_in_flyout(&strip_id)).and_then(|place| layout.group(&place));

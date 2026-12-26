@@ -159,6 +159,27 @@ fn a_flyout_shared_with_the_strip_opens_at_the_shown_panels_minimum() {
     }
 }
 
+/// In a floating window collapsed to icons, the strip's flyout opens at the strip's own minimum width: Info, in another
+/// group of the window, is not in that flyout.
+#[test]
+fn a_flyout_of_a_floating_window_ignores_the_window_s_other_groups() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": ID, "x": 300, "y": 200, "width": 400, "height": 400})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "info", "below": ID})).unwrap();
+    let mut layout = h.layout();
+    let has_strip = |group: &Group<String>| group.panels.iter().any(|panel| panel == ID);
+    let window = layout.floating.iter_mut().find(|window| window.column.groups.iter().any(has_strip)).expect("the strip floats");
+    assert_eq!(window.column.groups.len(), 2, "Info has a group of its own under the strip");
+    window.column.iconic = true;
+    window.column.groups.iter_mut().find(|group| has_strip(group)).expect("the strip's group").flyout_width = Some(1.0);
+    h.set_layout(layout);
+    h.frames(3);
+    h.app.ui.open_panel = Some(ID.to_owned());
+    h.frames(8);
+    let width = body_width(&h, TITLE);
+    assert!((width - least(&h)).abs() < 2.0, "the flyout opens one chip wide: {width}");
+}
+
 /// Gives all the room of the split above the strip to what lies above it. True once that split is found.
 fn give_room_to_the_canvas(node: &mut Node<String>) -> bool {
     match node {
@@ -257,6 +278,7 @@ fn a_slim_strips_header_still_opens_its_menu_and_moves_it() {
         let column = strip_column(h);
         let menu =
             nodes_in(h, Role::Button, column).into_iter().find(|(name, _)| name == "Panel Menu").expect("the slim header has its menu button").1;
+        assert!((column.width() - least(h)).abs() < 1.0, "the header is as narrow as the strip gets: {column:?}");
         assert!(column.contains_rect(menu), "the menu button {menu:?} is whole inside {column:?}");
         menu
     };
@@ -306,20 +328,42 @@ fn a_slim_strip_scrolls_to_its_last_chip() {
     assert!(in_view(&h), "the wheel brings the last chip into view");
 }
 
+/// Closes the only document.
+fn close_document(h: &mut Harness) {
+    h.app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    h.app.sync_views();
+    h.frames(3);
+    assert!(h.app.session.active().is_none(), "no document is open");
+}
+
+/// Where the last frame drew the strip's message for no open document.
+fn message(h: &Harness) -> Option<(Rect, Rect)> {
+    painted_text(h, |text| text.contains("see its swatches"))
+}
+
 /// With no document open a slim strip shows an icon named as the message is; a column as wide as other panels shows the
 /// message itself.
 #[test]
 fn a_slim_strip_without_a_document_shows_an_icon_for_its_message() {
     let mut h = docked();
-    h.app.session.execute("file.close", &json!({"index": 0})).unwrap();
-    h.app.sync_views();
-    h.frames(3);
-    assert!(h.app.session.active().is_none(), "no document is open");
-    let message = |h: &Harness| painted_text(h, |text| text.contains("see its swatches"));
+    close_document(&mut h);
     assert!(message(&h).is_some(), "a wide strip shows the message");
     narrow(&mut h);
     let column = strip_column(&h);
     assert!(message(&h).is_none(), "a slim strip has no room for the message");
     let icon = h.named("No document", Role::Image).expect("the icon is named as the message is");
     assert!(column.contains_rect(icon), "the icon {icon:?} is whole inside {column:?}");
+}
+
+/// Along the bottom of the window a strip one chip high is too short for the message, however wide it is, and shows the
+/// icon.
+#[test]
+fn a_low_strip_without_a_document_shows_an_icon_for_its_message() {
+    let mut h = Harness::new();
+    let body = docked_at_the_bottom(&mut h);
+    assert!(body.width() > PANEL_MIN_WIDTH, "the strip is wide enough for the message: {body:?}");
+    close_document(&mut h);
+    assert!(message(&h).is_none(), "a strip one chip high has no room for the message");
+    let icons = nodes_in(&h, Role::Image, body);
+    assert!(icons.iter().any(|(name, _)| name == "No document"), "the icon is named as the message is: {icons:?}");
 }
