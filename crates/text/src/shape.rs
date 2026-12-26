@@ -798,6 +798,8 @@ pub(crate) fn shape_runs(
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
+        let caps = Caps { all: st.all_caps, small: small_caps };
+        one_fallback_face(db, &primary, pmap.as_ref(), text.get(a..b).unwrap_or_default(), st.digits, caps, &mut cache);
         let mut boundary = craft::font_catalog::SegmentBoundary::new(primary.id(), level_at(a));
         // A grapheme cluster (a letter and its marks, an emoji sequence) is set in one face.
         for (i, cluster) in text[a..b].grapheme_indices(true) {
@@ -1255,6 +1257,92 @@ fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<
             && !invisible(glyph.ch)
         {
             glyph.adv += correction;
+        }
+    }
+}
+
+/// The case a span is drawn in, for [`one_fallback_face`]: All Caps (`all`) draws every letter as
+/// its capital; synthesized Small Caps (`small`, without All Caps) draws only a cluster that
+/// starts with a lowercase letter as capitals, as the segmenting in [`shape_runs`] does, so a titlecase
+/// letter such as U+01C5 stays as it is.
+#[derive(Clone, Copy)]
+struct Caps {
+    all: bool,
+    small: bool,
+}
+
+impl Caps {
+    /// Does the shaper draw `cluster` as capitals?
+    fn upper(self, cluster: &str, digits: Digits) -> bool {
+        self.all || (self.small && cluster.chars().next().is_some_and(|c| digits.map(c).is_lowercase()))
+    }
+}
+
+/// How many faces [`one_fallback_face`] tries for a span.
+const MAX_SPAN_FALLBACKS: usize = 8;
+
+/// The grapheme clusters of a span (`text`) that its `primary` face (charmap `pmap`) lacks a
+/// character of are drawn from one fallback face when one covers them all: `cache` gets that face
+/// for each of them. Picked per cluster (the first loaded family covering it), a span's fallback
+/// text mixed designs: a ㈱ or ⑩ that the first Japanese fallback (Shippori Mincho) lacks came from
+/// BIZ UDMincho while the kana and kanji round it stayed in Shippori Mincho. The faces tried are the
+/// ones the clusters fall back to, in the span's order (so a span its first fallback covers keeps
+/// it). Clusters no font covers in full don't count; with no face covering the others, each keeps its own.
+/// Under All Caps or Small Caps (`caps`) the face taken must also have the capitals the shaper
+/// draws for the clusters it draws as capitals.
+fn one_fallback_face<'t>(
+    db: &FontDb,
+    primary: &Arc<FontFace>,
+    pmap: Option<&Charmap<'_>>,
+    text: &'t str,
+    digits: Digits,
+    caps: Caps,
+    cache: &mut std::collections::HashMap<&'t str, Arc<FontFace>>,
+) {
+    if pmap.is_none() {
+        return;
+    }
+    // The clusters that fall back, in order, once each (`seen`: a span can hold thousands of
+    // distinct ideographs, so membership is not a scan of `falling`).
+    let mut falling: Vec<&'t str> = vec![];
+    let mut seen: std::collections::HashSet<&'t str> = std::collections::HashSet::new();
+    for cluster in text.graphemes(true) {
+        if !seen.insert(cluster) || drawn_chars(cluster, digits).all(|c| in_face(pmap, c)) {
+            continue;
+        }
+        let f = match cache.get(cluster) {
+            Some(f) => f.clone(),
+            None => {
+                let f = fallback_face(db, primary, pmap, cluster, digits);
+                cache.insert(cluster, f.clone());
+                f
+            }
+        };
+        // A cluster its face covers only in part (a letter whose mark no font has) keeps that
+        // face: no face covers it all, so counting it would keep every other cluster in its own.
+        if f.id() != primary.id() && drawn_chars(cluster, digits).all(|c| f.covers(c)) {
+            falling.push(cluster);
+        }
+    }
+    let mut tried: Vec<u32> = vec![];
+    for cluster in &falling {
+        let Some(f) = cache.get(cluster).cloned() else { continue };
+        if tried.contains(&f.id()) {
+            continue;
+        }
+        if tried.len() >= MAX_SPAN_FALLBACKS {
+            return;
+        }
+        tried.push(f.id());
+        let covers = |cluster: &str| {
+            let upper = caps.upper(cluster, digits);
+            drawn_chars(cluster, digits).all(|ch| f.covers(ch) && (!upper || ch.to_uppercase().all(|u| f.covers(u))))
+        };
+        if falling.iter().all(|c| covers(c)) {
+            for c in &falling {
+                cache.insert(c, f.clone());
+            }
+            return;
         }
     }
 }
