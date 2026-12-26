@@ -1439,10 +1439,11 @@ impl Writer<'_> {
     }
 
     /// The room that the art of `orig`'s opacity mask takes, at least: an object for each object and
-    /// group in it, and the data of its images.
+    /// group in it, and the data of its images, which are embedded there even when they are linked.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
         let (doc, mut room) = (self.doc, ImageRoom::default());
         if let Some(mask) = &orig.extras().mask {
+            self.hidden += 1;
             mask.art.walk(&mut |m| {
                 let bytes = match &m.kind {
                     NodeKind::Image(im) => self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0),
@@ -1450,6 +1451,10 @@ impl Writer<'_> {
                 };
                 room = room.plus(ImageRoom { objects: 1, bytes });
             });
+            self.hidden -= 1;
+            // A plain group of several objects, or of none, isn't written itself ([`Self::mask`]).
+            let ungrouped = matches!(&mask.art.kind, NodeKind::Group { children, clip: false } if children.len() != 1);
+            room = room.less(ImageRoom { objects: usize::from(ungrouped), bytes: 0 });
         }
         room
     }
@@ -1887,11 +1892,13 @@ impl Writer<'_> {
         }
         self.images_fit = images_fit;
         let mut cut = self.art_left_out_since(charges);
+        let mut unmasked = false;
         if !cut {
             self.lent_bound = lent.map(|names| (orig.id, names));
             self.dictionary(orig);
             // Its opacity mask is left out when its art has no room.
             cut = self.art_left_out_since(charges);
+            unmasked = cut;
         }
         // An image with effects had room beside its drawn look ([`Self::check_left`]): what its opacity
         // mask holds went past the limit, and there may be room for the mask without the effects.
@@ -1909,11 +1916,15 @@ impl Writer<'_> {
                 // Written as its drawn look, one that isn't a group has no group either.
                 let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
                 self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
-                self.shaped_effects_written |= orig.appearance.effects.iter().any(raster_effect);
+                self.shaped_effects += usize::from(orig.appearance.effects.iter().any(raster_effect));
             }
             return Styling::Written;
         }
-        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(self.missing_since(charges));
+        let crowded = cut && raster_effects_image(orig) && {
+            // A mask left out took all of its art with it.
+            let missing = if unmasked { self.mask_room(orig) } else { self.missing_since(charges) };
+            self.room_without_shapes(missing)
+        };
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
@@ -2515,23 +2526,23 @@ mod tests {
         assert_eq!(w.checks_left, 1);
     }
 
-    /// Art taken out gives back the room counted for the images with Transforms in it, except those in
-    /// definitions.
+    /// Art taken out gives back the room counted for the images with Transforms in it, and those of them
+    /// with effects of their own, except the ones in definitions.
     #[test]
     fn art_taken_out_gives_back_the_room_of_its_images() {
         let doc = Document::new(200.0, 100.0);
         let room = |objects: usize, bytes: usize| ImageRoom { objects, bytes };
         for (defined, left) in [(false, room(2, 5)), (true, room(5, 15))] {
             let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
-            w.image_shapes = room(2, 5);
+            (w.image_shapes, w.shaped_effects) = (room(2, 5), 1);
             let c = w.charges();
-            w.image_shapes = room(5, 15);
+            (w.image_shapes, w.shaped_effects) = (room(5, 15), 2);
             if defined {
                 w.keep_since(c);
             }
-            w.image_shapes = room(9, 115);
+            (w.image_shapes, w.shaped_effects) = (room(9, 115), 4);
             w.give_back(c, "");
-            assert_eq!(w.image_shapes, left, "defined: {defined}");
+            assert_eq!((w.image_shapes, w.shaped_effects), (left, 1 + usize::from(defined)), "defined: {defined}");
         }
     }
 }

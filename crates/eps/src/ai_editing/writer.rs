@@ -240,6 +240,9 @@ struct Charges {
     /// [`Writer::image_shapes`], and those in the definitions written.
     image_shapes: ImageRoom,
     kept_image_shapes: ImageRoom,
+    /// [`Writer::shaped_effects`], and those of them in the definitions written.
+    shaped_effects: usize,
+    kept_shaped_effects: usize,
     /// [`Writer::image_bytes_left_out`].
     image_bytes_left_out: usize,
     /// [`Writer::image_effects_short`], and those of them in the definitions written.
@@ -411,8 +414,11 @@ pub(super) struct Writer<'a> {
     image_effects_written: bool,
     /// An image was written so with Transforms, or with a Warp and such effects.
     image_shapes_written: bool,
-    /// One of those has shadows, glows, feathers or blurs as well, which its drawn look leaves out.
-    shaped_effects_written: bool,
+    /// How many of those have shadows, glows, feathers or blurs as well, which their drawn looks leave
+    /// out.
+    shaped_effects: usize,
+    /// How many of them are in the pattern and symbol definitions written.
+    definition_shaped_effects: usize,
     /// What those images take beside their drawn looks: the image itself and the group of the look.
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
@@ -884,7 +890,8 @@ impl<'a> Writer<'a> {
             image_effects: ImageEffects::All,
             image_effects_written: false,
             image_shapes_written: false,
-            shaped_effects_written: false,
+            shaped_effects: 0,
+            definition_shaped_effects: 0,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
             image_bytes_left_out: 0,
@@ -1039,6 +1046,8 @@ impl<'a> Writer<'a> {
             kept_drawn_warps: self.definition_drawn_warps,
             image_shapes: self.image_shapes,
             kept_image_shapes: self.definition_image_shapes,
+            shaped_effects: self.shaped_effects,
+            kept_shaped_effects: self.definition_shaped_effects,
             image_bytes_left_out: self.image_bytes_left_out,
             image_effects_short: self.image_effects_short,
             kept_image_effects_short: self.definition_image_effects_short,
@@ -1083,7 +1092,7 @@ impl<'a> Writer<'a> {
     /// which it would lose.
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
         let left_out = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
-        let short = self.image_shapes_written && self.image_effects_short > 0 && !self.shaped_effects_written;
+        let short = self.image_shapes_written && self.image_effects_short > 0 && self.shaped_effects == 0;
         self.fewer_image_effects().filter(|_| left_out || short)
     }
 
@@ -1132,6 +1141,7 @@ impl<'a> Writer<'a> {
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
+        self.definition_shaped_effects = c.kept_shaped_effects + (self.shaped_effects - c.shaped_effects);
         self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
         self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
@@ -1146,8 +1156,9 @@ impl<'a> Writer<'a> {
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
     /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]), the
-    /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images they left
-    /// without room for their effects ([`Self::image_effects_short`]) and the document's own
+    /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]) and those of them with
+    /// effects ([`Self::shaped_effects`]), the images they left without room for their effects
+    /// ([`Self::image_effects_short`]) and the document's own
     /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
     /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
@@ -1164,6 +1175,7 @@ impl<'a> Writer<'a> {
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
         self.image_shapes = c.image_shapes.plus(self.definition_image_shapes.less(c.kept_image_shapes));
+        self.shaped_effects = c.shaped_effects + (self.definition_shaped_effects - c.kept_shaped_effects);
         if self.drawn_warps == 0 {
             self.warnings.retain(|w| w != styles::WARPED_IMAGES);
         }
