@@ -107,6 +107,10 @@ const SETTABLE: [&str; 23] = [
 /// Naming settings that may already be present in a document or export preset.
 pub(super) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer", "date"];
 
+/// Where a pass keeps whether More Options was turned on or off, for [`pump`] to set the preference. It is in the
+/// context's memory because the host drops a dialog that closes in the pass of the press before the pump runs.
+const EXTENDED_PICKED: &str = "vectorcraft.export-for-screens.extended-picked";
+
 /// The check column of the list view and its name column.
 const CHECK: ColumnKey = ColumnKey::new("check");
 const NAME: ColumnKey = ColumnKey::new("name");
@@ -272,7 +276,6 @@ pub fn open(app: &mut VectorcraftApp) {
         coloring: None,
         drawn_colors: None,
         extended: app.session.prefs.export_for_screens_extended,
-        extended_picked: None,
         example: None,
         example_fields: None,
         example_settings: None,
@@ -745,8 +748,6 @@ pub(crate) struct ExportForScreensDialog {
     drawn_colors: Option<DrawnColors>,
     /// The preference `exportForScreensExtended`, from the pump: the extended options show.
     extended: bool,
-    /// Whether More Options was turned on or off, for the pump to set the preference.
-    extended_picked: Option<bool>,
     /// The first file the export writes, for the extended options' example ("" while the settings
     /// choose nothing to export), from the pump; `None` before the pump first made it.
     example: Option<String>,
@@ -1482,7 +1483,7 @@ impl StackDialog for ExportForScreensDialog {
                     .show(ui);
                 // A second pass of the frame has no press: only a press replaces what the first pass asked for.
                 if let Some(&on) = more.value() {
-                    self.extended_picked = Some(on);
+                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(EXTENDED_PICKED), on));
                 }
                 Text::new(status.clone()).shade(Shade::Muted).show(ui);
             });
@@ -1519,8 +1520,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
     // Set before the dialog reads the preference below, so the options show in the next pass.
-    let picked = dialogs.with(|host| host.get_mut_by_id::<ExportForScreensDialog>(id).and_then(|d| d.extended_picked.take()));
-    if let Some(on) = picked {
+    if let Some(on) = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(EXTENDED_PICKED))) {
         if let Err(e) = crate::prefs_dialog::moved::set(app, "exportForScreensExtended", on) {
             app.status(e);
         }

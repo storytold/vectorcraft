@@ -25,11 +25,15 @@ fn panel(extended: bool) -> Panel {
 }
 
 fn panel_with(extended: bool, artboards: usize, services: crate::Services) -> Panel {
+    panel_drawn(extended, artboards, services, crate::tests::picks::dialogs)
+}
+
+fn panel_drawn(extended: bool, artboards: usize, services: crate::Services, draw: fn(&mut VectorcraftApp, &mut egui::Ui)) -> Panel {
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
     app.run("file.new", json!({"width": 60, "height": 40, "artboards": artboards})).unwrap();
     app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
     app.run("prefs.set", json!({"values": {"backgroundExport": false, "exportForScreensExtended": extended}})).unwrap();
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let mut panel = Panel::new(app, draw);
     panel.room(egui::vec2(1400.0, 1100.0));
     panel.app().run("file.exportForScreens", json!({})).unwrap();
     // An export the test does not mean to run stays in a folder of its own.
@@ -202,6 +206,30 @@ fn more_options_opens_and_closes_the_extended_options_and_is_remembered() {
     assert!(!panel.shows("Folders:") && panel.shows("Create Sub-folders"));
     assert_eq!(panel.toggled(MORE), Some(Mixed::Same(false)));
     assert!(!panel.app().session.prefs.export_for_screens_extended);
+}
+
+/// A press of More Options sets the preference, and has it saved, when the dialog closes in the pass of the press.
+#[test]
+fn more_options_is_remembered_when_the_dialog_closes_in_the_same_pass() {
+    /// Draws the dialogs as the window does, and cancels Export for Screens in the pass that clicks in it.
+    fn closing_on_a_click(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.dialogs().unwrap().with(|host| {
+            host.run(ui);
+            if ui.input(|input| input.pointer.primary_clicked()) {
+                assert!(host.cancel_by_id(ui.ctx(), dialog_id(KIND)), "the click finds the dialog open");
+            }
+        });
+        super::host::pump(app, ui.ctx());
+    }
+    for before in [false, true] {
+        let mut panel = panel_drawn(before, 2, crate::Services::default(), closing_on_a_click);
+        // The setup sets the preference too.
+        panel.app().take_prefs_changed();
+        panel.click("More Options");
+        assert!(!panel.shows("More Options"), "{before}: the dialog closed");
+        assert_eq!(panel.app().session.prefs.export_for_screens_extended, !before, "{before}: the press is kept");
+        assert!(panel.app().take_prefs_changed(), "{before}: the host saves the preference now");
+    }
 }
 
 #[test]
