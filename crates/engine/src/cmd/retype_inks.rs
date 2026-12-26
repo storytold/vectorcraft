@@ -216,7 +216,7 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: 
     match MAX_ANCHORS.checked_sub(taken) {
         None | Some(0) => Ok(None),
         Some(left) => match traced {
-            Some(parts) => Ok((parts.iter().map(|p| p.elements().len()).sum::<usize>() <= left).then_some(parts)),
+            Some(parts) => Ok((parts.iter().map(|p| p.segments().count()).sum::<usize>() <= left).then_some(parts)),
             None => Ok(other_parts(raster, ink, left)?.map(outlines)),
         },
     }

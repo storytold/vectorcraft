@@ -479,7 +479,8 @@ pub(super) fn letters_in_area(
             break;
         }
         let other_continues = other.goes_on;
-        others.keep_round(other, round == 0 || changes_ink_count);
+        // A crop of silhouettes has no letters in the other ink, only whether a limit left the two tones open.
+        others.keep_round(other, round == 0 || changes_ink_count || paired_light.is_none());
         if !(fits && (first_continues || other_continues)) {
             break;
         }
@@ -719,7 +720,7 @@ fn ink_without_plate(raster: &mut tr::Raster, seen: [u32; 4], parted: Option<u8>
 /// one part of the other tone ([`inks::has_lettered_ground`]). `limited` is set when a limit leaves that open.
 fn has_two_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &mut bool) -> Result<Option<PlateOutlines>> {
     let crop = [0, 0, raster.width, raster.height];
-    let (light_reached, light_all, light_clear) = beside_clear(raster, crop, threshold, false)?;
+    let (mut reached, light_all, light_clear) = beside_clear(raster, crop, threshold, false)?;
     if light_clear == light_all {
         return Ok(None);
     }
@@ -727,6 +728,7 @@ fn has_two_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &
     if dark_clear == dark_all {
         return Ok(None);
     }
+    reached.join(dark_reached);
     let Some(dark) = other_parts(raster, Ink::light(threshold), MAX_ANCHORS)? else {
         *limited = true;
         return Ok(None);
@@ -738,7 +740,7 @@ fn has_two_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &
     let (dark, light) = (outlines(dark), outlines(light));
     let [x0, y0, x1, y1] = seen.map(f64::from);
     let seen = Rect::new(x0, y0, x1, y1);
-    for (letters, grounds, reached) in [(&light, &dark, &light_reached), (&dark, &light, &dark_reached)] {
+    for (letters, grounds) in [(&light, &dark), (&dark, &light)] {
         let letters = letters.iter().filter(|p| inks::ink_point(p).is_some_and(|at| !reached.contains(at))).cloned().collect();
         let grounds = grounds.iter().filter(|p| p.bounding_box().overlaps(seen)).cloned().collect();
         let lettered = inks::has_lettered_ground(letters, grounds)?;
@@ -784,6 +786,13 @@ impl Reached {
     fn at(&self, x: u32, y: u32) -> usize {
         let [x0, y0, x1, _] = self.of;
         (y - y0) as usize * (x1 - x0) as usize + (x - x0) as usize
+    }
+
+    /// Adds the pixels `other` reached in the same box.
+    fn join(&mut self, other: Self) {
+        for (done, also) in self.done.iter_mut().zip(other.done) {
+            *done |= also;
+        }
     }
 
     /// Whether the pixel at `point` has been reached.
