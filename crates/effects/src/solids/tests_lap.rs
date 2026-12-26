@@ -107,17 +107,32 @@ fn a_face_with_faces_all_around_reaches_past_every_edge() {
 }
 
 #[test]
-fn a_seam_sets_a_minimum_lap_for_thin_faces() {
+fn a_thin_outer_face_limits_the_seam_lap() {
     let left = corners(Rect::new(0.0, 0.0, 0.125, 0.5));
     let right = corners(Rect::new(0.125, 0.0, 0.25, 0.5));
     let edges = edges_of(&[face(0, &left), face(0, &right)]);
     for (page, shared) in [(&left, 1), (&right, 3)] {
         assert!(near(thickness(page), 0.1));
         for reach in edges.reach(face(0, page), SEAM) {
-            assert!(near(reach.past[shared].lap, SEAM / 2.0));
+            assert!(near(reach.past[shared].lap, 0.1));
         }
         for reach in edges.reach(face(0, page), 0.0) {
             assert!(near(reach.past[shared].lap, thickness(page) / 2.0));
+        }
+    }
+}
+
+#[test]
+fn a_seam_sets_a_minimum_lap_across_a_row_of_thin_faces() {
+    let pages = [(0.0, 10.0), (10.0, 10.2), (10.2, 10.3), (10.3, 10.4)].map(|(a, b)| corners(Rect::new(a, 0.0, b, 10.0)));
+    let faces = pages.each_ref().map(|page| face(0, page));
+    // Twice the area over the perimeter gives 4/20.4 and 2/20.2 for the two widths.
+    let first = 4.0 / 20.4;
+    let second = 2.0 / 20.2;
+    for (count, want) in [(2, first), (3, first + second), (4, SEAM / 2.0)] {
+        let edges = edges_of(&faces[..count]);
+        for reach in edges.reach(faces[0], SEAM) {
+            assert!(near(reach.past[1].lap, want), "{count} faces: {}", reach.past[1].lap);
         }
     }
 }
@@ -323,9 +338,9 @@ fn a_curved_lap_goes_around_the_corners_that_faces_surround() {
         .collect();
     let faces: Vec<Face> = quarters.iter().map(|(page, outline)| Face { outline: Some(outline), ..face(0, page) }).collect();
     // Past each end of the curve, on the outer quarter beside the one that shares it.
-    let near_the_ends = [Point::new(10.2, -0.2), Point::new(-0.2, 10.2)];
+    let near_the_ends = [Point::new(10.25, -0.1), Point::new(-0.1, 10.25)];
     // Farther than the seam stroke goes.
-    let far_from_the_ends = [Point::new(10.4, -0.4), Point::new(-0.4, 10.4)];
+    let far_from_the_ends = [Point::new(10.5, -0.1), Point::new(-0.1, 10.5)];
     for (count, seam, covered) in [(faces.len(), SEAM, true), (faces.len(), 0.0, false), (2, SEAM, false)] {
         let [reach, _] = edges_of(&faces[..count]).reach(faces[0], seam);
         let area = with_strips(faces[0].outline, faces[0].page, &reach).unwrap().to_bezpath();

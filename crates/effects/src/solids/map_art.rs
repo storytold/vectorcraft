@@ -928,11 +928,13 @@ fn cell_art(
             continue;
         }
         let (path, rule) = match level.and_then(|l| lapped_outlines.get(l)).unwrap_or(&outline) {
-            Some(rim) => lap::inside(&path, piece.rule, rim)
-                .or_else(|| outline.as_ref().filter(|exact| !std::ptr::eq(*exact, rim)).and_then(|exact| lap::inside(&path, piece.rule, exact)))
-                .map_or_else(|| (if outline.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero)),
+            Some(rim) if outline.is_some() || lap::charge_sweep(points.saturating_add(anchors(rim)), &mut budget.clear_work) => {
+                lap::inside(&path, piece.rule, rim)
+                    .or_else(|| outline.as_ref().filter(|exact| !std::ptr::eq(*exact, rim)).and_then(|exact| lap::inside(&path, piece.rule, exact)))
+                    .map_or_else(|| (if outline.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero))
+            }
             None if bridged => lap::clear_within_budget(path, piece.rule, points, &mut budget.clear_work),
-            None => (path, piece.rule),
+            _ => (path, piece.rule),
         };
         if path.elements().is_empty() || !path.elements().iter().all(el_is_finite) {
             continue;

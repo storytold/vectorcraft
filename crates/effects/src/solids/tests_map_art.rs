@@ -419,6 +419,26 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
         assert_eq!(budget.clear_work, if cleared { 8 * 8 } else { start });
         assert_eq!(budget.cuts, 2 + 8);
     }
+
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None };
+    let neighbor = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let partial = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial) });
+    let reaching = edges.reach(face, 0.75);
+    let rim = lap::with_strips(None, &cell.page, &reaching[0]).unwrap();
+    let steps = (8 + anchors(&rim)).pow(2);
+    for (start, swept) in [(MAX_SURFACE_CUTS - steps + 1, false), (MAX_SURFACE_CUTS - steps, true)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        let charged = if swept { steps } else { 0 };
+        assert_eq!(budget.clear_work, start + charged);
+        assert_eq!(crate::graphics_work() - before, charged as u64);
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        assert_eq!(path.winding(Point::new(10.1, 9.0)) != 0, !swept, "{path:?}");
+    }
 }
 
 #[test]

@@ -1307,11 +1307,15 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     continue;
                 }
                 let (path, rule) = match rim {
-                    Some(outline) => lap::inside(&path, piece.rule, outline)
-                        .or_else(|| exact_rim.as_ref().filter(|rim| !std::ptr::eq(*rim, outline)).and_then(|rim| lap::inside(&path, piece.rule, rim)))
-                        .map_or_else(|| (if curved.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero)),
+                    Some(outline) if curved.is_some() || lap::charge_sweep(points.saturating_add(anchors(outline)), &mut clear_work) => {
+                        lap::inside(&path, piece.rule, outline)
+                            .or_else(|| {
+                                exact_rim.as_ref().filter(|rim| !std::ptr::eq(*rim, outline)).and_then(|rim| lap::inside(&path, piece.rule, rim))
+                            })
+                            .map_or_else(|| (if curved.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero))
+                    }
                     None if lap::bridged(&cuts, window, piece.rule) => lap::clear_within_budget(path, piece.rule, points, &mut clear_work),
-                    None => (path, piece.rule),
+                    _ => (path, piece.rule),
                 };
                 if path.elements().is_empty() {
                     continue;

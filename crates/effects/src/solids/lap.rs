@@ -7,6 +7,7 @@
 //! is moved, so the art still ends where the surfaces do.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use craft_geom::kurbo::{Cap, Circle, Join, ParamCurve, PathEl, Shape, Stroke, flatten};
 use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Vec2};
@@ -26,9 +27,16 @@ const MAX_PARTIAL_LAP: f64 = 0.15;
 
 /// A quantized corner, in steps of a hundred-thousandth of a point.
 type Corner = (i64, i64);
+type Edge = (Corner, Corner);
 
 fn corner(p: Point) -> Corner {
     ((p.x * 1e5).round() as i64, (p.y * 1e5).round() as i64)
+}
+
+fn edge_key(from: Point, to: Point) -> Option<Edge> {
+    let (a, b) = (corner(from), corner(to));
+    let length = from.distance(to);
+    (a != b && length > 1e-9 && length.is_finite()).then_some((a.min(b), a.max(b)))
 }
 
 /// One face of a surface: its corners on the unrolled surface and on the page, and its outline on
@@ -57,10 +65,13 @@ const EDGE_TOLERANCE: f64 = 1e-6;
 
 /// The maximum number of faces stored on each side of a page edge.
 const MAX_FACES_PER_SIDE: usize = 16;
+const MAX_ROOM_FACES: usize = 8;
 
 /// What lies along one side of an edge.
 struct Beside {
     surface: usize,
+    /// The range of the face's edges in `Edges::boundary`.
+    boundary: Range<usize>,
     /// Which side of the edge the face lies on, on the page.
     side: bool,
     /// The sorted corners of the edge on the unrolled surface.
@@ -78,26 +89,24 @@ struct Beside {
 /// The faces along each page edge and the total angle at each page corner.
 #[derive(Default)]
 pub(super) struct Edges {
-    edges: HashMap<(Corner, Corner), Vec<Beside>>,
+    edges: HashMap<Edge, Vec<Beside>>,
     angles: HashMap<Corner, f64>,
+    boundary: Vec<Edge>,
 }
 
 impl Edges {
     /// The edge of `face` from its corner `k` to the next one, and what the face is to it. `None`
     /// for one with no length and one that is not on the face's outline.
-    fn of(face: Face<'_>, k: usize, across: f64) -> Option<((Corner, Corner), Beside)> {
+    fn of(face: Face<'_>, k: usize, across: f64, sign: f64) -> Option<(Edge, Beside)> {
         let from = *face.page.get(k)?;
         let n = face.page.len();
         let next = (k + 1) % n;
         let to = *face.page.get(next)?;
-        let (a, b) = (corner(from), corner(to));
-        let length = from.distance(to);
-        if a == b || length <= 1e-9 || !length.is_finite() {
-            return None;
-        }
+        let edge = edge_key(from, to)?;
+        let forward = corner(from) == edge.0;
         let mut uv = [corner(*face.uv.get(k)?), corner(*face.uv.get(next)?)];
         uv.sort_unstable();
-        let (low, high) = if a < b { (from, to) } else { (to, from) };
+        let (low, high) = if forward { (from, to) } else { (to, from) };
         let mut spans = face.outline.map_or_else(|| vec![WHOLE], |o| edge_spans(o, low, high));
         let curve = if spans.is_empty() {
             let curve = curved_edge(face.outline?, face.page, low, high)?;
@@ -115,23 +124,28 @@ impl Edges {
             })
         };
         let mut ends = [way(from, k, true), way(to, next, false)];
-        if a > b {
+        if !forward {
             ends.reverse();
         }
-        let side = (turn(face.page) > 0.0) == (a < b);
-        Some(((a.min(b), a.max(b)), Beside { surface: face.surface, side, uv, spans, curve, across, ends }))
+        let side = (sign > 0.0) == forward;
+        Some((edge, Beside { surface: face.surface, boundary: 0..0, side, uv, spans, curve, across, ends }))
     }
 
     /// Add the edges and corner angles of `face`.
     pub(super) fn add(&mut self, face: Face<'_>) {
         let across = face.across();
-        for (edge, beside) in (0..face.page.len()).filter_map(|k| Self::of(face, k, across)) {
+        let winding = turn(face.page);
+        let start = self.boundary.len();
+        self.boundary.extend(face.page.iter().zip(face.page.iter().cycle().skip(1)).filter_map(|(&a, &b)| edge_key(a, b)));
+        let boundary = start..self.boundary.len();
+        for (edge, mut beside) in (0..face.page.len()).filter_map(|k| Self::of(face, k, across, winding)) {
+            beside.boundary = boundary.clone();
             let faces = self.edges.entry(edge).or_default();
             if faces.iter().filter(|face| face.side == beside.side).count() < MAX_FACES_PER_SIDE {
                 faces.push(beside);
             }
         }
-        let sign = turn(face.page).signum();
+        let sign = winding.signum();
         let previous = face.page.last().into_iter().chain(face.page);
         for ((&p, &prev), &next) in face.page.iter().zip(previous).zip(face.page.iter().cycle().skip(1)) {
             let (a, b) = (next - p, prev - p);
@@ -146,15 +160,47 @@ impl Edges {
         }
     }
 
+    /// How much of `limit` fits through the faces beyond `edge`.
+    fn room(&self, (a, b): Edge, face: &Beside, limit: f64, seen: &mut [usize; MAX_ROOM_FACES]) -> f64 {
+        let id = face.boundary.start;
+        if face.across >= limit || seen.contains(&id) {
+            return limit;
+        }
+        let Some(slot) = seen.iter_mut().find(|id| **id == usize::MAX) else { return limit };
+        *slot = id;
+        let mut room = limit;
+        for &(c, d) in self.boundary.get(face.boundary.clone()).into_iter().flatten() {
+            if c == a || c == b || d == a || d == b {
+                continue;
+            }
+            let faces = self.edges.get(&(c, d)).map_or(&[][..], Vec::as_slice);
+            let next = faces.iter().find(|own| own.boundary.start == id).and_then(|own| {
+                faces.iter().find(|next| {
+                    own.side != next.side
+                        && same_run(&own.curve, &next.curve)
+                        && own.spans.iter().any(|&[start, end]| {
+                            let first = next.spans.partition_point(|&[_, to]| to <= start);
+                            next.spans.get(first).is_some_and(|&[from, _]| from < end)
+                        })
+                })
+            });
+            let Some(next) = next else { return face.across };
+            room = room.min(face.across + self.room((c, d), next, room - face.across, seen));
+        }
+        room
+    }
+
     /// How far the opaque art on `face`, drawn with a seam stroke `seam` wide, reaches past the
     /// edges it shares with the faces added, on its own and under translucent art. The lap is half
     /// the seam plus [`SURFACE_LAP`], limited to half the face's thickness and the neighbor's
-    /// thickness, with a floor of half the seam. Where the neighbor draws in, the lap leaves at
-    /// least half the edge. Under translucent art and across an unrolled cut, the lap is at most
-    /// the greater of half the seam and [`UNDER_LAP`]. Between surfaces it is at most half the seam.
+    /// thickness, with a floor of half the seam capped by the room beyond the shared edge. Where
+    /// the neighbor draws in, the lap leaves at least half the edge. Under translucent art and
+    /// across an unrolled cut, the lap is at most the greater of half the seam and [`UNDER_LAP`].
+    /// Between surfaces it is at most half the seam.
     /// A partial shared span laps at most [`MAX_PARTIAL_LAP`].
     pub(super) fn reach(&self, face: Face<'_>, seam: f64) -> [Reach; 2] {
-        let sign = turn(face.page).signum();
+        let winding = turn(face.page);
+        let sign = winding.signum();
         let under = (seam / 2.0).max(UNDER_LAP);
         let across = face.across();
         let mut curves = vec![];
@@ -165,7 +211,7 @@ impl Edges {
             .enumerate()
             .map(|(k, (from, to))| {
                 let length = from.distance(*to);
-                let Some((edge, own)) = Self::of(face, k, across) else {
+                let Some((edge, own)) = Self::of(face, k, across, winding) else {
                     return (Past::default(), vec![]);
                 };
                 let mut shared = vec![];
@@ -207,7 +253,9 @@ impl Edges {
                 // How far the face beside draws in at the open ends, for each point across it.
                 let open = ends.into_iter().zip(limits).map(|(v, limit)| v.filter(|_| limit.is_some()));
                 let cutback: f64 = open.zip([-along, along]).filter_map(|(v, along)| v.map(|v| (-slope(v, along, out)).max(0.0))).sum();
-                let lap = (seam / 2.0 + SURFACE_LAP).min(own.across / 2.0).min(other.across).max(seam / 2.0).min(if cutback > 0.0 {
+                let floor =
+                    if other.across < seam / 2.0 { self.room(edge, other, seam / 2.0, &mut [usize::MAX; MAX_ROOM_FACES]) } else { seam / 2.0 };
+                let lap = (seam / 2.0 + SURFACE_LAP).min(own.across / 2.0).min(other.across).max(floor).min(if cutback > 0.0 {
                     length / 2.0 / cutback
                 } else {
                     f64::INFINITY
@@ -712,16 +760,21 @@ pub(super) fn bridged(cuts: &[Vec<Point>], window: &[Point], rule: FillRule) -> 
     })
 }
 
-/// Clear bridged edges while the sum of squared point counts stays within the sweep budget.
-pub(super) fn clear_within_budget(path: BezPath, rule: FillRule, points: usize, work: &mut usize) -> (BezPath, FillRule) {
+/// Charge a sweep's squared point count if it fits within the budget.
+pub(super) fn charge_sweep(points: usize, work: &mut usize) -> bool {
     let steps = points.saturating_mul(points);
     let next = work.saturating_add(steps);
     if next > MAX_SURFACE_CUTS {
-        return (path, rule);
+        return false;
     }
     *work = next;
     super::worked(steps);
-    cleared(path, rule)
+    true
+}
+
+/// Clear bridged edges within the sweep budget.
+pub(super) fn clear_within_budget(path: BezPath, rule: FillRule, points: usize, work: &mut usize) -> (BezPath, FillRule) {
+    if charge_sweep(points, work) { cleared(path, rule) } else { (path, rule) }
 }
 
 /// `path`, filled under `rule`, without the edges that have no area beside them ([`bridged`]), with

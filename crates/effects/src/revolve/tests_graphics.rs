@@ -576,6 +576,7 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
     let notch = Point::new(8.0, 5.0);
     for (page, curved, symbol, lap) in [
         ([a, b, c, a], false, "Layers", 0.375),
+        ([a, a, b, c], false, "Layers", 0.375),
         ([a, b, c, a], true, "Layers", 0.375),
         ([a, thin, c, a], true, "Opaque", 0.375),
         // The shared edge can move, but the quad stays concave at the notch.
@@ -586,7 +587,7 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
             let b = page[1];
             let mut outline = BezPath::new();
             outline.move_to(b);
-            outline.quad_to((b.midpoint(c).x, -0.2 * (c.x - b.x)), c);
+            outline.quad_to(Point::new(b.midpoint(c).x, -0.2 * (c.x - b.x)), c);
             outline.line_to(a);
             outline.close_path();
             PathData::from_bezpath(&outline)
