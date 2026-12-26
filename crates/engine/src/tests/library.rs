@@ -108,6 +108,25 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     }
 }
 
+/// A move that added nothing to the other library, and whose items can't leave theirs, does not write
+/// the other file a second time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_that_added_nothing_takes_nothing_back() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let dir = vectorcraft_testkit::TempDir::new("library-nothing-back");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("A", 1.0)])}));
+    WRITES_LEAVE.with(|w| w.borrow_mut().extend([None, Some(Left::Unchanged), Some(Left::Damaged)]));
+    let r = s.execute("library.moveItems", &json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to}));
+    let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    assert!(r.is_err());
+    assert_eq!(unused, [Some(Left::Damaged)], "the third write is not made");
+    assert_eq!((names_in(&mut s, &from, "charStyles"), names_in(&mut s, &to, "charStyles")), (vec!["A".into()], vec!["A".into()]));
+}
+
 /// A new library whose file was written, though its folder could not be flushed, is made.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

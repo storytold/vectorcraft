@@ -1111,18 +1111,6 @@ fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
-/// Whether the library files `a` and `b` are one file, which a link made since the libraries were
-/// read can do.
-#[cfg(not(target_arch = "wasm32"))]
-fn same_file(a: &str, b: &str) -> bool {
-    std::fs::canonicalize(a).is_ok_and(|file| std::fs::canonicalize(b).is_ok_and(|other| other == file))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn same_file(_: &str, _: &str) -> bool {
-    false
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_file(path: &str) -> Result<()> {
     match std::fs::remove_file(path) {
@@ -1425,14 +1413,14 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The library `p` names (`library`: id or name), else the current one.
 fn library_id(s: &Session, p: &Value, cmd: &str) -> Result<String> {
-    match name_param(p, "library", cmd)? {
+    match key_param(p, "library", cmd)? {
         Some(key) => s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`"))),
         None => s.libraries.current().map(str::to_string).ok_or_else(|| bad(cmd, "there is no library: create one first")),
     }
 }
 
 /// The name (or id) `p` gives for `key`; `None` when it is left out or null. Any other value is an error.
-fn name_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+fn key_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => Ok(Some(name)),
@@ -2503,13 +2491,13 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
 /// edit an item that leaves is a document without a file from then on, as after a delete.
 fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
     let from = library_id(s, p, cmd)?;
-    let key = name_param(p, "to", cmd)?.ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
+    let key = key_param(p, "to", cmd)?.ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
     let to = s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`")))?;
     if to == from {
         return Err(bad(cmd, "`to` is the library the items are in"));
     }
-    // Each write would undo the other: the items would be lost.
-    if s.libraries.path(&from).zip(s.libraries.path(&to)).is_some_and(|(a, b)| same_file(&a, &b)) {
+    // A link made since the libraries were read: each write would undo the other and lose the items.
+    if s.libraries.path(&from).zip(s.libraries.path(&to)).is_some_and(|(a, b)| super::fileio::same_file(&a, &b)) {
         return Err(bad(cmd, "`to` and the library the items are in are kept in one file"));
     }
     let wanted = items_param(p, cmd)?;
@@ -2537,6 +2525,9 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
             }
             // They stay where they were: what `to` got goes again. When that fails too, both keep them.
             let added: Vec<ItemRef> = got.into_iter().filter(|x| !x.existing).map(|x| x.r).collect();
+            if added.is_empty() {
+                return Err(error);
+            }
             let taken_back = s.libraries.change_noting(&to, |lib| {
                 lib.remove_items(&added);
                 Ok(())
@@ -2987,13 +2978,13 @@ struct Placement<'a> {
 
 impl<'a> Placement<'a> {
     fn of(p: &'a Value, cmd: &str) -> Result<Self> {
-        let next_to = match (name_param(p, "before", cmd)?, name_param(p, "after", cmd)?) {
+        let next_to = match (key_param(p, "before", cmd)?, key_param(p, "after", cmd)?) {
             (Some(_), Some(_)) => return Err(bad(cmd, "give `before` or `after`, not both")),
             (Some(b), None) => Some((b, false)),
             (None, Some(a)) => Some((a, true)),
             (None, None) => None,
         };
-        Ok(Self { group: name_param(p, "group", cmd)?, next_to })
+        Ok(Self { group: key_param(p, "group", cmd)?, next_to })
     }
 
     /// Put item `r` of `lib` where this says ([`Library::put`]) → its group's name.

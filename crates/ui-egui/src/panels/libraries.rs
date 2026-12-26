@@ -1358,8 +1358,7 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
                 p["center"] = json!([v.center.x, v.center.y]);
             }
             match cmd {
-                "library.copyItems" => transfer(app, cmd, p, "Copied"),
-                "library.moveItems" => transfer(app, cmd, p, "Moved"),
+                "library.copyItems" | "library.moveItems" => transfer(app, cmd, p),
                 _ => run_and_report(app, cmd, p),
             }
         }
@@ -1370,15 +1369,18 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
     }
 }
 
-/// Run `cmd`, which copies or moves items to another library (`done` in words), saying in the
-/// status bar how many went to which library, or why none did.
-fn transfer(app: &mut VectorcraftApp, cmd: &str, p: Value, done: &str) {
+/// Run `cmd`, which copies or moves items to another library, saying in the status bar how many went
+/// to which library, or why none did.
+fn transfer(app: &mut VectorcraftApp, cmd: &str, p: Value) {
     match app.run(cmd, p) {
         Ok(r) => {
-            let n = r["items"].as_array().map_or(0, Vec::len);
+            let n = r["items"].as_array().map_or(0, Vec::len) as u64;
             let to = r["to"].as_str().and_then(|id| app.session.libraries.get(id)).map(|l| l.name.clone()).unwrap_or_default();
-            let items = if n == 1 { "item" } else { "items" };
-            app.status(format!("{done} {n} {items} to {to}"));
+            app.status(if cmd == "library.moveItems" {
+                crate::i18n::msg_n(n, "Moved {n} item to {to}", "Moved {n} items to {to}", &[("to", &to)])
+            } else {
+                crate::i18n::msg_n(n, "Copied {n} item to {to}", "Copied {n} items to {to}", &[("to", &to)])
+            });
         }
         Err(e) => app.status(e),
     }
