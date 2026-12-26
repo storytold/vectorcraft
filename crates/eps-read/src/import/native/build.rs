@@ -18,7 +18,7 @@ use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
+use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol, TextKind, TextObject, WrapShape};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -1973,11 +1973,48 @@ fn stand_in(editing: &Node, art: Vec<Arc<Node>>) -> Node {
     group
 }
 
-/// Each line's character range, frame cell, baseline, and laid-out content edges with `wrap` applied to `text`.
-fn lines_around(text: &vectorcraft_doc::TextObject, wrap: Vec<vectorcraft_doc::WrapShape>) -> Vec<(usize, usize, usize, f64, f64, f64)> {
-    let text = vectorcraft_doc::TextObject { wrap, ..vectorcraft_doc::TextObject::clone(text) };
-    let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).lines;
-    lines.iter().map(|line| (line.start, line.end, line.region, line.baseline, line.x0, line.x1)).collect()
+/// Do the lost outlines change the lines beyond the rounding allowed for page art?
+/// A lost inverted outline replaces the page outline from the same source because their interiors intersect.
+fn wrap_changes_lines(text: &TextObject, lost: &[LostSource<'_>], sources: &[&Node], wrap: Vec<WrapShape>) -> bool {
+    let mut text = TextObject { wrap, ..text.clone() };
+    let fonts = vectorcraft_text::FontDb::global();
+    let art = vectorcraft_text::layout(fonts, &text).lines;
+    text.wrap = sources
+        .iter()
+        .zip(text.wrap)
+        .filter(|(source, shape)| !shape.wrap.invert || !lost.iter().any(|(original, _)| original.id == source.id))
+        .map(|(_, shape)| shape)
+        .collect();
+    text.wrap.extend(lost.iter().map(|(_, shape)| shape.clone()));
+    let read = vectorcraft_text::layout(fonts, &text).lines;
+    let tolerance = 0.1 / text.xf.determinant().abs().sqrt().max(1.0);
+    let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
+    let same = art.iter().zip(&read).all(|(a, b)| {
+        (a.start, a.end, a.region) == (b.start, b.end, b.region) && near(a.baseline, b.baseline) && near(a.x0, b.x0) && near(a.x1, b.x1)
+    });
+    art.len() != read.len() || !same
+}
+
+/// Do the corresponding contours have matching bounds and absolute area?
+fn same_contour(read: &craft_geom::SubPath, art: &craft_geom::SubPath) -> bool {
+    let bounds = |sp: &craft_geom::SubPath| {
+        let mut path = kurbo::BezPath::new();
+        sp.to_bezpath_into(&mut path);
+        craft_geom::path::curve_bounds(&path)
+    };
+    let a = bounds(read);
+    let b = bounds(art);
+    let area_margin = ART_MARGIN * 2.0 * (a.width() + a.height());
+    inside(a, b) && inside(b, a) && (read.signed_area().abs() - art.signed_area().abs()).abs() <= area_margin
+}
+
+/// Does the art keep the source's wrap outline for a threaded frame?
+fn keeps_outline(source: &Node, read: &PathData, art: &PathData) -> bool {
+    if source.clips() {
+        read.subpaths.len() == art.subpaths.len() && read.subpaths.iter().zip(&art.subpaths).all(|(a, b)| same_contour(a, b))
+    } else {
+        read.bounds().is_none_or(|read| art.bounds().is_some_and(|art| inside(read, art)))
+    }
 }
 
 /// Can the wrap object of `shape` reach the lines of `text`, a frame of threaded type with the bounds
@@ -1988,6 +2025,25 @@ fn reaches_frame(shape: &vectorcraft_doc::WrapShape, text: &vectorcraft_doc::Tex
     let lines = if text.vertical { Rect { x1: frame.x1 + rise, ..frame } } else { Rect { y0: frame.y0 - rise, ..frame } };
     let reach = shape.wrap.offset.max(0.0);
     shape.wrap.invert || shape.path.bounds().is_some_and(|b| b.inflate(reach, reach).overlaps(lines))
+}
+
+type LostSource<'a> = (&'a Node, WrapShape);
+
+/// Can a lost outline reach the threaded frame without a matching outline in the page art?
+fn loses_threaded_wrap(text: &TextObject, frame: Rect, rise: f64, lost: &[LostSource<'_>], sources: &[&Node], shapes: &[WrapShape]) -> bool {
+    lost.iter().any(|(source, shape)| {
+        reaches_frame(shape, text, frame, rise)
+            && !sources.iter().zip(shapes).any(|(art, outline)| {
+                if art.id != source.id {
+                    return false;
+                }
+                let mut read_path = shape.path.clone();
+                let mut art_path = outline.path.clone();
+                read_path.transform(text.xf);
+                art_path.transform(text.xf);
+                keeps_outline(source, &read_path, &art_path)
+            })
+    })
 }
 
 /// The most that a line of the threaded stories can rise above the top of its frame, wherever the
@@ -2018,18 +2074,20 @@ fn largest_rise(doc: &Document, frames: &BTreeSet<NodeId>) -> f64 {
     rise
 }
 
-/// The unread objects whose replacements lack an object with text wrap options that they held.
+/// The unread objects to check for changes to text wrap when a wrap object or part of an outline
+/// is missing from their replacements.
 #[derive(Default)]
 struct LostWraps {
     /// Those unread objects, without the type that their replacements lack too.
     held_by: Vec<Node>,
-    /// The objects with the options.
+    /// The wrap objects whose outlines may be missing or incomplete.
     wraps: BTreeSet<NodeId>,
 }
 
 impl LostWraps {
-    /// Add what `replacement` lacks of `editing`.
-    fn add(&mut self, editing: &Node, replacement: &Node) {
+    /// Add what `replacement` lacks of `editing`. `moved`: the page draws the object at another place
+    /// than its readable bounds, so its wrap outline is the page art's.
+    fn add(&mut self, editing: &Node, replacement: &Node, moved: bool) {
         fn drop_type(node: &mut Node, kept: &BTreeSet<NodeId>) {
             let Some(children) = node.children_mut() else { return };
             let stays = |c: &Node| c.extras().wrap.is_some() || c.is_clipping_path() || kept.contains(&c.id);
@@ -2052,7 +2110,7 @@ impl LostWraps {
         replacement.walk(&mut |n| {
             kept.insert(n.id);
         });
-        wraps.retain(|id| !kept.contains(id));
+        wraps.retain(|id| !kept.contains(id) || (*id == editing.id && !moved));
         if !wraps.is_empty() {
             let mut object = editing.clone();
             if object.extras().wrap.is_none() {
@@ -2063,8 +2121,8 @@ impl LostWraps {
         }
     }
 
-    /// Fails when area type of `doc`, which holds the replacements, would wrap around one of the lost
-    /// objects. `threaded`: the frames of threaded type.
+    /// Fails when restoring a lost outline changes the lines of unthreaded area type in `doc`, or
+    /// when a lost outline can reach one of its threaded frames without a matching outline.
     fn check(self, doc: &Document, threaded: &BTreeSet<NodeId>) -> Result<(), String> {
         if self.wraps.is_empty() {
             return Ok(());
@@ -2078,25 +2136,38 @@ impl LostWraps {
         if vectorcraft_doc::text::wrap_work(&before) > MAX_WRAP_WORK {
             return Err("it has too many text objects".into());
         }
-        let rise = std::cell::LazyCell::new(|| largest_rise(&before, threaded));
-        let mut wrapped = vec![];
+        let mut lost_by_text = std::collections::HashMap::new();
         vectorcraft_doc::text::wrap_sources(&before, |n, around, shapes| {
-            let NodeKind::Text(text) = &n.kind else { return };
-            let vectorcraft_doc::TextKind::Area { frame } = &text.kind else { return };
-            let (lost, left): (Vec<_>, Vec<_>) = around.iter().zip(&shapes).partition(|(o, _)| self.wraps.contains(&o.id));
-            let moves_type = if lost.is_empty() {
-                false
-            } else if threaded.contains(&n.id) {
-                frame.bounds().is_some_and(|b| lost.iter().any(|(_, shape)| reaches_frame(shape, text, b, *rise)))
-            } else {
-                let left = left.into_iter().map(|(_, shape)| shape.clone()).collect();
-                text.runs.iter().any(|run| !run.text.is_empty()) && lines_around(text, left) != lines_around(text, shapes.clone())
-            };
-            if moves_type {
-                wrapped.push(n.id);
+            let lost: Vec<LostSource<'_>> = around.into_iter().zip(shapes).filter(|(source, _)| self.wraps.contains(&source.id)).collect();
+            if !lost.is_empty() {
+                lost_by_text.insert(n.id, lost);
             }
         });
-        if !wrapped.is_empty() && !doc.index_paths(wrapped).is_empty() {
+        if lost_by_text.is_empty() {
+            return Ok(());
+        }
+        if vectorcraft_doc::text::wrap_work(doc) > MAX_WRAP_WORK {
+            return Err("it has too many text objects".into());
+        }
+        let rise = std::cell::LazyCell::new(|| largest_rise(&before, threaded));
+        let mut moves_type = false;
+        let mut check_text = |n: &Node, sources: Vec<&Node>, shapes: Vec<WrapShape>| {
+            if moves_type {
+                return;
+            }
+            let Some(lost) = lost_by_text.remove(&n.id) else { return };
+            let NodeKind::Text(text) = &n.kind else { return };
+            let TextKind::Area { frame } = &text.kind else { return };
+            moves_type = if threaded.contains(&n.id) {
+                frame.bounds().is_some_and(|b| loses_threaded_wrap(text, b, *rise, &lost, &sources, &shapes))
+            } else {
+                text.runs.iter().any(|run| !run.text.is_empty()) && wrap_changes_lines(text, &lost, &sources, shapes)
+            };
+        };
+        vectorcraft_doc::text::wrap_sources(doc, &mut check_text);
+        // The wrap walk only visits frames with shapes. A surviving frame can lose all of them.
+        doc.walk(|n| check_text(n, vec![], vec![]));
+        if moves_type {
             return Err("an unread object holds an object that area type wraps around".into());
         }
         Ok(())
@@ -2105,8 +2176,8 @@ impl LostWraps {
 
 /// Replace each unread top-level object with painted page objects inside its readable bounds. The art
 /// in a group that the page leaves out ([`undrawn_in`]) stays in the group that replaces it.
-/// Fails when area type wraps around an object that goes with an unread one, which the page's art
-/// doesn't tell apart. `copied` gets the ids of the page's nodes copied.
+/// Fails if the replacement loses clearance for unthreaded lines or loses an outline that can
+/// reach threaded area type. `copied` gets the ids of the copied page nodes.
 fn replace_unread(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -2157,6 +2228,7 @@ fn replace_unread(
         }
         let mut selected = Vec::new();
         let mut page = 0;
+        let mut moved = false;
         let mut first_rejection = None;
         'candidate: for candidate in std::iter::once(bounds).chain(elsewhere.iter().filter(|(other, _)| *other == *id).map(|(_, b)| *b)) {
             let live_start = live.partition_point(|b| b.x0 < candidate.x0 - ART_MARGIN);
@@ -2210,6 +2282,7 @@ fn replace_unread(
             if !candidate_selected.is_empty() {
                 selected = candidate_selected;
                 page = candidate_page;
+                moved = candidate != bounds;
                 break;
             }
         }
@@ -2232,7 +2305,7 @@ fn replace_unread(
         }
         found.extend(over);
         let replacement = stand_in(&editing, found);
-        lost_wraps.add(&editing, &replacement);
+        lost_wraps.add(&editing, &replacement, moved);
         let Some(target) = doc.node_mut(*id) else { return Err("an unread object is missing from its layer".into()) };
         *target = replacement;
         for kind in kinds {
@@ -5712,6 +5785,85 @@ mod candidate_tests {
         assert_eq!(replaced(None, 1, text_on_top), Ok(false), "type at 0% opacity above the wrap object");
         assert_eq!(replaced(below(), 0, |held| held[1].opacity = 0.0), Ok(true), "a wrap object at 0% opacity stays in the group");
         assert_eq!(replaced(below(), 0, |held| held[1].visible = false), Ok(true), "a hidden object moves no type");
+    }
+
+    /// The page art must preserve the clearance of the clipping path for unthreaded lines and
+    /// keep the clipping outline when it reaches a threaded frame.
+    #[test]
+    fn an_unread_wrap_object_is_replaced_by_art_that_reaches_as_far() {
+        let square = Rect::new(45.0, 45.0, 55.0, 55.0);
+        let square_path = craft_geom::shapes::rectangle(square);
+        let painted = |doc: &mut Document, path: &PathData| {
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            Node::path(doc.alloc_id(), path.clone(), Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0))
+        };
+        let clip_group = |doc: &mut Document, clip: Rect, art: Node| {
+            let mut path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(clip), Default::default());
+            path.set_clipping_path(true);
+            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(path), Arc::new(art)], clip: true })
+        };
+        // `page_clips` includes the clipping path in the page art. `index` places the area type in
+        // the layer. The result reports whether the replacement keeps the wrap options.
+        let replaced = |clip: Rect, path: &PathData, page_clips: bool, index: usize, area: Rect, threaded: bool, invert: bool| {
+            let mut doc = Document::new(100.0, 100.0);
+            let art = painted(&mut doc, path);
+            let mut group = clip_group(&mut doc, clip, art);
+            let wrap = Some(if invert { vectorcraft_doc::TextWrap { offset: -6.0, invert } } else { vectorcraft_doc::TextWrap::default() });
+            group.extras_mut().wrap = wrap;
+            let id = doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let text = insert_area(&mut doc, index, area);
+            let threaded = if threaded { BTreeSet::from([text]) } else { BTreeSet::new() };
+            let mut page = Document::new(100.0, 100.0);
+            let art = painted(&mut page, path);
+            let art = if page_clips { clip_group(&mut page, clip, art) } else { art };
+            page.insert(Some(page.layers[0].id), 0, art).unwrap();
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &threaded, &mut BTreeSet::new())
+                .map(|_| doc.node(id).and_then(|n| n.extras().wrap) == wrap);
+            (result, doc, text)
+        };
+        let refused = Err("an unread object holds an object that area type wraps around".to_string());
+        let wide = Rect::new(10.0, 10.0, 60.0, 60.0);
+        let area = Rect::new(30.0, 20.0, 100.0, 100.0);
+        assert_eq!(replaced(wide, &square_path, false, 0, area, false, false).0, refused, "the page has only the smaller art");
+        assert_eq!(replaced(wide, &square_path, false, 1, area, false, false).0, Ok(true), "type above the group");
+        assert_eq!(replaced(wide, &square_path, true, 0, area, false, false).0, Ok(true), "the page has the clipping path");
+        assert_eq!(replaced(square, &square_path, false, 0, area, false, false).0, Ok(true), "the art is as large as the clipping path");
+
+        // The inward offset leaves no room inside the smaller art. Intersecting it with the
+        // clipping outline also leaves no room, while the clipping outline alone allows type.
+        let clip = Rect::new(5.0, 5.0, 95.0, 95.0);
+        assert_eq!(replaced(clip, &square_path, false, 0, area, false, true).0, refused, "the smaller art loses room for inverted wrap");
+
+        let mut triangle = kurbo::BezPath::new();
+        triangle.move_to((wide.x0, wide.y0));
+        triangle.line_to((wide.x1, wide.y1));
+        triangle.line_to((wide.x0, wide.y1));
+        triangle.close_path();
+        let triangle = PathData::from_bezpath(&triangle);
+        assert_eq!(replaced(wide, &triangle, false, 0, area, false, false).0, refused, "type beside the triangle's diagonal");
+        assert_eq!(replaced(wide, &triangle, false, 0, area, true, false).0, refused, "the triangle has the clipping path's bounds");
+        assert_eq!(replaced(wide, &square_path, false, 0, area, true, false).0, refused, "a threaded frame reaches the omitted clipping path");
+        assert_eq!(replaced(wide, &square_path, true, 0, area, true, false).0, Ok(true), "a threaded frame keeps the clipping outline");
+
+        let larger = craft_geom::shapes::rectangle(Rect { x1: square.x1 + 0.5, ..square });
+        let beside = Rect::new(40.0, 45.0, 120.0, 100.0);
+        assert_eq!(replaced(square, &larger, false, 0, beside, false, false).0, Ok(true), "the art reaches farther toward the type");
+
+        let clip = Rect { x1: 75.0, ..square };
+        let area = Rect::new(40.0, 45.0, 54.0, 100.0);
+        let (result, doc, text_id) = replaced(clip, &square_path, false, 0, area, false, false);
+        assert_eq!(result, Ok(true), "the type meets the shared left edge");
+        let mut wraps = false;
+        vectorcraft_doc::text::wrap_sources(&doc, |n, sources, shapes| {
+            if n.id == text_id
+                && let NodeKind::Text(text) = &n.kind
+            {
+                let lost = sources.into_iter().zip(shapes).collect::<Vec<_>>();
+                wraps = wrap_changes_lines(text, &lost, &[], vec![]);
+            }
+        });
+        assert!(wraps, "the lines change without wrap");
     }
 
     /// A claimed first box lets a second unread object use its own corner box.
