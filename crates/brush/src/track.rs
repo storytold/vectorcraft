@@ -10,6 +10,15 @@ use craft_geom::{BezPath, PathEl, Point, Vec2};
 /// Turn angle (degrees) above which a vertex is a corner.
 pub const CORNER_DEG: f64 = 30.0;
 
+/// Vertices nearer than this to the one before them are left out of a track.
+pub(crate) const SAME_POINT: f64 = 1e-9;
+
+/// The cosine of [`CORNER_DEG`]: a vertex between two unit directions is a corner when their dot
+/// product is below it.
+pub(crate) fn corner_cos() -> f64 {
+    CORNER_DEG.to_radians().cos()
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     /// Vertices; closed tracks repeat the first vertex at the end.
@@ -32,7 +41,7 @@ pub struct Track {
     turn: Vec<f64>,
 }
 
-fn unit(v: Vec2) -> Vec2 {
+pub(crate) fn unit(v: Vec2) -> Vec2 {
     let l = v.hypot();
     if l < 1e-12 { Vec2::new(1.0, 0.0) } else { v / l }
 }
@@ -80,14 +89,14 @@ impl Track {
         let mut ends_curve: Vec<Option<f64>> = Vec::with_capacity(raw.len());
         for (p, c) in raw {
             // A duplicate vertex adds no segment, so it is dropped with its tolerance.
-            if pts.last().is_some_and(|q| q.distance(p) < 1e-9) {
+            if pts.last().is_some_and(|q| q.distance(p) < SAME_POINT) {
                 continue;
             }
             pts.push(p);
             ends_curve.push(c);
         }
         let mut closing_curve = None;
-        if closed && pts.len() > 2 && pts[0].distance(pts[pts.len() - 1]) < 1e-9 {
+        if closed && pts.len() > 2 && pts[0].distance(pts[pts.len() - 1]) < SAME_POINT {
             pts.pop();
             closing_curve = ends_curve.pop().flatten();
         }
@@ -109,7 +118,7 @@ impl Track {
         }
         let mut tangents = Vec::with_capacity(nseg + 1);
         let mut corner = Vec::with_capacity(nseg + 1);
-        let cos_limit = CORNER_DEG.to_radians().cos();
+        let cos_limit = corner_cos();
         let seg = |i: usize| (dirs[i], cum[i + 1] - cum[i], curved[i]);
         for i in 0..=nseg {
             let incoming = if i > 0 {
