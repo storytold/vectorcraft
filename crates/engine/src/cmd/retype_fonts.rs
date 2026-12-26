@@ -482,7 +482,7 @@ pub(super) fn ranked_selection(
     area: Option<Rect>,
 ) -> Result<RankedPieces> {
     let roots = super::selected_roots(s)?;
-    if let Some(Matches::Fonts(ranked)) = super::installed::read(s, db, &roots, script, &Ask::Fonts { area }) {
+    if let Some(Matches::Fonts(ranked)) = super::installed::read(s, db, &roots, script, &Ask::Fonts { area }, search_installed) {
         return Ok(*ranked);
     }
     let handed = super::installed::handed(s, script);

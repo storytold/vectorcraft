@@ -19,7 +19,7 @@ use vectorcraft_trace as tr;
 
 use super::super::Result;
 use super::image::{Ink, InkEdges, MAX_ANCHORS, MAX_PARTS, Sampled, grouped, kept_parts, other_parts, outlines, reading_order, without_specks};
-use super::{MAX_PIECES, Piece, face_votes, shared_face_matches, touching, traced_painted};
+use super::{MAX_PIECES, Piece, apply_retry, face_votes, is_spent, shared_face_matches, touching, traced_painted};
 
 /// The share of its convex hull that a solid shape fills, at least. A bar, a disc and the counters of
 /// most letters fill more; a letter with one contour and a bend fills less.
@@ -566,21 +566,32 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
             near.work -= share - index.near_work_left();
         }
     }
-    // A letter that matched in one set of fonts can take the font the letters beside it matched in.
     if indexes.len() > 1 {
-        let every: Vec<&RetypeIndex> = indexes.iter().collect();
-        for (pc, parts) in others.iter().zip(&mut found) {
-            vectorcraft_doc::cancel::check()?;
-            let ms = candidates(&every, &pc.path, tolerance);
-            if !ms.is_empty() {
-                *parts = vec![ms];
-            }
-        }
+        match_in_every(&indexes, others, &mut found, tolerance)?;
     }
     // The retained indexes keep their remaining comparisons for matching in a line's face.
     near.work -= share * indexes.len() as u64;
     limited |= tolerance > 0.0 && indexes.iter().any(RetypeIndex::near_work_is_spent);
     Ok((indexes, found, near_keys, share, limited))
+}
+
+/// Matches each of `others` again in all of `indexes`: a letter that matched in one set of fonts can take
+/// the font the letters beside it matched in. An index without comparisons left doesn't give its near
+/// matches again, so the ones in `found` then stay, after the new ones.
+pub(super) fn match_in_every(indexes: &[RetypeIndex], others: &[Piece], found: &mut [Vec<Vec<GlyphMatch>>], tolerance: f64) -> Result<()> {
+    let every: Vec<&RetypeIndex> = indexes.iter().collect();
+    for (pc, parts) in others.iter().zip(found) {
+        vectorcraft_doc::cancel::check()?;
+        let ms = candidates(&every, &pc.path, tolerance);
+        if ms.is_empty() {
+            continue;
+        }
+        let earlier = std::mem::replace(parts, vec![ms]);
+        if tolerance > 0.0 && indexes.iter().any(is_spent) {
+            apply_retry(parts, earlier, true);
+        }
+    }
+    Ok(())
 }
 
 /// The painted exact fits first, then the near fits of other glyphs.

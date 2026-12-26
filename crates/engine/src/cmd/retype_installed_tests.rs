@@ -910,7 +910,7 @@ fn letters_read_by_a_run_are_not_read_again_by_the_command() {
             let at_once = json!({"installed": false});
             let (expected, read) = readings(|| here.execute(cmd, &at_once).unwrap());
             assert!(read > 0, "{cmd}, image {image}: without a run the command reads the letters");
-            let run = run_in_loaded_fonts(&away, cmd, &json!({}));
+            let run = run_in_loaded_fonts(&away, cmd, &at_once);
             let (found, read) = readings(|| run.search().run().unwrap());
             assert!(read > 0, "{cmd}, image {image}: the run reads the letters");
             assert!(found.fonts_current(), "{cmd}, image {image}");
@@ -951,7 +951,7 @@ fn lines_past_the_standard_canvas_limit_join_in_the_worker() {
     let (expected, read) = readings(|| here.execute("type.retype", &params).unwrap());
     assert!(read > 0, "without a run the command looks for letters to read");
     assert_eq!(expected["texts"], json!([text]), "{expected}");
-    let run = run_in_loaded_fonts(&away, "type.retype", &json!({}));
+    let run = run_in_loaded_fonts(&away, "type.retype", &params);
     // The limit decides whether these lines join: the standard one keeps them apart.
     let work = run.search.work.as_ref().unwrap();
     let texts_within = |limit: f64| -> Vec<String> {

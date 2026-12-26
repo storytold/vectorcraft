@@ -2968,7 +2968,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     let search_installed = installed::wanted(C, p)?;
     let roots = selected_roots(s)?;
     let db = FontDb::global();
-    let retyped = match installed::read(s, db, &roots, None, &installed::Ask::Type(asked.clone())) {
+    let retyped = match installed::read(s, db, &roots, None, &installed::Ask::Type(asked.clone()), search_installed) {
         Some(installed::Matches::Type(retyped)) => *retyped,
         _ => {
             let handed = installed::handed(s, None);

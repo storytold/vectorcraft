@@ -1584,7 +1584,7 @@ fn images_past_the_piece_limit_are_validated_before_any_replacement() {
 
 #[test]
 fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
-    for change in ["none", "threshold", "selection", "content", "document"] {
+    for change in ["none", "threshold", "installed", "selection", "content", "document"] {
         let mut s = session();
         let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
         let run = super::RetypeRun::prepare(&s, "type.retype", &json!({"installed": false})).unwrap().unwrap();
@@ -1606,9 +1606,13 @@ fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
         let params = if change == "threshold" { json!({"threshold": 0}) } else { json!({}) };
         let ask = super::installed::Ask::Type(super::Asked::new(&params).unwrap());
         let db = super::FontDb::global();
-        let read = super::installed::read(&mut s, db, &roots, None, &ask);
+        let installed = change == "installed";
+        let read = super::installed::read(&mut s, db, &roots, None, &ask, installed);
         assert_eq!(read.is_some(), change == "none", "{change}");
-        assert!(super::installed::read(&mut s, db, &roots, None, &ask).is_none(), "consumed once");
+        assert!(super::installed::read(&mut s, db, &roots, None, &ask, installed).is_none(), "consumed once");
+        // A command that searches the installed fonts takes nothing from a search without them.
+        let fonts = super::installed::handed(&mut s, None).is_some();
+        assert_eq!(fonts, matches!(change, "threshold" | "selection" | "content"), "{change}: the fonts of the search");
     }
 }
 

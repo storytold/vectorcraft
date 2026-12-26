@@ -824,7 +824,7 @@ impl RetypeFound {
     /// The caller checks [`Self::fonts_current`] first. When the content, selection and params match
     /// the search, the command uses its matches and letters directly. With other inputs in the same
     /// document and script, the command compares the faces from the search. A command in another
-    /// document or for another script discards the result and runs its own search.
+    /// document, for another script or with another `installed` discards the result and runs its own search.
     pub fn hand_in(self, s: &mut Session) {
         s.retype_hand_off = Some(self);
     }
@@ -876,10 +876,15 @@ pub(super) fn handed(s: &mut Session, script: Option<Script>) -> Option<Installe
 /// Takes the search's matches for the same document, content, selected `roots`, `ask`, `script` and
 /// font database. The caller checks [`RetypeFound::fonts_current`] before handing in the result.
 /// If an input differs, the command matches and reads for itself with the fonts from [`handed`].
-pub(super) fn read(s: &mut Session, db: &FontDb, roots: &[NodeId], script: Option<Script>, ask: &Ask) -> Option<Matches> {
+/// With another `installed` (whether to search the installed fonts), it doesn't take those fonts either.
+pub(super) fn read(s: &mut Session, db: &FontDb, roots: &[NodeId], script: Option<Script>, ask: &Ask, installed: bool) -> Option<Matches> {
     let handed = s.retype_hand_off.as_mut()?;
     let (doc, searched) = (handed.doc, handed.script);
     let read = handed.read.take()?;
+    if read.work.installed != installed {
+        s.retype_hand_off = None;
+        return None;
+    }
     let st = s.doc().ok()?;
     let fits = st.uid == doc
         && Arc::ptr_eq(&st.doc, &read.work.content)
