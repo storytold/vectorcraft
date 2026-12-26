@@ -6668,8 +6668,9 @@ fn pattern_swatches_read_back_with_their_own_placements() {
         for swatch in placed.iter().chain([&grouped]) {
             let ((got, pattern), (want, of)) = (swatch_placement(&back, &swatch.name), swatch_placement(&doc, &swatch.name));
             assert_eq!(pattern, of, "{canvas}: {}", swatch.name);
-            let off = got.iter().zip(&want).fold(0.0f64, |m, (g, w)| m.max((g - w).abs()));
-            assert!(off < 1e-6, "{canvas}: {}: {got:?}, not {want:?}", swatch.name);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-6, "{canvas}: {}: {got:?}, not {want:?}", swatch.name);
+            }
             assert_eq!(drawn_apart(&drawn_with(&doc, &swatch.name), &drawn_with(&back, &swatch.name)), 0, "{canvas}: {}", swatch.name);
         }
         assert_eq!(swatch_placement(&back, "Dots"), (Affine::IDENTITY.as_coeffs(), "Dots".to_string()), "{canvas}");
