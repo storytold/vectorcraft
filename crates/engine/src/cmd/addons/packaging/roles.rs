@@ -8,9 +8,14 @@
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
+use super::super::super::appearance::{count_changed, series_children_in_paint_order, without_design_art};
 use super::super::super::edit::{outermost, refuse_symbol_part, roots_of};
+use super::super::super::graph::{
+    RowWrites, capture_line_changes, capture_line_role_weights, capture_line_row_writes, capture_series_opacity, capture_series_overprint,
+    capture_series_top_paints, without_banded_series,
+};
 use super::super::super::overprint::edit_counted;
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{Result, Session};
@@ -298,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Fold Line",
             ["Object", "Plug-ins", "Packaging Tools"],
             None,
-            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. Text, images, symbol instances and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed, skipped}",
+            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; a series that draws Filled Lines bands keeps no stroke. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed, skipped}",
             has_selection,
             set_role
         ),
@@ -384,9 +389,10 @@ fn role_paint(d: &mut Document, role: Role) -> Result<Paint> {
     d.tint_paint(name, 1.0).ok_or_else(|| bad(SET_ROLE, format!("`{name}` isn't a global or spot color")))
 }
 
-/// Gives object `id` of `d` `role`'s `paint` (`None`: takes its role away) → whether it changed.
-fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<&Paint>, overprint: bool) -> bool {
-    let Some(n) = d.node_mut(id) else { return false };
+/// Gives object `id` of `d` `role`'s `paint` (`None`: takes its role away) → the index of the stroke row it wrote when
+/// that row is shown, also when the row already looked that way.
+fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<&Paint>, overprint: bool) -> Option<usize> {
+    let n = d.node_mut(id)?;
     let had = table.role_of(n);
     let mut a = (*n.appearance).clone();
     match paint {
@@ -402,9 +408,7 @@ fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<&Pai
             }
         }
         None => {
-            if had.is_none() {
-                return false;
-            }
+            had?;
             if let Some(st) = a.stroke_mut() {
                 if let Paint::Solid { color, .. } = st.paint {
                     st.paint = Paint::solid(color);
@@ -413,11 +417,35 @@ fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<&Pai
             }
         }
     }
-    if a == *n.appearance {
-        return false;
+    let row = a.items.iter().rposition(|it| !it.is_fill()).filter(|at| a.items.get(*at).is_some_and(AppearanceItem::visible));
+    if a != *n.appearance {
+        n.appearance = vectorcraft_doc::Shared::new(a);
     }
-    n.appearance = vectorcraft_doc::Shared::new(a);
-    true
+    row
+}
+
+/// Stores on their graphs the stroke paint and overprint that a role edit (from `before` to `d`) wrote to the series marks
+/// and graph lines of `written` (each with its topmost shown stroke row), so that they are there when a graph is drawn
+/// again. They are stored too when a mark or line already showed them. Giving a role preserves the line kind's finite
+/// positive weight or replaces a kept weight of 0 with the line's own weight. A series that draws Filled Lines bands
+/// stores no stroke paint, so the overprint it stores stays as it is. Returns whether what a graph stores changed.
+fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize)], gives: bool) -> bool {
+    let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let marks = without_banded_series(d, series_children_in_paint_order(d, &ids));
+    let strokes: Vec<(NodeId, bool)> = marks.iter().map(|id| (*id, false)).collect();
+    let painted = capture_series_top_paints(d, &strokes);
+    let overprint = capture_series_overprint(d, &strokes);
+    // Store opacity and blend mode when the role adds a stroke, shows a hidden stroke, or paints an unpainted stroke.
+    let unseen = |id: NodeId| before.node(id).and_then(|n| n.appearance.stroke()).is_none_or(|st| !st.visible || st.paint.is_none());
+    let shown: Vec<(NodeId, bool)> = strokes.into_iter().filter(|(id, _)| unseen(*id)).collect();
+    let opacity = capture_series_opacity(d, &shown);
+    let changed = capture_line_changes(before, d, &ids);
+    let weights = gives && capture_line_role_weights(before, d, written);
+    let wrote = RowWrites { paint: true, overprint: true, ..RowWrites::NONE };
+    let lines = capture_line_row_writes(d, written, RowWrites::NONE, wrote);
+    let shown: Vec<(NodeId, usize)> = written.iter().copied().filter(|(id, _)| unseen(*id)).collect();
+    let looks = capture_line_row_writes(d, &shown, RowWrites::NONE, RowWrites { opacity: true, blend: true, ..RowWrites::NONE });
+    painted || overprint || opacity || changed || weights || lines || looks
 }
 
 fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
@@ -429,16 +457,23 @@ fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(SET_ROLE, "select a path that is neither locked nor hidden: text, images and symbol instances can't have a fold line role"));
     }
+    // A graph draws the art of its designs again from the design, without a role.
+    let found = ids.len();
+    let ids = without_design_art(&s.doc()?.doc, ids, SET_ROLE)?;
+    let skipped = skipped + (found - ids.len());
     let label = role.map_or("Remove Fold Line Role", |_| "Make Fold Line");
+    let before = s.doc()?.doc.clone();
     let mut changed = 0;
     edit_counted(s, label, |d| {
-        let before = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned());
+        let swatches = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned());
         let paint = role.map(|r| role_paint(d, r)).transpose()?;
         // A role swatch made again (its strokes may still name it) is a change of its own.
-        let made = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned()) != before;
+        let made = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned()) != swatches;
         let table = RoleTable::of(d);
-        changed = ids.iter().filter(|id| give_role(d, &table, **id, paint.as_ref(), overprint)).count();
-        Ok(changed + usize::from(made))
+        let written: Vec<(NodeId, usize)> = ids.iter().filter_map(|id| Some((*id, give_role(d, &table, *id, paint.as_ref(), overprint)?))).collect();
+        changed = count_changed(d, &before, &ids);
+        let kept = keep_on_graphs(&before, d, &written, role.is_some());
+        Ok(changed + usize::from(made) + usize::from(kept))
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed, "skipped": skipped }))
 }

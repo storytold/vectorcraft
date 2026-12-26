@@ -1780,6 +1780,42 @@ pub(crate) fn capture_line_changes(before: &Document, doc: &mut Document, ids: &
     changed
 }
 
+/// Preserve each line kind's finite positive weight from `before` when giving a role to the graph lines in `written`,
+/// using the kind's default weight if it kept no rows.
+/// When the kind kept a weight of 0, take the frontmost written line's positive stroke weight so the role shows on
+/// every line of that kind. Called inside the same edit, so they undo together. Returns whether kept rows changed.
+pub(crate) fn capture_line_role_weights(before: &Document, doc: &mut Document, written: &[(NodeId, usize)]) -> bool {
+    use vectorcraft_doc::AppearanceItem;
+    let weights: Vec<(NodeId, usize)> = written
+        .iter()
+        .copied()
+        .filter_map(|(id, at)| {
+            let (graph, line) = graph_line(doc, id)?;
+            let spec = before.node(graph)?.extras().graph.as_deref()?;
+            let weight = kept_line_rows(&spec.label_styles, line)?.paint.stroke_width?;
+            let AppearanceItem::Stroke(stroke) = doc.node(id)?.appearance.items.get(at)? else { return None };
+            (weight <= 0.0 && stroke.width > 0.0).then_some((id, at))
+        })
+        .collect();
+    let mut changed = capture_line_row_writes(doc, &weights, RowWrites::NONE, RowWrites { weight: true, ..RowWrites::NONE });
+    let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let mode = doc.color_mode;
+    for (_, graph, line) in lines_of(doc, &ids) {
+        let Some(spec) = before.node(graph).and_then(|n| n.extras().graph.as_deref()) else { continue };
+        let weight = kept_line_rows(&spec.label_styles, line)
+            .map_or_else(|| line.default_rows(mode).paint.stroke_width, |rows| rows.paint.stroke_width);
+        let Some(weight) = weight.filter(|w| w.is_finite() && *w > 0.0) else { continue };
+        let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        let slot = line_slot(&mut spec.label_styles, line);
+        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows(mode));
+        rows.paint.stroke_width = Some(weight);
+        let kept = (!line.shows_default(&rows)).then_some(rows);
+        changed |= *slot != kept;
+        *slot = kept;
+    }
+    changed
+}
+
 /// Keep, for every line of their kind, the paint an edit wrote to row `at` of graph line `id` for each `(id, at)` in
 /// `written` when that row is the line's topmost visible fill or stroke, also when the line already showed that paint:
 /// the paint replaces the one its kind keeps from another line. The other attributes stay as the kind keeps them. Lines
@@ -1815,9 +1851,14 @@ impl RowWrites {
 /// place of what its kind keeps from another line.
 pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, usize)], fill: RowWrites, stroke: RowWrites) -> bool {
     let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let lines = lines_of(doc, &ids);
+    if lines.is_empty() {
+        return false;
+    }
+    let written: HashSet<(NodeId, usize)> = written.iter().copied().collect();
     let mut changed = false;
     let mode = doc.color_mode;
-    for (id, graph, line) in lines_of(doc, &ids) {
+    for (id, graph, line) in lines {
         let Some(n) = doc.node(id) else { continue };
         let items = &n.appearance.items;
         let wrote = |kind: bool| items.iter().rposition(|it| it.is_fill() == kind && it.visible()).is_some_and(|at| written.contains(&(id, at)));
@@ -2120,6 +2161,23 @@ pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, b
         kept.is_none_or(|kept| is_kept_paint(doc, &kept, &shown_paint(n, *fill).0))
     });
     rows
+}
+
+/// `marks` without those of series that draw Filled Lines bands: such a series stores no stroke paint, as its bands keep
+/// their own outline ([`capture_series_top_paints`]).
+pub(crate) fn without_banded_series(doc: &Document, mut marks: Vec<NodeId>) -> Vec<NodeId> {
+    if marks.is_empty() {
+        return marks;
+    }
+    let members = series_members(doc);
+    // Each series is checked once: the check reads the graph's whole grid.
+    let mut bands: HashMap<(NodeId, usize), bool> = HashMap::new();
+    marks.retain(|id| {
+        let Some(r) = members.get(id) else { return false };
+        let drawn = || doc.node(r.graph).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| series_draws_bands(g, r.index));
+        !*bands.entry((r.graph, r.index)).or_insert_with(drawn)
+    });
+    marks
 }
 
 /// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the
