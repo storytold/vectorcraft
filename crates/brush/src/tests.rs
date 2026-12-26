@@ -5055,3 +5055,37 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
         }
     }
 }
+
+/// An end tile whose art or frame has no width is not drawn, and [`Brush::drawn_art`] leaves it out.
+#[test]
+fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
+    let tile = |gray: u8| {
+        let look = Appearance::basic(Paint::solid(Color::rgb8(gray, gray, gray)), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let upright = Node::path(NodeId(0), shapes::line((0.0, -2.0).into(), (0.0, 2.0).into()), tile(110).appearance);
+    let thin = Some(Rect::new(1.0, -2.0, 1.0, 2.0));
+    let (doc, path) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
+    let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), Appearance::default());
+    for (what, start, start_frame, end, end_frame, want) in [
+        ("both", tile(110), None, tile(160), None, vec![0, 3, 4]),
+        ("upright start", upright.clone(), None, tile(160), None, vec![0, 4]),
+        ("upright end", tile(160), None, upright, None, vec![0, 3]),
+        ("thin start frame", tile(110), thin, tile(160), None, vec![0, 4]),
+        ("thin end frame", tile(160), None, tile(110), thin, vec![0, 3]),
+    ] {
+        let tiles = PatternBrush {
+            side: tile(10),
+            start: Some(start),
+            start_frame,
+            end: Some(end),
+            end_frame,
+            colorization: Colorization::None,
+            ..Default::default()
+        };
+        let brush = Brush { name: "Ends".into(), kind: BrushKind::Pattern(tiles) };
+        let drawn: Vec<usize> = brush.drawn_art(&n, &stroke(1.0), || Some(path.clone())).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(drawn, want, "{what}");
+        assert_eq!(art_colors(&stroke_pieces(&doc, &brush, &path, &stroke(1.0))).len(), want.len(), "{what}: the tiles that are drawn");
+    }
+}

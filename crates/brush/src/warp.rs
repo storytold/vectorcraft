@@ -329,10 +329,13 @@ pub(crate) fn drawn_pattern_tiles(pb: &PatternBrush, bp: &BezPath) -> [bool; 5] 
     }
     let placeable = [true, false].map(|outer| pattern_corner_placeable(pb, outer));
     let sources = [pb.outer_source, pb.inner_source];
+    let end_placeable = |tile: &Option<Node>, frame| tile.as_ref().is_some_and(|n| oriented_tile(n, frame, pb.flip_along, pb.flip_across).is_some());
+    // Measured once, and not when every subpath is closed.
+    let mut ends = None;
     for track in tracks(bp, TRACK_TOL).into_iter().filter(|track| track.len() > 1e-9) {
         drawn[0] = true;
         if !track.closed {
-            (drawn[3], drawn[4]) = (true, true);
+            (drawn[3], drawn[4]) = *ends.get_or_insert_with(|| (end_placeable(&pb.start, pb.start_frame), end_placeable(&pb.end, pb.end_frame)));
         }
         for (index, _) in track.corner_positions() {
             let (incoming, outgoing) = track.in_out(index);
