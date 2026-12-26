@@ -41,6 +41,32 @@ fn doc_with(n: Node) -> Document {
 }
 
 #[test]
+fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
+    for (darkened, rasterize) in [(false, false), (true, false), (false, true)] {
+        let mut n = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend, fill.darkened) = (0.5, BlendMode::Multiply, darkened);
+        if rasterize {
+            fill.effects.push(fx(crate::RASTERIZE, json!({"background": "white"})));
+        }
+
+        let n = hoist_transparency(n);
+        let fill = n.appearance.fill().unwrap();
+        if darkened || rasterize {
+            assert!(n.has_default_transparency());
+            assert_eq!((fill.opacity, fill.blend), (0.5, BlendMode::Multiply));
+        } else {
+            assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply));
+            assert_eq!((fill.opacity, fill.blend), (1.0, BlendMode::Normal));
+        }
+    }
+}
+
+#[test]
 fn plain_documents_are_not_copied() {
     let mut d = Document::new(100.0, 100.0);
     let id = d.alloc_id();

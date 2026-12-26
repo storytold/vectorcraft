@@ -653,7 +653,7 @@ impl Measure<'_, '_> {
 
     /// [`Self::object`] of `n`, a group or layer with fills, strokes or effects of its own.
     fn container(&self, n: &Node) -> Option<Rect> {
-        let art = self.made(|| effects::evaluate_container(Some(self.symbols.document()), n))?;
+        let art = self.made(|| effects::drawn_container(Some(self.symbols.document()), n))?;
         self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b))
     }
 
@@ -978,6 +978,27 @@ mod tests {
         (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
         let line = Node::path(NodeId(2), shapes::line(Point::new(50.0, 40.0), Point::new(90.0, 80.0)), look);
         Node::new(NodeId(3), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 10.0, 10.0)))
+    }
+
+    #[test]
+    fn a_group_measures_its_members_turned_brush_image_within_the_budget() {
+        let doc = dots_doc();
+        let symbols = doc.symbol_boxes();
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Dots".into());
+        let mut member = Node::path(NodeId(1), shapes::line(Point::new(20.0, 40.0), Point::new(80.0, 40.0)), look);
+        member.appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 1})),
+            effect("distort.transform", serde_json::json!({"rotate": 90})),
+        ];
+        let expected = Affine::translate((100.0, 0.0)).transform_rect_bbox(brush_art_bounds(&symbols, &member).unwrap());
+        let mut group = Node::group(NodeId(2), vec![Arc::new(member)]);
+        group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 100})));
+
+        let measured = made_brush_art_bounds(&symbols, &group, &Cell::new(32)).flatten().unwrap();
+        assert!(expected.inflate(1e-6, 1e-6).contains_rect(measured), "{measured:?} exceeds the moved image {expected:?}");
+        assert!(measured.inflate(1e-6, 1e-6).contains_rect(expected), "{measured:?} misses the moved image {expected:?}");
+        assert_eq!(made_brush_art_bounds(&symbols, &group, &Cell::new(0)), None);
     }
 
     /// The brush art of a repeat whose nine copies do not fit in the budget is not made, also when that

@@ -53,7 +53,7 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
+use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with, placed_image_areas};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -1679,7 +1679,10 @@ fn over_raster_margin(cx: &ToolContext, p: Point) -> bool {
 }
 
 fn over_raster_margin_with(cx: &ToolContext, p: Point, mut measure: impl FnMut(&Node) -> Option<Rect>) -> bool {
-    over_raster_margin_with_evaluator(cx, p, &mut measure, |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n))
+    let symbols = cx.doc.symbol_boxes();
+    // A Rasterize image that Transform effects place is over the pointer where they put it.
+    let evaluate = |n: &Node| vectorcraft_effects::drawn_container(Some(cx.doc), n).or_else(|| placed_image_areas(&symbols, n));
+    over_raster_margin_with_evaluator(cx, p, &mut measure, evaluate)
 }
 
 fn over_raster_margin_with_evaluator(
@@ -1934,7 +1937,11 @@ fn raster_margin_walk(
             || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())))
             && let Some(art) = evaluate(n)
         {
-            return walk(cx, &art, p, need_source, measure, evaluate);
+            let (painted, over) = walk(cx, &art, p, need_source, measure, evaluate);
+            // As for an object that no effect moves, only what is painted outside its own art is margin.
+            let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            let over = over && (container || !measure(n, None).is_some_and(|b| b.contains(p)));
+            return (painted, over);
         }
         let effects = |e: &[vectorcraft_doc::Effect]| {
             vectorcraft_effects::raster_effects_of(e, n.id.0)

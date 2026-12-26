@@ -2176,10 +2176,16 @@ impl Renderer {
     }
 }
 
+/// The box the image of the Rasterize effect `r` of `item`, a fill or stroke drawn along `path`, is made
+/// over: that of its `outline`, a stroke's arrowheads included. A stroke whose outline is empty, such as
+/// one of no weight, has the box of `path`.
 fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
     let outset = item.paint().contour_outset();
-    let bounds = outline.bounding_box();
+    let bounds = if outline.elements().is_empty() { path.bounding_box() } else { outline.bounding_box() };
     if let AppearanceItem::Stroke(st) = item {
+        if st.width <= 0.0 {
+            return bounds;
+        }
         let st = f.stroke(st);
         let px = r.cell(72.0 / doc_raster_ppi(f.doc));
         let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
