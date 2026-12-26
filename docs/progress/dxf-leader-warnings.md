@@ -1,1 +1,1 @@
-DXF and DWG import warn when a leader or a multileader comes in with the filled arrow because its arrowhead block is missing, and when the box around a leader's text is left out. Headline numbers unchanged.
+DXF and DWG import warn when a leader or a multileader comes in with the filled arrow because its arrowhead block is missing, and when the box around a leader's text is left out. Cuts in a multiline's lines are measured from where each line starts, and a multileader's value for a blank constant attribute is left out with a warning. Headline numbers unchanged.

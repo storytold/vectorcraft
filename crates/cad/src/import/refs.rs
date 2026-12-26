@@ -54,8 +54,9 @@ pub(crate) struct Refs {
     mline_names: HashMap<String, usize>,
     /// The widths of the multiline texts of leaders that don't store them, by the text's handle.
     text_widths: HashMap<u64, TextWidth>,
-    /// The multiline texts that leaders point to and that show something, by handle.
-    leader_texts: HashSet<u64>,
+    /// The layers of the multiline texts that leaders point to and that aren't invisible or blank,
+    /// by the text's handle.
+    leader_texts: HashMap<u64, String>,
 }
 
 /// The width of a multiline text, in drawing units.
@@ -124,15 +125,22 @@ fn text_widths(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> H
         .collect()
 }
 
-/// The multiline texts that the leaders of `doc` point to and that show something, by handle.
-fn leader_texts(doc: &model::Document<'_>) -> HashSet<u64> {
+/// The layers of the multiline texts that the leaders of `doc` point to and that aren't invisible or
+/// blank, by the text's handle.
+fn leader_texts(doc: &model::Document<'_>) -> HashMap<u64, String> {
     let entities = || doc.entities.iter().chain(doc.blocks.iter().flat_map(|b| &b.entities));
     let wanted: HashSet<u64> = entities().filter(|e| e.kind == "LEADER").filter_map(|e| e.groups().handle(340)).collect();
     if wanted.is_empty() {
-        return wanted;
+        return HashMap::new();
     }
-    let shows = |e: &EntityRecord<'_>| model::Common::read(e.tags).visible && mtext(&model::MText::read(e.tags), e.tags).is_some();
-    entities().filter(|e| e.kind == "MTEXT").filter_map(|e| e.record().handle().filter(|h| wanted.contains(h) && shows(e))).collect()
+    entities()
+        .filter(|e| e.kind == "MTEXT")
+        .filter_map(|e| {
+            let handle = e.record().handle().filter(|h| wanted.contains(h))?;
+            let c = model::Common::read(e.tags);
+            (c.visible && mtext(&model::MText::read(e.tags), e.tags).is_some()).then_some((handle, c.layer))
+        })
+        .collect()
 }
 
 /// How the drawing shows its points.
@@ -165,7 +173,7 @@ impl PointStyle {
 pub(crate) enum Attribute {
     /// It shows nothing.
     Hidden,
-    /// It is constant: the block (upper case) shows its text.
+    /// It is constant: the block (upper case) shows its text, which can be blank.
     Constant(Rc<str>, Constant),
     /// Each insert has its own text.
     Value(Box<AttributeDef>),
@@ -320,10 +328,22 @@ impl Refs {
             let mut constants: HashMap<_, ConstantLayers> = HashMap::new();
             let mut valued = HashSet::new();
             for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
-                let tag = model::Attrib::read("ATTDEF", e.tags).tag.to_uppercase();
+                let a = model::Attrib::read("ATTDEF", e.tags);
+                let tag = a.tag.to_uppercase();
                 let place = e.record().handle().zip(name.clone());
-                if let Some((t, multiline)) = constant_attribute(e).filter(|(t, _)| text_in_range(t)) {
-                    let constant = Constant { layer: model::Common::read(e.tags).layer, text: t.text };
+                let layer = model::Common::read(e.tags).layer;
+                let shown = constant_attribute(e);
+                if a.flags & 2 != 0 && shown.is_none() {
+                    // It shows nothing, whatever text an insert gives it.
+                    if let Some((handle, block)) = place {
+                        let blank = Constant { layer, text: String::new() };
+                        let visible = attribute_definition(e).is_some();
+                        refs.attributes.insert(handle, if visible { Attribute::Constant(block, blank) } else { Attribute::Hidden });
+                    }
+                    continue;
+                }
+                if let Some((t, multiline)) = shown.filter(|(t, _)| text_in_range(t)) {
+                    let constant = Constant { layer, text: t.text };
                     if let Some((handle, block)) = place {
                         refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
                     }
@@ -358,9 +378,10 @@ impl Refs {
         self.text_widths.get(&handle).map(TextWidth::get).filter(|w| is_width(*w))
     }
 
-    /// Is `handle` a multiline text that a leader points to and that shows something?
-    pub fn is_leader_text(&self, handle: u64) -> bool {
-        self.leader_texts.contains(&handle)
+    /// The layer of the multiline text `handle` that a leader points to; `None` when the drawing has
+    /// no such text, or it is invisible or blank.
+    pub fn leader_text_layer(&self, handle: u64) -> Option<&str> {
+        self.leader_texts.get(&handle).map(String::as_str)
     }
 
     /// The style of a multiline: the one its handle names, else the one of its name.

@@ -549,6 +549,27 @@ fn a_box_around_a_leaders_text_is_reported() {
         let r = p.open();
         assert_eq!(warned(&r, "boxes around"), boxed, "{text:?} with {more:?}: {:?}", r.warnings);
     }
+    // A block doesn't draw its text on a layer that is off, unless that is layer 0. Outside blocks
+    // the text comes in on its hidden layer.
+    for (layer, in_block, boxed) in [("Off", true, false), ("On", true, true), ("0", true, true), ("Off", false, true)] {
+        let mut p = leader_to_text("B7", "30", &[]);
+        let text = p.entities.iter().position(|t| *t == (0, "MTEXT")).unwrap();
+        p.entities[text..].iter_mut().filter(|t| t.0 == 8).for_each(|t| t.1 = layer);
+        p.tables.iter_mut().filter(|t| t.0 == 147).for_each(|t| t.1 = "-2");
+        p.tables.extend([(0, "TABLE"), (2, "LAYER")]);
+        for (name, color) in [("0", "-7"), ("On", "7"), ("Off", "-7")] {
+            p.tables.extend([(0, "LAYER"), (2, name), (70, "0"), (62, color), (6, "CONTINUOUS")]);
+        }
+        p.tables.push((0, "ENDTAB"));
+        if in_block {
+            p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+            p.blocks.append(&mut p.entities);
+            p.blocks.push((0, "ENDBLK"));
+            p.entities = vec![(0, "INSERT"), (8, "On"), (2, "Note"), (10, "0"), (20, "0")];
+        }
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "on layer {layer}, in a block: {in_block}: {:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -957,6 +978,29 @@ fn one_shown_constant_attribute_of_several_alike_is_enough() {
 }
 
 #[test]
+fn a_blank_constant_attribute_takes_no_value() {
+    // The block shows nothing for it, so a multileader's value is left out with a warning.
+    let (tables, blocks) = tag_block(1);
+    let mut blank = with_flags(&blocks, "2");
+    blank.iter_mut().filter(|t| t.1 == "default").for_each(|t| t.1 = " ".to_string());
+    let r = owned_drawing(&tables, &blank, &block_note(1));
+    assert!(texts(&r.document).is_empty(), "the multileader's value");
+    assert!(warned(&r, "the constant attributes of their block"), "{:?}", r.warnings);
+    // An invisible one asks for nothing.
+    let r = owned_drawing(&tables, &with_flags(&blocks, "3"), &block_note(1));
+    assert!(texts(&r.document).is_empty() && r.warnings.is_empty(), "{:?}", r.warnings);
+    // Without a text of its own but not constant, it shows the multileader's.
+    blank.iter_mut().filter(|t| t.0 == 70).for_each(|t| t.1 = "0".to_string());
+    assert_eq!(words(&texts(&owned_drawing(&tables, &blank, &block_note(1)).document)), ["No 0"]);
+    // Next to one with the same tag that shows its text, it doesn't make an insert's copy come in.
+    let mut two = with_flags(&with_flags(&tag_block(2).1, "2"), "2");
+    two.iter_mut().rfind(|t| t.1 == "default").unwrap().1 = " ".to_string();
+    let r = owned_drawing(&tables, &two, &tag_insert("default"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty(), "the insert's copy");
+}
+
+#[test]
 fn codes_in_an_inserts_attribute_are_read_only_for_multiline_constants() {
     let (tables, blocks) = tag_block(1);
     let line = with_flags(&blocks, "2");
@@ -1101,6 +1145,20 @@ fn cuts_in_a_multilines_lines_stay_open() {
     assert_extent(&r.document, before, (0.0, 30.0), (5.0, 5.0));
     assert_extent(&r.document, after, (60.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, &rails[1], (0.0, 200.0), (-5.0, -5.0));
+}
+
+#[test]
+fn cuts_are_measured_from_where_a_multilines_line_starts() {
+    // The first line starts 10 along its first segment: a cut from 30 to 60 is at 40 to 70.
+    let mut e = wall(true, "1");
+    let start = e.iter().position(|t| *t == (41, "0")).unwrap();
+    e[start].1 = "10";
+    let r = Parts::entities(&e).open();
+    let rails = parts(&r.document);
+    let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+    let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+    assert_extent(&r.document, before, (10.0, 40.0), (5.0, 5.0));
+    assert_extent(&r.document, after, (70.0, 200.0), (5.0, 5.0));
 }
 
 #[test]

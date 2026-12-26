@@ -172,8 +172,13 @@ impl Converter {
             dim.set(name, tag);
         }
         let pts: Vec<Point> = l.vertices.iter().map(|p| point(*p)).collect();
-        // A gap below 0 asks for a box around the text, wherever that sits.
-        if l.annotation_type == 0 && dim.gap.is_some_and(|gap| gap < 0.0) && l.annotation.is_some_and(|h| refs.is_leader_text(h)) {
+        // A gap below 0 asks for a box around the text, wherever that sits. A block's text on a hidden
+        // layer is never drawn, so it has no box.
+        if l.annotation_type == 0
+            && dim.gap.is_some_and(|gap| gap < 0.0)
+            && let Some(layer) = l.annotation.and_then(|h| refs.leader_text_layer(h))
+            && (!self.in_block || self.shows_in_block(layer))
+        {
             self.warn(LEADER_BOXES);
         }
         let mut hook = None;
