@@ -479,7 +479,7 @@ fn read_opened(
     loop {
         reading = match reading {
             Reading::Done(report) => return Ok(*report),
-            Reading::Again(fonts) => read_pages(bytes, opts, reader, original, Some(*fonts))?,
+            Reading::Again { fonts, line_pairs_left } => read_pages(bytes, opts, reader, original, Some((*fonts, line_pairs_left)))?,
         };
     }
 }
@@ -489,7 +489,10 @@ enum Reading {
     Done(Box<ImportReport>),
     /// Type that came in as outlines draws as the file does in these fonts, which only every page
     /// together gives: the pages are to be read again with them.
-    Again(Box<KeptFonts>),
+    Again {
+        fonts: Box<KeptFonts>,
+        line_pairs_left: usize,
+    },
 }
 
 /// Gives `doc` the color mode, the profile, the swatches and the patterns of the art that `b` read
@@ -518,14 +521,14 @@ fn take_colors(original: &craft::pdf::syntax::Pdf, doc: &mut Document, b: &mut B
     }
 }
 
-/// One reading of the pages of [`read_opened`], with the `fonts` an earlier one kept. A reading with
-/// fonts is always [`Reading::Done`].
+/// One reading of the pages of [`read_opened`]. A retry uses the kept fonts and the remaining
+/// stroke-overlap budget, and always gives [`Reading::Done`] on success.
 fn read_pages(
     bytes: &[u8],
     opts: &ImportOptions,
     reader: &craft::pdf::OpenOptions,
     original: &craft::pdf::syntax::Pdf,
-    fonts: Option<KeptFonts>,
+    retry: Option<(KeptFonts, usize)>,
 ) -> Result<Reading, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut imports) = IMPORTS.lock() {
@@ -534,7 +537,7 @@ fn read_pages(
     }
     let picked = crate::pages::picked(opts, original.pages().len())?;
     let total = picked.len();
-    let offset = if fonts.is_some() { total.saturating_sub(1) } else { 0 };
+    let offset = if retry.is_some() { total.saturating_sub(1) } else { 0 };
     report_page(offset, total)?;
     let mut ocgs = Ocgs::read(original);
     let route = opts.layers && !ocgs.list.is_empty();
@@ -553,7 +556,9 @@ fn read_pages(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    let (fonts, line_pairs_left) = retry.unzip();
     b.carried.fonts = fonts;
+    b.line_pairs_left = line_pairs_left.unwrap_or(b.line_pairs_left);
     b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
@@ -744,8 +749,6 @@ fn read_pages(
         token.cancel();
     }
     cancel::check().map_err(|_| PdfError::Cancelled)?;
-    #[cfg(test)]
-    tests::ASSEMBLES_PAGES.set(true);
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
@@ -760,10 +763,18 @@ fn read_pages(
     stack_groups(&mut slots, &order);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
-    let kept = match b.keep_fonts() {
+    let kept = b.keep_fonts();
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_FONT_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let kept = match kept {
         Ok(kept) => kept,
-        Err(fonts) => return Ok(Reading::Again(fonts)),
+        Err(fonts) => return Ok(Reading::Again { fonts, line_pairs_left: b.line_pairs_left }),
     };
+    #[cfg(test)]
+    tests::ASSEMBLES_PAGES.set(true);
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -1060,6 +1071,8 @@ mod tests {
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
         // Raises the token after the pages are read, before their layers and text are assembled.
         pub(super) static CANCEL_PAGE_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token as the font comparison returns its result to the importer.
+        pub(super) static CANCEL_FONT_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
         pub(super) static ASSEMBLES_PAGES: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -1134,6 +1147,27 @@ mod tests {
         let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
         assert!(matches!(result, Err(PdfError::Cancelled)));
         assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn cancellation_at_the_end_of_font_comparison_stops_assembly() {
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_FONT_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn a_second_read_requires_at_least_half_the_stroke_overlap_budget() {
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(1, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        b.line_pairs_left = crate::import_reach::MAX_LINE_PAIRS.div_ceil(2);
+        assert!(b.can_read_again());
+        b.line_pairs_left -= 1;
+        assert!(!b.can_read_again());
     }
 
     /// Type is measured on the import's own thread in the composite fonts lent where the import

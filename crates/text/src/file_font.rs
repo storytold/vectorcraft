@@ -683,6 +683,18 @@ mod tests {
         assert_eq!(advances, [250.0, 650.0, 250.0, 450.0, 550.0], "the sign and the conjunct, the sign and Ka, then Ga with its sign: {got:?}");
     }
 
+    #[test]
+    fn retained_indic_ligatures_follow_standard_controls_without_import_tags() {
+        let letters = [boxed('\u{0917}', 350.0, 500.0), boxed('\u{093F}', 200.0, 700.0)];
+        let text = "\u{0917}\u{093F}";
+        let ligatures = [FileLigature { text: text.into(), outline: letters[0].outline.clone(), advance: 550.0 }];
+        assert_eq!(laid_out(&letters, &ligatures, text, CharStyle::default()).len(), 1);
+        for style in [CharStyle { features: vec!["-liga".into()], ..Default::default() }, CharStyle { tracking: 200.0, ..Default::default() }] {
+            let apart = laid_out(&letters, &ligatures, text, style);
+            assert_eq!(apart.len(), 2, "{apart:?}");
+        }
+    }
+
     /// Longer ligatures win over the shorter ones they start with (ffi over ff), and a character the
     /// file drew only inside ligatures is mapped so the ligature forms.
     #[test]

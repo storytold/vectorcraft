@@ -205,6 +205,7 @@ impl<'p> Builder<'p> {
             && self.mask_points_left.min(self.split_points_left) >= MAX_MASK_COPY_POINTS.div_ceil(2)
             && self.cover_corners_left >= MAX_COVER_CORNERS.div_ceil(2)
             && self.below_frames_left >= MAX_BELOW_FRAMES.div_ceil(2)
+            && self.line_pairs_left >= crate::import_reach::MAX_LINE_PAIRS.div_ceil(2)
             && self.outlined <= MAX_OUTLINED / 2
     }
 

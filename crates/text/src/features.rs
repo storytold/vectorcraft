@@ -349,7 +349,7 @@ impl OtFeatures {
             v.push(f(b"clig", false));
         }
         let file_ligatures = |t: &String| matches!(t.as_str(), FILE_LIGATURE | FILE_NO_LIGATURE | FILE_DISCRETIONARY_LIGATURE);
-        if st.file_font_id.is_some() && st.features.iter().take(MAX_STYLE_FEATURES).any(file_ligatures) {
+        if st.file_font_id.is_some() && (!liga || st.features.iter().take(MAX_STYLE_FEATURES).any(file_ligatures)) {
             // The ligatures of a font built from a file's glyphs ([`crate::file_font`]) form with
             // these two in scripts whose signs are set before their consonant.
             v.push(f(b"ccmp", liga));
