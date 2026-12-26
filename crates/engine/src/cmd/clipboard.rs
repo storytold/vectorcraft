@@ -653,12 +653,7 @@ impl Clipboard {
             n.set_clipping_path(false);
             imported.apply(n, d);
         }
-        let mut settled = imported.settled(d, &mut nodes);
-        if !imported.kept_designs.is_empty() {
-            for n in &mut nodes {
-                super::graph::redraw_detached(settled.to_mut(), n, &imported.kept_designs);
-            }
-        }
+        let settled = imported.settled(d, &mut nodes);
         let inline = settled.inline_bounds();
         for n in &mut nodes {
             each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {

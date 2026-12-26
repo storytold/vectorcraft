@@ -6473,6 +6473,77 @@ fn a_changed_instance_is_centered_as_the_documents_design_draws_it() {
     assert!((b.center() - craft_geom::Point::new(300.0, 400.0)).hypot() < 1e-3, "{b:?}");
 }
 
+/// The last copy of a repeating design is cut to the size the symbols in the design have when the
+/// graph is drawn. The design the paste brings in changes such a symbol after that, and the graph is
+/// centered with the cut it was pasted with.
+#[test]
+fn a_graph_is_centered_with_the_cut_it_has_when_the_paste_changes_a_symbol_in_its_design() {
+    // Design "Flag": a square with another below it, so that columns drawn with it reach under the axis.
+    let save_flag_design = |s: &mut Session| {
+        let mut part = |y: i32| s.execute("shape.rectangle", &json!({"x": 600, "y": y, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let ids = [part(600), part(612)];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("graph.design", &json!({"new": "Flag"})).unwrap();
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    save_flag_design(&mut s);
+    // Series "A" names "Flag" and has no columns; each column of "B" is one cut copy of "Coin".
+    let data = json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",A,B\nQ1,0,5\nQ2,0,4"});
+    let id = s.execute("graph.create", &data).unwrap()["id"].as_u64().unwrap();
+    s.execute("graph.column", &json!({"id": id, "seriesIndexes": [0], "design": "Flag"})).unwrap();
+    let cut = json!({"id": id, "seriesIndexes": [1], "design": "Coin", "columnType": "repeating", "each": 8, "fractions": "chop"});
+    s.execute("graph.column", &cut).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // This document's "Coin" holds an instance of "Chart", a graph that names the "Flag" deleted here.
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let frame = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 300, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    save_flag_design(&mut s);
+    let chart = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [chart.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Flag"})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [chart.0]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("graph.design", &json!({"delete": "Flag"})).unwrap();
+    s.execute("select.set", &json!({"ids": [frame, instance]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Coin"})).unwrap();
+    let chart_height = |s: &Session| s.doc().unwrap().doc.symbol_art_bounds("Chart").unwrap().height();
+    let before = chart_height(&s);
+    let r = s.execute("edit.paste", &json!({"center": [300, 400]})).unwrap();
+    assert!(chart_height(&s) > before + 1.0, "CONTROL: the design the paste brings draws the symbol taller");
+    let b = placed_bounds(&s, &r);
+    assert!((b.center() - craft_geom::Point::new(300.0, 400.0)).hypot() < 1e-3, "{b:?}");
+}
+
+/// Centering a paste looks for graphs in the art of symbols only when a design can draw them again.
+#[test]
+fn a_centered_paste_without_graph_designs_does_not_search_symbols_for_graphs() {
+    let walks = |s: &mut Session| {
+        super::designs::DESIGN_WALKS.set(0);
+        s.execute("edit.paste", &json!({"center": [300, 400]})).unwrap();
+        super::designs::DESIGN_WALKS.get()
+    };
+    let symbol = |s: &mut Session, name: &str| {
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": name, "ids": [id]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    symbol(&mut s, "Dot");
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    symbol(&mut s, "Other");
+    assert_eq!(walks(&mut s), 0);
+    assert!(s.doc().unwrap().doc.symbols.iter().any(|x| x.name == "Dot"), "CONTROL: the paste added a symbol");
+    coin_graph(&mut s);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_tall_coin_design(&mut s);
+    assert!(walks(&mut s) > 0, "CONTROL: a design the document keeps is looked for");
+}
+
 /// Dropped art moves as far as the pointer did, also when the document's design draws its graph
 /// taller.
 #[test]

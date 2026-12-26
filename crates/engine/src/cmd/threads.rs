@@ -452,9 +452,9 @@ fn start_story(t: &mut TextObject) {
     t.cached_baselines.clear();
 }
 
-/// Each type object in `n`, a copy that is in no document (opacity-mask art included), that still
-/// has the state of a frame of a thread and is not in `threaded` starts its own story and is left
-/// unmeasured, as a pasted copy of it does.
+/// Each type object in `n`, a copy that is in no document, that still has the state of a frame of a
+/// thread and is not in `threaded` starts its own story and is left unmeasured, as a pasted copy of
+/// it does. The type in opacity-mask art, which gives an object no bounds, stays as it is.
 pub(crate) fn start_unthreaded_stories(n: &mut Node, threaded: &std::collections::HashSet<NodeId>) {
     let mut stale = |t: &TextObject| t.first_para_continues || t.list_count != 0 || !t.list_level_counts.is_empty();
     if !has_text_where(n, &mut stale) {
@@ -466,9 +466,6 @@ pub(crate) fn start_unthreaded_stories(n: &mut Node, threaded: &std::collections
         && !threaded.contains(&id)
     {
         start_story(t);
-    }
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        start_unthreaded_stories(std::sync::Arc::make_mut(&mut m.art), threaded);
     }
     for c in n.children_mut().into_iter().flatten() {
         start_unthreaded_stories(std::sync::Arc::make_mut(c), threaded);
