@@ -306,18 +306,20 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `object.setOverprint` with `typePaths: true`: the fills and strokes of the type paths of the type
-/// in `ids` or `id`, the `item` one or every one of each kind given.
+/// in `ids` or `id`, the `item` one or every one of each kind given. With `aligned`, `item` is a row
+/// of the first type path, and a type path without a matching row stays as it is.
 fn set_type_path_overprint(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let ids = super::typepath::targets(s, p)?;
     let rows = kinds(p, cmd, ["fill", "stroke"])?
         .into_iter()
-        .map(|(fill, on)| Ok((fill, on, super::typepath::item(s, p, &ids, fill, cmd)?)))
+        .map(|(fill, on)| Ok((fill, on, super::typepath::row_items(s, p, &ids, fill, cmd)?)))
         .collect::<Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Err(bad(cmd, "give `fill` and/or `stroke`"));
     }
-    let changed = super::typepath::edit(s, &ids, "Overprint", |ap, _, _| {
-        for (fill, on, index) in &rows {
+    let changed = super::typepath::edit(s, &ids, "Overprint", |ap, id, _| {
+        for (fill, on, rows) in &rows {
+            let Some(index) = rows.get(&id) else { continue };
             for (i, item) in ap.items.iter_mut().enumerate() {
                 if index.map_or(item.is_fill() == *fill, |x| x == i) {
                     *item.overprint_mut() = *on;
