@@ -466,7 +466,7 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), |_| true).unwrap_or_default()
+        self.place_tiles(paint_xf, region, scaling.into(), |_, _| true).unwrap_or_default()
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -509,6 +509,12 @@ impl PatternDef {
         first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
     }
 
+    /// Whether `tiles` copies of the tile's art hold at most [`MAX_TILE_WORK`] ([`art_size`]).
+    pub fn copies_fit(&self, tiles: usize) -> bool {
+        let size = self.art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
+        tiles.saturating_mul(size) <= MAX_TILE_WORK
+    }
+
     /// Whether a fill whose tiles aren't placed draws anything: a color its art shows
     /// ([`Self::stand_in_paint`], which `brushed` is for), or the gray for art whose color isn't looked
     /// up. `false` only for art that paints nothing.
@@ -523,22 +529,29 @@ impl PatternDef {
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
-    /// `None` when the expansion refuses them, and when [`Self::offsets_covering`] places nothing
-    /// because the region takes too many tiles, so the caller keeps the pattern fill.
+    /// `None` when the expansion refuses them, when [`Self::offsets_covering`] places nothing because
+    /// the region takes too many tiles, and when the tiles are too detailed ([`Self::copies_fit`]), so
+    /// the caller keeps the pattern fill.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |count| crate::live::reserve_placement_work(count))
+        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && crate::live::reserve_placement_work(count))
     }
 
     /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
     /// them is cloned; `None` also when it refuses.
     pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |count| reserve(count()))
+        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && reserve(count()))
     }
 
-    /// The instances covering `region`, once `reserve` takes the number of their objects. `None` when
-    /// it refuses, and when the region takes too many tiles ([`Self::exceeds_tile_limit`]). A
-    /// placement that can't be inverted gives no instances.
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, reserve: impl FnOnce(&dyn Fn() -> usize) -> bool) -> Option<Vec<Node>> {
+    /// The tiles over `region`, once `reserve` accepts how many there are and how many objects they
+    /// hold. `None` when it refuses and for a region that takes too many tiles
+    /// ([`Self::exceeds_tile_limit`]). A placement that can't be inverted lays none.
+    fn place_tiles(
+        &self,
+        paint_xf: Affine,
+        region: Rect,
+        scaling: Scaling,
+        reserve: impl FnOnce(usize, &dyn Fn() -> usize) -> bool,
+    ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
@@ -547,7 +560,7 @@ impl PatternDef {
             let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
             offsets.len().saturating_mul(tile_size)
         };
-        if !reserve(&count) {
+        if !reserve(offsets.len(), &count) {
             return None;
         }
         let instance = |o: Vec2| {
@@ -940,6 +953,27 @@ fn has_area(path: &BezPath) -> bool {
         }
     }
     bends(&points)
+}
+
+/// The most objects, path and mesh points and bytes of text the tiles of a pattern may hold where they are
+/// copied or written one by one. VectorCraft's own limit.
+pub const MAX_TILE_WORK: usize = 10_000_000;
+
+/// The objects, anchor points, mesh points and bytes of text `n` holds (the readings of ruby included),
+/// with the art of its opacity masks, the paths its objects keep (the frame or path of type, the spine
+/// of a blend, the shape of an envelope) and its Intertwine areas.
+pub fn art_size(n: &Node) -> usize {
+    let text = match &n.kind {
+        NodeKind::Text(t) => {
+            let readings = t.ruby.iter().map(|r| r.text.len());
+            t.runs.iter().map(|r| r.text.len()).chain(readings).fold(0, usize::saturating_add)
+        }
+        _ => 0,
+    };
+    let areas = crate::intertwine::tier_areas(n).map(|(_, area)| area.anchor_count()).fold(0, usize::saturating_add);
+    let mask = n.extras().mask.as_deref().map_or(0, |m| art_size(&m.art));
+    let own = [n.own_anchors(), text, areas, mask].into_iter().fold(1, usize::saturating_add);
+    n.children().into_iter().flatten().map(|c| art_size(c)).fold(own, usize::saturating_add)
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
@@ -7132,6 +7166,81 @@ mod tests {
         assert_eq!(def.instances_in_for_warp(Affine::scale(1e-3), region), None);
         assert!(def.instances_in_for_warp(Affine::IDENTITY, region).is_some_and(|tiles| tiles.len() >= 100));
         assert_eq!(def.instances_in_for_warp(Affine::scale(0.0), region), Some(vec![]));
+    }
+
+    /// The tiles of a detailed pattern are counted with their path points: 100 tiles that hold
+    /// exactly the limit are placed, and one more is not.
+    #[test]
+    fn a_warp_gets_no_tiles_for_a_fill_of_too_much_detail() {
+        // One object with 99,999 points on a line across the 10 pt tile.
+        let points: Vec<Point> = (0..99_999).map(|i| Point::new(f64::from(i) / 1e4, 5.0)).collect();
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let art = Node::path(NodeId(1), line, Appearance::basic(Paint::None, Paint::None, 1.0));
+        let mut def = PatternDef::new("p", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(art_size(&def.art[0]), 100_000);
+        assert!(def.copies_fit(100) && !def.copies_fit(101));
+        assert!(!def.copies_fit(usize::MAX));
+        // 101 tiles in a row.
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, 1010.0, 10.0)).len(), 101);
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 1010.0, 10.0)), None);
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 20.0, 10.0)).is_some_and(|tiles| tiles.len() == 2));
+    }
+
+    /// The paths that objects of other kinds keep count toward the detail of a tile as a path's own do:
+    /// each copy of an object holds them too.
+    #[test]
+    fn a_tiles_detail_counts_the_paths_its_objects_keep() {
+        use crate::{BlendSpec, CharStyle, EnvelopeKind, LiveShape, TextKind, TextObject};
+        let line = |points: u32| {
+            let points: Vec<Point> = (0..points).map(|i| Point::new(f64::from(i) / 1e4, 5.0)).collect();
+            craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false))
+        };
+        let text = |kind: Option<TextKind>| {
+            let mut t = TextObject::point(Point::ZERO, "A", CharStyle::default());
+            t.kind = kind.unwrap_or(t.kind);
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        assert_eq!(art_size(&text(None)), 2, "the type and its one byte");
+        let mut read = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        read.ruby.push(crate::RubySpan::new(0, 1, "reading"));
+        assert_eq!(art_size(&Node::new(NodeId(1), NodeKind::Text(Box::new(read)))), 2 + 7, "and the bytes of its ruby");
+        // The type, its one byte and the frame's points: 100 tiles hold exactly the limit.
+        let mut def = PatternDef::new("p", vec![Arc::new(text(Some(TextKind::Area { frame: line(99_998) })))]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(art_size(&def.art[0]), 100_000);
+        assert!(def.copies_fit(100) && !def.copies_fit(101));
+        assert_eq!(art_size(&text(Some(TextKind::OnPath { path: line(7), start: 0.0, end: None }))), 2 + 7);
+
+        let square = || (*sq(0.0, 0.0, 10.0)).clone();
+        let plain = art_size(&square());
+        assert_eq!(plain, 5);
+        let mut live = square();
+        let NodeKind::Path { live: shape, .. } = &mut live.kind else { panic!("expected a path") };
+        *shape = Some(Box::new(LiveShape::Path { base: line(7), radii: vec![], kinds: vec![], radii_relative: false }));
+        assert_eq!(art_size(&live), plain + 7, "the uncut outline of a live path");
+        let mut woven = square();
+        woven.extras_mut().intertwine = Some(Box::new(line(7)));
+        woven.extras_mut().intertwine_tiers = vec![line(3)];
+        assert_eq!(art_size(&woven), plain + 7 + 3, "the Intertwine areas");
+
+        let children = vec![Arc::new(square()), Arc::new(square())];
+        let spec = BlendSpec { spine: Some(line(7)), ..Default::default() };
+        let blend = Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) });
+        assert_eq!(art_size(&blend), 1 + 7 + 2 * plain, "the spine of a blend");
+        let envelope = |kind: EnvelopeKind| {
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(square())],
+                kind: Box::new(kind),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            };
+            art_size(&Node::new(NodeId(3), kind))
+        };
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None }), 1 + 7 + plain);
+        assert_eq!(envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 1 + 4 + plain);
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints

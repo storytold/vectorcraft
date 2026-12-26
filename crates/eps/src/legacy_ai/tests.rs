@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
+use craft_geom::{Affine, AnchorKind, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 
@@ -4443,6 +4443,89 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
             }
         });
         assert!(!fills.is_empty() && fills.iter().all(|c| *c == Color::rgb(1.0, 0.0, 0.0)), "{fills:?}");
+    }
+}
+
+/// A pattern fill whose tiles hold more objects and points than the file has left is written as the
+/// shape filled with its art's color, with a warning, and one that just fits keeps its tiles. The
+/// fills in the tiles take from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), if nested { named("Dots") } else { red() }, Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]));
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), named("Squares"), Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        (w.body.lines().filter(|l| *l == "f").count(), w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Thirty-six tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 216), (36, false));
+    assert_eq!(run(false, 215), (1, true));
+    // Each of the thirty-six tiles holds four more tiles of a square.
+    assert_eq!(run(true, 216 + 36 * 24), (36 * 4, false));
+    assert_eq!(run(true, 216 + 10 * 24), (10 * 4 + 26, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 215), (1, true));
+}
+
+/// A line in a pattern's tile with more dashes and gaps than a file can list is written as a shape for
+/// each dash, and they count toward what the tiles may hold. Dashes that repeat a short list don't.
+#[test]
+fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
+    let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+    // Eight dashes and gaps in 5 points: about seven dashes along the 8 points of the line.
+    for (dashes, shapes_cut) in [(vec![1.0, 0.5, 0.75, 0.5, 0.5, 0.5, 0.75, 0.5], 7), (vec![1.0; 8], 0)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut line = shape(&mut doc, shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red());
+        line.appearance.stroke_mut().unwrap().dash = Some(vectorcraft_doc::Dash { pattern: dashes, offset: 0.0, align_corners: false });
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("Lines", vec![Arc::new(line)]) };
+        // The tile, the line, its two points and four for each shape.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * (4 + 4 * shapes_cut);
+        doc.patterns.push(def);
+        let lines = Paint::Pattern { pattern: "Lines".into(), xf: Affine::IDENTITY };
+        let n = shape(&mut doc, shapes::rectangle(page), lines, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(room - 1)], [false, true], "{shapes_cut} shapes a line");
+    }
+}
+
+/// Type in a pattern's tile counts by its text where a text object holds it, and with the outlines it
+/// is written as where a turned character keeps it from being one.
+#[test]
+fn type_written_as_outlines_counts_toward_the_tiles_limit() {
+    for (rotation, as_outlines) in [(0.0, false), (30.0, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { rotation, fill: red(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(Point::new(1.0, 9.0), "gab", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 30.0), ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(text)]) };
+        let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+        // The tile, the type and its three bytes.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * 5;
+        doc.patterns.push(def);
+        let n = shape(&mut doc, shapes::rectangle(page), Paint::Pattern { pattern: "Type".into(), xf: Affine::IDENTITY }, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(100 * room)], [as_outlines, false], "turned by {rotation}");
     }
 }
 

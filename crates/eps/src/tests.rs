@@ -817,6 +817,157 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the page has left is written in its
+/// art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles take
+/// from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let d = doc_with(|d| {
+            let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            let dot = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("dot", vec![Arc::new(dot)]));
+            let inside = if nested { named("dot") } else { Paint::solid(Color::rgb(0.0, 0.0, 1.0)) };
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), named("tile"), Paint::None, 0.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+        // Art filled with a pattern has no color of its own to take, so gray stands in for it.
+        let color = if nested && limit < 240 { "0.5 g" } else { "0 0 1 rg" };
+        assert!(out.body.contains(color), "{nested}, {limit}: {}", out.body);
+        (out.body.matches("rectfill").count(), out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Forty tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 240), (0, false));
+    assert_eq!(run(false, 239), (1, true));
+    // Each of the forty tiles holds four more tiles of a square.
+    assert_eq!(run(true, 240 + 40 * 24), (0, false));
+    assert_eq!(run(true, 240 + 10 * 24), (30, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 239), (1, true));
+}
+
+/// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
+/// stepped fills.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let d = doc_with(|d| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shaded, Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+    });
+    // Forty tiles of a square, six each without the bands.
+    for (name, o, limit, flat) in [
+        ("smooth", EpsOptions { level: Level::Three, ..opts(&d) }, 240, false),
+        ("Level 2", EpsOptions { level: Level::Two, ..opts(&d) }, 2400, true),
+        ("compatible", EpsOptions { compatible_gradients: true, ..opts(&d) }, 2400, true),
+        ("Level 2 with room", EpsOptions { level: Level::Two, ..opts(&d) }, 100_000, false),
+    ] {
+        let out = crate::scene::Scene::new(&d, &o).with_tile_work(limit).run();
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), flat, "{name}: {:?}", out.warnings);
+    }
+}
+
+/// On a page that the output device separates, the art in the tiles of an overprinting pattern fill is
+/// drawn once for each of its inks, though it does not overprint itself, and counts that many times.
+#[test]
+fn art_drawn_in_each_ink_of_an_overprinting_pattern_counts_toward_the_tiles_limit() {
+    let flat = |art: &Paint, overprint: bool, o: &dyn Fn(&Document) -> EpsOptions, limit: usize| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art.clone(), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![n]
+        });
+        let out = crate::scene::Scene::new(&d, &o(&d)).in_rip(true).with_tile_work(limit).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    let level = |level: Level| move |d: &Document| EpsOptions { level, ..opts(d) };
+    let discarded = |d: &Document| EpsOptions { level: Level::Two, overprint: Overprint::Discard, ..opts(d) };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5));
+    // Forty tiles of a square, with about 42 bands for each of the gradient's two inks, where there is
+    // room for 60, or with the square's four points in each of the solid color's four inks.
+    for (name, art, limit) in [("gradient", &shaded, 40 * (6 + 60 * 5)), ("solid", &solid, 40 * 6)] {
+        assert!(!flat(art, false, &level(Level::Two), limit), "{name}");
+        assert!(flat(art, true, &level(Level::Two), limit), "{name}, overprinting");
+        assert!(!flat(art, true, &discarded, limit), "{name}, overprints discarded");
+        assert!(!flat(art, true, &level(Level::Three), limit), "{name}, Level 3");
+        assert!(!flat(art, true, &level(Level::Two), 4 * limit), "{name}, with room");
+    }
+}
+
+/// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
+/// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
+/// a job without fonts.
+#[test]
+fn type_drawn_as_outlines_counts_toward_the_tiles_limit_of_a_job() {
+    use crate::print::fonts::{FontJob, PrintFonts};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (name, fill, stroke, fonts, outlines) in [
+        ("solid", &red, &Paint::None, true, false),
+        ("shaded", &shaded, &Paint::None, true, true),
+        ("stroked", &red, &red, true, true),
+        ("no fonts", &red, &Paint::None, false, true),
+    ] {
+        let area = Rect::new(50.0, 60.0, 150.0, 120.0);
+        let mut tiles = 0;
+        let d = doc_with(|d| {
+            let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 1.0, ..CharStyle::default() };
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 15.0), "gab", style))));
+            let tile = Rect::new(0.0, 0.0, 30.0, 20.0);
+            let def = vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(text)]) };
+            tiles = def.offsets_placed(Affine::IDENTITY, area).len();
+            d.patterns.push(def);
+            vec![path(d, shapes::rectangle(area), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+        });
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Subset));
+        let options = opts(&d);
+        let flat = |limit: usize| {
+            let scene = crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(fonts.then_some(&job));
+            scene.run().warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        // The tile, the type, its three bytes and the group of what is drawn beside it.
+        assert_eq!([flat(tiles * 6), flat(tiles * 1000)], [outlines, false], "{name}");
+        // Tiles that don't fit show no type, so the job says nothing of its font.
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Resident));
+        let notes = |limit: usize| {
+            crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(Some(&job)).run();
+            job.borrow().notes.len()
+        };
+        assert_eq!(notes(tiles), 0, "{name}");
+        assert!(notes(tiles * 1000) == 1 || name != "solid", "{name}");
+    }
+}
+
+/// When the tiles of a fill that runs off the page don't all fit, those that reach the page are
+/// written if they do.
+#[test]
+fn only_the_tiles_on_the_page_are_written_when_the_others_do_not_fit() {
+    let mut page = Rect::ZERO;
+    let d = doc_with(|d| {
+        page = d.artboards[0].rect;
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let wide = Rect::new(page.x0, page.y0, page.x0 + 20.0 * page.width(), page.y0 + 10.0);
+        vec![path(d, shapes::rectangle(wide), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+    });
+    // Room for twice the tiles across the page, a tenth of all of them.
+    let limit = 6 * 2 * (page.width() / 10.0).ceil() as usize;
+    let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+    assert!(out.body.contains("0 0 1 rg") && !out.body.contains("rectfill"), "{}", out.body);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), "{:?}", out.warnings);
+}
+
 /// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
 /// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
 /// and art that paints nothing leaves both blank.

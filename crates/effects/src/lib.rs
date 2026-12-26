@@ -58,6 +58,7 @@ mod solids;
 pub mod stroke;
 mod stylize;
 pub mod svg_filter;
+mod tile_work;
 pub mod trap;
 mod type_overlap;
 mod type_reach;
@@ -157,6 +158,10 @@ pub use solids::{
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
+pub use tile_work::{
+    DashPen, MIN_GRADIENT_BAND, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt, TypePieces, TypeStrokes,
+    type_as_outlines, type_beside_text,
+};
 pub use trap::TRAP;
 pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
