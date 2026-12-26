@@ -801,6 +801,21 @@ fn a_shading_without_its_spot_inks_shows_them_printed_over_each_other() {
     assert!(!kept.warnings.iter().any(|w| w.contains("spot")), "{:?}", kept.warnings);
 }
 
+/// An RGB stop beside two spot inks that a CMYK document loses in PDF/A is reported as converted to
+/// CMYK, in a gradient that runs once and in one that repeats.
+#[test]
+fn an_rgb_stop_beside_lost_spot_inks_is_reported_as_converted() {
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &spot_ramp_inks(2), Some(Color::rgb(0.2, 0.3, 0.9)));
+    for spread in [GradientSpread::Pad, GradientSpread::Repeat] {
+        let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+        (g.gradient.spread, g.gradient.repeats) = (spread, 2);
+        let report = standard_pdf(&d, json!({"standard": "pdfA2b"}));
+        let reported = report.warnings.iter().any(|w| w.contains("1 RGB colour") && w.contains("converted to CMYK"));
+        assert!(reported, "{spread:?}: {:?}", report.warnings);
+    }
+}
+
 /// The overlaps of seventeen spot inks need more stops than a conic shading holds. PDF 1.4
 /// draws the overlaps in a CMYK image. PDF 1.7 keeps the inks in a DeviceN shading.
 #[test]

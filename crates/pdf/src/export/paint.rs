@@ -372,6 +372,14 @@ impl Exporter<'_> {
         }
     }
 
+    /// [`Self::count_rgb`] of each stop of `g`, which [`Self::shown_gradient`] separates for a CMYK
+    /// document.
+    fn count_rgb_stops(&mut self, g: &vectorcraft_color::Gradient) {
+        for s in &g.stops {
+            self.count_rgb(&s.color);
+        }
+    }
+
     /// [`Self::written_color`] without counting it.
     fn output_color(&self, c: &Color) -> Color {
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
@@ -779,6 +787,7 @@ impl Exporter<'_> {
                 stop.tint = 1.0;
                 stop.plates = None;
             }
+            self.count_rgb_stops(g);
             return Some(shown);
         }
         Some(own)
@@ -848,6 +857,7 @@ impl Exporter<'_> {
                         let black = if in_mask { None } else { shown.with_black_midpoints() };
                         let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
+                            self.count_rgb_stops(&g.gradient);
                             stops = fitted_stops(stops, g.gradient.kind);
                         }
                         if self.ink_colors {
