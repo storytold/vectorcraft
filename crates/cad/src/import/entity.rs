@@ -445,6 +445,11 @@ impl Converter {
     /// The parts of an entity that can have several: points, leaders and multilines. `None` for
     /// any other entity.
     fn parts(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Vec<Item>> {
+        use model::EntityKind::{Leader, MLeader, MLine, Point};
+        // A block's art on a hidden layer is never drawn, so it takes nothing from the limits.
+        if self.in_block && matches!(m.kind, Point { .. } | Leader(_) | MLeader(_) | MLine(_)) && !self.shows_in_block(&m.common.layer) {
+            return Some(vec![]);
+        }
         match &m.kind {
             // The points a dimension's block measures between, which don't print.
             model::EntityKind::Point { .. } if self.in_dimension && m.common.layer.eq_ignore_ascii_case(DEFPOINTS) => Some(vec![]),
@@ -462,10 +467,6 @@ impl Converter {
         if !parts.iter().all(|p| in_range(&p.geom)) {
             self.warn(FAR_AWAY);
             return;
-        }
-        // A block's art on a hidden layer is never drawn, so it takes none of the allowance.
-        if self.in_block {
-            parts.retain(|p| self.shows_in_block(&p.props.layer));
         }
         let elements = parts.iter().fold(self.part_elements, |n, p| match &p.geom {
             Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => n.saturating_add(bp.elements().len()),

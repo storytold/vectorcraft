@@ -665,10 +665,10 @@ fn multileaders_report_what_is_left_out() {
 
 #[test]
 fn fills_and_frames_of_multiline_text_are_reported() {
-    // Groups 291 and 292 of a multileader's context; at the entity's level they are its dogleg and
-    // its frame.
+    // Group 292 of a multileader's context is the fill, and 291 which color it has; at the entity's
+    // level they are its frame and its dogleg.
     let lines = [(170, "1"), (172, "2")];
-    for (tag, filled) in [((291, "1"), true), ((292, "1"), true), ((292, "0"), false)] {
+    for (tag, filled) in [((291, "1"), false), ((292, "1"), true), ((292, "0"), false)] {
         let r = Parts::entities(&[NOTE, &[tag], TWO_LINES, &lines].concat()).open();
         assert_eq!(warned(&r, "fills behind"), filled, "{tag:?}: {:?}", r.warnings);
         assert!(!warned(&r, "frames"), "{:?}", r.warnings);
@@ -684,17 +684,21 @@ fn fills_and_frames_of_multiline_text_are_reported() {
         let got = (warned(&r, "fills behind multiline"), warned(&r, "frames around multiline"));
         assert_eq!(got, (filled, framed), "{flags}: {:?}", r.warnings);
     }
-    // A block's text or multileader on a layer that is off never shows.
-    let mut leader = [NOTE, &[(292, "1")], TWO_LINES, &lines].concat();
+    // A block's text or multileader on a layer that is off never shows: its fill, its frame and the
+    // line under a multileader's text (173) are not missed.
+    let mut leader = [NOTE, &[(292, "1")], TWO_LINES, &lines, &[(292, "1"), (173, "6")]].concat();
     leader[1] = (8, "Off");
-    let text = [&text[..], &[(90, "1")]].concat();
-    for (art, color, filled) in [(&text, "7", true), (&text, "-7", false), (&leader, "7", true), (&leader, "-7", false)] {
+    let text = [&text[..], &[(90, "17")]].concat();
+    for (art, color, back, under) in
+        [(&text, "7", true, false), (&text, "-7", false, false), (&leader, "7", true, true), (&leader, "-7", false, false)]
+    {
         let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Holes"), (10, "0"), (20, "0")]);
         p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")];
         p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Holes"), (70, "0"), (10, "0"), (20, "0")];
         p.blocks.extend(art.iter().copied().chain([(0, "ENDBLK")]));
         let r = p.open();
-        assert_eq!(warned(&r, "fills behind"), filled, "layer color {color}: {:?}", r.warnings);
+        let got = (warned(&r, "fills behind"), warned(&r, "frames around"), warned(&r, "lines under"));
+        assert_eq!(got, (back, back, under), "layer color {color}: {:?}", r.warnings);
     }
 }
 
@@ -981,6 +985,33 @@ fn the_attribute_mode_holds_for_multileaders() {
         let r = drawing_in_mode(Some(mode), &tables, &with_flags(&blocks, flags), &block_note(1));
         assert_eq!(warned(&r, "the constant attributes of their block"), over, "flags {flags}, mode {mode}: {:?}", r.warnings);
     }
+}
+
+#[test]
+fn a_constant_attribute_that_shows_no_text_takes_no_value() {
+    let (tables, blocks) = tag_block(1);
+    let mut blank = with_flags(&blocks, "2");
+    blank.iter_mut().filter(|t| t.1 == "default").for_each(|t| t.1 = " ".to_string());
+    // Placed out of range, the block does not have it.
+    let far = |blocks: &OwnedTags| -> OwnedTags {
+        blocks.iter().cloned().map(|t| if t == (10, "3".to_string()) { (10, "1e13".to_string()) } else { t }).collect()
+    };
+    let (far_text, far_blank) = (far(&with_flags(&blocks, "2")), far(&blank));
+    for (constant, reported) in [(&blank, true), (&far_text, false), (&far_blank, false)] {
+        let r = owned_drawing(&tables, constant, &block_note(1));
+        assert!(symbol_words(&r).is_empty());
+        assert!(texts(&r.document).is_empty(), "the multileader's value for {constant:?}");
+        assert_eq!(warned(&r, "the constant attributes of their block"), reported, "{:?}", r.warnings);
+    }
+    // One that is not constant shows the multileader's value, whatever its own text is.
+    blank.iter_mut().filter(|t| **t == (70, "2".to_string())).for_each(|t| t.1 = "0".to_string());
+    assert_eq!(words(&texts(&owned_drawing(&tables, &blank, &block_note(1)).document)), ["No 0"]);
+    // Next to one with its tag that shows a text, it does not bring in an insert's copy of that text.
+    let mut two = with_flags(&with_flags(&tag_block(2).1, "2"), "2");
+    two.iter_mut().rfind(|t| t.1 == "default").unwrap().1 = " ".to_string();
+    let r = owned_drawing(&tables, &two, &tag_insert("default"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty(), "the insert's copy");
 }
 
 /// `entities` with the first `kind` on `layer`.

@@ -184,7 +184,7 @@ impl AttributeDisplay {
 pub(crate) enum Attribute {
     /// It shows nothing.
     Hidden,
-    /// It is constant: the block (upper case) shows its text.
+    /// It is constant: the block (upper case) shows its text, which can be blank.
     Constant(Rc<str>, Constant),
     /// Each insert has its own text.
     Value(Box<AttributeDef>),
@@ -332,18 +332,20 @@ impl Refs {
                 let model::Attrib { tag, flags, .. } = model::Attrib::read("ATTDEF", e.tags);
                 let tag = tag.to_uppercase();
                 let place = e.record().handle().zip(name.clone());
-                if let Some(t) = constant_attribute(e).filter(text_in_range) {
-                    let constant = Constant { layer: model::Common::read(e.tags).layer, flags, text: t.text };
+                if flags & 2 != 0 {
+                    // No insert has a text of its own for it, also when the block shows nothing: `None`
+                    // for one that is invisible, without a height or out of range.
+                    let text = constant_attribute(e).or_else(|| attribute_definition(e).map(|(_, blank)| blank)).filter(text_in_range);
+                    let constant = text.map(|t| Constant { layer: model::Common::read(e.tags).layer, flags, text: t.text });
                     if let Some((handle, block)) = place {
-                        refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
+                        refs.attributes.insert(handle, constant.clone().map_or(Attribute::Hidden, |c| Attribute::Constant(block, c)));
                     }
-                    constants.insert((tag, constant));
+                    if let Some(constant) = constant.filter(|c| !c.text.is_empty()) {
+                        constants.insert((tag, constant));
+                    }
                     continue;
                 }
-                // One left here though it is constant never shows, and no insert has a value for it.
-                if flags & 2 == 0 {
-                    valued.insert(tag);
-                }
+                valued.insert(tag);
                 let Some((handle, block)) = place else { continue };
                 let multiline = attribute_lines(e).filter(|m| m.style.len() <= MAX_NAME);
                 let def = attribute_definition(e)

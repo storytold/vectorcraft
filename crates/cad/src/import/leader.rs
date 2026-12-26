@@ -22,7 +22,7 @@ const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
 const LEADER_ATTRIBS: &str = "attributes of multileaders that their block doesn't define are left out";
-const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attributes of their block are left out: the block's own text shows";
+const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attributes of their block are left out: the block shows its own";
 const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
 const TEXT_FRAMES: &str = "frames around multileader text are left out";
 const TEXT_UNDERLINES: &str = "lines under multileader text are left out";
@@ -359,7 +359,8 @@ struct More {
     block_color: model::Color,
     /// Group 292.
     frame: bool,
-    /// Group 291 or 292 of the context: a fill behind the text.
+    /// Group 292 of the context: a fill behind the text. Group 291 only says which color it has
+    /// (<https://help.autodesk.com/cloudhelp/2015/ENU/AutoCAD-DXF/files/GUID-EC56D0DE-026D-46AB-87B1-9692393B0C22.htm>).
     fill: bool,
     /// A line has breaks (group 11 of a line, 12 of a leader).
     breaks: bool,
@@ -410,7 +411,7 @@ impl More {
             (Part::Context, 90) => self.text_color = raw_color(t.i64()),
             (Part::Context, 93) => self.block_color = raw_color(t.i64()),
             (Part::Context, 304) => self.text = t.str(),
-            (Part::Context, 291 | 292) => self.fill |= t.i64() != 0,
+            (Part::Context, 292) => self.fill = t.i64() != 0,
             (Part::Line, 93) => self.line_looks |= t.i64() != 0,
             (Part::Line, 11) | (Part::Leader, 12) => self.breaks = true,
             _ => {}
