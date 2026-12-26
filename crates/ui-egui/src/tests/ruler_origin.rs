@@ -220,6 +220,25 @@ fn ruler_origin_dragged_back_over_the_corner_shows_no_snapping_guide() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
 }
 
+/// Dropped so that it snaps onto the point it is already at, the origin runs no command: nothing is journaled, so a
+/// recorded action does not set the origin.
+#[test]
+fn ruler_origin_dropped_where_it_already_is_runs_no_command() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 100, "y": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let ran = app.session.journal.len();
+    let to = app.canvas_view().unwrap().to_screen(Point::new(100.4, 99.6));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
+    assert_eq!(app.session.journal.len(), ran);
+}
+
 /// Video rulers count from the artboard's corner whatever the document's origin, so an origin dropped so that it snaps
 /// onto that corner lands where the shown one was: the document's still moves there.
 #[test]
