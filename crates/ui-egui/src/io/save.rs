@@ -262,6 +262,9 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// Those of them that a save wrote before it stopped to ask, with their versions then: until it
+    /// writes them again, a later question's OK allows them only while they are unchanged.
+    finished_before: Vec<(String, Version)>,
     /// The documents (by uid) those questions are about, in the order asked, while they are open or
     /// wait for the dialogs before them.
     pub(crate) replace_unanswered: Vec<u64>,
@@ -305,6 +308,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            finished_before: Vec::new(),
             replace_unanswered: Vec::new(),
             replace_asked: false,
             replace_losing_ok: LosingOk::default(),
@@ -725,6 +729,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 #[derive(Default)]
 pub(crate) struct Allowance {
     files: Vec<String>,
+    finished: Vec<(String, Version)>,
     losing: LosingOk,
     retry: Option<WriteSnapshot>,
 }
@@ -733,6 +738,7 @@ pub(crate) struct Allowance {
 pub(crate) fn take_allowance(app: &mut VectorcraftApp) -> Allowance {
     Allowance {
         files: std::mem::take(&mut app.saves.replace_files_ok),
+        finished: std::mem::take(&mut app.saves.finished_before),
         losing: std::mem::take(&mut app.saves.replace_losing_ok),
         retry: app.saves.export_retry.take(),
     }
@@ -741,6 +747,7 @@ pub(crate) fn take_allowance(app: &mut VectorcraftApp) -> Allowance {
 /// Gives `allowance` back to the save or export that starts now.
 pub(crate) fn give_allowance(app: &mut VectorcraftApp, allowance: Allowance) {
     app.saves.replace_files_ok = allowance.files;
+    app.saves.finished_before = allowance.finished;
     app.saves.replace_losing_ok = allowance.losing;
     app.saves.export_retry = allowance.retry;
 }
@@ -753,6 +760,39 @@ pub(crate) fn allow_replacing(app: &mut VectorcraftApp, files: &[String]) {
             app.saves.replace_files_ok.push(f.clone());
         }
     }
+}
+
+/// Lets the save that runs again replace the files it wrote before it stopped to ask, each given with
+/// its version then. A name whose file has changed since counts as one that was free
+/// ([`fileio::expect_new`]), so the save asks about it before it writes.
+fn allow_written(app: &mut VectorcraftApp, written: Vec<(String, Version)>) {
+    app.saves.finished_before.clear();
+    for (path, version) in written {
+        if version_of(&path) == version {
+            allow_replacing(app, std::slice::from_ref(&path));
+            app.saves.finished_before.push((path, version));
+        } else {
+            fileio::expect_new(&path);
+            app.file_asks.picked_free.push(path);
+        }
+    }
+}
+
+/// A written file's version ([`version_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+type Version = Option<FileStamp>;
+#[cfg(target_arch = "wasm32")]
+type Version = Option<()>;
+
+/// The version of the file at `path` now; `None` when there is none, and on the web, which only downloads.
+#[cfg(not(target_arch = "wasm32"))]
+fn version_of(path: &str) -> Version {
+    FileStamp::at(Path::new(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn version_of(_: &str) -> Version {
+    None
 }
 
 /// Takes what the flows and their questions have answered since the last pass: the comparison of
@@ -2217,23 +2257,31 @@ pub(super) fn checks_replaced(app: &mut VectorcraftApp) -> (Option<crate::Exists
 /// Ask before a save or export of the document `doc` (its uid) replaces `files`, files that are
 /// there beside the one picked in the save panel (a file per artboard, a linked image), which the
 /// panel did not ask about. OK runs `command` with `params` again, replacing them and `allowed`
-/// (those an earlier OK allowed); Cancel writes nothing → `{pending}`. `note` says what is written
-/// already, if anything. `asked` is the file-access
+/// (those an earlier OK allowed); Cancel writes nothing → `{pending}`. `written` are the files that are
+/// written already, if any: the question says that there are some, and OK replaces them too while
+/// they are as they were written. `asked` is the file-access
 /// scope and automation flag of the request that started the save or export, captured before it
 /// went to the background: OK runs `command` again under them.
-pub(super) fn ask_to_replace_files(
+fn ask_to_replace_files(
     app: &mut VectorcraftApp,
     doc: u64,
     files: &[String],
     allowed: &[String],
-    note: &str,
+    written: Vec<(String, Version)>,
     (command, params): (&str, &Value),
     asked: (ScopeHandle, bool),
 ) -> Result<Value, String> {
     replacement_window(app)?;
     let (scope, automated) = asked;
+    let note = if written.is_empty() { "" } else { tl!("Some files have already been saved. Cancel skips only the remaining files.") };
+    let allowed: Vec<String> = allowed.iter().filter(|f| !written.iter().any(|(w, _)| w == *f)).cloned().collect();
+    let run = dialogs::confirm::run_again(command, params.clone());
+    let then = Box::new(move |app: &mut VectorcraftApp| {
+        allow_written(app, written);
+        run(app)
+    });
     scope.run(|| {
-        file_asks::as_automated(app, automated, |app| dialogs::confirm::ask_replace_files(app, doc, files, allowed, note, command, params.clone()));
+        file_asks::as_automated(app, automated, |app| dialogs::confirm::ask_replace_files_noting(app, doc, files, &allowed, note, then));
     });
     Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
 }
@@ -2940,6 +2988,12 @@ fn write_plan(
     // The progress window's Cancel: a save canceled before it replaces its file writes nothing.
     let progress = Progress::new();
     let (reporting, asked) = (progress.clone(), progress.clone());
+    // The files the save wrote before it came to one another program had created, and those it wrote
+    // when it ran before and stopped to ask.
+    let mut finished_before = std::mem::take(&mut app.saves.finished_before);
+    finished_before.retain(|(path, _)| allowed.contains(path));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let finishing = finished.clone();
     let write_file = move |write: Writer| {
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
@@ -2979,7 +3033,7 @@ fn write_plan(
                 return Err(EngineError::Cancelled);
             }
             write()?;
-            done_files.push(p.to_string());
+            done_files.push((p.to_string(), version_of(p)));
             Ok(())
         };
         // The digest of the bytes written to the document's file, taken as they are written.
@@ -3017,10 +3071,11 @@ fn write_plan(
         };
         let r = match late {
             Some(p) => {
-                let mut out = json!({ "replaces": [p], "written": done_files });
-                if let Some(path) = own_path.as_ref().filter(|path| done_files.contains(path)) {
+                let mut out = json!({ "replaces": [p] });
+                if let Some(path) = own_path.as_ref().filter(|path| done_files.iter().any(|(p, _)| p == *path)) {
                     out["path"] = json!(path);
                 }
+                *finishing.lock().unwrap_or_else(PoisonError::into_inner) = done_files;
                 Ok(out)
             }
             None => r,
@@ -3093,11 +3148,10 @@ fn write_plan(
         // Not saved either: asked first, or on the way to a file that was free until then.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            // The files this save wrote before it came to one another program had created.
-            let written: Vec<String> = r["written"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            let note = if written.is_empty() { "" } else { tl!("Some files have already been saved. Cancel skips only the remaining files.") };
-            let allowed: Vec<String> = allowed.iter().chain(&written).cloned().collect();
-            let mut asked = ask_to_replace_files(app, uid, &files, &allowed, note, (again.0, &again.1), (asked_scope, by_control))?;
+            let mut written: Vec<(String, Version)> = std::mem::take(&mut *finished.lock().unwrap_or_else(PoisonError::into_inner));
+            finished_before.retain(|(path, _)| !written.iter().any(|(again, _)| again == path));
+            written.append(&mut finished_before);
+            let mut asked = ask_to_replace_files(app, uid, &files, &allowed, written, (again.0, &again.1), (asked_scope, by_control))?;
             // `finish` takes in the version of the document's own file that was written.
             if let Some(path) = r.get("path") {
                 asked["path"] = path.clone();

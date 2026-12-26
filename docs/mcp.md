@@ -4435,7 +4435,9 @@ the folder, and `file.saveForWeb` before it replaces output files other than the
 The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). Save As, Save a Copy and Export ask the same question when another program
 has created the file named in the save panel since the panel closed, and a save or `file.exportAs` that writes several
-files when one of them appears while it writes. The engine's `document.exportForScreens`, `assets.export`,
+files when one of them appears while it writes. A save that stopped at such a file writes every file again on OK, and asks
+once more about a finished one that has changed meanwhile. A file that appears after the last check, right before it would
+be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard

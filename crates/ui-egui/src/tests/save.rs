@@ -513,7 +513,7 @@ fn an_eps_save_with_use_artboards_asks_before_replacing_an_artboard_file_that_is
 
 /// Another program creates a file beside the picked one while the save writes the ones before it: the
 /// save stops there and asks. Cancel leaves that file and the document as they were, and OK writes
-/// every file.
+/// every file. A finished file that changes while the question is open is asked about before that.
 #[test]
 fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
     let d = dir("eps-artboards-meanwhile");
@@ -540,7 +540,7 @@ fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
     }));
     app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
     rect(&mut app);
-    for proceed in [false, true] {
+    for (proceed, changed) in [(false, false), (true, true), (true, false)] {
         for f in there.iter().chain([&path]) {
             let _ = std::fs::remove_file(f);
         }
@@ -548,6 +548,19 @@ fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
         crate::background::wait_all(&mut app);
         assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "{r}");
         assert_eq!(std::fs::read(&there[1]).unwrap(), b"other", "it is not replaced while it asks");
+        if changed {
+            // One finished file changes while this question is open, and the other while the next one is.
+            for finished in [&path, &there[0]] {
+                std::fs::write(finished, b"changed").unwrap();
+                answer_replace(&mut app, true);
+                crate::background::wait_all(&mut app);
+                assert_eq!(confirm::open_replace_files(&app), Some(vec![finished.clone()]));
+                assert_eq!(std::fs::read(finished).unwrap(), b"changed", "it is not replaced while it asks");
+            }
+            answer_replace(&mut app, false);
+            assert!(app.session.active().unwrap().is_dirty());
+            continue;
+        }
         answer_replace(&mut app, proceed);
         crate::background::wait_all(&mut app);
         assert!(!app.any_dialog_open(), "OK asks nothing more");
