@@ -11605,8 +11605,9 @@ through the same profile with the relative colorimetric intent. A color of black
 black ink alone, and `preserve` recognizes the CMYK colors that RGB black and grays separate to.
 `edit.colors.saturate`, `edit.colors.invert` and `paint.invert` separate a CMYK color they change through that profile
 with the relative colorimetric intent too. Black ink alone inverts as a gray does (K 30 becomes K 70), and
-`edit.colors.saturate` leaves it as it is. A color with less than 5% of another ink beside the black changes partly that
-way and partly through the profile.
+`edit.colors.saturate` leaves it as it is. A CMYK color whose largest amount of cyan, magenta or yellow is 0.5% or less counts
+as black ink alone and keeps those inks (C 0.2 K 30 inverts to C 0.2 K 70). Above 0.5% and below 5%, a color changes
+partly that way and partly through the profile; from 5% up, it changes through the profile only.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
@@ -12020,8 +12021,9 @@ art linked to a removed global or gradient swatch keeps its color or gradient, u
 group, in one undo step, and selects it: a square chip per swatch (`size` pt, 72 by default, `columns` to a row, 4 by
 default, `gap` pt apart, 12 by default) filled with the swatch and linked to it, labelled inside with the swatch's name
 and its values (`values`: any of `hex`, `rgb`, `cmyk`, `lab`, `gray`; by default the swatch's own colour model; spot
-swatches also say Spot), in black on light chips and white on dark ones. `rgb` and `cmyk` are the numbers the Color
-panel's sliders show, through the document's color profiles. `names` picks swatches (default: every colour
+swatches also say Spot), in black on light chips and white on dark ones. `rgb` and `cmyk` are the color's
+values through the document's color profiles, as in the Color panel, each rounded to a whole number (cyan at 12.34%
+reads C=12, whatever `wholeInkPercents` is). `names` picks swatches (default: every colour
 swatch, in panel order); `x`, `y` place the top-left (default: the first artboard's, inset by `gap`). Object ›
 Plug-ins › Color Effects › Create Swatch Legend… sets these in a dialog with a preview, and can limit it to the
 swatches selected in the Swatches panel (#4919). → `{id, count}`

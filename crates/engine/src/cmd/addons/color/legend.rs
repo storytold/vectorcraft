@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Swatch Legend",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot; rgb and cmyk are the numbers the Color panel's sliders show, through the document's color profiles), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
+        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot; rgb and cmyk are the color's values through the document's color profiles, as in the Color panel, each rounded to a whole number), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
         has_doc,
         legend
     )]
@@ -56,7 +56,7 @@ fn value_lines(c: Color, values: &[String], spot: bool) -> Vec<String> {
         .map(|v| match v {
             "hex" => c.to_hex().to_uppercase(),
             "rgb" => {
-                // The numbers of the working RGB space, as the Color panel's sliders show them.
+                // The numbers of the working RGB space, as in the Color panel, rounded.
                 let cms = cms::active();
                 let rgb = cms.convert(&c, Model::Rgb, cms.settings().intent).to_rgb_uncalibrated();
                 let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);

@@ -96,9 +96,9 @@ fn a_legend_takes_names_values_and_a_position() {
     assert_eq!(s.doc().unwrap().history.undo.len(), before);
 }
 
-/// The CMYK and RGB values are the numbers the Color panel's sliders show, through the active color
-/// profiles: a color of another model is converted as `color.convert` converts it, and a CMYK color
-/// and a gray keep their own inks.
+/// The CMYK and RGB values are the color's through the active color profiles, as in the Color
+/// panel: a color of another model is converted as `color.convert` converts it, and a CMYK color
+/// and a gray keep their own inks. Each number is rounded to a whole one.
 #[test]
 fn values_of_another_model_are_converted_through_the_profiles() {
     let line = |c: Color, value: &str| value_lines(c, &[value.to_string()], false).remove(0);
@@ -116,6 +116,7 @@ fn values_of_another_model_are_converted_through_the_profiles() {
         assert_ne!(line(lab, "cmyk"), line(lab.in_model(cms::Model::Cmyk), "cmyk"), "not the profile-free inks");
         assert_eq!(line(Color::cmyk(0.0, 1.0, 1.0, 0.25), "cmyk"), "C=0 M=100 Y=100 K=25");
         assert_eq!(line(Color::gray(0.4), "cmyk"), "C=0 M=0 Y=0 K=40");
+        assert_eq!(line(Color::cmyk(0.1234, 0.0, 0.0, 0.0), "cmyk"), "C=12 M=0 Y=0 K=0", "whole percents");
     });
 }
 
