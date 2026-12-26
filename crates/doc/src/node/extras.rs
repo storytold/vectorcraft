@@ -165,7 +165,8 @@ pub struct NodeExtras {
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
-    /// the placed gradients in it with the outlines.
+    /// the placed gradients in it with the outlines. A group or path inside it with the mark is one
+    /// of the copies a Transform effect made of the type: its gradients follow it alone.
     pub type_outlines: bool,
     /// The group holds the art of one inline graphic in a group of type's glyph outlines
     /// ([`Self::type_outlines`]): effects on the type measure its letters without it, its placed

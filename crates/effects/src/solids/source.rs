@@ -569,6 +569,7 @@ impl Resolver<'_> {
                 }
                 let mut shapes = members_apart(n, self.label, self.room)?;
                 carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+                carried::pin_frames(&mut shapes);
                 // Copies cut as shapes of their own count beside the objects counted already.
                 self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
@@ -613,6 +614,7 @@ impl Resolver<'_> {
         }
         let mut shapes = vec![carried::profile_of(n, path, rule, items)];
         carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+        carried::pin_frames(&mut shapes);
         let more = made.saturating_mul(shapes.len().saturating_sub(1));
         self.count_apart(more)?;
         self.spend(more)?;

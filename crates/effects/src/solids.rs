@@ -778,8 +778,16 @@ pub(crate) struct Profile {
     pub(crate) fit: Option<Rect>,
     /// The type path that [`Self::fit`] is the box of, for type whose painted path gives the solid its
     /// paint ([`mesh_paint::type_frame`]). The geometry effects reshape it on its own, apart from the
-    /// letters in the outline, and the box follows it until one of them gives the gradients a place.
+    /// letters in the outline. Fitted gradients follow this box through the last reshape.
     pub(crate) frame: Option<PathData>,
+    /// Did geometry effects run on its art ([`carried::reshape`]), also where each was left out past the budget?
+    pub(crate) reshaped: bool,
+    /// For copies in one outline, [`carried::pin_frames`] asks whether an effect that gradients
+    /// follow moved the type path with it, or a Transform effect made it one of several shapes.
+    pub(crate) moved: bool,
+    /// Is it type? Its placed gradients follow the effects that leave those of other objects in
+    /// place too, by the box of the outline ([`crate::Carry::of_type`]).
+    pub(crate) is_type: bool,
     /// For a piece that a clipping path left of a shape, the whole art whose outline the gradient of
     /// the piece follows ([`vectorcraft_doc::NodeExtras::gradient_art`]).
     pub(crate) whole: Option<Arc<Node>>,
@@ -794,14 +802,31 @@ impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
         let (adrift, one_color) = (Adrift::default(), Adrift::default());
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, frame: None, whole: None, share: 1, is_copy: false }
+        Self {
+            path,
+            rule,
+            items,
+            opacity: 1.0,
+            scopes: vec![],
+            adrift,
+            one_color,
+            fit: None,
+            frame: None,
+            reshaped: false,
+            moved: false,
+            is_type: false,
+            whole: None,
+            share: 1,
+            is_copy: false,
+        }
     }
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
-    /// once an effect reshaped that, or of the type path that gives the paint ([`Self::frame`]): a
-    /// gradient without a place then fits the new outline, and a freeform one is [`carried::Adrift`].
+    /// once an effect reshaped that, unless it is type, or of the type path that gives the paint
+    /// ([`Self::frame`]): a gradient without a place then fits the new outline, and a freeform one is
+    /// [`carried::Adrift`].
     pub(crate) fn gradient_box(&self) -> Option<Rect> {
-        self.fit.filter(|_| self.frame.is_some() || !self.adrift.freeform()).or_else(|| self.path.bounds())
+        self.fit.filter(|_| self.frame.is_some() || self.is_type || !self.adrift.freeform()).or_else(|| self.path.bounds())
     }
 }
 
@@ -838,7 +863,8 @@ const MAX_FACE_COMPOSITES: usize = 30_720;
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather
 /// than each about its own. The original shapes of a Shaper group, its first member, are not drawn
 /// and take no part. The copies of a Transform effect whose gradients or patterns differ are shapes
-/// of their own ([`carried::reshape`]). An error names what the group holds that can't become a solid.
+/// of their own ([`carried::reshape`]). Frame gradients stay fitted for [`reshape_members`].
+/// An error names what the group holds that can't become a solid.
 pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     members_apart(n, label, Room::of(n, crate::REVOLVE))
 }
@@ -2153,9 +2179,10 @@ pub(crate) fn surface_order<'a>(faces: impl IntoIterator<Item = (&'a [Point], Op
 
 /// `shapes`, the members of group or layer `n`, reshaped by the visible geometry effects `before`
 /// its Revolve, each about the bounds of all of them, with the gradients and patterns that paint
-/// them ([`carried::reshape`]).
+/// them ([`carried::reshape`]). Places fitted frame gradients for the solid faces.
 pub(crate) fn reshape_members(n: &Node, before: &[Effect], shapes: &mut Vec<Profile>) {
     carried::reshape(before, shapes, &GeomContext::of(n), Room::of(n, crate::REVOLVE));
+    carried::pin_frames(shapes);
 }
 
 /// A 3D effect's shadow and its surfaces ([`art_for`]).

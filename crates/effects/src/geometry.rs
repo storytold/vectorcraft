@@ -316,14 +316,25 @@ impl Carry {
         }
         let step = match id {
             "distort.transform" => Some(CarryStep::Affine { m: distort::transform_map(b, p, seed).0, from }),
-            _ => match (from, to) {
-                (Some(from), Some(to)) if from != to && [to.x0, to.y0, to.x1, to.y1].iter().all(|v| v.is_finite()) => {
-                    Some(CarryStep::Boxes { from, to })
-                }
-                _ => None,
-            },
+            _ => return Self::between(from, to),
         };
         Carry(step.into_iter().collect(), vec![])
+    }
+
+    /// [`Self::of`] for type, whose placed gradients also follow the effects that leave those of
+    /// other objects in place (Offset Path, Roughen and the like): from the box `from` of its outlines
+    /// before the effect to their box `to` after it. The copies of a Transform effect take their
+    /// gradients along on their own.
+    pub(crate) fn of_type(id: &str, p: &Value, b: Rect, from: Option<Rect>, to: Option<Rect>, seed: u64) -> Carry {
+        if id == "distort.transform" || Self::follows(id, p, b, seed) { Self::of(id, p, b, from, to, seed) } else { Self::between(from, to) }
+    }
+
+    /// From box `from` to box `to`; empty when they are the same or one is missing or not finite.
+    fn between(from: Option<Rect>, to: Option<Rect>) -> Carry {
+        match (from, to) {
+            (Some(from), Some(to)) if from != to && from.is_finite() && to.is_finite() => Carry(vec![CarryStep::Boxes { from, to }], vec![]),
+            _ => Carry::default(),
+        }
     }
 
     /// Does it leave gradients where they are?
