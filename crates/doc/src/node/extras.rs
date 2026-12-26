@@ -569,6 +569,62 @@ impl Node {
         }
     }
 
+    /// The members of this group or compound path that take its text wrap options, and the others: type
+    /// wraps around the clipping path of a clip group, so only that takes them.
+    fn members_by_text_wrap(&self) -> (&[Arc<Node>], &[Arc<Node>]) {
+        let members: &[Arc<Node>] = self.children().map_or(&[], Vec::as_slice);
+        members.split_at(if self.clips() { members.len().min(1) } else { members.len() })
+    }
+
+    /// The text wrap options this group or compound path gives its shown members when they take its
+    /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
+    /// give when that is hidden.
+    pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
+        let (taking, _) = self.members_by_text_wrap();
+        self.text_wrap_to_give(taking.iter().map(Arc::as_ref)).filter(|_| taking.iter().any(|n| n.visible))
+    }
+
+    /// The members of this group or compound path as they are when they take its place: the shown ones
+    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
+    /// clip group only the clipping path has the options, and the shown art it clipped has none. The
+    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]).
+    pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
+        let (taking, clipped) = self.members_by_text_wrap();
+        let Some(wrap) = self.text_wrap_for_members() else { return [taking, clipped].concat() };
+        let taking = taking.iter().map(|n| Self::with_text_wrap(n, Some(wrap)));
+        let clipped = clipped.iter().map(|n| {
+            let mut n = Arc::clone(n);
+            if n.shows_text_wrap() {
+                Arc::make_mut(&mut n).clear_shown_text_wrap();
+            }
+            n
+        });
+        taking.chain(clipped).collect()
+    }
+
+    /// Does type find text wrap options in this object: its own, or those of a shown object in a group?
+    fn shows_text_wrap(&self) -> bool {
+        self.visible
+            && (self.extras().wrap.is_some()
+                || matches!(self.kind, NodeKind::Group { .. }) && self.children().into_iter().flatten().any(|c| c.shows_text_wrap()))
+    }
+
+    /// Take the text wrap options that type finds off this object when it is shown: its own and those
+    /// of the shown objects in a group, at any depth.
+    pub fn clear_shown_text_wrap(&mut self) {
+        if !self.visible {
+            return;
+        }
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = None;
+        }
+        if let NodeKind::Group { children, .. } = &mut self.kind {
+            for c in children.iter_mut().filter(|c| c.visible) {
+                Arc::make_mut(c).clear_shown_text_wrap();
+            }
+        }
+    }
+
     /// Give this object, the one result of combining `sources`, the text wrap options they share. A
     /// source without options of its own that is a group counts with those its shown members share.
     /// Nothing changes when the options differ, when a shown source has none, or when the outline

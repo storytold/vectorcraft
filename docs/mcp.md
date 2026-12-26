@@ -22889,6 +22889,18 @@ Repeater, the envelope's own shape and a blend's spine do not take part. A blend
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
 
+`object.ungroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release` give the text wrap options of
+a group to the shown objects it held, so the lines of the type below stay where they were. The group's options replace
+those that a member has, because type uses the options of the outermost object; when the group has none, the members keep
+theirs. With Invert Wrap on, each object holds the type inside it, so two objects that lie apart leave the type no room.
+Type wraps around the clipping path of a clip group, so that path has the group's options and the art it clipped has
+none; when the path is hidden, the objects keep the options they have. The lines below can move in two more cases. When
+a group of objects clipped to where they overlap, type wraps around all of them once the clip group is taken apart. Area
+type that was clipped then wraps around the wrap objects stacked above it, as other area type does. Build gives the
+group's options to each object in the lowest layer that holds it, and to type in every layer. A shape that
+`shaper.releaseSource` takes out of a Shaper Group has the group's options, and so has a shape without its own that is
+moved out in the Layers panel. The group keeps them.
+
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the objects they are made of have, or else none. An object that leaves a
 live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break Link to

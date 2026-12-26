@@ -1838,6 +1838,50 @@ fn text_wrap_stays_where_it_is_past_the_outline_limit() {
     }
 }
 
+/// The shown members of a group have its text wrap options when they take its place, and its hidden
+/// ones keep theirs. Of a clip group only the clipping path has them, and the shown art it clipped has
+/// none at any depth.
+#[test]
+fn the_members_of_a_group_take_its_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let found = |group: &Node| group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect::<Vec<_>>();
+
+    let mut members = wrap_squares(10, 2, Some(own));
+    members.push(Arc::new(Node::group(NodeId(20), wrap_squares(21, 1, Some(own)))));
+    Arc::make_mut(&mut members[1]).visible = false;
+    let mut group = Node::group(NodeId(1), members);
+    assert_eq!(found(&group), [(10, own), (11, own), (21, own)], "no options to give");
+    group.extras_mut().wrap = Some(wrap);
+    assert_eq!(found(&group), [(10, wrap), (11, own), (20, wrap), (21, own)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(found(&group), [(10, wrap), (11, own)], "a clip group");
+    Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = false;
+    assert_eq!(found(&group), [(10, own), (11, own), (21, own)], "a hidden clipping path");
+}
+
+/// A clipping path that clips to where its members overlap has the text wrap options of the clip group
+/// taken apart, unless its members are past the outline limit together and larger than the overlap.
+/// The members of the clip group are then as they were.
+#[test]
+fn a_clipping_path_past_the_outline_limit_goes_without_the_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: false };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    for (count, expected) in [(most, (1, wrap)), (most + 1, (2, own))] {
+        let mut path = Node::group(NodeId(1), wrap_squares(10, count, None));
+        path.extras_mut().clip_intersect = true;
+        let mut children = vec![Arc::new(path)];
+        children.extend(wrap_squares(2, 1, Some(own)));
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+        group.extras_mut().wrap = Some(wrap);
+        let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
+        assert_eq!(found, [expected], "{count} squares");
+    }
+}
+
 /// The fills and strokes that a clipping path paints have none of its text wrap options, whether
 /// it is a path or the group of its pieces.
 #[test]

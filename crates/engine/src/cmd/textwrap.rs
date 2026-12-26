@@ -167,7 +167,8 @@ pub(crate) fn wrap_from_holder(holder: &Node, art: &[Node]) -> Option<TextWrap> 
 pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<&Node> {
     d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
     let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
-    // The object left last, and whether it is the sources group of the Live Paint group around it.
+    // The object left last, and whether it is the sources group of the Live Paint or Shaper group
+    // around it.
     let (mut left, mut is_sources) = (id, false);
     for at in d.ancestry(from)?.into_iter().rev() {
         let holder = d.node(at).filter(|_| !stays_in.contains(&at))?;
@@ -183,7 +184,9 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
             is_sources = false;
         } else {
             let around = d.parent_of(at).and_then(|p| d.node(p));
-            is_sources = around.is_some_and(|p| is_live_paint(p) && sources(p).is_some_and(|s| s.id == at));
+            is_sources = around.is_some_and(|p| {
+                is_live_paint(p) && sources(p).is_some_and(|s| s.id == at) || super::shaper::source_group(p).is_some_and(|s| s.id == at)
+            });
             if !is_sources {
                 return None;
             }
@@ -1865,6 +1868,226 @@ mod tests {
             apply(&mut s, &[made], "object.repeat.release", &json!({}));
             assert_eq!(above_type(&s), (vec![id], vec![(id, WRAP)]), "{anchors} anchors: released");
         }
+    }
+
+    /// A rectangle beside [`square`].
+    fn beside(s: &mut Session) -> u64 {
+        run(s, "shape.rectangle", json!({"x": 200, "y": 110, "width": 60, "height": 60}))["id"].as_u64().unwrap()
+    }
+
+    /// Are these the same lines, to a hundredth of a point? Type measures the union of a group's
+    /// members and each of several objects alone.
+    fn near(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01)
+    }
+
+    /// The commands that take group `id` apart, with their params.
+    fn release_commands(id: u64) -> [(&'static str, serde_json::Value); 4] {
+        [
+            ("object.ungroup", json!({"includeClipGroups": true})),
+            ("addon.cleanup.releaseAll", json!({})),
+            ("layer.releaseToLayers", json!({ "id": id })),
+            ("layer.releaseToLayers", json!({"id": id, "build": true})),
+        ]
+    }
+
+    /// Ungroup, Release All Containers and Release to Layers give the text wrap options of a group to
+    /// its members, also to one that has other options, and the lines of the type below stay where they
+    /// were. Build gives them to each member in the lowest layer that holds it. A group without options
+    /// leaves the members theirs. One undo restores the group and the lines.
+    #[test]
+    fn the_members_of_a_group_taken_apart_have_its_text_wrap() {
+        for case in 0..4 {
+            for (first, wrap) in [(None, Some(WRAP)), (Some(OTHER), Some(WRAP)), (Some(OTHER), None), (None, None)] {
+                let (mut s, t, plain) = type_page();
+                let members = [square(&mut s), beside(&mut s)];
+                wrap_each(&mut s, &[(members[0], first)]);
+                let group = apply(&mut s, &members, "object.group", &json!({})).unwrap();
+                wrap_each(&mut s, &[(group, wrap)]);
+                let (command, p) = &release_commands(group)[case];
+                let name = format!("{command} {p}, {first:?} in {wrap:?}");
+                let before = (above_type(&s), lines(&s, t));
+                assert_eq!(before.1 != plain, first.or(wrap).is_some(), "{name}: before");
+
+                apply(&mut s, &[group], command, p);
+                let (made, mut wraps) = above_type(&s);
+                let mut expected = match wrap {
+                    Some(w) => members.map(|id| (id, w)).to_vec(),
+                    None => first.map(|w| (members[0], w)).into_iter().collect(),
+                };
+                if p.get("build").is_some() {
+                    // The lowest layer holds a copy of the first member alone.
+                    let copy = s.doc().unwrap().doc.node(NodeId(made[0])).unwrap().children().unwrap()[0].id.0;
+                    assert!(!members.contains(&copy), "{name}");
+                    match wrap {
+                        Some(_) => expected[0].0 = copy,
+                        None => wraps.retain(|(id, _)| *id != copy),
+                    }
+                }
+                assert_eq!(wraps, expected, "{name}");
+                assert!(s.doc().unwrap().doc.node(NodeId(group)).is_none(), "{name}: the group is left");
+                assert!(near(&lines(&s, t), &before.1), "{name}: {:?} for {:?}", lines(&s, t), before.1);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!((above_type(&s), lines(&s, t)), before, "{name}: undone");
+            }
+        }
+    }
+
+    /// Type wraps around the clipping path of a clip group with text wrap options. When the group is
+    /// taken apart, the clipping path alone has the options, and the art it clipped has none, not even
+    /// those it had in the group, so the lines stay where they were.
+    #[test]
+    fn the_clipping_path_of_a_clip_group_taken_apart_has_its_text_wrap() {
+        for case in 0..4 {
+            let (mut s, t, plain) = type_page();
+            let art = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 40, "width": 300, "height": 200}))["id"].as_u64().unwrap();
+            wrap_each(&mut s, &[(art, Some(OTHER))]);
+            let path = square(&mut s);
+            let clip = apply(&mut s, &[art, path], "object.clippingMask.make", &json!({})).unwrap();
+            wrap_each(&mut s, &[(clip, Some(WRAP))]);
+            let (command, p) = &release_commands(clip)[case];
+            let before = (above_type(&s), lines(&s, t));
+            assert_eq!(before.0, (vec![clip], vec![(clip, WRAP), (art, OTHER)]), "{command} {p}: before");
+            assert_ne!(before.1, plain, "{command} {p}: before");
+
+            apply(&mut s, &[clip], command, p);
+            let (made, wraps) = above_type(&s);
+            let lowest = if p.get("build").is_some() {
+                // The lowest layer holds a copy of the clipping path alone.
+                s.doc().unwrap().doc.node(NodeId(made[0])).unwrap().children().unwrap()[0].id.0
+            } else {
+                path
+            };
+            assert_eq!(wraps, [(lowest, WRAP)], "{command} {p}");
+            assert!(near(&lines(&s, t), &before.1), "{command} {p}: {:?} for {:?}", lines(&s, t), before.1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((above_type(&s), lines(&s, t)), before, "{command} {p}: undone");
+        }
+    }
+
+    /// A clip group with a hidden clipping path has no text wrap options to give, so the art it clipped
+    /// keeps its own in the layers that Build makes, the top one included.
+    #[test]
+    fn build_leaves_clipped_art_its_text_wrap_when_the_clipping_path_is_hidden() {
+        let (mut s, _, _) = type_page();
+        let (art, above, path) = (beside(&mut s), ellipse(&mut s), square(&mut s));
+        wrap_each(&mut s, &[(art, Some(OTHER))]);
+        let clip = apply(&mut s, &[art, above, path], "object.clippingMask.make", &json!({})).unwrap();
+        wrap_each(&mut s, &[(clip, Some(WRAP))]);
+        s.edit("Hide", |d, _| {
+            d.node_mut(NodeId(path)).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+
+        run(&mut s, "layer.releaseToLayers", json!({"id": clip, "build": true}));
+        let wraps: Vec<_> = above_type(&s).1.into_iter().map(|(_, w)| w).collect();
+        assert_eq!((wrap_of(&s, art), wraps), (Some(OTHER), vec![OTHER; 2]));
+    }
+
+    /// Area type in a group with text wrap options does not wrap around the objects above it in the group.
+    /// Release to Layers leaves the lines of the type, and of the copies that Build makes, as they were.
+    #[test]
+    fn area_type_released_to_layers_keeps_its_lines() {
+        for clip in [false, true] {
+            for build in [false, true] {
+                let name = format!("clip {clip}, build {build}");
+                let (mut s, _, _) = type_page();
+                let inside = area_type(&mut s);
+                let around = lines(&s, inside);
+                let (middle, top) = (beside(&mut s), square(&mut s));
+                let make = if clip { "object.clippingMask.make" } else { "object.group" };
+                let group = apply(&mut s, &[inside, middle, top], make, &json!({})).unwrap();
+                wrap_each(&mut s, &[(group, Some(WRAP))]);
+                assert_eq!(lines(&s, inside), around, "{name}: before");
+
+                run(&mut s, "layer.releaseToLayers", json!({"id": group, "build": build}));
+                let mut type_ids = vec![];
+                for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
+                    n.walk(&mut |c| type_ids.extend(matches!(c.kind, NodeKind::Text(_)).then_some(c.id.0)));
+                }
+                // The clipping path goes below the type, so the lowest layer holds it alone.
+                assert_eq!(type_ids.len(), if !build { 1 } else { 3 - usize::from(clip) }, "{name}");
+                for id in type_ids {
+                    assert_eq!(lines(&s, id), around, "{name}: type {id}");
+                }
+            }
+        }
+    }
+
+    /// Release All Containers on nested groups gives each object the options of the outermost group that
+    /// has some, which are the ones type uses. Ungroup gives them to the group inside.
+    #[test]
+    fn nested_groups_taken_apart_leave_the_outermost_text_wrap() {
+        for outer in [Some(WRAP), None] {
+            let (mut s, t, _) = type_page();
+            let paths = [square(&mut s), beside(&mut s)];
+            let last = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 250, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            let inner = apply(&mut s, &paths, "object.group", &json!({})).unwrap();
+            wrap_each(&mut s, &[(inner, Some(OTHER))]);
+            let group = apply(&mut s, &[inner, last], "object.group", &json!({})).unwrap();
+            wrap_each(&mut s, &[(group, outer)]);
+            let around = lines(&s, t);
+
+            let inside = outer.unwrap_or(OTHER);
+            let rest = outer.map(|w| (last, w));
+            apply(&mut s, &[group], "object.ungroup", &json!({}));
+            assert_eq!(above_type(&s), (vec![inner, last], [(inner, inside)].into_iter().chain(rest).collect()), "{outer:?}: Ungroup");
+            assert!(near(&lines(&s, t), &around), "{outer:?}: Ungroup");
+            run(&mut s, "edit.undo", json!({}));
+
+            apply(&mut s, &[group], "addon.cleanup.releaseAll", &json!({}));
+            let all = paths.map(|id| (id, inside)).into_iter().chain(rest).collect();
+            assert_eq!(above_type(&s), (vec![paths[0], paths[1], last], all), "{outer:?}: Release All Containers");
+            assert!(near(&lines(&s, t), &around), "{outer:?}: Release All Containers");
+        }
+    }
+
+    /// Release Shaper Group gives the group's text wrap options to the original shapes, also to one that
+    /// has others. Remove from Shaper Group gives them to the shape it takes out while the group keeps
+    /// them, and so does the Layers panel for a shape without its own.
+    #[test]
+    fn the_shapes_of_a_shaper_group_take_its_text_wrap() {
+        let (mut s, t, plain) = type_page();
+        let shapes = [0, 50].map(|x| run(&mut s, "shape.rectangle", json!({"x": x, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+        let scribble = json!({"ids": shapes, "points": [[65, 70], [85, 90], [65, 110], [85, 130]]});
+        let group = run(&mut s, "shaper.scribble", scribble)["id"].as_u64().unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+        run(&mut s, "layer.move", json!({"ids": [shapes[1]], "target": group, "place": "above"}));
+        assert_eq!(above_type(&s), (vec![group, shapes[1]], vec![(group, WRAP), (shapes[1], WRAP)]), "the Layers panel");
+        run(&mut s, "edit.undo", json!({}));
+
+        wrap_each(&mut s, &[(shapes[1], Some(OTHER))]);
+        let before = (above_type(&s), lines(&s, t));
+        assert_eq!(before.0, (vec![group], vec![(group, WRAP), (shapes[1], OTHER)]));
+
+        apply(&mut s, &[group], "shaper.release", &json!({}));
+        assert_eq!(above_type(&s), (shapes.to_vec(), shapes.map(|id| (id, WRAP)).to_vec()));
+        assert_ne!(lines(&s, t), plain);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((above_type(&s), lines(&s, t)), before, "undone");
+
+        run(&mut s, "shaper.releaseSource", json!({"source": shapes[1]}));
+        assert_eq!(above_type(&s), (vec![group, shapes[1]], vec![(group, WRAP), (shapes[1], WRAP)]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((above_type(&s), lines(&s, t)), before, "undone");
+    }
+
+    /// Release to Layers on a group in an Intertwine group takes the members out of both, with the text
+    /// wrap options of the Intertwine group.
+    #[test]
+    fn a_group_released_to_layers_from_a_live_object_takes_its_text_wrap() {
+        let (mut s, t, plain) = type_page();
+        let members = [square(&mut s), beside(&mut s)];
+        let group = apply(&mut s, &members, "object.group", &json!({})).unwrap();
+        let others = [ellipse(&mut s), ellipse(&mut s)];
+        wrap_each(&mut s, &[group, others[0], others[1]].map(|id| (id, Some(WRAP))));
+        let live = apply(&mut s, &[group, others[0], others[1]], "object.intertwine.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![live], vec![(live, WRAP)]));
+        run(&mut s, "layer.releaseToLayers", json!({ "id": group }));
+        assert_eq!(members.map(|id| wrap_of(&s, id)), [Some(WRAP); 2]);
+        run(&mut s, "object.textWrap.release", json!({"ids": [live]}));
+        assert_ne!(lines(&s, t), plain);
     }
 
     #[test]

@@ -918,12 +918,14 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.release")?;
     let ids = s.edit("Release Shaper Group", |d, sel| {
-        let original = d.node(id).map(sources).ok_or(EngineError::NoNode(id))?;
+        let group = d.node(id).ok_or(EngineError::NoNode(id))?;
+        let mut original: Vec<Node> = sources(group).into_iter().map(Arc::unwrap_or_clone).collect();
+        group.give_text_wrap(&mut original);
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
         let mut ids = vec![];
         for (i, n) in original.into_iter().enumerate() {
-            ids.push(d.insert(parent, index + i, (*n).clone())?);
+            ids.push(d.insert(parent, index + i, n)?);
         }
         sel.set(ids.iter().copied());
         Ok(ids)
@@ -958,8 +960,9 @@ fn holder(d: &Document, source: NodeId) -> Option<NodeId> {
 
 /// Take each of `shapes` (group, original shape) out of its Shaper Group and put it just above that
 /// group; the shapes taken out are selected, alone when `only`, else along with what was
-/// selected. [`refresh`] then computes each group's result again, or removes a group that holds no
-/// shape any more. Construction mode ends when one of those groups was in it.
+/// selected. A shape has the text wrap options of its group when the group has some
+/// ([`Node::text_wrap_to_give`]). [`refresh`] then computes each group's result again, or removes a
+/// group that holds no shape any more. Construction mode ends when one of those groups was in it.
 fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<()> {
     let sources: Vec<NodeId> = {
         let d = &s.doc()?.doc;
@@ -973,7 +976,8 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let taken: Vec<NodeId> = order.iter().map(|(_, source)| *source).collect();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
-                let node = d.remove(source)?;
+                let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
+                let node = Node::with_text_wrap(&d.remove(source)?, wrap);
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
             }
