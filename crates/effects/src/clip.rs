@@ -486,17 +486,20 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
             charged.set(charged.get().saturating_add(count));
             accepted
         };
-        let mut art = evaluated_clip_art(n, if reserve.is_some() { Some(&counting) } else { None });
-        // What live evaluation did not charge while it made the art.
-        if reserve.is_some_and(|reserve| !reserve(art.count_with_masks().saturating_sub(charged.get()))) {
-            return Some(empty());
-        }
-        live::with_generation_budget(live::MAX_GENERATED, || {
+        // The art looked at for the paint counts against the same limit.
+        let art = live::with_generation_budget(live::MAX_GENERATED, || {
+            let mut art = evaluated_clip_art(n, if reserve.is_some() { Some(&counting) } else { None });
+            // What live evaluation did not charge while it made the art.
+            if reserve.is_some_and(|reserve| !reserve(art.count_with_masks().saturating_sub(charged.get()))) {
+                return None;
+            }
             let _marks = vectorcraft_doc::intertwine::MarkRaised::enter();
             let mut strokes_read = false;
             art.walk(&mut |c| strokes_read |= c.appearance.effects.iter().any(reads_strokes));
             keep_clipping_shapes(&mut art, !strokes_read, live::Hooks { reserve, ..crate::live::clip_region_hooks(None) });
+            Some(art)
         });
+        let Some(mut art) = art else { return Some(empty()) };
         if reserve.is_some_and(|reserve| !reserve(0)) {
             return Some(empty());
         }
@@ -714,8 +717,8 @@ fn evaluate_clip_members(art: &mut Node, hooks: vectorcraft_doc::live::Hooks) {
 /// alone, their gradients where it has them, and the opacity and blend mode of the groups around it
 /// added to its own. Type counts as its outlines, which are as transparent as the type, a live object as
 /// the art `hooks` evaluate it to, and a compound shape as the path of its area with its own fills and
-/// strokes. An object at 0% opacity shows nothing, so it is passed over. `None` when nothing paints or
-/// no more art may be made.
+/// strokes. An object, a fill or a stroke at 0% opacity shows nothing, so it is passed over. `None` when
+/// nothing paints or no more art may be made.
 fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
     use vectorcraft_doc::live;
 
@@ -733,7 +736,7 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
             }
             let mut top = art.clone();
             top.pin_gradients();
-            top.appearance.items.retain(crate::paints);
+            top.appearance.items.retain(shows);
             for i in &mut top.appearance.items {
                 i.effects_mut().clear();
             }
@@ -749,9 +752,14 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
     Some(top)
 }
 
-/// Does path or compound path `n` have points and a fill or stroke that paints?
+/// Does path or compound path `n` have points and a fill or stroke that [`shows`]?
 fn shows_paint(n: &Node) -> bool {
-    !crate::group::has_no_points(n) && n.appearance.items.iter().any(crate::paints)
+    !crate::group::has_no_points(n) && n.appearance.items.iter().any(shows)
+}
+
+/// Does fill or stroke `item` paint, at more than 0% opacity?
+fn shows(item: &vectorcraft_doc::AppearanceItem) -> bool {
+    crate::paints(item) && item.opacity() > 0.0
 }
 
 /// Is the topmost visible object that paints in `n`, or in what it is made of, type? `None` when

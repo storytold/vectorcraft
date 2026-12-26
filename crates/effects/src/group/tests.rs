@@ -4382,14 +4382,17 @@ fn a_path_without_points_gives_a_live_clipping_path_no_paint() {
     }
 }
 
-/// A path at 0% opacity on top in a live clipping path, alone or in a group at 0%, shows nothing, so the
-/// shape has the fill and the opacity of the square below it.
+/// A path at 0% opacity on top in a live clipping path, one in a group at 0% and one whose fill is at 0%
+/// show nothing, so the shape has the fill and the opacity of the square below it.
 #[test]
 fn a_fully_transparent_object_gives_a_live_clipping_path_no_paint() {
     let mut clear = Arc::unwrap_or_clone(sq(2, 100.0, Color::rgb(1.0, 0.0, 0.0)));
     let mut group = Node::group(NodeId(3), vec![Arc::new(clear.clone())]);
     (clear.opacity, group.opacity) = (0.0, 0.0);
-    for (what, top) in [("path", clear), ("group", group)] {
+    let mut unfilled = Node { opacity: 1.0, ..clear.clone() };
+    let fill = FillLayer { opacity: 0.0, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) };
+    unfilled.appearance.items = vec![AppearanceItem::Fill(fill)];
+    for (what, top) in [("path", clear), ("group", group), ("fill", unfilled)] {
         let mut square = square_at_100();
         square.opacity = 0.5;
         let woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(square), Arc::new(top)] });
