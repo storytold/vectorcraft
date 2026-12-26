@@ -1974,8 +1974,9 @@ impl TextDoc {
         let mut char_runs: Vec<((V, usize), usize)> = vec![];
         // The paragraph the next characters are in.
         let mut para = 0;
-        for r in &t.runs {
-            let piece: String = r
+        let last = t.runs.iter().rposition(|r| !r.text.is_empty());
+        for (at, r) in t.runs.iter().enumerate() {
+            let mut piece: String = r
                 .text
                 .chars()
                 .map(|c| match c {
@@ -1984,6 +1985,11 @@ impl TextDoc {
                     c => c,
                 })
                 .collect();
+            // Every paragraph ends in `\r`, the last one too. The last run takes it, in the last
+            // paragraph, which is empty where the run ends in a line's end.
+            if last == Some(at) {
+                piece.push('\r');
+            }
             text.push_str(&piece);
             for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
                 let features = self.char_features(&r.style, scale);
@@ -1995,14 +2001,11 @@ impl TextDoc {
                 }
             }
         }
-        // Every paragraph ends in `\r`, the last one too; the last run takes it.
-        text.push('\r');
-        match char_runs.last_mut() {
-            Some(last) => last.1 += 1,
-            None => {
-                let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((self.char_sheets.run(None, features, self.para_sheets.place(t.para_at(0))), 1));
-            }
+        // Type without characters has that `\r` alone.
+        if last.is_none() {
+            text.push('\r');
+            let features = self.char_features(&CharStyle::default(), scale);
+            char_runs.push((self.char_sheets.run(None, features, self.para_sheets.place(t.para_at(0))), 1));
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
         // its paragraphs with stops have those of their styles. A bare one leaves out its own below, and
