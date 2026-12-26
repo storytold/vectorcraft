@@ -413,7 +413,7 @@ private editing data. VectorCraft:
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
   Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
-  and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or
   contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
   a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand
   among them) or that has attributes the text document leaves out (underlines and a painted
