@@ -262,11 +262,10 @@ pub fn graph_part_members(doc: &Document, n: &Node) -> Option<Vec<NodeId>> {
     if !matches!(n.kind, NodeKind::Group { .. }) || n.extras().series_index.is_some() {
         return None;
     }
-    let axes = match n.name.as_deref() {
-        Some("Axes") => true,
-        Some("Legend") => false,
-        _ => return None,
-    };
+    let axes = is_axes_group(n);
+    if !axes && n.name.as_deref() != Some("Legend") {
+        return None;
+    }
     let spec = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref())?;
     let member = |c: &Node| matches!(c.kind, NodeKind::Text(_)) || (axes && line_in(spec, n, c).is_some());
     Some(n.children().into_iter().flatten().filter(|c| member(c)).map(|c| c.id).collect())
@@ -479,15 +478,16 @@ fn bands_in(doc: &Document, group: NodeId) -> Bands {
         if count == 0 {
             return Some(Bands::default());
         }
-        let mut marks: Vec<NodeId> = children.iter().filter(|n| may_be_band(n)).map(|n| n.id).collect();
+        let width = g.filled_line_width();
+        let mut marks: Vec<NodeId> = children.iter().filter(|n| may_be_band(n, width)).map(|n| n.id).collect();
         marks.sort_unstable();
         Some(Bands { ids: marks.into_iter().take(count).collect(), draws_bands: true })
     };
     bands().unwrap_or_default()
 }
 
-/// Whether series mark `n` may be a Filled Lines band: a closed path other than a square marker or swatch.
-fn may_be_band(n: &Node) -> bool {
+/// Whether series mark `n` may be a Filled Lines band. A square qualifies when its side matches the band width.
+fn may_be_band(n: &Node, width: f64) -> bool {
     let NodeKind::Path { path, .. } = &n.kind else { return false };
     if path.subpaths.is_empty() || path.subpaths.iter().any(|subpath| !subpath.closed) {
         return false;
@@ -499,7 +499,7 @@ fn may_be_band(n: &Node) -> bool {
     let anchors = subpath.anchors.contiguous();
     let [a, b, c, d] = &*anchors else { return true };
     let side = a.p.distance(b.p);
-    ![(b, c), (c, d), (d, a)].iter().all(|(from, to)| (from.p.distance(to.p) - side).abs() < 1e-6)
+    (side - width).abs() < 1e-6 || ![(b, c), (c, d), (d, a)].iter().all(|(from, to)| (from.p.distance(to.p) - side).abs() < 1e-6)
 }
 
 /// Which of the lines series `i` draws are Filled Lines bands, in drawing order; none while the graph fills no lines. A
@@ -1217,12 +1217,12 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
             (NodeKind::Text(_), _, _) if g.kind == GraphKind::Pie => {
                 out.push((c.id, Role::Category));
             }
-            (NodeKind::Group { .. }, Some("Legend"), None) => {
+            (NodeKind::Group { .. }, Some("Legend"), None) if !is_axes_group(c) => {
                 for t in c.children().into_iter().flatten().filter(|t| matches!(t.kind, NodeKind::Text(_))) {
                     out.push((t.id, Role::Legend));
                 }
             }
-            (NodeKind::Group { .. }, Some("Axes"), None) => {
+            (NodeKind::Group { .. }, _, None) if is_axes_group(c) => {
                 let texts: Vec<NodeId> = c.children().into_iter().flatten().filter(|t| matches!(t.kind, NodeKind::Text(_))).map(|t| t.id).collect();
                 let cats = match g.kind {
                     GraphKind::Scatter => 0,
@@ -2023,10 +2023,20 @@ pub fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
     Some((*graph, line_in(spec, doc.node(*axes)?, line)?))
 }
 
+/// Whether `n` is the Axes group directly inside a graph.
+pub fn is_graph_axes(doc: &Document, n: &Node) -> bool {
+    is_axes_group(n) && doc.parent_of(n.id).and_then(|id| doc.node(id)).is_some_and(|parent| parent.extras().graph.is_some())
+}
+
+/// Whether a graph child is its Axes group. Untagged groups use the generated name.
+fn is_axes_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && n.extras().series_index.is_none() && (n.extras().graph_axes || n.name.as_deref() == Some("Axes"))
+}
+
 /// The kind of graph line `line` is when `axes` is the Axes group of a graph drawn from `spec` and `line` a path directly
 /// in it. A radar graph's rings are its closed paths; its spokes, open, are axis lines.
 fn line_in(spec: &GraphSpec, axes: &Node, line: &Node) -> Option<Line> {
-    if axes.name.as_deref() != Some("Axes") || axes.extras().series_index.is_some() || !matches!(axes.kind, NodeKind::Group { .. }) {
+    if !is_axes_group(axes) {
         return None;
     }
     let NodeKind::Path { path, .. } = &line.kind else { return None };

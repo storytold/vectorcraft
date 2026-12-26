@@ -37,6 +37,7 @@ impl Serialize for Node {
             e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_axes),
             is_default(&e.graph_design_art),
             e.filled_line.is_none(),
             is_default(&e.type_outlines),
@@ -102,6 +103,7 @@ impl Serialize for Node {
         field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_axes", &e.graph_axes);
         field!("graph_design_art", &e.graph_design_art);
         field!("filled_line", &e.filled_line);
         field!("type_outlines", &e.type_outlines);
@@ -267,6 +269,8 @@ pub(super) struct NodeWire {
     auto_layer_name: Option<u64>,
     #[serde(default)]
     series_index: Option<u32>,
+    #[serde(default)]
+    graph_axes: bool,
     #[serde(default)]
     graph_design_art: bool,
     #[serde(default)]
@@ -574,6 +578,7 @@ impl From<NodeWire> for Node {
             auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
+            graph_axes: w.graph_axes,
             graph_design_art: w.graph_design_art,
             filled_line: w.filled_line,
             type_outlines: w.type_outlines,

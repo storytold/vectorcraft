@@ -373,6 +373,11 @@ impl Gen<'_> {
         g.name = Some(name.into());
         Arc::new(g)
     }
+    pub(super) fn axes(&mut self, children: Vec<Arc<Node>>) -> Arc<Node> {
+        let mut axes = self.group("Axes", children);
+        Arc::make_mut(&mut axes).extras_mut().graph_axes = true;
+        axes
+    }
     /// A series' line joining its data points (Connect Data Points): a 1 pt stroke in the series colour, or with Draw
     /// Filled Lines a band as wide as the graph's Line Width ([`GraphSpec::filled_line_width`]) filled with it and outlined
     /// in black.

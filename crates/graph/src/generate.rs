@@ -569,7 +569,7 @@ impl<'a> Plot<'a> {
             let ring: Vec<Point> = (0..ncat).map(|c| at(c, v)).collect();
             axes.push(self.b.ring(polyline(&ring, true)));
         }
-        let ax = self.b.group("Axes", axes);
+        let ax = self.b.axes(axes);
         self.b.out.push(ax);
         for s in 0..self.series.len() {
             let pts: Vec<Point> = (0..ncat).map(|c| at(c, self.val(c, s))).collect();
@@ -622,7 +622,7 @@ impl<'a> Plot<'a> {
         } else {
             self.category_axis(&geo, &mut axes);
         }
-        let ax = self.b.group("Axes", axes);
+        let ax = self.b.axes(axes);
         self.b.out.push(ax);
         self.columns(&geo);
         self.areas(&geo);

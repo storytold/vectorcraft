@@ -1189,20 +1189,36 @@ fn each_band_of_a_filled_lines_series_is_told_from_its_markers() {
 
 #[test]
 fn a_square_filled_line_band_does_not_keep_a_role() {
-    let mut s = session("cmyk");
-    let p = json!({"type": "line", "x": 100, "y": 50, "width": 300, "height": 200, "csv": ",a\nQ1,2\nQ2,2"});
-    let id = id_of(&s.execute("graph.create", &p).unwrap());
-    let thin = marks(&s, id, 0);
-    let tags: Vec<Option<bool>> = thin.iter().map(|n| n.extras().filled_line).collect();
-    assert_eq!(tags, [None; 4], "a line, two markers and the legend swatch");
-    let length = thin[0].geometric_bounds().unwrap().width();
-    assert!((0.01..=1000.0).contains(&length));
-    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "lineWidth": length})).unwrap();
-    let parts = marks(&s, id, 0);
-    let bounds = parts[0].geometric_bounds().unwrap();
-    assert!((bounds.width() - bounds.height()).abs() < 1e-6);
-    let result = set_role(&mut s, json!({"role": "cut", "ids": [parts[0].id.0, parts[1].id.0]}));
-    assert_eq!(result["notKept"], json!([parts[0].id.0]));
+    for tagged in [true, false] {
+        let mut s = session("cmyk");
+        let p = json!({"type": "line", "x": 100, "y": 50, "width": 300, "height": 200, "csv": ",a\nQ1,2\nQ2,2"});
+        let id = id_of(&s.execute("graph.create", &p).unwrap());
+        let thin = marks(&s, id, 0);
+        let tags: Vec<Option<bool>> = thin.iter().map(|n| n.extras().filled_line).collect();
+        assert_eq!(tags, [None; 4], "a line, two markers and the legend swatch");
+        let length = thin[0].geometric_bounds().unwrap().width();
+        assert!((0.01..=1000.0).contains(&length));
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "lineWidth": length})).unwrap();
+        let parts = marks(&s, id, 0);
+        let bounds = parts[0].geometric_bounds().unwrap();
+        assert!((bounds.width() - bounds.height()).abs() < 1e-6);
+        if !tagged {
+            s.edit("Clear Filled Lines tags", |d, _| {
+                for n in &parts {
+                    d.node_mut(n.id).unwrap().extras_mut().filled_line = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let result = set_role(&mut s, json!({"role": "cut", "ids": [parts[0].id.0, parts[1].id.0]}));
+        assert_eq!(result["notKept"], json!([parts[0].id.0]));
+        assert!(result["warning"].is_string());
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",a\nQ1,3\nQ2,3"})).unwrap();
+        let drawn = role_strokes(&marks(&s, id, 0));
+        assert!(drawn[0].0.is_empty());
+        assert_eq!(drawn[1..], vec![("Cut".to_string(), true); 3]);
+    }
 }
 
 #[test]
@@ -1270,6 +1286,33 @@ fn a_graph_keeps_the_fold_angle_of_a_mark_and_of_an_axis_line() {
     redraw(&mut s, id);
     assert_eq!(angles(&marks(&s, id, 0)), vec![None; 4]);
     assert_eq!(angles(&axis_lines(&s, id)), vec![None; lines.len()]);
+}
+
+#[test]
+fn renaming_the_axes_group_keeps_fold_angles_editable() {
+    for tagged in [true, false] {
+        let (mut s, id) = creased("column");
+        let line = axis_lines(&s, id)[0].id;
+        let axes = s.doc().unwrap().doc.parent_of(line).unwrap();
+        if !tagged {
+            s.edit("Clear axes tag", |d, _| {
+                d.node_mut(axes).unwrap().extras_mut().graph_axes = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        s.execute("object.setProps", &json!({"ids": [axes.0], "name": "Plot axes"})).unwrap();
+        let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+        s.execute("document.open", &json!({"name": "plot.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+        assert_eq!(node(&s, axes).name.as_deref(), Some("Plot axes"));
+        let result = set_angle(&mut s, json!({"angle": -30, "ids": [line.0]}));
+        assert_eq!(result, json!({"ids": [line.0], "changed": 1, "storedChanged": true, "skipped": 0}));
+        assert_eq!(angles(&[node(&s, line)]), [Some("-30".to_string())]);
+        redraw(&mut s, id);
+        let lines = angles(&axis_lines(&s, id));
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|angle| angle.as_deref() == Some("-30")));
+    }
 }
 
 /// A whole series takes the angle through its group. A mark drawn before the angle was set has none of its own, and a
