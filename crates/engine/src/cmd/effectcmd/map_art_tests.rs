@@ -149,7 +149,13 @@ fn bad_surfaces_symbols_and_values_are_refused() {
     let history = undo_len(&s);
     let maps = params(&s, id)["mapArt"].clone();
     for (p, error) in [
-        (json!({}), "give `surface`, `clearAll`, `shade` or `invisible`"),
+        (json!({}), "give `surface`, `clearAll`, `shade`, `invisible` or `split`"),
+        (json!({"split": 1}), "split"),
+        (json!({"split": true, "surface": 1, "symbol": "Mark"}), "`split` takes only"),
+        (json!({"split": true, "shade": true}), "`split` takes only"),
+        (json!({"split": true, "fit": false}), "`split` takes only"),
+        (json!({"split": true, "clearAll": false}), "`split` takes only"),
+        (json!({"split": true}), "`split` needs a Revolve (Classic)"),
         (json!({"surface": 0, "symbol": "Mark"}), "`surface` must be a whole number"),
         (json!({"surface": 1.5, "symbol": "Mark"}), "`surface` must be a whole number"),
         (json!({"surface": "front", "symbol": "Mark"}), "`surface` must be a whole number"),
@@ -181,11 +187,12 @@ fn bad_surfaces_symbols_and_values_are_refused() {
         assert!(e.contains(error), "{p}: {e}");
     }
     assert_eq!((undo_len(&s), params(&s, id)["mapArt"].clone()), (history, maps));
-    // Revolve (Classic) has one surface, and the other 3D effects take no map.
-    let (mut s, _) = setup("threeD.classicRevolve");
-    s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark"})).unwrap();
-    let e = s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": "Mark"})).unwrap_err().to_string();
-    assert!(e.contains("`surface` must be from 1 to 1"), "{e}");
+    // The square touches the axis: Revolve (Classic) sweeps its other three sides.
+    let (mut s, _) = revolved(json!({}));
+    s.execute("threeD.mapArt", &json!({"surface": 3, "symbol": "Mark"})).unwrap();
+    let e = s.execute("threeD.mapArt", &json!({"surface": 4, "symbol": "Mark"})).unwrap_err().to_string();
+    assert!(e.contains("`surface` must be from 1 to 3"), "{e}");
+    // The other 3D effects take no map.
     for effect in ["threeD.classicRotate", "threeD.extrude", "threeD.revolve"] {
         let (mut s, _) = setup(effect);
         for p in [json!({"surface": 1, "symbol": "Mark"}), json!({"surface": 1, "symbol": "Mark", "index": 0})] {
@@ -196,6 +203,121 @@ fn bad_surfaces_symbols_and_values_are_refused() {
         let e = s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"mapArt": [{"surface": 1, "symbol": "Mark"}]}}));
         assert!(e.is_err(), "{effect}");
     }
+}
+
+/// [`setup`] with a filled square of no stroke, with a Revolve (Classic) that has `extra` parameters.
+fn revolved(extra: Value) -> (Session, NodeId) {
+    let (mut s, id) = setup("threeD.classicRevolve");
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": extra})).unwrap();
+    (s, id)
+}
+
+#[test]
+fn a_new_map_on_revolve_is_placed_on_a_part_of_the_profile() {
+    let (mut s, id) = revolved(json!({}));
+    s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": "Mark"})).unwrap();
+    assert_eq!(params(&s, id)["mapRuns"], json!(true));
+    // A request that clears the maps first counts its surface among the same ones.
+    s.execute("threeD.mapArt", &json!({"surface": 3, "symbol": "Mark", "clearAll": true})).unwrap();
+    assert_eq!((params(&s, id)["mapRuns"].clone(), params(&s, id)["mapArt"][0]["surface"].clone()), (json!(true), json!(3)));
+}
+
+/// A first map on a side with too many parts to list is marked as around the whole side, so it stays there once the
+/// profile has fewer parts.
+#[test]
+fn a_first_map_on_a_side_that_stays_whole_is_kept_around_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":400,"height":400})).unwrap();
+    let mark = s.execute("path.create", &json!({"d":"M300 300L310 300L310 320L300 320Z"})).unwrap()["id"].clone();
+    s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [mark]})).unwrap();
+    let zigzag = (1..=300).fold("M100 0".to_string(), |d, i| format!("{d}L{} {i}", 100 + i % 2 * 10));
+    let id = NodeId(s.execute("path.create", &json!({"d": zigzag})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect":"threeD.classicRevolve","item":null,"params":{}})).unwrap();
+    for clear in [false, true] {
+        s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark", "scaleX": if clear { 50.0 } else { 100.0 }, "clearAll": clear})).unwrap();
+        assert_eq!(params(&s, id)["mapRuns"], json!(false), "clearAll {clear}");
+    }
+}
+
+#[test]
+fn map_art_reports_surface_errors_for_placement_and_still_removes_stored_maps() {
+    use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
+    use std::sync::Arc;
+    use vectorcraft_doc::NodeKind;
+
+    let (mut s, id) = revolved(json!({"angle": 1, "cap": false, "surface": "none"}));
+    // Subdivide the top edges of two nested rectangles without adding corners.
+    let mut contours = Vec::new();
+    for (near, far) in [(0.0, 4000.0), (100.0, 3900.0)] {
+        let mut anchors = vec![Anchor::corner(Point::new(near, near))];
+        for i in 1..3100 {
+            let mut anchor = Anchor::corner(Point::new(near + (far - near) * f64::from(i) / 3100.0, near));
+            anchor.kind = AnchorKind::Smooth;
+            anchors.push(anchor);
+        }
+        anchors.extend([Anchor::corner(Point::new(far, near)), Anchor::corner(Point::new(far, far)), Anchor::corner(Point::new(near, far))]);
+        contours.push(SubPath::new(anchors, true));
+    }
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Path { path, .. } = &mut node.kind else { panic!("expected a path") };
+    *path = PathData::new(contours);
+    let (before, history) = (params(&s, id), undo_len(&s));
+    let doc = &s.doc().unwrap().doc;
+    vectorcraft_effects::validate_three_d_at_in(Some(doc), doc.node(id).unwrap(), vectorcraft_effects::CLASSIC_REVOLVE, &before, (None, 0)).unwrap();
+    let err = s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark"})).unwrap_err();
+    assert!(err.to_string().contains("Revolve profile is too complex"), "{err}");
+    assert_eq!(params(&s, id), before);
+    assert_eq!(undo_len(&s), history);
+
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let maps = [map(1, 0.0, (100.0, 100.0), 0.0), map(2, 0.0, (100.0, 100.0), 0.0)];
+    node.appearance.effects[0].params["mapArt"] = json!(maps);
+    node.appearance.effects[0].params["mapRuns"] = json!(true);
+    let err = s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": null, "shade": true})).unwrap_err();
+    assert!(err.to_string().contains("Revolve profile is too complex"), "{err}");
+    assert_eq!(params(&s, id)["mapArt"], json!(maps));
+    assert_eq!(undo_len(&s), history);
+
+    s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": null})).unwrap();
+    assert_eq!(params(&s, id)["mapArt"], json!([maps[1]]));
+    assert_eq!(undo_len(&s), history + 1);
+    s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": null})).unwrap();
+    assert_eq!(params(&s, id)["mapArt"], json!([]));
+    assert_eq!(undo_len(&s), history + 2);
+}
+
+#[test]
+fn a_map_saved_around_the_whole_side_stays_there_until_it_is_split() {
+    let (mut s, id) = revolved(json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    // Edits, a copy and a graphic style keep it around the whole side, whose one surface is surface 1.
+    s.execute("threeD.mapArt", &json!({"surface": 1, "scaleX": 50.0})).unwrap();
+    s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark", "clearAll": true})).unwrap();
+    assert_eq!(params(&s, id)["mapRuns"], json!(false));
+    let e = s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": "Mark"})).unwrap_err().to_string();
+    assert!(e.contains("`surface` must be from 1 to 1"), "{e}");
+    s.execute("graphicStyle.new", &json!({"name": "Wrapped", "id": id.0})).unwrap();
+    let other = NodeId(s.execute("path.create", &json!({"d":"M0 0L50 0L50 50L0 50Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("graphicStyle.apply", &json!({"name": "Wrapped", "ids": [other.0]})).unwrap();
+    assert_eq!(params(&s, other)["mapRuns"], json!(false));
+
+    let (history, before) = (undo_len(&s), params(&s, id));
+    let r = s.execute("threeD.mapArt", &json!({"split": true, "ids": [id.0]})).unwrap();
+    assert_eq!(r["ids"], json!([id.0]));
+    assert_eq!(undo_len(&s), history + 1);
+    let split = params(&s, id);
+    // The middle of the square's outer side is the middle of the whole side, and its second part.
+    assert_eq!((split["mapRuns"].clone(), split["mapArt"][0]["surface"].clone()), (json!(true), json!(2)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(params(&s, id), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    // A side that is split already is refused, and so is one without a map.
+    let history = undo_len(&s);
+    assert!(s.execute("threeD.mapArt", &json!({"split": true, "ids": [id.0]})).unwrap_err().to_string().contains("not mapped around the whole side"));
+    let (mut plain, _) = revolved(json!({}));
+    assert!(plain.execute("threeD.mapArt", &json!({"split": true})).is_err());
+    assert_eq!(undo_len(&s), history);
 }
 
 #[test]

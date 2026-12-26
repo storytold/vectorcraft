@@ -278,11 +278,9 @@ pub(crate) fn stroke_width(face: &Facet, p: &Value) -> f64 {
 /// With `mapped`, a face that carries mapped art is a group of the face and that art, which the
 /// surface's opacity mask covers too. Shade Artwork gives the art its face's tone and highlight,
 /// and Invisible Geometry leaves the faces out: a face is then a group of its art alone. Wireframe
-/// draws no mapped art. Without `mapped`, `hide` leaves the faces out the same way, for a solid
-/// that shares Invisible Geometry with another solid's mapped art; Wireframe still draws.
+/// draws no mapped art.
 ///
-/// Returns the group, whether its faces were left out, and whether `mapped` art was left out past
-/// the limits.
+/// Returns the group, and whether `mapped` art was left out past the limits.
 pub(crate) fn surface(
     n: &Node,
     facets: &[Facet],
@@ -290,8 +288,7 @@ pub(crate) fn surface(
     (opacity, blend): (f32, BlendMode),
     p: &Value,
     mapped: Option<Mapped<'_, '_>>,
-    hide: bool,
-) -> (Node, bool, bool) {
+) -> (Node, bool) {
     let shading = classic_shading(p);
     let lights = lights(p);
     let shade = shading_color(p);
@@ -318,7 +315,7 @@ pub(crate) fn surface(
                 None => (vec![], false, true),
             }
         }
-        None => (vec![], hide && !wire, false),
+        None => (vec![], false, false),
     };
     let children = facets
         .iter()
@@ -345,7 +342,7 @@ pub(crate) fn surface(
         let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
-    (group, invisible, dropped)
+    (group, dropped)
 }
 
 /// One face of a solid in paint `paint` (opaque: [`surface`] masks a gradient's transparency),

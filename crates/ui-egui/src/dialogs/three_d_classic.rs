@@ -29,7 +29,8 @@ use egui::{Color32, Response, Sense, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_SHADE, MAX_MAPS, SurfaceMap,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAPS,
+    SIDE_STAYS_WHOLE, SurfaceKind, SurfaceMap,
 };
 
 use super::revolve::{Place, bevel_row, c3, cap_row, light_editor, parse_rgb_hex};
@@ -38,14 +39,21 @@ use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
 
 /// The field that holds the number of the surface Map Art shows.
-const MAP_SURFACE: &str = "__mapSurface";
+pub(super) const MAP_SURFACE: &str = "__mapSurface";
+/// The field Split sets to ask the dialog's pump for the split, which leaves the reason there when the side cannot be
+/// split.
+pub(super) const MAP_SPLIT: &str = "__mapSplit";
+/// The field the dialog's pump keeps: whether the one surface listed is the whole side of Revolve (Classic).
+pub(super) const MAP_WHOLE: &str = "__mapWhole";
+/// The fields a split writes: the map's X and Y rows show where its art moves to.
+pub(super) const SPLIT_KEYS: [&str; 6] = [MAP_ART, MAP_RUNS, MAP_SURFACE, MAP_SPLIT, MAP_KEYS[0], MAP_KEYS[1]];
 /// The dialog's page field and the value that shows Map Art.
 const PAGE: &str = "__page";
 const MAP_PAGE: &str = "mapArt";
 /// The field of the custom shading colour, `#rrggbb` text.
 pub(crate) const SHADING_CUSTOM: &str = "shadingCustom";
 /// Keys of the map rows; they hold no value of their own: `set_map_value` writes the number into `mapArt`.
-const MAP_KEYS: [&str; 5] = ["mapX", "mapY", "mapScaleX", "mapScaleY", "mapRotation"];
+pub(super) const MAP_KEYS: [&str; 5] = ["mapX", "mapY", "mapScaleX", "mapScaleY", "mapRotation"];
 const MAP_SYMBOL: &str = "mapSymbol";
 /// The Map Art page's rows of the shown surface's map: views of `mapArt`, never effect parameters.
 pub(super) const MAP_ROWS: [&str; 6] = [MAP_SYMBOL, MAP_KEYS[0], MAP_KEYS[1], MAP_KEYS[2], MAP_KEYS[3], MAP_KEYS[4]];
@@ -215,6 +223,12 @@ fn json_field(fields: &DialogFields, key: &str) -> Value {
     }
 }
 
+/// Whether the dialog's maps lie around the whole side of Revolve (Classic), as those of a drawing saved before the parts
+/// of its profile were numbered do.
+pub(super) fn whole_side(fields: &DialogFields) -> bool {
+    fields.bool(MAP_RUNS).is_some_and(|runs| !vectorcraft_effects::maps_runs(&json!({ MAP_ART: json_field(fields, MAP_ART), MAP_RUNS: runs })))
+}
+
 /// The surface number Map Art shows, from 1.
 fn surface_number(fields: &DialogFields) -> usize {
     fields.number(MAP_SURFACE).unwrap_or(1.0).round().max(1.0) as usize
@@ -230,11 +244,20 @@ fn has_room(maps: &[SurfaceMap], has_map: bool) -> bool {
     has_map || maps.len() < MAX_MAPS
 }
 
-/// Writes `map` as surface `surface`'s map (none clears it) into the dialog's `mapArt`.
+/// Writes `map` as surface `surface`'s map (none clears it) into the dialog's `mapArt`, and in the dialog of an effect
+/// with `mapRuns` what the maps are placed on: a first map on the whole side, listed because the profile has too many
+/// parts, stays around it when the profile gets fewer.
 fn store_map(fields: &mut DialogFields, surface: usize, map: Option<&SurfaceMap>) {
-    let raw = json!({ MAP_ART: json_field(fields, MAP_ART) });
+    let on_side = maps_of(fields).is_empty() && fields.bool(MAP_WHOLE) == Some(true);
+    let mut raw = json!({ MAP_ART: json_field(fields, MAP_ART) });
+    if let Some(runs) = fields.bool(MAP_RUNS) {
+        raw[MAP_RUNS] = json!(runs);
+    }
     let next = vectorcraft_effects::with_surface_map(&raw, surface, map);
     fields.set(MAP_ART, FieldValue::Json(next.get(MAP_ART).cloned().unwrap_or_else(|| json!([]))));
+    if let Some(runs) = next.get(MAP_RUNS).and_then(Value::as_bool) {
+        fields.set(MAP_RUNS, runs && !on_side);
+    }
 }
 
 /// A map with the defaults of a new one.
@@ -432,6 +455,7 @@ pub(crate) fn map_done_button(fields: &DialogFields) -> Option<(String, FooterBu
 /// Done's press: back to the effect's first page.
 pub(crate) fn map_done(dialog: &mut HostedParamDialog, effect: &str) {
     dialog.set_field(PAGE, FieldValue::from(if effect == CLASSIC_ROTATE { "rotation" } else { "object" }));
+    dialog.clear_field(MAP_SPLIT);
 }
 
 /// The surface laid out flat, as large as fits the row, in a light gray when the viewer sees it and a dark gray when
@@ -533,18 +557,23 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
 }
 
 /// Scale to Fit, Clear and Clear All.
-fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
+fn map_actions(flat_surface: Option<(Flat, bool)>, any_map: bool) -> Param {
     Param::custom("__mapActions", "", move |ui, fields, _| {
         let surface = surface_number(fields);
         let map = maps_of(fields).into_iter().find(|m| m.surface == surface);
         // The row's body may run more than once in a pass: it reports the presses, which apply after it.
         let (mut fit, mut clear, mut clear_all) = (false, false, false);
         let row = Row::new().show(ui, |ui, _| {
-            fit = Button::new(tl!("Scale to Fit")).enabled(has_map && flat.art.is_some()).show(ui).clicked();
-            clear = Button::new(tl!("Clear")).enabled(has_map).show(ui).clicked();
+            if let Some((flat, has_map)) = &flat_surface {
+                fit = Button::new(tl!("Scale to Fit")).enabled(*has_map && flat.art.is_some()).show(ui).clicked();
+                clear = Button::new(tl!("Clear")).enabled(*has_map).show(ui).clicked();
+            }
             clear_all = Button::new(tl!("Clear All")).enabled(any_map).show(ui).clicked();
         });
-        if let (true, Some(m), Some(art)) = (fit, map.as_ref(), flat.art) {
+        if fit
+            && let (Some(m), Some((flat, _))) = (map.as_ref(), &flat_surface)
+            && let Some(art) = flat.art
+        {
             let (scale_x, scale_y) = m.fitting_scales(art, (flat.width, flat.height)).unwrap_or((m.scale_x, m.scale_y));
             store_map(fields, surface, Some(&SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..m.clone() }));
         }
@@ -558,26 +587,67 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
     })
     .full_width()
     // The page's maps: automation sets them whole, as the rows above edit them one surface at a time.
-    .companions([MAP_ART])
+    .companions([MAP_ART, MAP_RUNS])
+}
+
+/// Why Revolve (Classic) lists its whole side as one surface: the profile has too many parts, or the maps are of a
+/// drawing saved before the parts were numbered, which Split changes.
+fn whole_side_rows(fields: &DialogFields) -> Vec<Param> {
+    let note = |text: String| Param::read_only_text("__mapWholeSide", "", text).full_width();
+    if !whole_side(fields) {
+        return vec![note(crate::i18n::message(crate::i18n::current(), SIDE_STAYS_WHOLE))];
+    }
+    let text = match fields.text(MAP_SPLIT) {
+        Some(refused) => crate::i18n::message(crate::i18n::current(), refused),
+        None => tl!(
+            "The art is mapped around the whole side. Split the side to give each part of the profile its own surface. The art can look different after the split."
+        )
+        .to_owned(),
+    };
+    let split = Param::custom(MAP_SPLIT, "", |ui, fields, _| {
+        let button = Button::new(tl!("Split into Surfaces")).show(ui);
+        if button.clicked() {
+            fields.set(MAP_SPLIT, true);
+        }
+        button.response
+    });
+    vec![note(text), split.full_width()]
 }
 
 /// Map Art: the surface (first, previous, its number, next, last, and whether the viewer sees it), the symbol mapped
 /// onto it, the surface laid out flat with the art's box to move, scale and rotate, the same values as numbers, Scale
-/// to Fit, Clear, Clear All, Shade Artwork and Invisible Geometry. The rows edit the effect's `mapArt`, `mapShade` and
-/// `mapInvisible`, which the dialog previews and applies with its other settings; the footer's Done
-/// ([`map_done_button`]) goes back to the effect's first page. The number rows list only while the shown surface has a
-/// map.
+/// to Fit, Clear, Clear All, Shade Artwork and Invisible Geometry. While Revolve (Classic) lists its whole side as one
+/// surface, a note says why, with Split where the side can be split ([`whole_side_rows`]). The rows edit the effect's
+/// `mapArt`, `mapRuns`, `mapShade` and `mapInvisible`, which the dialog previews and applies with its other settings; the
+/// footer's Done ([`map_done_button`]) goes back to the effect's first page. The number rows list only while the shown
+/// surface has a map.
 pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
     if !vectorcraft_effects::takes_map_art(effect) {
         return Vec::new();
     }
+    let maps = maps_of(fields);
+    if let Some(why) = &data.surface_error {
+        let note = crate::i18n::message(crate::i18n::current(), why);
+        let mut rows = vec![Param::read_only_text("__mapSurfaceError", "", note).full_width()];
+        if !maps.is_empty() {
+            rows.push(map_actions(None, true));
+        }
+        return rows;
+    }
     let mut rows = Vec::new();
-    let Some(listed) = data.surfaces.as_ref().filter(|s| !s.is_empty()) else { return rows };
+    let Some(listed) = data.surfaces.as_ref().filter(|s| !s.is_empty()) else {
+        if !maps.is_empty() {
+            rows.push(map_actions(None, true));
+        }
+        return rows;
+    };
     let count = listed.len();
     let current = shown_surface(fields, count);
     let Some(surface) = listed.get(current - 1) else { return rows };
     rows.push(navigator(count, listed.iter().map(|s| s.visible).collect()));
-    let maps = maps_of(fields);
+    if surface.kind == SurfaceKind::Side {
+        rows.extend(whole_side_rows(fields));
+    }
     let map = maps.iter().find(|m| m.surface == current).cloned();
     let names: Vec<String> = data.doc.as_ref().map(|d| d.listed_symbols().map(|s| s.name.clone()).collect()).unwrap_or_default();
     if has_room(&maps, map.is_some()) {
@@ -628,7 +698,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             });
         }
     }
-    rows.push(map_actions(flat, map.is_some(), !maps.is_empty()));
+    rows.push(map_actions(Some((flat, map.is_some())), !maps.is_empty()));
     rows.push(toggle_row(effect, MAP_SHADE, tl!("Shade Artwork")));
     rows.push(toggle_row(effect, MAP_INVISIBLE, tl!("Invisible Geometry")));
     rows
@@ -657,6 +727,28 @@ pub(crate) fn show_outline(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_art_offers_clear_all_when_maps_exist_without_surfaces() {
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let effect = vectorcraft_effects::CLASSIC_REVOLVE;
+        let mut data = super::super::three_d::data(&app, Some(effect), &serde_json::Map::new());
+        data.surface_error = Some("Revolve profile is too complex".into());
+        let mut fields = DialogFields::new();
+        assert_eq!(map_art_params(&data, &fields, effect).len(), 1);
+        store_map(&mut fields, 1, Some(&map(0.0)));
+        let rows = map_art_params(&data, &fields, effect);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, "__mapSurfaceError");
+        assert_eq!(rows[1].key, "__mapActions");
+
+        data.surface_error = None;
+        data.surfaces = Some(Default::default());
+        let rows = map_art_params(&data, &fields, effect);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "__mapActions");
+        assert!(map_art_params(&data, &DialogFields::new(), effect).is_empty());
+    }
 
     fn flat_symbol_picture(x: f64, y: f64) -> std::sync::Arc<egui::ColorImage> {
         use craft::ui::dialog::StackDialog as _;

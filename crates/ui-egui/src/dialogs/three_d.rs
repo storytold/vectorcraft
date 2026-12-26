@@ -6,11 +6,11 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
 use craft::ui::contract::Bind;
 use craft::ui::contract::overlay::{FloatPlace, OverlayFit, Place as OverlayPlace, ViewportShare, layer_room};
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Selection, Unit};
-use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_SHADE, MapSurface, is_classic_three_d};
+use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MapSurface, SurfaceKind, is_classic_three_d};
 use vectorcraft_engine::EngineError;
 
 use super::form::{fields_of, json_of};
@@ -74,6 +74,7 @@ pub(crate) struct Data {
     pub selected: bool,
     /// The numbered surfaces Map Art shows; set only while its page shows.
     pub surfaces: Option<Arc<Vec<MapSurface>>>,
+    pub surface_error: Option<String>,
 }
 
 fn read(data: &RwLock<Data>) -> RwLockReadGuard<'_, Data> {
@@ -94,6 +95,7 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
         revision: st.map_or(0, |s| s.revision),
         selected: st.is_some_and(|s| !s.selection.objects.is_empty()),
         surfaces: None,
+        surface_error: None,
     }
 }
 
@@ -372,24 +374,37 @@ fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static s
 
 /// The surfaces Map Art numbers, kept in the canvas cache until the document, the object or a setting that shapes the
 /// solid changes (the maps themselves do not).
-fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params: &Map<String, Value>) -> Option<Arc<Vec<MapSurface>>> {
+fn surfaces(
+    app: &mut VectorcraftApp,
+    s: &Session,
+    fields: &DialogFields,
+    request: &Value,
+    params: &Map<String, Value>,
+) -> Option<Result<Arc<Vec<MapSurface>>, String>> {
     if !vectorcraft_effects::takes_map_art(&s.effect) || fields.text("__page") != Some(MAP_ART_PAGE) {
         return None;
     }
     let st = app.session.active()?;
-    let object = *st.selection.objects.first()?;
+    let targets = app.session.effect_dialog_targets(request, s.index).ok()?;
+    let &(object, item, index) = targets.first()?;
+    let index = s.index.map(|_| index);
+    let whole_side = super::three_d_classic::whole_side(fields);
     let mut shaping = params.clone();
-    for key in [MAP_ART, MAP_SHADE, MAP_INVISIBLE] {
+    for key in [MAP_ART, MAP_RUNS, MAP_SHADE, MAP_INVISIBLE] {
         shaping.remove(key);
     }
-    let item = s.item.as_ref().and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+    if whole_side {
+        // Which surfaces Revolve (Classic) lists turns on whether it has maps around its whole side, not on what
+        // those maps are.
+        shaping.insert(MAP_ART.into(), json!([{"surface": 1, "symbol": "-"}]));
+    }
     let key = MapSurfacesKey {
         uid: st.uid,
         revision: st.revision,
         trim: vectorcraft_render::effects::stroke::trim_key(),
         object,
         item,
-        index: s.index,
+        index,
         effect: s.effect.clone(),
         params: Value::Object(shaping),
     };
@@ -400,11 +415,53 @@ fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params
     }
     let node = st.doc.node(object)?;
     let listed = vectorcraft_render::effects::stroke::with_trim_inner_lobes(key.trim & 1 != 0, || {
-        vectorcraft_effects::map_surfaces_with(Some(&st.doc), node, (item, s.index), &s.effect, &key.params)
+        vectorcraft_effects::map_surfaces_with_checked(Some(&st.doc), node, (item, index), &s.effect, &key.params)
     })?;
-    let listed = Arc::new(listed);
+    let listed = listed.map(Arc::new);
     app.canvas.map_surfaces = Some((key, listed.clone()));
     Some(listed)
+}
+
+/// The dialog's `fields` once Map Art's Split has given each part of the profile its own surface: the maps move with it,
+/// and the page shows the surface the map is on. The reason, on the page, when the side cannot be split.
+fn split_side(app: &VectorcraftApp, s: &Session, mut fields: DialogFields) -> DialogFields {
+    use super::three_d_classic::{MAP_KEYS, MAP_SPLIT, MAP_SURFACE};
+
+    let (_, request, params) = s.request(&fields);
+    let targets = match app.session.effect_dialog_targets(&request, s.index) {
+        Ok(targets) => targets,
+        Err(why) => {
+            fields.set(MAP_SPLIT, why.to_string());
+            return fields;
+        }
+    };
+    let [(object, item, index)] = targets.as_slice() else {
+        fields.set(MAP_SPLIT, "Select one object to split its side");
+        return fields;
+    };
+    let trim = vectorcraft_render::effects::stroke::trim_key();
+    let node = app.session.active().and_then(|st| st.doc.node(*object).map(|n| (&st.doc, n)));
+    let Some((doc, node)) = node else { return fields };
+    let split = vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || {
+        vectorcraft_effects::split_side_map(Some(doc), node, (*item, s.index.map(|_| *index)), &Value::Object(params))
+    });
+    match split {
+        Ok(params) => {
+            let maps = vectorcraft_effects::surface_maps(&params);
+            let surface = maps.first().map_or(1, |m| m.surface);
+            if let Some(m) = maps.first() {
+                let [x, y, ..] = MAP_KEYS;
+                fields.set(x, m.x);
+                fields.set(y, m.y);
+            }
+            fields.set(MAP_ART, FieldValue::Json(params.get(MAP_ART).cloned().unwrap_or_else(|| json!([]))));
+            fields.set(MAP_RUNS, true);
+            fields.set(MAP_SURFACE, surface as f64);
+            fields.remove(MAP_SPLIT);
+        }
+        Err(why) => fields.set(MAP_SPLIT, why),
+    }
+    fields
 }
 
 /// Refresh drop eligibility before the dialog can receive a release in this frame.
@@ -440,11 +497,33 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.three_d_dialog = Some(s);
         return;
     };
+    let fields = if current && fields.bool(super::three_d_classic::MAP_SPLIT) == Some(true) {
+        let split = split_side(app, &s, fields);
+        dialog_of(app, s.id, |d| {
+            for key in super::three_d_classic::SPLIT_KEYS {
+                match split.get(key) {
+                    Some(value) => d.set_field(key, value.clone()),
+                    None => d.clear_field(key),
+                }
+            }
+        });
+        split
+    } else {
+        fields
+    };
     let (cmd, p, params) = s.request(&fields);
     // Map Art keeps its read-only surface list current. While away, editable document data
     // such as symbol names and artwork drop ownership still belongs to the opening drawing.
     let mut fresh = if current { data(app, Some(&s.effect), &params) } else { read(&s.data).clone() };
-    fresh.surfaces = surfaces(app, &s, &fields, &params);
+    (fresh.surfaces, fresh.surface_error) = match surfaces(app, &s, &fields, &p, &params) {
+        Some(Ok(listed)) => (Some(listed), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    let whole = fresh.surfaces.as_ref().is_some_and(|listed| listed.iter().any(|surface| surface.kind == SurfaceKind::Side));
+    if fields.bool(super::three_d_classic::MAP_WHOLE).unwrap_or(false) != whole {
+        dialog_of(app, s.id, |d| d.set_field(super::three_d_classic::MAP_WHOLE, FieldValue::from(whole)));
+    }
     *s.data.write().unwrap_or_else(PoisonError::into_inner) = fresh;
     if !current {
         s.tried = None;

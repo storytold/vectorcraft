@@ -25,12 +25,15 @@ const RANGES: [(&str, f64, f64, bool); 13] = [
     ("blendSteps", 1.0, 256.0, true),
 ];
 
-const FLAGS: [&str; 5] = ["cap", "lightBehind", "preserveSpotColors", map_art::MAP_SHADE, map_art::MAP_INVISIBLE];
+const FLAGS: [&str; 6] = ["cap", "lightBehind", "preserveSpotColors", map_art::MAP_SHADE, map_art::MAP_INVISIBLE, map_art::MAP_RUNS];
 
 /// The surface Revolve (Classic)'s parameters `p` sweep: Revolve's angle, cap, offset, edge,
 /// rotation and perspective, built unshaded, since the classic surfaces light its faces. With
-/// mapped art its side is laid out for it.
+/// mapped art its side is laid out for it, part by part of the profile or as a whole
+/// ([`map_art::maps_runs`]).
 pub(crate) fn options(p: &Value) -> Revolve {
+    let mapped = !map_art::surface_maps(p).is_empty();
+    let runs = map_art::maps_runs(p);
     Revolve {
         shade: false,
         smooth_shading: false,
@@ -38,7 +41,8 @@ pub(crate) fn options(p: &Value) -> Revolve {
         light_color: [1.0; 3],
         material: vectorcraft_three_d::Material::DEFAULT,
         environment: vectorcraft_three_d::Environment::DEFAULT,
-        map_surface: !map_art::surface_maps(p).is_empty(),
+        map_surface: mapped && !runs,
+        map_runs: mapped && runs,
         ..super::revolve_options(p)
     }
 }

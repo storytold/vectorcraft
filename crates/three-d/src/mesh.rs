@@ -220,9 +220,7 @@ impl MeshedSolid {
     /// Inflate's.
     pub fn mesh_numbered(&self) -> Result<NumberedMesh, String> {
         let listed = Some(self.surface.numbered.as_slice()).filter(|s| !s.is_empty());
-        let (mesh, on) = mesh_listed(self.faces.as_ref().map_err(String::clone)?, listed)?;
-        let numbered = |(entry, points): (usize, [Point; 3])| Some((*self.surface.surfaces.get(entry)?, points));
-        Ok((mesh, on.into_iter().map(|at| at.and_then(numbered)).collect()))
+        numbered_mesh(self.faces.as_ref().map_err(String::clone)?, listed, &self.surface.surfaces)
     }
 
     /// The projection the solid's facets are drawn with, which takes its mesh's points to the page;
@@ -273,9 +271,28 @@ pub fn revolve_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Revo
 /// contour other than the one that carries the graphics. Only a sweep with
 /// [`Revolve::map_surface`] lays out its side; without it every entry is `None`.
 pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<SurfaceMesh, String> {
-    let (mut faces, mut surface) = (vec![], vec![]);
+    let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
     crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface)?;
-    mesh_on(&faces, Some(&surface))
+    mesh_on(&faces, Some(&surface.side))
+}
+
+/// [`revolve_mesh`], with the numbered run of the profile each triangle of the side lies on and where
+/// its corners lie on that run laid out flat ([`crate::revolve_surfaces`]), as the effect places a
+/// symbol mapped onto it: one entry for each triangle, in order, `None` for a triangle of an end cap
+/// or of a cut face. Only a sweep with [`Revolve::map_runs`] numbers its side; without it every entry
+/// is `None`.
+pub fn revolve_mesh_numbered(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<NumberedMesh, String> {
+    let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
+    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface)?;
+    numbered_mesh(&faces, Some(&surface.numbered), &surface.surfaces)
+}
+
+/// `faces` as a mesh, with the surface of each triangle: `listed` as [`mesh_listed`] takes it, and
+/// `surfaces` the surface each of its entries lies on.
+fn numbered_mesh(faces: &[Face3], listed: Option<&[(usize, [Point; 4])]>, surfaces: &[usize]) -> Result<NumberedMesh, String> {
+    let (mesh, on) = mesh_listed(faces, listed)?;
+    let numbered = |(entry, points): (usize, [Point; 3])| Some((*surfaces.get(entry)?, points));
+    Ok((mesh, on.into_iter().map(|at| at.and_then(numbered)).collect()))
 }
 
 /// A mesh with, for each of its triangles, the surface point of each corner, or `None`
@@ -283,7 +300,7 @@ pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, optio
 pub type SurfaceMesh = (Mesh, Vec<Option<[Point; 3]>>);
 
 /// A mesh with, for each of its triangles, the numbered surface it lies on and the point of that
-/// surface at each corner, or `None` ([`MeshedSolid::mesh_numbered`]).
+/// surface at each corner, or `None` ([`MeshedSolid::mesh_numbered`], [`revolve_mesh_numbered`]).
 pub type NumberedMesh = (Mesh, Vec<Option<(usize, [Point; 3])>>);
 
 /// The area-weighted normal of `contours` (Newell's method).
