@@ -38,6 +38,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 mod masks;
+mod placed_rasters;
 mod report;
 mod shadow_cache;
 mod spots;
@@ -701,7 +702,7 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 /// after such Transform effects makes its image of what they place. An empty group when `n`
 /// holds only guides and template layers, which no image shows. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
-fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
+fn rasterize_effect_image(d: &mut Document, n: &Node, mut report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
     if draws_view_items_alone(d, &whole) {
         return Some(Node::group(d.alloc_id(), vec![]));
@@ -716,9 +717,14 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     });
     // The process-color fallback stays RGB, as the object keeps its own opacity mask and the
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
-    let mut image = match rasterize_in_spots(d, &whole, &p, report.as_deref().map(|r| &r.spot_plates)) {
-        Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false, false).ok()?.into_node(d),
+    let make = |d: &mut Document, plates: Option<&BTreeSet<String>>| match rasterize_in_spots(d, &whole, &p, plates) {
+        Some(image) => Some(image),
+        None => Some(super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false, false).ok()?.into_node(d)),
+    };
+    let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
+    let mut image = match (report.as_deref_mut(), key) {
+        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
+        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
     };
     let image = match maps.as_deref() {
         None => image,
@@ -742,6 +748,27 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     if let Some(report) = report {
         report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
         report.keep_resolution(&image);
+    }
+    Some(image)
+}
+
+/// The image that `make` gives of the art of `key`, before it is placed, or a copy with an id of its own
+/// of the one `report` keeps of the same art. An image that a warning counts is not kept.
+fn shared_raster(
+    d: &mut Document,
+    report: &mut FlattenReport,
+    key: placed_rasters::Key,
+    make: impl FnOnce(&mut Document, Option<&BTreeSet<String>>) -> Option<Node>,
+) -> Option<Node> {
+    if let Some(image) = report.placed_rasters.get(&key) {
+        return Some(d.reid(image));
+    }
+    let warnings = || (vectorcraft_render::decode_failures(), vectorcraft_render::rasterize_band_fallbacks(), uncut_strokes());
+    let before = warnings();
+    let (image, lobes) = effects::stroke::with_lobe_fallback(|| make(d, Some(&report.spot_plates)));
+    let image = image?;
+    if !lobes && before == warnings() {
+        report.placed_rasters.keep(key, image.clone());
     }
     Some(image)
 }
@@ -1588,6 +1615,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = effects::before_raster(|| staged_document(doc, report));
+    report.placed_rasters.clear();
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document_before_raster(doc, move |n| imaged(n, which));
