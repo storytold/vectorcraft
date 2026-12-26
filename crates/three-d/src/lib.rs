@@ -1202,6 +1202,76 @@ struct Swept {
     segments: Vec<usize>,
 }
 
+impl Swept {
+    /// Add point `p`, counted in `count`. More than `limit` points is an error.
+    fn point(&mut self, p: Point, (count, limit): (&mut usize, usize)) -> Result<(), String> {
+        self.points.push(p);
+        *count += 1;
+        if *count > limit { Err(TOO_COMPLEX_PROFILE.into()) } else { Ok(()) }
+    }
+
+    /// Add the edge from the last point to `end`, sampled from `segment`, and whether it walls a
+    /// hole. Its end is counted as [`Swept::point`] counts it.
+    fn edge(&mut self, (end, hole): (Point, bool), tangents: [Vec2; 2], segment: usize, counted: (&mut usize, usize)) -> Result<(), String> {
+        self.tangents.push(tangents);
+        self.holes.push(hole);
+        self.walled.push(self.points.last().filter(|_| hole).map_or(0.0, |from| from.distance(end)));
+        self.segments.push(segment);
+        self.point(end, counted)
+    }
+
+    /// Add the edge from `a` to `b` in `parts`. With `smooth`, the tangent where two parts meet is
+    /// between the edge's own `tangents`, by the share of its length.
+    fn edge_in_parts(
+        &mut self,
+        [a, b]: [Point; 2],
+        parts: &[(Point, bool)],
+        tangents: [Vec2; 2],
+        smooth: bool,
+        segment: usize,
+        (count, limit): (&mut usize, usize),
+    ) -> Result<(), String> {
+        let [mut from, last] = tangents;
+        for &(end, hole) in parts {
+            let to = if smooth && end != b {
+                let share = a.distance(end) / a.distance(b);
+                tangents[0] + (last - tangents[0]) * share
+            } else {
+                last
+            };
+            self.edge((end, hole), [from, to], segment, (&mut *count, limit))?;
+            from = to;
+        }
+        Ok(())
+    }
+}
+
+/// The rings that close the first and last points of an open `profile` swept about `axis`, with
+/// caps on: none for an end on the axis, or when the two ends meet.
+fn cap_rings(
+    profile: &[Point],
+    closed: bool,
+    axis: f64,
+    bounds: Rect,
+    o: Revolve,
+    steps: usize,
+    curve_budget: &mut usize,
+) -> Result<[Option<caps::Ring>; 2], String> {
+    let mut rings = [None, None];
+    if o.cap_ends
+        && !closed
+        && let [first, .., last] = profile
+        && first.distance(*last) > 1e-10
+    {
+        for (ring, end) in rings.iter_mut().zip([first, last]) {
+            if (end.x - axis).abs() > 1e-10 {
+                *ring = Some(caps::Ring::new(*end, bounds, o, steps, curve_budget)?);
+            }
+        }
+    }
+    Ok(rings)
+}
+
 /// Where a sweep places a profile: about the axis at `axis` and the middle height `center_y`,
 /// turned through `sweep` radians in `steps` steps, with the sanitized options `o`.
 struct Sweeping {
@@ -1705,18 +1775,12 @@ fn revolve_sweep(
         let (mut drawn, mut kept) = (Swept::default(), Swept::default());
         if let Some(first) = sp.anchors.first() {
             if draw {
-                drawn.points.push(first.p);
-                count += 1;
-                if count > point_limit {
-                    return Err(TOO_COMPLEX_PROFILE.into());
-                }
+                drawn.point(first.p, (&mut count, point_limit))?;
             }
-            if mesh.is_some() {
-                kept.points.push(first.p);
-                kept_count += 1;
-                if kept_count > kept_point_limit {
-                    lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
-                }
+            if mesh.is_some()
+                && let Err(e) = kept.point(first.p, (&mut kept_count, kept_point_limit))
+            {
+                lose_mesh(draw, &mut mesh, &mut lost, e)?;
             }
         }
         let segments = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
@@ -1752,64 +1816,22 @@ fn revolve_sweep(
                 if draw {
                     let a = drawn.points.last().copied().unwrap_or(b);
                     let parts = drawn_search.as_mut().map(|search| search.parts(contour, a, b)).transpose()?;
-                    let (mut from, mut ta) = (a, ends[0]);
-                    for &(end, hole) in parts.as_deref().unwrap_or(&[(b, false)]) {
-                        let tb = if smooth && end != b {
-                            let share = a.distance(end) / a.distance(b);
-                            ends[0] + (ends[1] - ends[0]) * share
-                        } else {
-                            ends[1]
-                        };
-                        drawn.tangents.push([ta, tb]);
-                        drawn.holes.push(hole);
-                        drawn.walled.push(if hole { from.distance(end) } else { 0.0 });
-                        drawn.segments.push(i);
-                        drawn.points.push(end);
-                        count += 1;
-                        if count > point_limit {
-                            return Err(TOO_COMPLEX_PROFILE.into());
-                        }
-                        (from, ta) = (end, tb);
-                    }
+                    drawn.edge_in_parts([a, b], parts.as_deref().unwrap_or(&[(b, false)]), ends, smooth, i, (&mut count, point_limit))?;
                 }
                 let Some(search) = search.as_mut().filter(|_| mesh.is_some()) else { continue };
                 let a = kept.points.last().copied().unwrap_or(b);
-                let parts = match search.parts(contour, a, b) {
-                    Ok(parts) => parts,
-                    Err(e) => {
-                        lose_mesh(draw, &mut mesh, &mut lost, e)?;
-                        continue;
-                    }
-                };
-                for (end, hole) in parts {
-                    let length = kept.points.last().map_or(0.0, |from| from.distance(end));
-                    kept.tangents.push(ends);
-                    kept.holes.push(hole);
-                    kept.walled.push(if hole { length } else { 0.0 });
-                    kept.segments.push(i);
-                    kept.points.push(end);
-                    kept_count += 1;
-                    if kept_count > kept_point_limit {
-                        lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
-                        break;
-                    }
+                let added = search
+                    .parts(contour, a, b)
+                    .and_then(|parts| parts.into_iter().try_for_each(|part| kept.edge(part, ends, i, (&mut kept_count, kept_point_limit))));
+                if let Err(e) = added {
+                    lose_mesh(draw, &mut mesh, &mut lost, e)?;
                 }
             }
         }
         // The two profiles start and end at the same points: the parts of the last edge end where
         // it does.
         let profile = if draw { &drawn.points } else { &kept.points };
-        let ends = o.cap_ends && !sp.closed && profile.len() >= 2 && profile.first().zip(profile.last()).is_some_and(|(a, b)| a.distance(*b) > 1e-10);
-        let mut rings = [None, None];
-        if ends {
-            for (ring, end) in rings.iter_mut().zip([profile.first(), profile.last()]) {
-                if let Some(end) = end
-                    && (end.x - axis).abs() > 1e-10
-                {
-                    *ring = Some(caps::Ring::new(*end, bounds, o, steps, &mut curve_budget)?);
-                }
-            }
-        }
+        let rings = cap_rings(profile, sp.closed, axis, bounds, o, steps, &mut curve_budget)?;
         // Which way a profile runs round the region it sweeps (closed against the axis at its ends
         // when it is open), so the faces' normals point out of the solid. A closed contour that does
         // not touch the axis has its side cut opposite the middle of its outer side; an anchor goes
