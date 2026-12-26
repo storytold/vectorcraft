@@ -29,6 +29,7 @@ mod mesh;
 mod obj;
 mod paint;
 mod palette;
+pub(crate) mod plates;
 mod read;
 mod style;
 
@@ -90,7 +91,9 @@ pub use read::{
     Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
-pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane};
+pub(crate) use read::{
+    default_black, free_swatch_name, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane,
+};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;

@@ -129,8 +129,9 @@ impl NameEncoding {
     }
 }
 
-/// A name's hash, for counting the names past the notes and for [`short_swatch_name`].
-fn hash(name: &str) -> u64 {
+/// A name's hash, for counting the names past the notes and for shortened names
+/// ([`short_swatch_name`], [`super::plates::numbered`]).
+pub(super) fn hash(name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut h);
