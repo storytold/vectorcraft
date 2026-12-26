@@ -95,6 +95,9 @@ pub struct PlacedPlates {
     /// A number for each file placed in the document that was not read in full
     /// ([`vectorcraft_doc::placed_document::PlacedSwatches::unread`]).
     pub unread: Vec<u64>,
+    /// A number for each file that was read, those placed in other files included
+    /// ([`vectorcraft_doc::placed_document::PlacedSwatches::read`]).
+    pub read: Vec<u64>,
     reads: u64,
     sources: PlacedSources,
 }
@@ -102,7 +105,7 @@ pub struct PlacedPlates {
 impl PlacedPlates {
     /// The document's own plates, with no placed file looked in.
     fn own(doc: &Document, complete: bool, reads: u64) -> Self {
-        Self { plates: plates(doc), complete, unread: Vec::new(), reads, sources: PlacedSources::default() }
+        Self { plates: plates(doc), complete, unread: Vec::new(), read: Vec::new(), reads, sources: PlacedSources::default() }
     }
 
     /// Whether every preview-only source had its full bytes available at the end of the scan.
@@ -147,7 +150,7 @@ pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
         joined.swatches.extend(found.swatches);
         plates(&joined)
     };
-    PlacedPlates { plates, complete: found.complete, unread: found.unread, reads, sources: found.sources }
+    PlacedPlates { plates, complete: found.complete, unread: found.unread, read: found.read, reads, sources: found.sources }
 }
 
 /// Read the `files` placed in `doc` that [`PlacedPlates::unread`] names, with the files placed in them.

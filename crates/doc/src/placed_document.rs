@@ -1600,6 +1600,9 @@ pub struct PlacedSwatches {
     /// placed in it. Another file, or one linked by other paths, has another number. Empty when the art
     /// was not looked through.
     pub unread: Vec<u64>,
+    /// A number for each file whose swatches count here, those placed in other files included. It stays
+    /// the same from scan to scan.
+    pub read: Vec<u64>,
     pub sources: PlacedSources,
 }
 
@@ -2123,6 +2126,7 @@ impl Document {
                 found.unread.push(id);
             }
             if shows {
+                found.read.extend(scan.files.iter().filter(|file| file.swatches.is_some()).map(|file| file.at));
                 found.swatches.extend(scan.files.iter().flat_map(FileInks::inks).filter(|w| names.insert(w.name.clone())).cloned());
             }
         }
@@ -3175,6 +3179,8 @@ mod tests {
         let found = host.placed_swatches(PlacedFiles::Every);
         assert_eq!(found.swatches, [ink("Shared", 0.25, false), ink("Second", 0.25, true)]);
         assert!(!found.complete);
+        let (unread, read) = (found.unread, found.read);
+        assert_eq!((unread.len(), read.len()), (1, 2), "the outer file and the second one were read");
 
         let child = blob(child_key);
         prime(&placed(child_key), child.bytes.clone(), (inks_file(vec![ink("Child", 0.5, true)]), Node::group(NodeId(61), vec![]), frame));
@@ -3188,6 +3194,8 @@ mod tests {
         let found = host.placed_swatches(PlacedFiles::Held);
         assert_eq!(found.swatches, want);
         assert!(!found.complete);
+        assert_eq!((found.unread, found.read.len()), (unread, 4), "the first file and its child were read too");
+        assert!(read.iter().all(|file| found.read.contains(file)), "the files read before keep their numbers");
 
         let key = (outer_key.to_owned(), false);
         let kept = scans().get(&key).cloned().unwrap();

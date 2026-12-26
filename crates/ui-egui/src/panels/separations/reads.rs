@@ -87,6 +87,11 @@ impl PlateReads {
                     let unread: HashSet<_> = catalog.unread.iter().collect();
                     last.catalog.unread.iter().any(|file| !unread.contains(file))
                 })
+                // A file placed in another can be read while one beside it stays missing.
+                || (last.catalog.read != catalog.read && {
+                    let read: HashSet<_> = last.catalog.read.iter().collect();
+                    catalog.read.iter().any(|file| !read.contains(file))
+                })
                 || last.catalog.read_state().1.into_iter().zip(catalog.read_state().1).any(|(before, after)| !before && after)
         } else {
             false

@@ -220,6 +220,24 @@ fn lookup_counts_spot_changes_when_collect_counted_no_redraw() {
     assert_eq!(reads.redraws, 2);
 }
 
+/// A command can read a file placed in a placed file while another one there stays missing. The outer file
+/// is then still unread and no plate is new, but the art changes. Letting go of a file redraws nothing.
+#[test]
+fn lookup_counts_a_nested_file_that_a_command_read() {
+    let catalog = |read: &[u64]| {
+        let mut plates = proof::placed_plates(&Document::new(100.0, 50.0), proof::PlacedFiles::Held);
+        plates.unread.push(10);
+        plates.read.extend(read);
+        Rc::new(plates)
+    };
+    let mut reads = PlateReads::default();
+    assert!(!reads.count_newly_read(1, 1, &catalog(&[10]), false));
+    assert!(reads.count_newly_read(1, 1, &catalog(&[10, 11]), false), "the nested file was read");
+    assert!(!reads.count_newly_read(1, 1, &catalog(&[10, 11]), false), "the same files");
+    assert!(!reads.count_newly_read(1, 1, &catalog(&[10]), false), "a file was let go");
+    assert_eq!(reads.redraws, 1);
+}
+
 /// A plate's command from the panel reads no file: the plates it lists are those of the files read
 /// already. An ink found after a plate was hidden is hidden too, until every plate is shown again.
 #[test]
