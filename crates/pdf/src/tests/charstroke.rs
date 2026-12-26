@@ -93,7 +93,7 @@ fn tiny_stretched_type_keeps_a_far_tiling_pattern_on_its_stroke() {
 #[test]
 fn tiny_stretched_type_keeps_a_pattern_stroke_written_as_tiles() {
     // The same dots from a tile 6e9 units wide, which no whole period brings within the limits.
-    let unit = 1e9;
+    let unit = 1e9_f64;
     let mut d = stretched_o(0.014, Some(Affine::scale(unit.recip())));
     let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     let dot = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 3.0 * unit, 3.0 * unit)), black);
