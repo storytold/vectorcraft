@@ -186,6 +186,7 @@ impl VectorcraftApp {
                 symbol_instances: None,
                 plugin_keys: Default::default(),
                 font_keys: Default::default(),
+                stand_in_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 tool_hover: Default::default(),

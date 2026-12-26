@@ -129,7 +129,7 @@ pub fn expand_live(n: &Node) -> Vec<Node> {
 fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u64, Vec<Weak<ReadDocument>>, Option<Walked>) {
     let mut h = DefaultHasher::new();
     let mut shown = Shown::default();
-    hash_resources(symbols, n, &mut shown, &mut h);
+    hash_resources(symbols, [n], &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
     (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
@@ -185,25 +185,26 @@ struct Shown {
     reads: Vec<Weak<ReadDocument>>,
 }
 
-/// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
+/// Hash into `h` what the evaluation of `art` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
 /// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
 /// of the art of each symbol that an instance or an inline graphic of type shows with its 9-slice
 /// guides and natural size, and the address of the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
 /// the file is read), the mounted reads of its nested files, its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
-/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
-/// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
-/// and each shared symbol art once ([`first_seen`]). Placement metadata is hashed for each symbol
-/// reference. `shown` records the type, placed files, reads,
-/// such images and plug-in effects found, counting a placed file as one that can hold plug-in
-/// effects. Symbols are found by name in `symbols`.
-fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
+/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). The work list starts
+/// with the nodes in `art` and grows with the opacity-mask, pattern and symbol art they show. Each
+/// pattern and each shared symbol art is walked once ([`first_seen`]). Placement metadata is hashed
+/// for each symbol reference. `shown` records the type, placed files, reads, such images and plug-in
+/// effects found, counting a placed file as one that can hold plug-in effects. Symbols are found by
+/// name in `symbols`. Placed files are read again when the active color settings require it, then
+/// their resources are mounted together ([`hash_placed_files`]).
+fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
-    let mut todo = vec![];
-    let mut next = Some(n);
-    while let Some(art) = next {
-        art.walk(&mut |c| {
+    let mut todo: Vec<_> = art.into_iter().collect();
+    let mut files = vec![];
+    while let Some(node) = todo.pop() {
+        node.walk(&mut |c| {
             shown.plugins |= crate::effects::has_plugin_effect(c);
             let runs = match &c.kind {
                 NodeKind::Text(t) => t.runs.as_slice(),
@@ -234,24 +235,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 }
             }
             match &c.kind {
-                NodeKind::PlacedDocument(p) => {
-                    let (read, scoped_brushes) = p.art_read(Some(doc));
-                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
-                    // The art is the crossed box instead in some Outline frames.
-                    vectorcraft_doc::placed_document::crossed().hash(h);
-                    shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    let mounted = symbols.placed_resources();
-                    let effective = mounted.as_deref().unwrap_or(doc);
-                    for (key, read) in effective.nested_resource_reads(&p.key) {
-                        key.hash(h);
-                        read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
-                        shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    }
-                    // Its art, which is not walked, can hold type and plug-in effects.
-                    shown.text = true;
-                    shown.plugins = true;
-                    shown.placed = true;
-                }
+                NodeKind::PlacedDocument(p) => files.push(&**p),
                 NodeKind::Text(_) => shown.text = true,
                 // The address of the pixels the document holds for the image, which Update Link
                 // replaces under the same key ([`DocInputs`] holds them weakly).
@@ -265,7 +249,61 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 todo.push(&m.art);
             }
         });
-        next = todo.pop();
+    }
+    hash_placed_files(symbols, &files, shown, h);
+}
+
+/// Hash the reads of the placed `files` for [`hash_resources`]. All of them are read again where the
+/// color settings need it before their resources are mounted, so that they are mounted once.
+fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDocument], shown: &mut Shown, h: &mut DefaultHasher) {
+    if files.is_empty() {
+        return;
+    }
+    let doc = symbols.document();
+    for p in files {
+        // A prepared document draws the reads it holds.
+        if !doc.prepared_placement(&p.key) {
+            vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
+        }
+    }
+    // The art is the crossed box instead in some Outline frames.
+    vectorcraft_doc::placed_document::crossed().hash(h);
+    let mounted = symbols.placed_resources();
+    let effective = mounted.as_deref().unwrap_or(doc);
+    for p in files {
+        let (read, scoped_brushes) = p.art_read(Some(doc));
+        read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
+        shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        for (key, read) in effective.nested_resource_reads(&p.key) {
+            key.hash(h);
+            read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+            shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        }
+    }
+    // Their art, which is not walked, can hold type and plug-in effects.
+    shown.text = true;
+    shown.plugins = true;
+    shown.placed = true;
+}
+
+/// Mount the resources for art that shows a placed document, refreshing placed-file reads for the
+/// active color settings when requested.
+pub(crate) fn placed_resources_for_art(symbols: &SymbolBoxes, a: &Node, refresh: bool) -> Option<Arc<vectorcraft_doc::Document>> {
+    if !symbols.document().images.is_empty() && crate::placed_document::shows_placed_document(symbols, a) {
+        if refresh {
+            refresh_placed_files(symbols, [a]);
+        }
+        symbols.placed_resources()
+    } else {
+        None
+    }
+}
+
+/// Refresh the placed files shown by `art` for the active color settings before mounting their
+/// resources once.
+pub(crate) fn refresh_placed_files<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>) {
+    if !vectorcraft_doc::placed_document::crossed() {
+        hash_resources(symbols, art, &mut Shown::default(), &mut DefaultHasher::new());
     }
 }
 
@@ -554,7 +592,7 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
-        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed = placed_resources_for_art(symbols, a, resources.is_none());
         let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
         let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {

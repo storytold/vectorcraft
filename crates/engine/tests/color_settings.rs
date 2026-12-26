@@ -5149,6 +5149,156 @@ fn a_placed_document_reads_linked_inks_through_the_document_it_is_placed_in() {
     }
 }
 
+/// Saves a document that links to the image file `path` in `dir`, in its middle → the document's path.
+#[allow(clippy::unwrap_used, reason = "a test helper: a path that is not text fails the test")]
+fn linking_card(dir: &std::path::Path, path: &str) -> String {
+    let card = dir.join("card.vectorcraft").to_str().unwrap().to_string();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path, "at": [200, 150]}));
+    exec(&mut s, "file.saveAs", json!({"path": card}));
+    card
+}
+
+/// Places the document `card` linked, in the middle of the document in front → its id.
+#[allow(clippy::unwrap_used, reason = "a test helper: a reply without the placed object fails the test")]
+fn place_card(s: &mut Session, card: &str) -> u64 {
+    let r = exec(s, "file.place", json!({"path": card, "at": [200, 150]}));
+    assert_eq!(r["linked"], true, "{r}");
+    r["ids"][0].as_u64().unwrap()
+}
+
+/// The color `r` draws in the middle of the document in front in `s`, on white, in the document's own
+/// color settings.
+#[allow(clippy::unwrap_used, reason = "a test helper: a session without a document fails the test")]
+fn shown_in_the_middle(r: &mut Renderer, s: &Session) -> [i32; 3] {
+    let d = &s.doc().unwrap().doc;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let shown = vectorcraft_engine::cmd::colormgmt::doc_cms(d);
+    let px = cms::with_active(shown, || r.render(d, 400, 300, Affine::IDENTITY, &opts).pixels);
+    let at = (150 * 400 + 200) * 4;
+    [px[at], px[at + 1], px[at + 2]].map(i32::from)
+}
+
+/// `color`, half transparent ([`see_through_magenta`]), on white.
+fn on_white(color: [u8; 3]) -> [i32; 3] {
+    color.map(|v| (i32::from(v) * 128 + 255 * 127) / 255)
+}
+
+/// A placed document shows the inks of the file it links to in the colors of the color settings, also
+/// after they change and after the document is assigned a profile: on its own, with an effect that draws
+/// its art moved, and in a blend.
+#[test]
+fn a_placed_document_shows_linked_inks_in_the_color_settings_after_they_change() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("placed-follows");
+    let path = see_through_magenta(&dir);
+    let working = on_white(working_magenta(&path));
+    let uncalibrated = on_white(UNCALIBRATED_MAGENTA);
+    assert!(!near_rgb(working, uncalibrated), "the color settings show other colors");
+    let card = linking_card(&dir, &path);
+    let changes = [
+        ("edit.colorSettings", cms::DEVICE_CMYK, uncalibrated),
+        ("edit.colorSettings", cms::GENERIC_CMYK, working),
+        ("edit.assignProfile", cms::DEVICE_CMYK, uncalibrated),
+    ];
+    for drawn in ["on its own", "with an effect", "in a blend"] {
+        exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+        let mut s = session();
+        let id = place_card(&mut s, &card);
+        match drawn {
+            "with an effect" => {
+                exec(&mut s, "effect.apply", json!({"ids": [id], "effect": "distort.transform", "params": {"moveH": 5}}));
+            }
+            "in a blend" => {
+                let other = place_card(&mut s, &card);
+                exec(&mut s, "object.move", json!({"ids": [other], "dx": 0, "dy": 100}));
+                exec(&mut s, "object.blend.make", json!({"ids": [id, other], "steps": 1}));
+            }
+            _ => {}
+        }
+        let mut r = Renderer::new();
+        let shown = shown_in_the_middle(&mut r, &s);
+        assert!(near_rgb(shown, working), "{drawn}, as placed: {shown:?}, not {working:?}");
+        for (command, cmyk, want) in changes {
+            exec(&mut s, command, json!({"cmyk": cmyk}));
+            for (renderer, shown) in [("the same", shown_in_the_middle(&mut r, &s)), ("a new", shown_in_the_middle(&mut Renderer::new(), &s))] {
+                assert!(near_rgb(shown, want), "{drawn}, {renderer} renderer after {command} {cmyk}: {shown:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// When the image that a placed document links to can't be read any more, new color settings leave the
+/// placed document as it was drawn, in place of the small preview stored for the image. Once the image is
+/// back and has been read in other settings, the settings it was gone for show its inks in their colors.
+#[test]
+fn a_placed_document_keeps_its_art_while_the_file_it_links_to_is_gone() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("placed-link-gone");
+    let path = see_through_magenta(&dir);
+    let working = on_white(working_magenta(&path));
+    // The preview that the card stores has other colors than the settings it is placed in.
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    let card = linking_card(&dir, &path);
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let mut s = session();
+    place_card(&mut s, &card);
+    let mut r = Renderer::new();
+    let shown = shown_in_the_middle(&mut r, &s);
+    assert!(near_rgb(shown, working), "as placed: {shown:?}, not {working:?}");
+
+    let away = dir.join("away.tif");
+    std::fs::rename(&path, &away).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    let shown = shown_in_the_middle(&mut r, &s);
+    assert!(near_rgb(shown, working), "without the image: {shown:?}, not {working:?}");
+
+    std::fs::rename(&away, &path).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::FOGRA51_CMYK}));
+    shown_in_the_middle(&mut r, &s);
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    let (shown, uncalibrated) = (shown_in_the_middle(&mut r, &s), on_white(UNCALIBRATED_MAGENTA));
+    assert!(near_rgb(shown, uncalibrated), "with the image back: {shown:?}, not {uncalibrated:?}");
+}
+
+/// Two open documents with different CMYK profiles that place the same file each show its inks in their
+/// own colors, whichever is placed and drawn first, and so do their stored previews of it.
+#[test]
+fn documents_with_different_profiles_show_one_placed_file_each_in_its_own_colors() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("placed-in-two");
+    let path = see_through_magenta(&dir);
+    let working = working_magenta(&path);
+    let card = linking_card(&dir, &path);
+    let colors = |cmyk: Option<&str>| if cmyk.is_some() { UNCALIBRATED_MAGENTA } else { working };
+    for (first, second) in OWN_AND_FRONT {
+        let open = [first, second].map(|cmyk| {
+            let mut s = session_through(cmyk);
+            place_card(&mut s, &card);
+            (s, colors(cmyk))
+        });
+        for (s, color) in &open {
+            let images: Vec<_> = s.doc().unwrap().doc.images.values().collect();
+            assert_eq!(images.len(), 1, "one stored file");
+            let preview = images[0].proxy.as_ref().unwrap();
+            let preview = image::load_from_memory(preview).unwrap().to_rgba8();
+            let middle = preview.get_pixel(preview.width() / 2, preview.height() / 2).0;
+            let (got, want) = ([middle[0], middle[1], middle[2]].map(i32::from), color.map(i32::from));
+            assert!(near_rgb(got, want), "first: {first:?}, the preview: {got:?}, not {want:?}");
+        }
+        let mut r = Renderer::new();
+        for round in 0..2 {
+            for (s, color) in &open {
+                let (shown, want) = (shown_in_the_middle(&mut r, s), on_white(*color));
+                assert!(near_rgb(shown, want), "first: {first:?}, round {round}: {shown:?}, not {want:?}");
+            }
+        }
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.

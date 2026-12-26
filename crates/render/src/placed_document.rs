@@ -70,7 +70,8 @@ type Images = (bool, bool, bool);
 /// ([`crate::effects::plugin_revision`]) when the file draws a plug-in effect, and the fonts and
 /// hyphenation exceptions ([`vectorcraft_text::shared_layout_inputs`], which leaves out the
 /// composite fonts lent on the thread drawing the frame: the file's own are lent while it draws)
-/// when it draws type ([`reads_outside`]), and the stroke trimming key. All are taken
+/// when it draws type ([`reads_outside`]), the stroke trimming key, and whether the files linked
+/// to it were found ([`vectorcraft_doc::placed_document::stand_ins_revision`]). All are taken
 /// before the art is drawn. A bitmap whose inputs have changed since, also while it was drawn,
 /// is made again, and shown until the new one is ready. A bitmap scaled from the file's saved
 /// preview reads none of these and counts as up to date. It records whether it stands in for a
@@ -82,19 +83,27 @@ struct Inputs {
     /// The stroke trimming key ([`crate::effects::stroke::trim_key`]) for a
     /// bitmap drawn from its file.
     trim: Option<u64>,
+    /// The revision of the art that stands in while a linked file is gone, for a bitmap drawn from
+    /// its file.
+    stand_ins: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
 }
 
 impl Inputs {
-    /// Are these the plug-in revision, the layout inputs and the stroke trimming key now, where
-    /// the art read them?
+    /// Are these the plug-in revision, the layout inputs, the stroke trimming key and the
+    /// stand-in revision now, where the art read them?
     fn current(self) -> bool {
         self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
             && self.fonts.is_none_or(|g| g == vectorcraft_text::shared_layout_inputs())
             && self.trim.is_none_or(|g| g == trim_key())
+            && self.stand_ins.is_none_or(|g| g == vectorcraft_doc::placed_document::stand_ins_revision())
     }
 }
+
+/// The plug-in revision, layout inputs, stroke trimming key and stand-in revision at one time
+/// ([`Inputs`]).
+type InputsNow = (u64, u64, u64, u64);
 
 struct Bitmap {
     pm: Arc<Pixmap>,
@@ -301,16 +310,17 @@ impl Bitmaps {
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
-    /// records the plug-in revision, layout inputs and stroke trimming key read before the
-    /// attempt where it recorded them before, so changes during the attempt still make it out of
-    /// date. Return its updated inputs, or `None` when there is no such bitmap, or it was itself
+    /// records the plug-in revision, layout inputs, stroke trimming key and stand-in revision read
+    /// before the attempt where it recorded them before, so changes during the attempt still make
+    /// it out of date. Return its updated inputs, or `None` when there is no such bitmap, or it was itself
     /// scaled from the preview.
-    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim): (u64, u64, u64)) -> Option<Inputs> {
+    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim, stand_ins): InputsNow) -> Option<Inputs> {
         let b = self.map.get_mut(k).filter(|b| !b.inputs.unread)?;
         self.clock += 1;
         b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
         b.inputs.trim = b.inputs.trim.map(|_| trim);
+        b.inputs.stand_ins = b.inputs.stand_ins.map(|_| stand_ins);
         b.used = self.clock;
         Some(b.inputs)
     }
@@ -543,6 +553,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         true => (vectorcraft_doc::placed_document::full_bytes(object, blob), true),
         false => (Some(blob.bytes.clone()), true),
     };
+    let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let read = full.and_then(|bytes| vectorcraft_doc::placed_document::read(object, &bytes));
     let Some(e) = read else {
         return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
@@ -561,7 +572,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, stand_ins, unread: false }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -594,7 +605,8 @@ fn run(r: &mut Renderer, mut job: Job) {
     let trim = job.key.4;
     let mut body = || {
         for attempt in 0..4 {
-            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key());
+            let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
             let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before));
             let inputs = match (bitmap, kept) {
@@ -1329,14 +1341,15 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3, 5)).is_none(), "there is no bitmap to keep");
         let then = 8;
-        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };
+        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3)).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3, 5)).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
+        assert_eq!(kept.stand_ins, Some(5), "and the revision of the art that stands in");
         assert_eq!(kept.plugins, None);
         assert!(!kept.unread);
         let (pm, inputs) = b.get(&k).expect("kept");
@@ -1346,7 +1359,7 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4)).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4, 5)).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);

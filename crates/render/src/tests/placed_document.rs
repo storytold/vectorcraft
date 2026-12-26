@@ -2548,6 +2548,154 @@ fn placed_bitmaps_follow_profile_generation() {
     assert!(cms::unregister_icc(&profile.name));
 }
 
+/// While an image that a placed file links to is gone, the bitmap for new color settings shows the art
+/// of the earlier read. Once a read has found the image, the bitmap is drawn again.
+#[test]
+fn a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back() {
+    if !super::in_own_process("tests::placed_document::a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let _serial = serial();
+    let key = "placed-link-back";
+    let d = doc_with(key, b"link back");
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let node = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("a placed document") };
+    let [first, second, third] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK, cms::FOGRA51_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    // Reads the file in `settings` as a page of `color`, showing the stored preview of an image that is `gone`.
+    let read_in = |settings: &Arc<cms::Cms>, color: Color, gone: bool| {
+        cms::with_active(settings.clone(), || {
+            let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+            let mut file = Document::new(40.0, 20.0);
+            if gone {
+                let mut blob = ImageBlob::new("image/png", vec![1]);
+                blob.proxy = Some(blob.bytes.clone());
+                file.images.insert("gone".into(), blob);
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            vectorcraft_doc::placed_document::prime_with_inks(p, bytes.clone(), inks, (file, page, frame));
+        });
+    };
+    let shown = || {
+        cms::with_active(second.clone(), || {
+            render(&d, true);
+            settle();
+            render(&d, true).pixel(50, 30)
+        })
+    };
+    read_in(&first, Color::BLACK, false);
+    read_in(&second, Color::WHITE, true);
+    assert_eq!(shown(), [0, 0, 0, 255], "the art of the earlier read");
+    read_in(&third, Color::WHITE, false);
+    read_in(&second, Color::WHITE, false);
+    assert_eq!(shown(), [255; 4], "the art of the new read");
+}
+
+/// A placed file that reads as blue, primed with a black page read in the first color settings.
+fn placed_with_earlier_color_read(key: &str) -> (Document, Arc<Node>, [Arc<vectorcraft_color::cms::Cms>; 2]) {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let mut d = doc_with(key, key.as_bytes());
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed document") };
+    let [first, second] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    cms::with_active(first.clone(), || {
+        let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        vectorcraft_doc::placed_document::prime_with_inks(p, bytes, inks, (Document::new(40.0, 20.0), page, frame));
+    });
+    (d, placed, [first, second])
+}
+
+/// An uncached envelope bends a placed file read in the active color settings.
+#[test]
+fn an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("enveloped-uncached-inks");
+    let bent = Arc::new(envelope(placed, Default::default()));
+    let fills = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let mut fills = vec![];
+            for n in Renderer::new().live_expanded(&d.symbol_boxes(), &bent, false).iter() {
+                n.walk(&mut |m| fills.push(m.appearance.fill_paint()));
+            }
+            fills.retain(|f| !f.is_none());
+            fills
+        })
+    };
+    assert_eq!(fills(&first), [Paint::solid(Color::BLACK)], "the earlier read in its own settings");
+    assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
+}
+
+/// An uncached geometry effect reshapes a placed file read in the active color settings.
+#[test]
+fn an_effect_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::an_effect_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("effect-uncached-inks");
+    let moved = Arc::new(reshaped(placed, "effect"));
+    let fills = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let art = Renderer::new().fx_art(&d.symbol_boxes(), &moved, false);
+            let mut fills = vec![];
+            art.walk(&mut |n| fills.push(n.appearance.fill_paint()));
+            fills.retain(|f| !f.is_none());
+            fills
+        })
+    };
+    assert_eq!(fills(&first), [Paint::solid(Color::BLACK)], "the earlier read in its own settings");
+    assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
+}
+
+/// Halftone dots of a live object that holds a white stroke and a placed file take the colors that
+/// the file has in the active color settings, though nothing drew it in them before.
+#[test]
+fn halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("halftone-uncached-inks");
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    // Whether there are black dots, and whether there are blue ones.
+    let dots = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let read = crate::addons::halftone::read(&d, vec![repeat.clone()], &ht, region, scale, false).unwrap();
+            assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+            let colors: Vec<[f32; 3]> = read.layers(&ht, bounds).0.iter().map(|(_, color)| color.to_rgb()).collect();
+            let dark = |[r, g, _]: &[f32; 3]| r.max(*g) < 0.2;
+            (colors.iter().any(|c| dark(c) && c[2] < 0.2), colors.iter().any(|c| dark(c) && c[2] > 0.8))
+        })
+    };
+    assert_eq!(dots(&first), (true, false), "the earlier read in its own settings");
+    assert_eq!(dots(&second), (false, true), "a new read in the other settings");
+}
+
 /// Display placement preserves the source mode used by pixel effects, including its fourth channel.
 #[test]
 fn placed_bitmaps_keep_the_source_effect_color_mode() {
