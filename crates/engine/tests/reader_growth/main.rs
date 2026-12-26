@@ -24,6 +24,7 @@ use std::time::Duration;
 use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
 use serde_json::json;
+use vectorcraft_color::Paint;
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
 /// keep the machine busy hardly change it, unlike the time on the clock.
@@ -177,6 +178,17 @@ fn a_psd_file_that_opens_as_its_merged_image_counts_as_refused() {
     let flat = vectorcraft_engine::cmd::fileio::encode(&files::layered(3), "psd", &json!({"layers": false})).unwrap();
     let refused = open(flat).unwrap();
     assert!(refused.starts_with("a.psd opened from another part of the file"), "{refused}");
+}
+
+/// The rectangles of the gradient case alone make its document grow, so this checks that each of them
+/// opens with its gradient, in a file as large as the larger one compared here.
+#[test]
+fn the_svg_of_many_gradients_opens_with_all_of_them() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_gradients(2000))() else { panic!("not read") };
+    let mut fills = 0;
+    doc.walk(|n| fills += usize::from(matches!(n.appearance.fill_paint(), Paint::Gradient(_))));
+    assert_eq!(fills, 2000);
 }
 
 /// The counts show a reader that copies all it has read for each part.

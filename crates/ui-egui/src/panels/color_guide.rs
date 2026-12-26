@@ -590,8 +590,8 @@ fn tint_or_solid(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: 
     tint_at(tints, spot).cloned().unwrap_or_else(|| Paint::solid(color_of(color)))
 }
 
-/// What a cell of document `source` (its uid) carries when dragged.
-fn drag_payload(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: Srgba, source: Option<u64>) -> PanelDrag {
+/// What a cell of document `source` (its uid and revert count) carries when dragged.
+fn drag_payload(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: Srgba, source: Option<(u64, u64)>) -> PanelDrag {
     PanelDrag::paint_from(tint_or_solid(tints, spot, color), source)
 }
 
@@ -743,7 +743,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tint_colors: Vec<(usize, Srgba)> = tints.iter().filter_map(|(col, p)| Some((*col, srgba(&p.color()?)))).collect();
     let limit = model.palette.as_ref().map(|l| l.shown.as_slice()).filter(|s| !s.is_empty());
     let has_cells = !model.picked.cells().is_empty();
-    let source = app.session.active().map(|st| st.uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let doc = source.is_some();
     let can_save_swatches = crate::menus::enabled(app, "swatch.new");
     let can_save_group = crate::menus::enabled(app, "swatch.newGroup");
