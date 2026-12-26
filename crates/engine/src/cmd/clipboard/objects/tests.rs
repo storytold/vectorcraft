@@ -1771,7 +1771,7 @@ fn clipboard_expansion_goes_on_past_hidden_paint_for_effects() {
     use crate::cmd::expand::expand_painting;
     use vectorcraft_doc::RepeatSpec;
 
-    let refused = |repeat_visible: bool, group_visible: bool| {
+    let expanded = |repeat_visible: bool, group_visible: bool| {
         let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
         repeat.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
         repeat.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
@@ -1785,10 +1785,12 @@ fn clipboard_expansion_goes_on_past_hidden_paint_for_effects() {
         let id = doc.layers[0].children().unwrap()[0].id.0;
         s.execute("select.set", &json!({ "ids": [id] })).unwrap();
         let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
-        let result = s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint));
-        result.is_err_and(|e| e.to_string().contains("would paint other shapes"))
+        s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
     };
-    assert_eq!([refused(true, true), refused(false, true), refused(true, false)], [true, false, false]);
+    let error = expanded(true, true).unwrap_err().to_string();
+    assert!(error.contains("would paint other shapes"), "{error}");
+    expanded(false, true).expect("the Repeat is hidden");
+    expanded(true, false).expect("the group around the Repeat is hidden");
 }
 
 /// The midpoint is a visible painted group with a placed document from the hidden group key.
