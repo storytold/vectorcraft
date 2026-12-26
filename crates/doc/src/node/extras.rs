@@ -75,8 +75,8 @@ pub struct ImageMarks {
     pub draws: usize,
     /// How many placed images the object is in.
     pub images: usize,
-    /// How many of [`Self::images`] are around the symbol instance that the object is in the art of
-    /// ([`crate::symbol_overrides::dynamic_art`]).
+    /// How many of [`Self::images`] are around the symbol instance, or the type with an inline graphic,
+    /// that shows the art the object is in ([`crate::symbol_overrides::count_images_around`]).
     pub symbol_images: usize,
     /// The indices, in order, of the Transform effects of the object that move the art a later
     /// Rasterize effect makes its image of, not the image of an earlier one.

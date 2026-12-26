@@ -454,7 +454,13 @@ pub fn inline_art_in_images(art: &Node, n: &Node) -> Option<Node> {
 /// image counts when attached to paths. Instances with different image counts cannot share the art
 /// or its bounds.
 pub fn counts_images(art: &Node, inst: &Node) -> bool {
-    images_around(inst).is_some() && (has_instance_row_rasterize(inst) || holds_image_places(art))
+    counts_images_when(inst, || holds_image_places(art))
+}
+
+/// [`counts_images`] of art for which `places` returns [`holds_image_places`]. `places` runs only when
+/// images are around `inst` and its own fill and stroke pass on no Rasterize effect.
+pub fn counts_images_when(inst: &Node, places: impl FnOnce() -> bool) -> bool {
+    images_around(inst).is_some() && (has_instance_row_rasterize(inst) || places())
 }
 
 /// Does the topmost fill or topmost stroke of `inst` have a visible Rasterize effect to pass on to its art?
@@ -486,8 +492,9 @@ fn places_images(n: &Node) -> bool {
         }
 }
 
-/// Does `n` hold an object that [`places_images`], in it or in the opacity masks in it?
-fn holds_image_places(n: &Node) -> bool {
+/// Does `n` hold an object that can place images of its own, in it or in the opacity masks in it: one
+/// with a visible Rasterize effect, a symbol instance, or type with an inline graphic?
+pub fn holds_image_places(n: &Node) -> bool {
     places_images(n)
         || n.extras().mask.as_ref().is_some_and(|m| holds_image_places(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_image_places(c)))

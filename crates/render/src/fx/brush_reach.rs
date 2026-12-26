@@ -10,12 +10,12 @@ use craft_geom::{BezPath, FillRule, PathData, union_opt};
 use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::symbol_overrides::{count_images_around, counts_images, dynamic_art};
+use vectorcraft_doc::symbol_overrides::{count_images_around, dynamic_art};
 use vectorcraft_doc::{Document, SymbolOverride};
 
 use super::bounds::{
     apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran, rasterize_stage,
-    spread, staged_reach, stages_art, with_own_raster_reach, with_raster_reach,
+    spread, staged_reach, stages_art, symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -419,12 +419,7 @@ impl Measure<'_, '_> {
         let changes = &extras.symbol_overrides;
         let plate_strokes = &extras.plate_override_strokes;
         let templates = reads_templates(n);
-        let images = images_around(n);
-        let images_around = if images.1 > 0 && !self.symbols.measure_art(symbol, |art| counts_images(art, n)).unwrap_or(false) {
-            (1, 0)
-        } else {
-            images
-        };
+        let images_around = if symbol_counts_images(self.symbols, symbol, n) { images_around(n) } else { (1, 0) };
         let matches = |entry: &SymbolBrushBounds| {
             entry.inline_depth == self.inline_depth.get()
                 && entry.templates == templates
@@ -883,6 +878,7 @@ mod tests {
     use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
 
     use super::*;
+    use crate::tests_fontchange::with_fonts_unchanged;
 
     /// A document whose symbol Nib is a line drawn with a 100 pt nib, and type that shows the symbol
     /// inline.
@@ -928,6 +924,9 @@ mod tests {
                 let b = m.symbol_brush_bounds("Nib", first).0;
                 second_box = m.symbol_brush_bounds("Nib", second).0;
                 assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), entries);
+                let runs = symbols.art_measured();
+                assert_eq!(m.symbol_brush_bounds("Nib", second).0, second_box);
+                assert_eq!(symbols.art_measured(), runs, "a kept measurement is found without a search of the art");
                 b
             });
             (first_box.expect("the first box"), second_box.expect("the second box"))
@@ -946,6 +945,36 @@ mod tests {
         assert!(few_first.width() > many_first.width() + 1.0, "the room is enlarged with the image: {few_first:?}, {many_first:?}");
         let (alone, in_images) = measure(&symbols, &none, &many, 2);
         assert_eq!([alone, in_images], [few_first, many_first]);
+    }
+
+    /// The brush art of an inline graphic places its Rasterize image within the limits with the images
+    /// around the type that shows the graphic. With eight around it, a Transform effect enlarges the
+    /// image and the room in it. With nine, it enlarges the art, and the room keeps its size. Past the
+    /// placement budget, the two are measured apart.
+    #[test]
+    fn brush_art_in_an_inline_graphic_counts_the_images_around_its_type() {
+        let (mut doc, text) = inline_nib_file();
+        Arc::make_mut(&mut doc.symbols[0].art).appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 30})),
+            effect("distort.transform", serde_json::json!({"scaleH": 300, "scaleV": 300})),
+        ];
+        let symbols = doc.symbol_boxes();
+        let in_images = |images: usize| {
+            let mut n = text.clone();
+            n.extras_mut().image_marks = Some(Box::new(vectorcraft_doc::ImageMarks { draws: 1, images, ..Default::default() }));
+            n
+        };
+        let (eight, nine) = (in_images(8), in_images(9));
+        let [none, few, many] = with_fonts_unchanged(|| [&text, &eight, &nine].map(|n| brush_art_bounds(&symbols, n).expect("brush art")));
+        assert_eq!(few, none);
+        assert!(few.width() > many.width() + 1.0, "the room is enlarged with the image: {few:?}, {many:?}");
+
+        measured_with(&symbols, &Cell::new(0), None, |m| {
+            let bounds = [&eight, &nine].map(|n| m.object(n).is_some());
+            assert_eq!(bounds, [true, true]);
+            assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), 2);
+            None
+        });
     }
 
     /// The brush art under a group's Drop Shadow is measured without the shadow's reach, and in a

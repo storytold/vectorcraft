@@ -1029,8 +1029,8 @@ pub(crate) fn moves_art(n: &Node) -> &[usize] {
 }
 
 /// The marks of `n` ([`ImageMarks`]) with the Transform effects of its own list that place no image
-/// within the limits ([`within_image_limits`]), those with the images around a symbol instance that
-/// `n` is in the art of included ([`ImageRoom::in_symbols`]). [`staged`] and
+/// within the limits ([`within_image_limits`]), those with the images around a symbol instance or
+/// inline graphic whose art `n` is in included ([`ImageRoom::in_symbols`]). [`staged`] and
 /// [`crate::placed_image_group`] count on from its draws.
 pub(crate) fn image_marks_within(n: &Node) -> ImageMarks {
     let mut marks = n.extras().image_marks.as_deref().cloned().unwrap_or_default();
@@ -1125,7 +1125,8 @@ pub fn rasterize_stage(n: &Node) -> Option<Vec<usize>> {
 }
 
 /// The last run of Transform effects of `n` that moves an image ([`last_image_run`]), within the limits
-/// with the images around the symbol instances whose art `n` is in ([`ImageRoom::in_symbols`]).
+/// with the images around the symbol instances and inline graphics whose art `n` is in
+/// ([`ImageRoom::in_symbols`]).
 fn last_run_of(n: &Node) -> Option<ImageRun> {
     last_image_run(&n.appearance.effects, moves_art(n), n.id.0, &ImageRoom::in_symbols(n))
 }
@@ -1134,8 +1135,8 @@ fn last_run_of(n: &Node) -> Option<ImageRun> {
 /// the image of a Rasterize effect ([`rasterize_stage`]): the index after the last of those Transform
 /// effects. The effects before it place the image, and the raster effects from it on paint around
 /// what they place ([`crate::placed_image_group`]). `None` when no raster effect is listed after
-/// them, and past [`MAX_IMAGE_DRAWS`], the images around a symbol instance that `n` is in the art of
-/// counted. Also `None` when any other effect is: a geometry effect
+/// them, and past [`MAX_IMAGE_DRAWS`], the images around a symbol instance or inline graphic whose art
+/// `n` is in counted. Also `None` when any other effect is: a geometry effect
 /// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
 /// no Transform effect is listed between the Rasterize effect and that one.
 pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
