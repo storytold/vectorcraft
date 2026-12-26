@@ -1335,7 +1335,7 @@ impl SaveJob {
     /// Encode one file of `doc` in the job's format.
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+        let left_out = crate::cmd::rasterfx::LeftOut::so_far();
         let mut enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),
@@ -1349,7 +1349,7 @@ impl SaveJob {
         .map_err(|e| named_for_save(cmd, e))?;
         // Export gives the other formats this warning itself.
         if matches!(f.id, "ai" | "ait" | "eps") {
-            crate::cmd::rasterfx::note_group_effects(effects_left_out, &mut enc.warnings);
+            crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
         }
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use
         // Artboards and two or more artboards the central file at the path and a file per

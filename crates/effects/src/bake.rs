@@ -7,7 +7,8 @@
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`adjust_in_document`]; recoloured embedded images
-//! become images of their own).
+//! become images of their own). A blend with a compound shape in a key is evaluated into its steps
+//! before the compound shapes become their areas ([`bake_compound_shape_blend`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
 //! each place when its characters are in solid colors and the copies do not overlap ([`moved_type`]
@@ -175,9 +176,9 @@ thread_local! {
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
-    /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
-    /// generate ([`charged_to_repeaters`], [`with_repeaters_charged`]), out of
-    /// [`vectorcraft_doc::live::MAX_GENERATED`].
+    /// Repeaters and the blends of compound shapes ([`bake_compound_shape_blend`]) it bakes, with the
+    /// live objects in their copies and in nested bakes, may still generate ([`charged_to_repeaters`],
+    /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
     /// [`REPEATER_LEFT`] have generated in the bake that started it: at most
@@ -195,6 +196,9 @@ thread_local! {
     /// How many groups and layers [`bake_around_repeaters`] has baked without effects of their own
     /// on this thread so far ([`group_effects_left_out`]).
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many blends did not fit in [`bake_compound_shape_blend`] on this thread so far
+    /// ([`blend_steps_left_out`]).
+    static BLEND_STEPS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the art that [`bake_object`] is baking shows.
     static SHOWS: std::cell::Cell<Shows> = const { std::cell::Cell::new(Shows::Visible) };
     /// Where the object that [`bake_object`] bakes next is.
@@ -274,7 +278,7 @@ impl Drop for Written {
     }
 }
 
-/// Whether art shows, for the count of [`group_effects_left_out`].
+/// Whether art shows, for the counts of [`group_effects_left_out`] and [`blend_steps_left_out`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shows {
     /// Neither the art nor an object around it is hidden.
@@ -358,6 +362,11 @@ pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without
 pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer with a fill or stroke of its own can be missing, and \
      such a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects";
 
+/// Warning when baking left a blend of compound shapes to be blended from its baked keys
+/// ([`blend_steps_left_out`]).
+pub const BLEND_STEPS_LEFT_OUT: &str = "the steps of a blend between compound shapes can differ from the canvas, because the blends and distorted \
+     Repeaters in the document generate too many objects";
+
 /// How many groups and layers this thread has baked so far without geometry or Pathfinder effects of
 /// their own, or as a plain group in the case of a compound shape, because the distorted Repeaters in
 /// them did not fit in what one export may generate. An export compares the count before and after
@@ -365,6 +374,13 @@ pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a g
 /// fill or stroke of its own, which keeps its effects.
 pub fn group_effects_left_out() -> u64 {
     GROUP_EFFECTS_LOST.with(std::cell::Cell::get)
+}
+
+/// How many blends with a compound shape in a key this thread has baked so far key by key, because
+/// their keys and steps did not fit in what one export may generate. An export compares the count
+/// before and after it bakes ([`BLEND_STEPS_LEFT_OUT`]). Hidden ones are not counted.
+pub fn blend_steps_left_out() -> u64 {
+    BLEND_STEPS_LOST.with(std::cell::Cell::get)
 }
 
 /// The parts of evaluated art that a writer writes besides its shown objects
@@ -703,12 +719,57 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     Some(bake_node(d, &m).unwrap_or(m))
 }
 
-/// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
-/// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
-/// then stays as it is, which fails an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]). In a bake that places no symbols, one that is hidden or in a hidden
-/// object takes nothing from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
-fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// Is `n` a compound shape, or does it hold one at any depth?
+fn holds_compound_shape(n: &Node) -> bool {
+    n.is_compound_shape() || n.children().is_some_and(|ch| ch.iter().any(|c| holds_compound_shape(c)))
+}
+
+/// Blend `n` with a compound shape in a key, baked: a blend of one key, the group of the keys and steps
+/// of `n` as the canvas draws them, each baked. The steps depend on the shape modes and the paint of the
+/// compound shapes, which the areas these bake to do not have. `None` for other objects, inside an object
+/// the export leaves out ([`UNWRITTEN`]) and when the keys and steps do not fit in [`REPEATER_LEFT`]
+/// ([`charged_to_repeaters`]): the keys are then baked one by one, a writer blends the baked keys, and
+/// a blend that shows is counted ([`blend_steps_left_out`]). `place`: where `n` is. `faces` is the
+/// [`FACES`] of `n`.
+fn bake_compound_shape_blend(d: &mut Document, n: &Node, place: Place, faces: bool) -> Option<Node> {
+    let NodeKind::Blend { children: keys, .. } = &n.kind else { return None };
+    if keys.len() < 2 || UNWRITTEN.with(std::cell::Cell::get) || !keys.iter().any(|k| holds_compound_shape(k)) {
+        return None;
+    }
+    let mut bake = || {
+        let steps = std::mem::take(crate::expanded_live_group(Some(d), n).children_mut()?);
+        if steps.is_empty() {
+            return None;
+        }
+        let mut m = n.clone();
+        m.kind = NodeKind::Blend { children: vec![Arc::new(Node::group(d.alloc_id(), steps))], spec: Box::default() };
+        // The new blend takes the place of `n`, and draws its hidden members as hidden.
+        let _around = AtPlace::at(place);
+        let _members = AtPlace::enter(&m);
+        let mut baked = bake_members(d, &m, faces)?;
+        own_piece_ids(d, &mut baked);
+        Some(baked)
+    };
+    if IN_REPEATER.with(std::cell::Cell::get) {
+        return bake();
+    }
+    match charged_to_repeaters(bake) {
+        Ok(baked) => baked,
+        Err(RepeaterRefused) => {
+            if SHOWS.with(std::cell::Cell::get) != Shows::Hidden && !vectorcraft_doc::cancel::is_cancelled() {
+                BLEND_STEPS_LOST.with(|c| c.set(c.get() + 1));
+            }
+            None
+        }
+    }
+}
+
+/// `bake` run for a distorted Repeater or a blend of compound shapes ([`bake_compound_shape_blend`]),
+/// with the objects it generates, the live objects in the copies included, charged to
+/// [`REPEATER_LEFT`]. `Err` when they do not fit there. The object stays live, which fails an
+/// evaluation that requires whole effects ([`crate::try_whole_effects`]). In a bake that places no
+/// symbols, a hidden object takes nothing from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
+fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
     let _budget = RepeaterBudget::enter();
     let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let hidden = PLACING.with(|p| p.borrow().is_none())
@@ -731,7 +792,7 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     if baked.is_none() {
         crate::note_incomplete_effect();
     }
-    baked.and_then(|(m, _)| m)
+    baked.map(|(m, _)| m).ok_or(RepeaterRefused)
 }
 
 /// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
@@ -814,7 +875,8 @@ fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut 
     }
 }
 
-/// The distorted Repeaters in an object do not fit in [`REPEATER_LEFT`].
+/// The objects generated by distorted Repeaters or a blend with compound shapes do not fit in
+/// [`REPEATER_LEFT`].
 struct RepeaterRefused;
 
 /// Leaves nothing in [`REPEATER_LEFT`] until it is dropped, so that every distorted Repeater in an
@@ -1325,7 +1387,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
     if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
         FACES.set(faces);
-        return charged_to_repeaters(|| bake_object(d, n));
+        return charged_to_repeaters(|| bake_object(d, n)).ok().flatten();
     }
     let own_three_d = crate::has_solid(n) || crate::has_revolve(n);
     // A clipping path clips by the frames of its placed documents, not by their art. An object that
@@ -1514,7 +1576,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_around_repeaters(d, n, place.0));
         }
     }
-    if let Some(m) = bake_distorted_repeater(d, n) {
+    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_compound_shape_blend(d, n, place.0, faces)) {
         return Some(m);
     }
     if n.children().is_some() {

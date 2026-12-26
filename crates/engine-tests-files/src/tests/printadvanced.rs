@@ -201,6 +201,36 @@ fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The reply of an export says once that the steps of a blend between compound shapes can differ from
+/// the canvas when the blend does not fit in the allowance.
+#[test]
+fn exports_warn_of_a_blend_of_compound_shapes_that_does_not_fit() {
+    use vectorcraft_render::effects::{BLEND_STEPS_LEFT_OUT, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let shapes = [0, 100].map(|x| {
+        let squares = [(x, 40), (x + 10, 20)].map(|(x, side)| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": x % 100, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("object.compoundShape.make", &json!({"ids": squares, "mode": "subtract"})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("object.blend.make", &json!({"ids": shapes, "steps": 1})).unwrap();
+    for (what, command, params) in [
+        ("SVG", "document.export", json!({"format": "svg"})),
+        ("EPS", "document.export", json!({"format": "eps"})),
+        ("PDF", "document.export", json!({"format": "pdf"})),
+        ("PDF with settings", "document.exportPdf", json!({"preserveEditing": false})),
+        ("a print-ready PDF", "file.print", json!({"format": "pdf"})),
+    ] {
+        let mut warned = || {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            warnings.filter(|w| *w == BLEND_STEPS_LEFT_OUT).count()
+        };
+        assert_eq!((warned(), with_repeater_allowance(0, warned)), (0, 1), "{what}");
+    }
+}
+
 /// The images `file.print` prints with `settings`: their pixel sizes and their places on the page
 /// in the print-ready PDF (read back), their pixel sizes in the PostScript file (its image
 /// dictionaries, each size once), and the warnings of both.

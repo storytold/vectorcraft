@@ -1627,7 +1627,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
@@ -1650,7 +1650,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
     if !matches!(f.id, "vectorcraft" | "template") {
-        crate::cmd::rasterfx::note_group_effects(effects_left_out, &mut enc.warnings);
+        crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
     }
     if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
         && !enc.warnings.iter().any(|note| note == w)
