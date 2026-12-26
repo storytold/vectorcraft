@@ -438,7 +438,8 @@ type Entries = Vec<(u32, V)>;
 /// on, whose justification options are not among them. The keys of an attribute are left out where the
 /// run's sheet in `styles` (the character and the paragraph styles written) sets it, and the run
 /// writes only the sheet's values and those of type without it: without the keys of these the run
-/// would have the sheet's.
+/// would have the sheet's. A key that the sheet of a paragraph the run is in gives its type
+/// ([`Sheets::under`]) is left out too.
 fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &mut dyn FnMut(&mut Entries, &[u32])) {
     // Manual kerning, in the story's text.
     if let Some(V::Dict(model)) = story.at(&[0]) {
@@ -449,6 +450,9 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
     let para: [&[u32]; 3] = [&[10, 11, 12, 13, 14, 15], &[30], if block { &[] } else { &[7, 17, 18, 19] }];
     let char: [&[u32]; 1] = [&[38]];
     let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
+    // The paragraphs the next runs are in, the last first: the characters left of each and the place
+    // of its sheet.
+    let mut paragraphs = if chars.under.is_empty() { vec![] } else { paragraph_places(story) };
     for (key, attributes, based_on, sheets, unset) in [(5, &para[..], 6, paras, &para_unset), (6, &char[..], 5, chars, &char_unset)] {
         let Some(V::List(runs)) = story.at(&[0, key, 0]) else { continue };
         for run in runs {
@@ -456,15 +460,51 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
                 Some(V::Int(i)) => usize::try_from(*i).unwrap_or(0),
                 _ => 0,
             };
+            // Only the sheets of character runs have others under them.
+            let under = if sheets.under.is_empty() { vec![] } else { under_run(run, &sheets.under, &mut paragraphs) };
             if let Some(V::Dict(features)) = run.at(&[0, 0, key]) {
                 let over_style = |(k, v): &(u32, V)| sheets.sets(at, *k) && unset.iter().any(|(u, d)| u == k && same(d, v));
-                let needed = |entry: &(u32, V)| !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
+                let needed = |entry: &(u32, V)| !under.contains(&entry.0) && !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
                 let own = |keys: &&&[u32]| features.iter().any(|entry| keys.contains(&entry.0) && needed(entry));
                 let options: Vec<u32> = attributes.iter().filter(own).flat_map(|keys| keys.iter().copied()).collect();
                 f(features, &options);
             }
         }
     }
+}
+
+/// The whole number at the keys `path` of `v`, 0 where there is none.
+fn count_at(v: &mut V, path: &[u32]) -> usize {
+    match v.at(path) {
+        Some(V::Int(n)) => usize::try_from(*n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The characters of each paragraph of the written story `story` and the place of its style's sheet,
+/// the last paragraph first.
+fn paragraph_places(story: &mut V) -> Vec<(usize, usize)> {
+    let Some(V::List(runs)) = story.at(&[0, 5, 0]) else { return vec![] };
+    runs.iter_mut().rev().map(|run| (count_at(run, &[1]), count_at(run, &[0, 0, 6]))).collect()
+}
+
+/// The keys that the paragraphs of the written character run `run` give type, `under` those of each
+/// paragraph style's sheet by its place. The run's characters are taken off the end of `paragraphs`
+/// ([`paragraph_places`]).
+fn under_run(run: &mut V, under: &[Vec<u32>], paragraphs: &mut Vec<(usize, usize)>) -> Vec<u32> {
+    let mut keys = vec![];
+    let mut chars = count_at(run, &[1]);
+    while chars > 0
+        && let Some((left, place)) = paragraphs.last_mut()
+    {
+        let taken = chars.min(*left);
+        keys.extend(under.get(*place).into_iter().flatten().copied());
+        (chars, *left) = (chars - taken, *left - taken);
+        if *left == 0 {
+            paragraphs.pop();
+        }
+    }
+    keys
 }
 
 /// Takes the attributes it can do without ([`story_options`]) out of the written story `story`, whose
@@ -1685,7 +1725,7 @@ impl TextDoc {
         thread.first().and_then(|first| self.threads_cut.get(first)).copied().unwrap_or_default()
     }
 
-    /// The art styles the stories written name for their runs' paints (key 5 of a paint).
+    /// The art styles the stories and style sheets written name for their paints (key 5 of a paint).
     pub(in crate::ai_editing) fn named_styles(&self) -> HashSet<&str> {
         fn walk<'v>(v: &'v V, out: &mut HashSet<&'v str>) {
             match v {
@@ -1703,7 +1743,8 @@ impl TextDoc {
             }
         }
         let mut out = HashSet::new();
-        self.stories.iter().chain(self.char_sheets.sheets.values()).for_each(|v| walk(v, &mut out));
+        let sheets = self.styles().into_iter().flat_map(Sheets::values);
+        self.stories.iter().chain(sheets).for_each(|v| walk(v, &mut out));
         out
     }
 
@@ -1900,13 +1941,39 @@ impl TextDoc {
         dict(d)
     }
 
+    /// The characters of `piece`, a run of type `t` as the story has it, as stretches in paragraphs
+    /// of one paragraph style's sheet: how many each has and the place of the sheet. `para` is the
+    /// paragraph the piece starts in and is moved to the one it ends in. Where no paragraph style
+    /// gives type character attributes, the piece is one stretch.
+    fn paragraph_stretches(&self, t: &TextObject, piece: &str, para: &mut usize) -> Vec<(usize, usize)> {
+        if piece.is_empty() {
+            return vec![];
+        }
+        if !self.char_sheets.under_paragraphs() {
+            return vec![(piece.chars().count(), 0)];
+        }
+        let mut stretches: Vec<(usize, usize)> = vec![];
+        for line in piece.split_inclusive('\r') {
+            let (n, sheet) = (line.chars().count(), self.para_sheets.place(t.para_at(*para)));
+            match stretches.last_mut() {
+                Some((chars, last)) if *last == sheet => *chars += n,
+                _ => stretches.push((n, sheet)),
+            }
+            *para += usize::from(line.ends_with('\r'));
+        }
+        stretches
+    }
+
     /// The story of type `t`, its patterns placed in the document ([`placed_run`]): its characters,
     /// runs and the frames `frames` (indices into the frame set). `scale`: document points to a unit
     /// of the text document. `bare`: without the attributes it can do without ([`drop_options`]), which
     /// is a loss when it has any.
     fn story(&mut self, t: &TextObject, frames: &[usize], scale: f64, bare: bool) -> usize {
         let mut text = String::new();
-        let mut char_runs = vec![];
+        // Each run's attributes with the place of its sheet, and its characters.
+        let mut char_runs: Vec<((V, usize), usize)> = vec![];
+        // The paragraph the next characters are in.
+        let mut para = 0;
         for r in &t.runs {
             let piece: String = r
                 .text
@@ -1917,13 +1984,16 @@ impl TextDoc {
                     c => c,
                 })
                 .collect();
-            let n = piece.chars().count();
-            if n == 0 {
-                continue;
-            }
             text.push_str(&piece);
-            let features = self.char_features(&r.style, scale);
-            char_runs.push((self.char_sheets.run(r.style.style_name.as_deref(), features), n));
+            for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
+                let features = self.char_features(&r.style, scale);
+                let run = self.char_sheets.run(r.style.style_name.as_deref(), features, sheet);
+                match char_runs.last_mut() {
+                    // One run where it keeps the same attributes in both paragraphs.
+                    Some((last, chars)) if i > 0 && last.1 == run.1 && same(&last.0, &run.0) => *chars += n,
+                    _ => char_runs.push((run, n)),
+                }
+            }
         }
         // Every paragraph ends in `\r`, the last one too; the last run takes it.
         text.push('\r');
@@ -1931,7 +2001,7 @@ impl TextDoc {
             Some(last) => last.1 += 1,
             None => {
                 let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((self.char_sheets.run(None, features), 1));
+                char_runs.push((self.char_sheets.run(None, features, self.para_sheets.place(t.para_at(0))), 1));
             }
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
@@ -3074,6 +3144,33 @@ mod tests {
             assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(0), lost), "{words}");
             let story = story_text(&w, 0);
             assert_eq!(["/38 4 ", "/11 3 "].map(|key| story.contains(key)), [true, !lost], "{words}: {story}");
+        }
+    }
+
+    /// Type keeps a language of its own where its paragraph style gives another, also where the stories
+    /// are written without their options: without the key it would have the paragraph style's.
+    #[test]
+    fn type_without_its_options_keeps_its_language_over_its_paragraph_style() {
+        use vectorcraft_doc::TextStyleDef;
+        let mut def = TextStyleDef::new("Body", serde_json::Map::new());
+        def.char_attrs.insert("language".into(), "de".into());
+        let mut doc = Document::new(400.0, 200.0);
+        doc.para_styles = vec![def].into();
+        for (language, written) in [("fr", [1, 0]), ("de", [0, 0])] {
+            let mut w = TextDoc::for_document(&doc);
+            w.set_para_styles(&doc, 1.0);
+            w.set_char_styles(&doc);
+            assert!(!w.set_para_characters(&doc), "nothing is lost");
+            w.options_dropped = true;
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle { language: Some(language.into()), ..CharStyle::default() });
+            t.set_all_paras(ParaStyle { style_name: Some("Body".into()), ..ParaStyle::default() });
+            assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(0), false), "{language}");
+            let story = story_text(&w, 0);
+            assert_eq!(["/38 2 ", "/38 4 "].map(|key| story.matches(key).count()), written, "{language}: {story}");
+            // In a paragraph whose style gives no language, it is an option like others.
+            t.set_all_paras(ParaStyle::default());
+            assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(1), true), "{language}");
+            assert!(!story_text(&w, 1).contains("/38 "), "{language}: {}", story_text(&w, 1));
         }
     }
 

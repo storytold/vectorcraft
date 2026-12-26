@@ -92,6 +92,13 @@ impl Val {
         }
     }
 
+    fn get_mut(&mut self, key: &str) -> Option<&mut Val> {
+        match self {
+            Val::Dict(d) => d.get_mut(key),
+            _ => None,
+        }
+    }
+
     /// Removes the entry `key` of a dictionary and returns it, without copying it.
     fn take(&mut self, key: &str) -> Option<Val> {
         match self {
@@ -883,6 +890,10 @@ thread_local! {
     static NUMBERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// A paragraph or character run of a story: its characters and its entry, a sheet's place or a
+/// dictionary.
+type Entry<'a> = (usize, Option<&'a Val>);
+
 /// The text document of an editing copy.
 pub(super) struct Texts {
     stories: Vec<Val>,
@@ -1007,58 +1018,20 @@ impl Texts {
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes.
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
-        let unstroked_normal = char_style(&self.character_style(None, 0), scale, Affine::IDENTITY).stroke.is_none();
-        let unset = char_attrs(&CharStyle::default()).unwrap_or_default();
+        let unstroked_normal = char_style(&self.character_style(None, 0, &[]), scale, Affine::IDENTITY).stroke.is_none();
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let c = char_style(
-                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
+                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]),
                     scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked),
                     // A pattern places here when it does in a run: at the size of the page.
                     Affine::scale(scale),
                 );
-                let values = char_attrs(&c)?;
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(s.get("5"), &self.char_sheets));
-                let sets = |key: &str| {
-                    let used = match key {
-                        // A leading under Auto leading isn't used.
-                        "5" => c.leading.is_some(),
-                        // Files start new type at Standard in the Normal style's sheet and give each
-                        // run its own value: it isn't a setting of the document's Normal style.
-                        "35" => name != NORMAL_CHAR_STYLE || !c.standard_vertical_roman,
-                        // A number that gives no language is passed over ([`Self::character_style`]).
-                        "38" => set.iter().any(|features| features.get(key).and_then(Val::num).and_then(dictionary_language).is_some()),
-                        // Type without a stroke has none of a stroke's attributes ([`char_style`]).
-                        "60" | "61" | "62" | "63" | "64" => !c.stroke.is_none(),
-                        _ => true,
-                    };
-                    used && set.iter().any(|features| features.get(key).is_some())
-                };
-                // A Normal style without a stroke has none of the stroke's attributes that its sheet
-                // gives type: a style that adds a stroke has them.
-                let adds_stroke = !c.stroke.is_none() && unstroked_normal;
-                let from_normal = |keys: &[&str], fields: &[&str]| {
-                    let stroked = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
-                    adds_stroke && stroked && fields.iter().any(|field| values.get(*field) != unset.get(*field))
-                };
-                let mut attrs = serde_json::Map::new();
-                for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_normal(keys, fields)) {
-                    for field in *fields {
-                        // A run places the source pattern in its own text frame.
-                        // A reusable style has no source frame of its own.
-                        if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
-                            || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
-                        {
-                            continue;
-                        }
-                        if let Some(value) = values.get(*field) {
-                            attrs.insert((*field).into(), value.clone());
-                        }
-                    }
-                }
+                let attrs = set_char_attrs(&c, &set, unstroked_normal, name == NORMAL_CHAR_STYLE)?;
                 (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
@@ -1068,23 +1041,133 @@ impl Texts {
     /// the sheets it is based on set ([`set_by`]), at the values paragraphs in the style have and the
     /// scale of the text's effective paragraph styles: `scale` (the document's art scale) times the
     /// style's own ([`style_scale`]). The Normal style has every attribute, the document's defaults
-    /// for those its sheet doesn't set. A duplicate name is not safely applicable.
+    /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
+    /// attributes that the sheets set (key 32) are read as those of a character sheet are
+    /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+        // Has type an unstroked look under the Normal paragraph style, and in it?
+        let unstroked = |given: &[&Val]| char_style(&self.character_style(None, 0, given), scale, Affine::IDENTITY).stroke.is_none();
+        let (under_normal, in_normal) = (unstroked(&[]), unstroked(&self.para_characters(None)));
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked));
-                let mut attrs = style.style_attrs();
+                let own_scale = scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked);
+                let mut attrs = para_style(&self.para(Some(sheet)), own_scale).style_attrs();
+                let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
-                    let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
                     attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
                 }
-                Some(TextStyleDef::new(name, attrs))
+                let mut def = TextStyleDef::new(name, attrs);
+                let characters: Vec<&Val> = set.iter().filter_map(|features| features.get("32")).collect();
+                if !characters.is_empty() {
+                    let given = self.para_characters(Some(sheet));
+                    let c = char_style(&self.character_style(None, 0, &given), own_scale, Affine::scale(scale));
+                    let unstroked_normal = if name == NORMAL_PARA_STYLE { under_normal } else { in_normal };
+                    def.char_attrs = set_char_attrs(&c, &characters, unstroked_normal, false).unwrap_or_default();
+                }
+                Some(def)
             })
             .collect()
+    }
+
+    /// The attributes (key 5) of the paragraph run or sheet `run`, a direct sheet index or a
+    /// dictionary, then those of the sheets it is based on, then those of `[Normal Paragraph Style]`.
+    fn para_chain<'a>(&'a self, run: Option<&'a Val>) -> Vec<&'a Val> {
+        let direct_sheet = run.and_then(Val::num).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as usize);
+        let mut chain = vec![];
+        let mut at = direct_sheet.and_then(|i| self.para_sheets.get(i)).or(run);
+        for _ in 0..=MAX_SHEETS_BASED_ON {
+            let Some(style) = at else { break };
+            chain.extend(style.get("5"));
+            at = based_on_para(style).and_then(|i| self.para_sheets.get(i));
+        }
+        chain.extend(self.para_sheets.first().and_then(|s| s.get("5")));
+        chain
+    }
+
+    /// The character attributes (key 32) that the paragraph run or sheet `run` gives its type, the
+    /// nearest first: its own, then those of the sheets it is based on, then those of
+    /// `[Normal Paragraph Style]`.
+    fn para_characters<'a>(&'a self, run: Option<&'a Val>) -> Vec<&'a Val> {
+        self.para_chain(run).into_iter().filter_map(|features| features.get("32")).filter(|c| matches!(c, Val::Dict(d) if !d.is_empty())).collect()
+    }
+
+    /// Omits a character key from `[Normal Paragraph Style]` when every key in its group that the
+    /// style sets matches the document's defaults (`/1 /3`). Ungrouped keys are compared individually.
+    /// Omitted keys fall back to `[Normal Character Style]` in the style definition and text runs.
+    /// VectorCraft's own rule: a value the document starts with is not a setting of the style.
+    fn leave_out_default_characters(&mut self) {
+        /// Character keys that work together to set leading, fill, and stroke.
+        const GROUPS: [&[&str]; 3] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"]];
+
+        let Some(defaults) = self.para_defaults.get("32") else { return };
+        let normal = self.para_sheets.first_mut().and_then(|sheet| sheet.get_mut("5")).and_then(|features| features.get_mut("32"));
+        if let Some(Val::Dict(given)) = normal {
+            let omit_groups = GROUPS.map(|group| group.iter().all(|&key| given.get(key).is_none_or(|value| defaults.get(key) == Some(value))));
+            given.retain(|key, value| {
+                if let Some(index) = GROUPS.iter().position(|group| group.contains(&key.as_str())) {
+                    !omit_groups[index]
+                } else {
+                    defaults.get(key) != Some(&*value)
+                }
+            });
+        }
+    }
+
+    /// The styles of a story's character runs `runs` in its paragraph runs `paras`, each its
+    /// characters and its entry. With paragraph character attributes ([`Self::para_characters`]),
+    /// runs split at changes in those attributes and stop at `chars`. The last run takes any
+    /// remaining characters, and an empty story keeps the first run's style if present.
+    fn char_runs(&self, runs: &[Entry<'_>], paras: &[Entry<'_>], chars: usize) -> Vec<(usize, Style)> {
+        // The characters in a row that paragraphs give the same attributes.
+        let same = |a: &[&Val], b: &[&Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::ptr::eq(*a, *b));
+        let mut stretches: Vec<(usize, Vec<&Val>)> = vec![];
+        for (n, run) in paras {
+            let given = self.para_characters(*run);
+            match stretches.last_mut() {
+                Some((chars, last)) if same(last, &given) => {
+                    *chars = chars.saturating_add(*n);
+                }
+                _ => stretches.push((*n, given)),
+            }
+        }
+        // Characters past the last paragraph run have the Normal paragraph style's attributes.
+        let normal = self.para_characters(None);
+        if normal.is_empty() && stretches.iter().all(|(_, given)| given.is_empty()) {
+            return runs.iter().map(|(n, run)| (*n, self.style(*run))).collect();
+        }
+        // The Normal attributes also cover a final stretch with the same attributes.
+        if stretches.last().is_some_and(|(_, given)| same(given, &normal)) {
+            stretches.pop();
+        }
+        let mut paras = stretches.iter().map(|(n, given)| (*n, given.as_slice()));
+        let (mut left, mut given): (usize, &[&Val]) = (0, &[]);
+        let covered = runs.iter().fold(0usize, |all, (n, _)| all.saturating_add(*n));
+        let left_over = runs.last().filter(|_| covered < chars).map(|(_, run)| (chars - covered, *run));
+        let mut out = vec![];
+        let mut remaining = chars;
+        for (n, run) in runs.iter().copied().chain(left_over) {
+            if remaining == 0 && !out.is_empty() {
+                break;
+            }
+            let mut rest = n.min(remaining);
+            remaining -= rest;
+            loop {
+                while left == 0 {
+                    (left, given) = paras.next().unwrap_or((usize::MAX, normal.as_slice()));
+                }
+                let piece = rest.min(left);
+                out.push((piece, self.character_style(run, MAX_SHEETS_BASED_ON + 1, given)));
+                (rest, left) = (rest - piece, left - piece);
+                if rest == 0 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Omit definitions that exceed the catalog tab budget and keep affected text formatted locally.
@@ -1180,6 +1263,7 @@ impl Texts {
             scripts,
         };
         texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
+        texts.leave_out_default_characters();
         Some(texts)
     }
 
@@ -1306,22 +1390,18 @@ impl Texts {
                 lines.push((ox + sx, oy));
             }
         }
-        let mut paras = vec![];
-        for run in s.get("0")?.get("5").map(|p| p.get("0").map(Val::list).unwrap_or_default()).unwrap_or_default() {
-            let n = run.get("1").and_then(Val::num)? as usize;
-            paras.push((n, self.para(run.get("0").and_then(|r| r.get("0")))));
-        }
-        if paras.is_empty() {
-            paras.push((text.chars().count(), self.para(None)));
-        }
-        let mut runs = vec![];
-        for run in s.get("0")?.get("6").map(|p| p.get("0").map(Val::list).unwrap_or_default()).unwrap_or_default() {
-            let n = run.get("1").and_then(Val::num)? as usize;
-            runs.push((n, self.style(run.get("0").and_then(|r| r.get("0")))));
-        }
-        if runs.is_empty() {
-            runs.push((text.chars().count(), self.style(None)));
-        }
+        // The story's paragraph runs (key 5) or character runs (key 6): the characters of each and its
+        // entry, or one without an entry over the whole text.
+        let entries = |key: &str| -> Option<Vec<Entry<'_>>> {
+            let list = s.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
+            if list.is_empty() {
+                return Some(vec![(text.chars().count(), None)]);
+            }
+            list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
+        };
+        let para_runs = entries("5")?;
+        let mut paras: Vec<(usize, Para)> = para_runs.iter().map(|(n, run)| (*n, self.para(*run))).collect();
+        let runs = self.char_runs(&entries("6")?, &para_runs, text.chars().count());
         let kerns = manual_kerning(s.get("0")?.get("8"));
         let mut budget = MAX_STORY_TABS;
         let mut tabs_left_out = false;
@@ -1337,14 +1417,7 @@ impl Texts {
     fn para(&self, run: Option<&Val>) -> Para {
         let sheet_index = |n: f64| (n >= 0.0 && n.fract() == 0.0).then_some(n as usize);
         let direct_sheet = run.and_then(Val::num).and_then(sheet_index);
-        let mut chain = vec![];
-        let mut at = direct_sheet.and_then(|i| self.para_sheets.get(i)).or(run);
-        for _ in 0..=MAX_SHEETS_BASED_ON {
-            let Some(style) = at else { break };
-            chain.extend(style.get("5"));
-            at = based_on_para(style).and_then(|i| self.para_sheets.get(i));
-        }
-        chain.extend(self.para_sheets.first().and_then(|s| s.get("5")));
+        let chain = self.para_chain(run);
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.para_defaults.get(k));
         let num = |k: &str| pick(k).and_then(Val::num).filter(|v| v.abs() < 1e5).unwrap_or(0.0);
         // The East Asian settings: the first value along the chain that can be read, so one that
@@ -1454,18 +1527,26 @@ impl Texts {
     /// on, key 5): its own keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
-        self.character_style(run, MAX_SHEETS_BASED_ON + 1)
+        self.character_style(run, MAX_SHEETS_BASED_ON + 1, &[])
     }
 
-    fn character_style(&self, entry: Option<&Val>, max_entries: usize) -> Style {
+    /// [`Self::style`] of the run or sheet `entry` and `max_entries` - 1 sheets under it at most, in a
+    /// paragraph that gives its type the attributes `given` ([`Self::para_characters`]): they lie over
+    /// `[Normal Character Style]` and under the named sheets.
+    fn character_style(&self, entry: Option<&Val>, max_entries: usize, mut given: &[&Val]) -> Style {
         // The entry's attributes, then the sheets it is based on.
-        let mut chain = vec![];
+        let mut chain: Vec<&Val> = vec![];
         let mut at = entry;
         for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
-            at = sheet_index(style.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
+            let under = sheet_index(style.get("5"), &self.char_sheets);
+            if under == Some(0) {
+                chain.extend(std::mem::take(&mut given));
+            }
+            at = under.and_then(|i| self.char_sheets.get(i));
         }
+        chain.extend(given);
         chain.extend(self.char_sheets.first().and_then(|s| s.get("6")));
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.defaults.get(k));
         let num = |k: &str| pick(k).and_then(Val::num);
@@ -2913,6 +2994,51 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
     set
 }
 
+/// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
+/// `set`, at the values of `c`, type in the style. `unstroked_normal`: type without the style has no
+/// stroke. `normal`: the style is `[Normal Character Style]`.
+fn set_char_attrs(c: &CharStyle, set: &[&Val], unstroked_normal: bool, normal: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let values = char_attrs(c)?;
+    let sets = |key: &str| {
+        let used = match key {
+            // A leading under Auto leading isn't used.
+            "5" => c.leading.is_some(),
+            // Files start new type at Standard in the Normal style's sheet and give each
+            // run its own value: it isn't a setting of the document's Normal style.
+            "35" => !normal || !c.standard_vertical_roman,
+            // A number that gives no language is passed over ([`Texts::character_style`]).
+            "38" => set.iter().any(|features| features.get(key).and_then(Val::num).and_then(dictionary_language).is_some()),
+            // Type without a stroke has none of a stroke's attributes ([`char_style`]).
+            "60" | "61" | "62" | "63" | "64" => !c.stroke.is_none(),
+            _ => true,
+        };
+        used && set.iter().any(|features| features.get(key).is_some())
+    };
+    // A Normal style without a stroke has none of the stroke's attributes that its sheet
+    // gives type: a style that adds a stroke has them.
+    let unset = if !c.stroke.is_none() && unstroked_normal { char_attrs(&CharStyle::default()) } else { None };
+    let from_normal = |keys: &[&str], fields: &[&str]| {
+        let stroked = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
+        stroked && unset.as_ref().is_some_and(|unset| fields.iter().any(|field| values.get(*field) != unset.get(*field)))
+    };
+    let mut attrs = serde_json::Map::new();
+    for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_normal(keys, fields)) {
+        for field in *fields {
+            // A run places the source pattern in its own text frame.
+            // A reusable style has no source frame of its own.
+            if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
+                || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
+            {
+                continue;
+            }
+            if let Some(value) = values.get(*field) {
+                attrs.insert((*field).into(), value.clone());
+            }
+        }
+    }
+    Some(attrs)
+}
+
 /// The place of the paragraph style sheet that `entry`, a sheet or a run, is based on (key 6).
 fn based_on_para(entry: &Val) -> Option<usize> {
     entry.get("6").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).map(|i| i as usize)
@@ -3404,6 +3530,126 @@ mod tests {
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
         assert_eq!(parent.tabs.len(), 1);
+    }
+
+    /// Texts with the character sheet `normal` alone, the paragraph sheets `sheets` (each its name
+    /// and its other keys, Normal's first) and the document's paragraph defaults `defaults`.
+    fn with_para_sheets(normal: &str, sheets: &[(&str, &str)], defaults: &str) -> Texts {
+        let para_sheets: Vec<Val> = sheets.iter().map(|(name, rest)| read(format!("/0 ({name}) {rest}").as_bytes()).unwrap()).collect();
+        let mut texts = Texts {
+            stories: vec![],
+            fonts: vec![],
+            defaults: Val::Dict(BTreeMap::new()),
+            para_defaults: read(defaults.as_bytes()).unwrap(),
+            char_sheets: vec![read(format!("/0 (Normal) /6 << {normal} >>").as_bytes()).unwrap()],
+            char_style_names: vec![Some(NORMAL_CHAR_STYLE.to_string())],
+            para_style_names: style_names(&para_sheets, NORMAL_PARA_STYLE),
+            para_sheets,
+            frames: vec![],
+            paints: HashMap::new(),
+            default_black: Color::BLACK,
+            kinsoku_sets: vec![],
+            mojikumi_sets: vec![],
+            scripts: Scripts::default(),
+        };
+        texts.leave_out_default_characters();
+        texts
+    }
+
+    /// A paragraph sheet gives the character attributes of its key 32 and of the sheets it is based
+    /// on, none of Normal's, and Normal gives those that the document's defaults don't have. A key 32
+    /// that is no dictionary, or is empty, gives none, and the paragraph attributes beside it are read.
+    #[test]
+    fn paragraph_sheets_give_the_character_attributes_that_they_set() {
+        use serde_json::json;
+        let sheets = [
+            ("Normal", "/5 << /32 << /38 0 /8 20 >> >>"),
+            ("Body", "/5 << /2 3 /32 << /1 9 /4 false /5 11 >> >> /6 0"),
+            ("Lead", "/5 << /32 << /1 15 /35 1 >> >> /6 1"),
+            ("Outlined", "/5 << /32 << /57 true /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.5 0.5 0.0 ] >> >> >> >> /6 0"),
+            ("Plain", "/5 << /2 3 >> /6 0"),
+            ("Number", "/5 << /2 3 /32 7 >> /6 0"),
+            ("List", "/5 << /2 3 /32 [ << /1 9 >> ] >> /6 0"),
+            ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
+        ];
+        let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0);
+        let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
+        let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
+        assert_eq!(
+            given,
+            [
+                (NORMAL_PARA_STYLE, json!({"tracking": 20.0})),
+                ("Body", json!({"size": 18.0, "leading": 22.0})),
+                ("Lead", json!({"size": 30.0, "leading": 22.0, "tateChuYoko": false, "standardVerticalRoman": true})),
+                // With the cap that Normal's sheet gives type with a stroke.
+                ("Outlined", json!({"stroke": red, "stroke_width": 2.0, "stroke_cap": LineCap::Round})),
+                ("Plain", json!({})),
+                ("Number", json!({})),
+                ("List", json!({})),
+                ("Empty", json!({})),
+            ]
+        );
+        for def in &defs[4..] {
+            assert_eq!(json!(def.attrs), json!({"left_indent": 6.0}), "{}", def.name);
+        }
+
+        let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
+        let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
+    }
+
+    /// A run has the attributes its paragraph gives where neither it nor its named character sheet
+    /// has its own, over those of the Normal character sheet, and it is divided where its paragraphs
+    /// give others. The language that the document's defaults give Normal leaves the type's.
+    #[test]
+    fn a_run_takes_the_character_attributes_of_its_paragraphs() {
+        let sheets = [
+            ("Normal", "/5 << /32 << /38 0 >> >>"),
+            ("Body", "/5 << /32 << /1 9 /8 5 >> >> /6 0"),
+            // Based on Body.
+            ("Lead", "/5 << /32 << /1 15 >> >> /6 1"),
+        ];
+        let mut texts = with_para_sheets("/1 14 /10 30 /38 4", &sheets, "/32 << /38 0 >>");
+        texts.char_sheets.push(read(b"/0 (Wide) /5 0 /6 << /8 80 >>").unwrap());
+        texts.char_style_names.push(Some("Wide".to_string()));
+        let entries = |runs: &[(usize, &str)]| -> Vec<(usize, Val)> { runs.iter().map(|(n, run)| (*n, read(run.as_bytes()).unwrap())).collect() };
+        fn borrowed(runs: &[(usize, Val)]) -> Vec<Entry<'_>> {
+            runs.iter().map(|(n, run)| (*n, Some(run))).collect()
+        }
+        let paras = entries(&[
+            (4, "/5 << >> /6 1"),
+            (3, "/5 << /2 1 >> /6 1"),
+            (5, "/5 << >> /6 2"),
+            // Attributes of its own.
+            (2, "/5 << /32 << /1 7 >> >> /6 0"),
+            (3, "/5 << >> /6 0"),
+        ]);
+        let runs = entries(&[(2, "/6 << >> /5 0"), (3, "/6 << >> /5 1"), (3, "/6 << /1 20 >>"), (20, "/6 << >> /5 0")]);
+        let read_runs = texts.char_runs(&borrowed(&runs), &borrowed(&paras), 28);
+        let got: Vec<_> = read_runs.iter().map(|(n, s)| (*n, s.size, s.tracking)).collect();
+        let want = [(2, 9.0, 5.0), (3, 9.0, 80.0), (2, 20.0, 5.0), (1, 20.0, 5.0), (4, 15.0, 5.0), (2, 7.0, 0.0), (14, 14.0, 0.0)];
+        assert_eq!(got, want);
+        for (n, style) in &read_runs {
+            assert_eq!((style.rotation, style.language), (30.0, Some("de")), "{n}");
+        }
+        // The last run of a list that ends before the text takes the rest of it, in its paragraphs.
+        let short = texts.char_runs(&borrowed(&runs[..1]), &borrowed(&paras), 17);
+        let sizes: Vec<_> = short.iter().map(|(n, s)| (*n, s.size)).collect();
+        assert_eq!(sizes, [(2, 9.0), (5, 9.0), (5, 15.0), (2, 7.0), (3, 14.0)]);
+        let runs_past_paras = entries(&[(10, "/6 << >> /5 0")]);
+        let past_paras = texts.char_runs(&borrowed(&runs_past_paras), &borrowed(&paras[..1]), 10);
+        assert_eq!(past_paras.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(4, 9.0), (6, 14.0)]);
+        let long = entries(&[(1000, "/6 << >> /5 0")]);
+        let clipped = texts.char_runs(&borrowed(&long), &borrowed(&paras), 8);
+        assert_eq!(clipped.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(7, 9.0), (1, 15.0)]);
+        let empty = texts.char_runs(&borrowed(&long), &borrowed(&paras), 0);
+        assert_eq!(empty.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(0, 9.0)]);
+        // Without attributes of the paragraphs, the runs stay as they are.
+        let normal = entries(&[(4, "/5 << >> /6 0"), (30, "/5 << /2 1 >> /6 0")]);
+        let whole = texts.char_runs(&borrowed(&runs), &borrowed(&normal), 28);
+        assert_eq!(whole.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(2, 14.0), (3, 14.0), (3, 20.0), (20, 14.0)]);
     }
 
     /// A character style sheet gives the attributes of the keys it and the sheets it is based on
