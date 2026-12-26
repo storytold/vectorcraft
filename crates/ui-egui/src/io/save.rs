@@ -525,8 +525,13 @@ pub(crate) fn asks(_: &VectorcraftApp, _: u64) -> bool {
 /// [`held`]: a control client's close waits for the files before it replies.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_check(app: &mut VectorcraftApp, uid: u64) {
-    // A file written while it was compared is compared again.
-    while checking(app, uid) {
+    /// How many comparison rounds a close waits for before leaving the save pending.
+    const MAX_CHECK_ROUNDS: usize = 3;
+
+    for _ in 0..MAX_CHECK_ROUNDS {
+        if !checking(app, uid) {
+            return;
+        }
         if !app.saves.ready.contains_key(&uid)
             && let Some(step) = app.saves.flows.get_mut(&uid).and_then(SaveFlow::wait_check)
         {
