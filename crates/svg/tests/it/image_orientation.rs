@@ -291,7 +291,7 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
 
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
 /// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
-/// warning; as a data URL, it is left out.
+/// warning; as a data URL, it is left out with one.
 #[test]
 fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
     let mut tif = tiff(3, 1 << 31 | 1, 5, &[0; 30], 6);
@@ -308,8 +308,9 @@ fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
     let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
     assert!(d.images[&im.key].is_proxy(), "a placeholder");
     let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
-    let (d, _) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
+    let (d, w) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
     assert!(images(&d).is_empty());
+    assert!(w.iter().any(|w| w.starts_with("images were left out: their data URLs are damaged")), "{w:?}");
 }
 
 /// A turned JPEG inside an SVG shown as an image is turned too.

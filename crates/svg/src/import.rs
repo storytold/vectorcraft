@@ -349,6 +349,7 @@ pub(crate) fn import_finding(
         max_nodes,
         error: None,
         nested_svg_images: 0,
+        checked: 0,
         in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
@@ -629,6 +630,9 @@ struct Importer {
     error: Option<SvgError>,
     /// How many nested SVG images were converted so far.
     nested_svg_images: usize,
+    /// The bytes the images whose pixels were read to check them take as RGBA, all together
+    /// ([`Importer::with_pixels_checked`]).
+    checked: u64,
     /// Whether the art being converted is a mask's.
     in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.

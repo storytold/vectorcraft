@@ -1225,10 +1225,18 @@ impl Importer {
         let missing = linked.is_some_and(|l| l.missing);
         let link = linked.map(|l| l.link.clone());
         let key = self.image_key(source, bytes, link.as_ref().map(|l| l.path.as_str()));
-        self.doc.images.entry(key.clone()).or_insert_with(|| {
+        let stored = self.doc.images.contains_key(&key);
+        if !stored {
             let blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: missing.then(|| bytes.clone()), file_font: Default::default() };
-            if link.is_some() && !missing { blob.with_proxy() } else { blob }
-        });
+            let preview = link.is_some() && !missing;
+            let blob = match cmyk {
+                // Made from pixels that were read.
+                Some(_) if preview => blob.with_proxy(),
+                None if !missing => self.with_pixels_checked(blob, preview, (pw, ph)),
+                _ => blob,
+            };
+            self.doc.images.insert(key.clone(), blob);
+        }
         let xf = acc * Affine::scale_non_uniform(size.width() as f64 / pw as f64, size.height() as f64 / ph as f64);
         let mut node = self.named(
             i.id(),
@@ -1243,6 +1251,23 @@ impl Importer {
         }
 
         Some(node)
+    }
+
+    /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
+    /// only linked images that need a preview are checked.
+    fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
+        let pixels = u64::from(width) * u64::from(height);
+        let checked = self.checked.saturating_add(pixels.saturating_mul(4));
+        if checked <= vectorcraft_doc::MAX_RASTER_ALLOC {
+            self.checked = checked;
+        } else if !preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE {
+            return blob;
+        }
+        if let Some(read) = blob.clone().checked_with_proxy(preview) {
+            return read;
+        }
+        self.warn("images can't be shown: their pixels can't be read, and the files may be damaged".into());
+        blob
     }
 
     /// The image key of the raster image usvg got as `source`, stored as `bytes` (the CMYK TIFF
@@ -1372,6 +1397,7 @@ mod tests {
             max_nodes: 1000,
             error: None,
             nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            checked: 0,
             in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
@@ -1599,6 +1625,7 @@ mod tests {
     #[test]
     fn a_tiff_without_the_memory_for_its_pixels_is_called_too_large_linked_or_not() {
         const LEFT_OUT: &str = "images were left out: they are too large for the available memory";
+        const UNREADABLE: &str = "images were left out: their data URLs are damaged, or hold no image VectorCraft reads";
         const TOO_LARGE: &str = "linked image 'a.tif' is too large for the available memory: a placeholder keeps its place until it is relinked";
         const NOT_READ: &str = "linked image 'a.tif' is not an image VectorCraft reads: a placeholder keeps its place until it is relinked";
         // For each image imported, is it a placeholder?; and the warnings about images not shown.
@@ -1634,7 +1661,7 @@ mod tests {
         let mut damaged = fax;
         assert_eq!(damaged[106..108], 279u16.to_le_bytes(), "StripByteCounts");
         damaged[114..118].fill(0);
-        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![]), "damaged: held");
+        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![UNREADABLE.to_string()]), "damaged: held");
         assert_eq!(import(&damaged, true, usize::MAX), (vec![true], vec![NOT_READ.to_string()]), "damaged: linked");
     }
 
