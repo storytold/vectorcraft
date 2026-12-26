@@ -382,9 +382,15 @@ impl Writer<'_> {
             let crosses_start = || {
                 let len = craft_geom::ArcPath::new(path).len();
                 lay.path_start.zip(lay.path_fill).is_some_and(|(from, (width, _))| {
+                    // How far the type reaches: tracking and kerning can take a glyph back along the path.
+                    let (mut at, mut lo, mut hi) = (from, from, from.max(from + width));
+                    for g in &lay.glyphs {
+                        at += g.advance;
+                        (lo, hi) = (lo.min(at), hi.max(at));
+                    }
                     // Type that starts past the start point comes to it again after another turn.
-                    let next = if from <= len { len } else { 2.0 * len };
-                    from + width > next + 1e-6
+                    let turn = if from <= len { 0.0 } else { len };
+                    lo < turn - 1e-6 || hi > turn + len + 1e-6
                 })
             };
             let once_round = !lay.overflow && !breaks && path.is_closed() && t.kind.path_span().is_some_and(whole) && !crosses_start();
