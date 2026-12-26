@@ -260,7 +260,8 @@ fn a_press_on_a_clipping_path_takes_its_segment_over_the_art() {
 /// takes the whole path, or that segment where its stroke paints the spot pressed.
 #[test]
 fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
-    use vectorcraft_doc::{Appearance, Color, Node, Paint};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
     // The last press lies within reach of the hidden segment's stroke, beside its paint.
     let cases = [(1.0, (499.0, 450.0), Some(0)), (1.0, (499.0, 430.0), None), (8.0, (499.0, 430.0), Some(1)), (6.0, (495.5, 430.0), None)];
     for (width, (x, y), segment) in cases {
