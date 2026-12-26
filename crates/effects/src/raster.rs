@@ -555,7 +555,7 @@ pub fn below_only_from(n: &Node, over: usize) -> bool {
 /// The index of the first appearance row with art below it, ignoring the painted type frame.
 pub fn over_art_without_frame(n: &Node) -> usize {
     let items = &n.appearance.items;
-    let painted = items.iter().position(crate::paints).map_or(items.len(), |i| i + 1);
+    let painted = items.iter().position(crate::draws).map_or(items.len(), |i| i + 1);
     if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
         painted.min(n.appearance.contents_at())
     } else {

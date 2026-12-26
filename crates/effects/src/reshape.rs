@@ -2541,10 +2541,12 @@ fn outline_text_art<E>(
         }
     }
     let mut g = Node::group(n.id, children);
-    let extras = g.extras_mut();
-    extras.type_outlines = true;
-    if row_raster {
-        extras.type_rows_below = frame_count..frame_count + below_count;
+    {
+        let mut extras = g.extras_mut();
+        extras.type_outlines = true;
+        if row_raster {
+            extras.type_rows_below = frame_count..frame_count + below_count;
+        }
     }
     Ok(Some(g))
 }
@@ -2626,9 +2628,7 @@ fn outlined_type_rows<E>(
 /// without painted input.
 pub fn has_painted_type_frame(n: &Node) -> bool {
     type_frame_appearance(n).is_some_and(|appearance| {
-        appearance.items.iter().any(crate::draws)
-            || paints_pieces(&appearance.effects)
-            || crate::raster::paints_without_input(&appearance.effects)
+        appearance.items.iter().any(crate::draws) || paints_pieces(&appearance.effects) || crate::raster::paints_without_input(&appearance.effects)
     })
 }
 
