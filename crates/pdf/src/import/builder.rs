@@ -5,7 +5,7 @@ use super::entry::{
     OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT,
     TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes};
+use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
@@ -1390,7 +1390,7 @@ impl<'p> Builder<'p> {
     }
 
     /// Is art drawn now at `opacity` see-through, blended, or under any soft mask?
-    fn composites(&self, opacity: f32) -> bool {
+    pub(super) fn composites(&self, opacity: f32) -> bool {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
@@ -1430,6 +1430,7 @@ impl<'p> Builder<'p> {
     /// of lines finished before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
         self.end_text();
+        self.actual.end_pass();
         self.write_glyphs();
         self.lost = None;
         self.fill_pass.clear();
@@ -1758,7 +1759,7 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
-            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, &strokes) } else { None });
+            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -1794,8 +1795,14 @@ impl<'p> Builder<'p> {
     /// runs when their line ends.
     /// A line of ActualText spans keeps its replacement text and warns when its glyphs overlap only through
     /// `strokes` (see [`TextLine::split_strokes`]) or the first overlap check is inconclusive.
-    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, strokes: &LineStrokes) -> Option<&'static str> {
-        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.see_through) {
+    /// So does one whose glyphs knock each other out, at `opacity`, when those strokes cover later
+    /// glyphs ([`Self::note_covering_strokes`]).
+    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, opacity: f32, strokes: &LineStrokes) -> Option<&'static str> {
+        if !glyphs.iter().any(|g| g.text.see_through) {
+            return None;
+        }
+        if self.open_groups.draws_elements() {
+            self.note_covering_strokes(glyphs, opacity, strokes, true);
             return None;
         }
         let kept = &self.glyphs;
@@ -1806,11 +1813,15 @@ impl<'p> Builder<'p> {
         // The glyphs of one text object are one element with text knockout on.
         let object = glyphs.first()?.text.object;
         if object.is_some() && glyphs.iter().all(|g| g.text.object == object) {
+            self.note_covering_strokes(glyphs, opacity, strokes, false);
             return None;
         }
         let with_fills = over_fill && glyphs.iter().any(|g| g.text.apart && g.text.fill_stroke);
         let note = match paint_over_each_other(glyphs, with_fills, &mut self.overlap_work_left) {
-            Some(false) => return None,
+            Some(false) => {
+                self.note_covering_strokes(glyphs, opacity, strokes, false);
+                return None;
+            }
             Some(true) => OVERLAPPING_GLYPHS_NOTE,
             None => UNTOLD_OVERLAPS_NOTE,
         };
@@ -1824,6 +1835,22 @@ impl<'p> Builder<'p> {
             return None;
         }
         Some(note)
+    }
+
+    /// Warn when `strokes`, which come off a line of ActualText spans at `opacity`
+    /// ([`TextLine::split_strokes`]), are over `glyphs` of the line that cover them in the file, or when
+    /// that can't be told. The glyphs of one text object are one element with text knockout on, in which
+    /// a later glyph replaces the earlier ones where it paints (ISO 32000-1, 9.3.8): a see-through stroke
+    /// of an earlier glyph shows nothing under a later one. The line stays type with its replacement text
+    /// all the same, which is VectorCraft's own rule. `in_group`: in a knockout group of the file.
+    fn note_covering_strokes(&mut self, glyphs: &[GlyphRun], opacity: f32, strokes: &LineStrokes, in_group: bool) {
+        let opacities = strokes.opacities();
+        if opacities.is_empty() || self.warnings.iter().any(|w| w == SPAN_STROKES_OVER_FILLS) {
+            return;
+        }
+        if strokes_cover_later_glyphs(glyphs, opacity, &opacities, in_group, &mut self.overlap_work_left) != Some(false) {
+            self.warn(SPAN_STROKES_OVER_FILLS);
+        }
     }
 
     /// Keep glyph `g`, drawn now with text knockout off, as an outline of its own, which no glyph after it

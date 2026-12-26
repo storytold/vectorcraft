@@ -252,6 +252,7 @@ impl<'a> Device<'a> for Builder<'_> {
             _ => None,
         };
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+            self.actual.end_pass();
             return;
         }
         self.flush_text();
