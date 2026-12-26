@@ -421,6 +421,7 @@ fn standard_vertical_roman_alignment_has_its_own_row() {
     let doc = &app.session.doc().unwrap().doc;
     assert_eq!(doc.char_styles[0].attrs["standardVerticalRoman"], json!(true));
     let vectorcraft_doc::NodeKind::Text(t) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.standard_vertical_roman));
 }
 
@@ -663,6 +664,7 @@ fn insert_aki_fields_commit_to_the_style_and_its_text() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "akiLeft": 250.0, "akiRight": 1000.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| (r.style.aki_left, r.style.aki_right) == (250.0, 1000.0)));
 }
 
@@ -695,6 +697,7 @@ fn diacritic_position_fields_show_set_reset_and_commit() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "diacriticHorizontal": -120.0, "diacriticVertical": 1000.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| (r.style.diacritic_horizontal, r.style.diacritic_vertical) == (-120.0, 1000.0)));
 }
 
@@ -766,6 +769,7 @@ fn tsume_field_shows_sets_resets_and_commits() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "tsume": 75.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.tsume == 75.0));
 }
 

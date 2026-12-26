@@ -20,7 +20,7 @@ use vectorcraft_engine::doc::CanvasKind;
 
 /// The navigation controls' displayed values and their conversion inputs.
 #[derive(PartialEq)]
-struct Navigation {
+pub(super) struct Navigation {
     cur: usize,
     zoom: Option<f64>,
     document: Size,
@@ -34,7 +34,7 @@ struct Navigation {
 }
 
 impl Navigation {
-    fn of(app: &VectorcraftApp) -> Self {
+    pub(super) fn of(app: &VectorcraftApp) -> Self {
         let st = app.session.active();
         let count = st.map_or(0, |d| d.doc.artboards.len());
         let cur = crate::panels::artboards::selected(app, count);
@@ -54,6 +54,82 @@ impl Navigation {
             // Adding 0.0 turns the -0 of a small negative angle into 0.
             degrees: rotation.round() + 0.0,
         }
+    }
+
+    /// Whether the active document has a view the controls act on.
+    pub(super) fn has_view(&self) -> bool {
+        self.has_view
+    }
+
+    /// The Zoom field and the Zoom Presets menu, as the memoized view `id`, in the status bar's look or as a framed
+    /// field (`framed`). What they choose goes to `picks` ([`run_picks`]).
+    pub(super) fn show_zoom(&self, id: &'static str, framed: bool, picks: &mut Vec<NavigationPick>, ui: &mut Ui) {
+        let zoom = ZoomControls {
+            zoom: self.zoom,
+            document: self.document,
+            scaling: self.scaling,
+            print: self.print,
+            shown_zoom: self.shown_zoom,
+            canvas: self.canvas,
+            has_view: self.has_view,
+            framed,
+            lang: crate::i18n::current(),
+            picked: Outbox::new(picks),
+        };
+        let _ = MemoView::new(id, zoom, show_zoom).show(ui);
+    }
+
+    /// The artboard navigator, as the memoized view `id`. What it chooses goes to `picks` ([`run_picks`]).
+    pub(super) fn show_artboards(&self, id: &'static str, app: &VectorcraftApp, picks: &mut Vec<NavigationPick>, ui: &mut Ui) {
+        let navigator = ArtboardNavigator {
+            cur: self.cur,
+            artboards: app.session.active().map_or(&[][..], |d| d.doc.artboards.as_slice()),
+            names_version: artboard_names_version(app, ui.ctx()),
+            lang: crate::i18n::current(),
+            picked: Outbox::new(picks),
+        };
+        let _ = MemoView::new(id, navigator, show_artboards).show(ui);
+    }
+}
+
+/// Runs the command of the last choice of each kind in `picks`, as the controls report one choice of each in a pass.
+pub(super) fn run_picks(app: &mut VectorcraftApp, picks: Vec<NavigationPick>) {
+    let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
+    for pick in picks {
+        match pick {
+            NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
+            NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
+            NavigationPick::Preset(preset) => preset_pick = Some(preset),
+            NavigationPick::Rotate(i) => rotate_to = Some(i),
+            NavigationPick::Artboard(to) => go = Some(to),
+        }
+    }
+    // It fails only without a document, when there is no view to turn or zoom.
+    if let Some(zoom) = zoom_to {
+        app.run("view.setZoom", json!({"zoom": zoom})).ok();
+    }
+    match preset_pick {
+        Some(ZoomPreset::Percent(zoom)) => {
+            app.run("view.setZoom", json!({ "zoom": zoom })).ok();
+        }
+        Some(ZoomPreset::FitOnScreen) => {
+            app.run("view.fitArtboard", json!({})).ok();
+        }
+        Some(ZoomPreset::FitAll) => {
+            app.run("view.fitAll", json!({})).ok();
+        }
+        None => {}
+    }
+    if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
+        app.run("view.rotate", json!({"angle": angle})).ok();
+    }
+    if let Some(to) = go
+        && let Err(e) = app.run("view.goToArtboard", json!({ "index": to }))
+    {
+        app.status(e);
+    }
+    if let Some(message) = invalid_zoom {
+        app.status(message);
     }
 }
 
@@ -78,8 +154,8 @@ fn timing_readout(app: &VectorcraftApp, format: &craft::i18n::Format, render: &s
     ]
 }
 
-/// The navigator and its surrounding status slot share the reading of the artboard names.
-fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
+/// The navigators and the slots around them share the reading of the artboard names.
+pub(super) fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
     crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
         app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     })
@@ -113,7 +189,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             app.ui.status_bar_show,
             info_text(app, &held).0,
             app.session.script_running(),
-            busy.first().map(|label| crate::i18n::msg(label)),
+            busy.first().map(|label| crate::i18n::msg_job(label)),
             busy.len(),
             message,
         ),
@@ -173,7 +249,6 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
-    let st = app.session.active();
     let nav = Navigation::of(app);
     let lang = crate::i18n::current();
     let mut picks = Vec::new();
@@ -213,27 +288,13 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom = ZoomControls {
-            zoom: nav.zoom,
-            document: nav.document,
-            scaling: nav.scaling,
-            print: nav.print,
-            shown_zoom: nav.shown_zoom,
-            canvas: nav.canvas,
-            has_view: nav.has_view,
-            lang,
-            picked: Outbox::new(&mut picks),
-        };
-        let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
+        nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
-        let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
-        let names_version = artboard_names_version(app, ui.ctx());
-        let navigator = ArtboardNavigator { cur: nav.cur, artboards, names_version, lang, picked: Outbox::new(&mut picks) };
-        let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
+        nav.show_artboards("status-bar-artboards", app, &mut picks, ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
         let shown = if info.is_empty() { "\u{2013}" } else { info.as_str() };
@@ -244,7 +305,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             stop = Button::new(tl!("Stop")).show(ui).response().clicked();
         }
         if let Some(job) = busy.first() {
-            let label = crate::i18n::msg(job);
+            let label = crate::i18n::msg_job(job);
             let text = match busy.len() - 1 {
                 0 => format!("{label}\u{2026}"),
                 more => format!("{label}\u{2026} (+{more})"),
@@ -279,49 +340,12 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some((id, params)) = snapping.pop() {
         crate::menus::invoke(app, id, params);
     }
-    // The last choice of each kind counts, as the controls report one choice of each in a pass.
-    let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
-    for pick in picks {
-        match pick {
-            NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
-            NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
-            NavigationPick::Preset(preset) => preset_pick = Some(preset),
-            NavigationPick::Rotate(i) => rotate_to = Some(i),
-            NavigationPick::Artboard(to) => go = Some(to),
-        }
-    }
-    // It fails only without a document, when there is no view to turn or zoom.
-    if let Some(zoom) = zoom_to {
-        app.run("view.setZoom", json!({"zoom": zoom})).ok();
-    }
-    match preset_pick {
-        Some(ZoomPreset::Percent(zoom)) => {
-            app.run("view.setZoom", json!({ "zoom": zoom })).ok();
-        }
-        Some(ZoomPreset::FitOnScreen) => {
-            app.run("view.fitArtboard", json!({})).ok();
-        }
-        Some(ZoomPreset::FitAll) => {
-            app.run("view.fitAll", json!({})).ok();
-        }
-        None => {}
-    }
-    if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
-        app.run("view.rotate", json!({"angle": angle})).ok();
-    }
-    if let Some(to) = go
-        && let Err(e) = app.run("view.goToArtboard", json!({ "index": to }))
-    {
-        app.status(e);
-    }
     if let Some(show) = show_pick
         && let Err(e) = app.run("view.statusBarShow", json!({ "show": show.param() }))
     {
         app.status(e);
     }
-    if let Some(message) = invalid_zoom {
-        app.status(message);
-    }
+    run_picks(app, picks);
 }
 
 /// What the status bar's Zoom field and Zoom Presets menu read. The bar replays them while these hold still and
@@ -343,6 +367,8 @@ struct ZoomControls<'a> {
     canvas: CanvasKind,
     /// Whether the active document has a view to zoom.
     has_view: bool,
+    /// The Zoom field has a field's own frame and size instead of the status bar's look.
+    framed: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// What the controls chose in the pass.
@@ -356,9 +382,11 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
     // The field reads only the view's zoom, and the bar reads only the zoom of the view it commits.
     let view = p.zoom.map(|zoom| CanvasView::new(egui::Rect::ZERO, Point::ZERO, zoom));
     let document = p.document;
-    let zoom = Field::new(tl!("Zoom"))
-        .side(SideLabel::new().kind(LabelKind::Hidden))
-        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).status_bar().show(ui));
+    let framed = p.framed;
+    let zoom = Field::new(tl!("Zoom")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+        let field = ZoomField::new(tl!("Zoom"), view, document).scrub(true);
+        if framed { field.show(ui) } else { field.status_bar().show(ui) }
+    });
     // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
     if let Some(zoom) = zoom.inner {
         if let Some(view) = zoom.view.committed() {
@@ -410,8 +438,8 @@ struct ArtboardNavigator<'a> {
 }
 
 /// A choice made in the status bar's zoom and navigation controls ([`ZoomControls`], [`Rotation`] and
-/// [`ArtboardNavigator`]).
-enum NavigationPick {
+/// [`ArtboardNavigator`]), here and in the Document Bar.
+pub(super) enum NavigationPick {
     /// The view's zoom percentage the Zoom field committed (`view.setZoom`).
     Zoom(f64),
     /// The message of a zoom the Zoom field could not read.
@@ -592,6 +620,310 @@ pub(super) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
     i18n.set_format(craft::i18n::Format::from_tag(tag));
     app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
 }
+
+/// What the bar shows as work in progress: the running script, then background jobs, the saves and exports queued
+/// behind them, opens and places. The first
+/// names the progress; the rest are counted.
+fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
+    app.session
+        .script_running()
+        .then_some("Running a script")
+        .into_iter()
+        .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
+        .chain(app.background.queued_labels())
+        .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
+        .collect()
+}
+
+/// An entry of the Zoom Presets menu beside the status bar's zoom field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ZoomPreset {
+    /// A zoom stop, in the percent `view.setZoom` takes.
+    Percent(f64),
+    /// Fit on Screen (`view.fitArtboard`).
+    FitOnScreen,
+    /// Fit All (`view.fitAll`).
+    FitAll,
+}
+
+/// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
+/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range`]) at
+/// the `print` setting is left out, since `view.setZoom` would set the nearest end of the range instead.
+fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = canvas.zoom_range();
+    let reachable = |pct: &f64| {
+        let zoom = crate::state::zoom_from_display_percent(*pct, print);
+        zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
+    };
+    let stops = crate::state::zoom_stop_percents(canvas);
+    let mut entries: Vec<Entry<ZoomPreset>> = stops
+        .rev()
+        .filter(reachable)
+        .map(|pct| {
+            let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
+            // Within 0.01 percentage points, or 1% of a stop below 1% (an infinite canvas's stops are that close).
+            let near = |s: f64| (s - pct).abs() < 0.01_f64.min(pct * 0.01);
+            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(near))
+        })
+        .collect();
+    entries.push(Entry::separator());
+    entries.push(Entry::new(ZoomPreset::FitOnScreen, tl!("Fit on Screen")));
+    entries.push(Entry::new(ZoomPreset::FitAll, tl!("Fit All")));
+    entries
+}
+
+/// What the status bar's info field shows, chosen from the Show menu that a click on the field
+/// opens (`view.statusBarShow`). Kept with the UI state ([`crate::UiState::status_bar_show`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StatusBarShow {
+    /// The name of the artboard the navigator shows.
+    ArtboardName,
+    /// The name of the tool in use.
+    #[default]
+    CurrentTool,
+    /// The date and time.
+    DateTime,
+    /// How many steps the active document can undo and redo.
+    Undos,
+    /// The profile the active document's colors use.
+    ColorProfile,
+}
+
+impl StatusBarShow {
+    /// Every choice, in the Show menu's order.
+    pub const ALL: [StatusBarShow; 5] =
+        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+
+    /// The `show` param of `view.statusBarShow`.
+    pub fn param(self) -> &'static str {
+        match self {
+            StatusBarShow::ArtboardName => "artboardName",
+            StatusBarShow::CurrentTool => "currentTool",
+            StatusBarShow::DateTime => "dateTime",
+            StatusBarShow::Undos => "undos",
+            StatusBarShow::ColorProfile => "colorProfile",
+        }
+    }
+
+    /// The choice whose param is `param`.
+    pub fn from_param(param: &str) -> Option<StatusBarShow> {
+        StatusBarShow::ALL.into_iter().find(|s| s.param() == param)
+    }
+
+    /// The Show menu's label, in the interface language.
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusBarShow::ArtboardName => tl!("Artboard Name"),
+            StatusBarShow::CurrentTool => tl!("Current Tool"),
+            StatusBarShow::DateTime => tl!("Date and Time"),
+            StatusBarShow::Undos => tl!("Number of Undos"),
+            StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+        }
+    }
+}
+
+/// Serde reader for the saved choice ([`crate::UiState::status_bar_show`]): a value this version
+/// does not know reads as Current Tool.
+pub fn deserialize_status_bar_show<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StatusBarShow, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(v.as_str().and_then(StatusBarShow::from_param).unwrap_or_default())
+}
+
+/// `view.statusBarShow {show}`: the info field shows that readout from now on → the choice.
+pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let key = "show";
+    let Some(show) = p.get(key).and_then(serde_json::Value::as_str).and_then(StatusBarShow::from_param) else {
+        let all: Vec<&str> = StatusBarShow::ALL.iter().map(|s| s.param()).collect();
+        return Err(format!("`{key}` must be one of {}", all.join(", ")));
+    };
+    app.ui.status_bar_show = show;
+    Ok(json!(show.param()))
+}
+
+/// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
+/// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
+/// lends while it is held (`held`).
+pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
+    let st = app.session.active();
+    match app.ui.status_bar_show {
+        StatusBarShow::CurrentTool => {
+            let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
+                .map(|t| {
+                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
+                    let shown = tl!(t.label);
+                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
+                })
+                .unwrap_or("");
+            (tool.to_string(), None)
+        }
+        StatusBarShow::ArtboardName => {
+            let name = st.and_then(|d| {
+                let n = d.doc.artboards.len();
+                d.doc.artboards.get(crate::panels::artboards::selected(app, n)).map(|a| a.name.clone())
+            });
+            (name.unwrap_or_default(), None)
+        }
+        StatusBarShow::DateTime => {
+            let dates = app.host.i18n().map_or_else(|| crate::i18n::shared().dates(), craft::i18n::I18n::dates);
+            let (text, next) = date_time_now(&dates);
+            (text, Some(next))
+        }
+        StatusBarShow::Undos => {
+            let (undos, redos) = (crate::i18n::colon(tl!("Undos")), crate::i18n::colon(tl!("Redos")));
+            let format = readout_format(app);
+            let text = st
+                .map(|d| format!("{undos} {}  {redos} {}", format.integer(d.history.undo.len() as u64), format.integer(d.history.redo.len() as u64)));
+            (text.unwrap_or_default(), None)
+        }
+        StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+    }
+}
+
+/// The profile `doc`'s colors use for its color mode, as the context it draws through has it
+/// ([`vectorcraft_engine::cmd::colormgmt::doc_cms`]): the one assigned (Edit › Assign Profile), else
+/// the working space of that mode (Edit › Color Settings), also when the assigned one is not
+/// available.
+pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
+    let cms = vectorcraft_engine::cmd::colormgmt::doc_cms(doc);
+    let settings = cms.settings();
+    let name = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Rgb => &settings.rgb,
+        vectorcraft_doc::ColorMode::Cmyk => &settings.cmyk,
+    };
+    vectorcraft_color::cms::canonical_name(name).to_string()
+}
+
+/// The info field's date and time, in the host's formatting region and to the minute.
+pub(super) fn date_time_label(dates: &DateFormat, at: DateTime) -> String {
+    dates.format(at, DateStyle::DATE_TIME)
+}
+
+/// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let now = DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    (date_time_label(dates, now), 60 - u64::from(now.second))
+}
+
+/// The web build reads no time zone, so it shows the date and time in UTC.
+#[cfg(target_arch = "wasm32")]
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = DateTime::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), TimeZone::Utc);
+    (format!("{} UTC", date_time_label(dates, now)), 60 - u64::from(now.second))
+}
+
+/// The status message in the interface language. While it is the error of the last script run
+/// and that error's message is text the script supplied, or a plug-in run's notice
+/// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
+/// it are translated.
+pub(crate) fn status_message(app: &VectorcraftApp) -> String {
+    let status = app.ui.status.as_str();
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
+    }
+    if let Some((original, warnings)) = &app.ui.status_command_warnings
+        && original == status
+    {
+        return crate::i18n::msg_list(warnings);
+    }
+    if let Some((original, parts)) = &app.ui.status_print_parts
+        && original == status
+    {
+        return crate::i18n::msg_print_parts(parts);
+    }
+    if let Some((original, notice)) = &app.ui.status_plugin_event
+        && original == status
+    {
+        use vectorcraft_engine::plugin_events::Failure;
+        let text = match &notice.failure {
+            Some(Failure::Handler { error }) => crate::i18n::fmt(&crate::i18n::msg(Failure::HANDLER), &[("event", notice.event), ("error", error)]),
+            Some(Failure::EventsOff { count }) => {
+                let template = if *count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER };
+                crate::i18n::fmt(&crate::i18n::msg(template), &[("n", &count.to_string())])
+            }
+            None => notice.text.clone(),
+        };
+        return format!("{}: {text}", notice.name);
+    }
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
+    let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
+    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
+    if let Some((before, kept, after)) = app.session.script_authored_failure()
+        && is(&before, kept, &after)
+    {
+        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
+    }
+    if let Some((before, kept, after)) = &app.ui.status_kept
+        && is(before, kept, after)
+    {
+        return crate::i18n::msg_keeping(before, kept, after);
+    }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
+    }
+    crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
+}
+
+/// Most notes the status message's hover and access information list.
+const MAX_LISTED_NOTES: usize = 30;
+
+/// The notes behind the status message (an open's, a save's or an export's,
+/// [`crate::state::UiState::status_notes`]) when there are several and the status bar still shows
+/// the message they came with, else none.
+fn status_notes(ui: &crate::state::UiState) -> &[String] {
+    let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
+    notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
+}
+
+/// `notes` in the interface language, one to a line, with a count of any omitted notes.
+/// When the limit would hide skipped black-point compensation, list that warning first.
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
+    use vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+
+    let lang = crate::i18n::current();
+    let most = most.min(MAX_LISTED_NOTES);
+    let priority = if most > 0 && notes.len() > most {
+        notes.iter().enumerate().find(|(_, note)| note.as_str() == CMYK_BPC_WARNING).filter(|(index, _)| *index >= most)
+    } else {
+        None
+    };
+    let ordinary = notes.iter().take(most - usize::from(priority.is_some())).enumerate();
+    let mut lines: Vec<String> = priority
+        .into_iter()
+        .chain(ordinary)
+        .map(|(index, note)| {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+                Some(text) => text.localized(lang, note),
+                None => crate::i18n::note(lang, note),
+            });
+            format!("• {shown}")
+        })
+        .collect();
+    if notes.len() > most {
+        lines.push(format!("… (+{})", notes.len() - most));
+    }
+    lines.join("\n")
+}
+
+/// The hint of the Zoom tool with Performance › Animated Zoom on.
+pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";
 
 #[cfg(test)]
 mod tests {
@@ -953,6 +1285,44 @@ mod tests {
         assert_eq!(panel.app().session.prefs.snap_tangent, tangent, "the menu's row flips the preference it shows");
     }
 
+    /// The Snapping menu marks and clears a size reference without a row for its preference. Clear Size Reference is
+    /// dimmed while resizes snap to no marked size, also after a reset of the preferences. The snap that Mark turns on
+    /// is saved with the preferences.
+    #[test]
+    fn the_snapping_menu_marks_and_clears_a_size_reference() {
+        let mut panel = settled_status_bar();
+        // Tall enough for every row of the menu.
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 50})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.click("Snapping");
+        assert!(!panel.shows("Snap to Size Reference"), "marking a size turns its snap on, so the menu has no row for it");
+        assert!(!panel.menu_item_enabled("Clear Size Reference"), "there is no marked size to clear");
+        panel.click_menu_item("Mark Size Reference");
+        {
+            let mut app = panel.app();
+            assert!(app.session.active().unwrap().has_size_reference());
+            crate::prefs_dialog::snapshot(&mut app);
+            assert_eq!(app.ui.engine_prefs["snapToSizeReference"], json!(true), "the preferences to save have the snap on");
+        }
+        panel.frame();
+        panel.click("Snapping");
+        assert!(panel.menu_item_enabled("Clear Size Reference"), "a marked size can be cleared");
+        panel.app().run("prefs.reset", json!({"category": "Smart Guides"})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!panel.menu_item_enabled("Clear Size Reference"), "the reset turned the snap off, and the open menu shows it");
+        panel.click_menu_item("Mark Size Reference");
+        panel.frame();
+        panel.click("Snapping");
+        assert!(panel.menu_item_enabled("Clear Size Reference"), "marking the size again turns the snap back on");
+        panel.click_menu_item("Clear Size Reference");
+        let app = panel.app();
+        assert!(!app.session.active().unwrap().has_size_reference());
+        assert!(!app.session.prefs.snap_to_size_reference);
+    }
+
     /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the
     /// bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
     /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.
@@ -1233,307 +1603,3 @@ mod tests {
         assert_eq!(panel.value_role("Artboard", Role::COMBO_BOX).as_deref(), Some("\u{2013}"), "the empty navigator reads as a dash");
     }
 }
-
-/// What the bar shows as work in progress: the running script, then background jobs, the saves and exports queued
-/// behind them, opens and places. The first
-/// names the progress; the rest are counted.
-fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
-    app.session
-        .script_running()
-        .then_some("Running a script")
-        .into_iter()
-        .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
-        .chain(app.background.queued_labels())
-        .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
-        .collect()
-}
-
-/// An entry of the Zoom Presets menu beside the status bar's zoom field.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ZoomPreset {
-    /// A zoom stop, in the percent `view.setZoom` takes.
-    Percent(f64),
-    /// Fit on Screen (`view.fitArtboard`).
-    FitOnScreen,
-    /// Fit All (`view.fitAll`).
-    FitAll,
-}
-
-/// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
-/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range`]) at
-/// the `print` setting is left out, since `view.setZoom` would set the nearest end of the range instead.
-fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind) -> Vec<Entry<ZoomPreset>> {
-    let (min, max) = canvas.zoom_range();
-    let reachable = |pct: &f64| {
-        let zoom = crate::state::zoom_from_display_percent(*pct, print);
-        zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
-    };
-    let stops = crate::state::zoom_stop_percents(canvas);
-    let mut entries: Vec<Entry<ZoomPreset>> = stops
-        .rev()
-        .filter(reachable)
-        .map(|pct| {
-            let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
-            // Within 0.01 percentage points, or 1% of a stop below 1% (an infinite canvas's stops are that close).
-            let near = |s: f64| (s - pct).abs() < 0.01_f64.min(pct * 0.01);
-            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(near))
-        })
-        .collect();
-    entries.push(Entry::separator());
-    entries.push(Entry::new(ZoomPreset::FitOnScreen, tl!("Fit on Screen")));
-    entries.push(Entry::new(ZoomPreset::FitAll, tl!("Fit All")));
-    entries
-}
-
-/// What the status bar's info field shows, chosen from the Show menu that a click on the field
-/// opens (`view.statusBarShow`). Kept with the UI state ([`crate::UiState::status_bar_show`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StatusBarShow {
-    /// The name of the artboard the navigator shows.
-    ArtboardName,
-    /// The name of the tool in use.
-    #[default]
-    CurrentTool,
-    /// The date and time.
-    DateTime,
-    /// How many steps the active document can undo and redo.
-    Undos,
-    /// The profile the active document's colors use.
-    ColorProfile,
-}
-
-impl StatusBarShow {
-    /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
-
-    /// The `show` param of `view.statusBarShow`.
-    pub fn param(self) -> &'static str {
-        match self {
-            StatusBarShow::ArtboardName => "artboardName",
-            StatusBarShow::CurrentTool => "currentTool",
-            StatusBarShow::DateTime => "dateTime",
-            StatusBarShow::Undos => "undos",
-            StatusBarShow::ColorProfile => "colorProfile",
-        }
-    }
-
-    /// The choice whose param is `param`.
-    pub fn from_param(param: &str) -> Option<StatusBarShow> {
-        StatusBarShow::ALL.into_iter().find(|s| s.param() == param)
-    }
-
-    /// The Show menu's label, in the interface language.
-    pub fn label(self) -> &'static str {
-        match self {
-            StatusBarShow::ArtboardName => tl!("Artboard Name"),
-            StatusBarShow::CurrentTool => tl!("Current Tool"),
-            StatusBarShow::DateTime => tl!("Date and Time"),
-            StatusBarShow::Undos => tl!("Number of Undos"),
-            StatusBarShow::ColorProfile => tl!("Document Color Profile"),
-        }
-    }
-}
-
-/// Serde reader for the saved choice ([`crate::UiState::status_bar_show`]): a value this version
-/// does not know reads as Current Tool.
-pub fn deserialize_status_bar_show<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StatusBarShow, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    Ok(v.as_str().and_then(StatusBarShow::from_param).unwrap_or_default())
-}
-
-/// `view.statusBarShow {show}`: the info field shows that readout from now on → the choice.
-pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let key = "show";
-    let Some(show) = p.get(key).and_then(serde_json::Value::as_str).and_then(StatusBarShow::from_param) else {
-        let all: Vec<&str> = StatusBarShow::ALL.iter().map(|s| s.param()).collect();
-        return Err(format!("`{key}` must be one of {}", all.join(", ")));
-    };
-    app.ui.status_bar_show = show;
-    Ok(json!(show.param()))
-}
-
-/// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
-/// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
-/// lends while it is held (`held`).
-pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
-    let st = app.session.active();
-    match app.ui.status_bar_show {
-        StatusBarShow::CurrentTool => {
-            let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
-                .map(|t| {
-                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
-                    let shown = tl!(t.label);
-                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
-                })
-                .unwrap_or("");
-            (tool.to_string(), None)
-        }
-        StatusBarShow::ArtboardName => {
-            let name = st.and_then(|d| {
-                let n = d.doc.artboards.len();
-                d.doc.artboards.get(crate::panels::artboards::selected(app, n)).map(|a| a.name.clone())
-            });
-            (name.unwrap_or_default(), None)
-        }
-        StatusBarShow::DateTime => {
-            let dates = app.host.i18n().map_or_else(|| crate::i18n::shared().dates(), craft::i18n::I18n::dates);
-            let (text, next) = date_time_now(&dates);
-            (text, Some(next))
-        }
-        StatusBarShow::Undos => {
-            let (undos, redos) = (crate::i18n::colon(tl!("Undos")), crate::i18n::colon(tl!("Redos")));
-            let format = readout_format(app);
-            let text = st
-                .map(|d| format!("{undos} {}  {redos} {}", format.integer(d.history.undo.len() as u64), format.integer(d.history.redo.len() as u64)));
-            (text.unwrap_or_default(), None)
-        }
-        StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
-    }
-}
-
-/// The profile `doc`'s colors use for its color mode, as the context it draws through has it
-/// ([`vectorcraft_engine::cmd::colormgmt::doc_cms`]): the one assigned (Edit › Assign Profile), else
-/// the working space of that mode (Edit › Color Settings), also when the assigned one is not
-/// available.
-pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
-    let cms = vectorcraft_engine::cmd::colormgmt::doc_cms(doc);
-    let settings = cms.settings();
-    let name = match doc.color_mode {
-        vectorcraft_doc::ColorMode::Rgb => &settings.rgb,
-        vectorcraft_doc::ColorMode::Cmyk => &settings.cmyk,
-    };
-    vectorcraft_color::cms::canonical_name(name).to_string()
-}
-
-/// The info field's date and time, in the host's formatting region and to the minute.
-pub(super) fn date_time_label(dates: &DateFormat, at: DateTime) -> String {
-    dates.format(at, DateStyle::DATE_TIME)
-}
-
-/// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
-#[cfg(not(target_arch = "wasm32"))]
-fn date_time_now(dates: &DateFormat) -> (String, u64) {
-    let now = DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
-    (date_time_label(dates, now), 60 - u64::from(now.second))
-}
-
-/// The web build reads no time zone, so it shows the date and time in UTC.
-#[cfg(target_arch = "wasm32")]
-fn date_time_now(dates: &DateFormat) -> (String, u64) {
-    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let now = DateTime::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), TimeZone::Utc);
-    (format!("{} UTC", date_time_label(dates, now)), 60 - u64::from(now.second))
-}
-
-/// The status message in the interface language. While it is the error of the last script run
-/// and that error's message is text the script supplied, or a plug-in run's notice
-/// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
-/// it are translated.
-pub(crate) fn status_message(app: &VectorcraftApp) -> String {
-    let status = app.ui.status.as_str();
-    if let Some(shown) = reveal_status(&app.ui, status) {
-        return shown;
-    }
-    if let Some((original, warnings)) = &app.ui.status_command_warnings
-        && original == status
-    {
-        return crate::i18n::msg_list(warnings);
-    }
-    if let Some((original, parts)) = &app.ui.status_print_parts
-        && original == status
-    {
-        return crate::i18n::msg_print_parts(parts);
-    }
-    if let Some((original, notice)) = &app.ui.status_plugin_event
-        && original == status
-    {
-        use vectorcraft_engine::plugin_events::Failure;
-        let text = match &notice.failure {
-            Some(Failure::Handler { error }) => crate::i18n::fmt(&crate::i18n::msg(Failure::HANDLER), &[("event", notice.event), ("error", error)]),
-            Some(Failure::EventsOff { count }) => {
-                let template = if *count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER };
-                crate::i18n::fmt(&crate::i18n::msg(template), &[("n", &count.to_string())])
-            }
-            None => notice.text.clone(),
-        };
-        return format!("{}: {text}", notice.name);
-    }
-    if !app.ui.status_startup_note_text.is_empty()
-        && let Some((original, notes)) = &app.ui.status_notes
-        && original == status
-        && let Some(index) = notes.iter().position(|note| note == status)
-        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
-    {
-        return note.localized(crate::i18n::current(), status);
-    }
-    let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
-    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
-    if let Some((before, kept, after)) = app.session.script_authored_failure()
-        && is(&before, kept, &after)
-    {
-        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
-    }
-    if let Some((before, kept, after)) = &app.ui.status_kept
-        && is(before, kept, after)
-    {
-        return crate::i18n::msg_keeping(before, kept, after);
-    }
-    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
-    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
-        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
-    }
-    crate::i18n::msg(status)
-}
-
-fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
-    let (base, error) = ui.status_reveal_error.as_ref()?;
-    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
-    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
-}
-
-/// Most notes the status message's hover and access information list.
-const MAX_LISTED_NOTES: usize = 30;
-
-/// The notes behind the status message (an open's, a save's or an export's,
-/// [`crate::state::UiState::status_notes`]) when there are several and the status bar still shows
-/// the message they came with, else none.
-fn status_notes(ui: &crate::state::UiState) -> &[String] {
-    let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
-    notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
-}
-
-/// `notes` in the interface language, one to a line, with a count of any omitted notes.
-/// When the limit would hide skipped black-point compensation, list that warning first.
-pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
-    use vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
-
-    let lang = crate::i18n::current();
-    let most = most.min(MAX_LISTED_NOTES);
-    let priority = if most > 0 && notes.len() > most {
-        notes.iter().enumerate().find(|(_, note)| note.as_str() == CMYK_BPC_WARNING).filter(|(index, _)| *index >= most)
-    } else {
-        None
-    };
-    let ordinary = notes.iter().take(most - usize::from(priority.is_some())).enumerate();
-    let mut lines: Vec<String> = priority
-        .into_iter()
-        .chain(ordinary)
-        .map(|(index, note)| {
-            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
-                Some(text) => text.localized(lang, note),
-                None => crate::i18n::note(lang, note),
-            });
-            format!("• {shown}")
-        })
-        .collect();
-    if notes.len() > most {
-        lines.push(format!("… (+{})", notes.len() - most));
-    }
-    lines.join("\n")
-}
-
-/// The hint of the Zoom tool with Performance › Animated Zoom on.
-pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

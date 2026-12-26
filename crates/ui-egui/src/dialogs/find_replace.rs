@@ -428,8 +428,9 @@ pub(crate) fn show_action(app: &VectorcraftApp, dialogs: &mut Value) {
 /// `params.dialog` names it: a set takes the `action` field and answers with the dialog as
 /// `ui.inspect` lists it, `action` included, and `ui.dialog.confirm`, or a set with
 /// `action: "confirm"`, presses the button it names (`find` when none is set) and leaves `action` at
-/// `find` again. Every other request is the host's, as is a set with `action: "cancel"` that gives
-/// no `action` field: `None`.
+/// `find` again. A set with an `action` that answers replies `{dialog, result}`: the dialog as the
+/// set left it, and the reply to the confirm or cancel. Every other request is the host's, as is a
+/// set with `action: "cancel"` that gives no `action` field: `None`.
 pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: &Value) -> Option<Result<Value, String>> {
     if !matches!(method, "ui.dialog.set" | "ui.dialog.confirm") {
         return None;
@@ -474,11 +475,19 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, metho
     if let Some(given) = given {
         app.ui.find_action = Some(given);
     }
-    if answer.as_ref().and_then(Value::as_str) == Some("cancel") {
-        dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));
-        return Some(Ok(Value::Null));
+    if method == "ui.dialog.confirm" {
+        return Some(press(app, ctx));
     }
-    Some(if confirm { press(app, ctx) } else { Ok(listed(app)) })
+    let dialog = listed(app);
+    let result = match answer {
+        None => return Some(Ok(dialog)),
+        Some(_) if confirm => press(app, ctx),
+        Some(_) => {
+            dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));
+            Ok(Value::Null)
+        }
+    };
+    Some(result.map(|result| json!({ "dialog": dialog, "result": result })))
 }
 
 /// Whether the dialog's `tab` (its `tab` field: `find`, `replace` or `goTo`) shows the button

@@ -848,6 +848,7 @@ fn a_dimmed_align_or_distribute_button_says_why() {
     all_say(&off_reasons(&app, true), "select at least two objects");
     let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [a]})).unwrap();
+    assert_eq!((off_reasons(&app, false).len(), off_reasons(&app, true).len()), (11, 8), "the Align buttons, then the Distribute ones");
     assert!(off_reasons(&app, false).iter().all(|(_, r)| r.is_none()), "one object aligns");
     all_say(&off_reasons(&app, true), "select at least two objects");
     // The reason is shown in the interface language.

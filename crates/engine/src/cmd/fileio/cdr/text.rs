@@ -134,6 +134,7 @@ impl Builder {
                 }
                 d
             });
+            style.keep_stroke_in_range();
         }
         (style, repaired, strokes_approximated)
     }

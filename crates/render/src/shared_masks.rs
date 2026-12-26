@@ -174,7 +174,7 @@ impl Renderer {
             let failure = if values.is_none() && work > 0 {
                 let failure = MaskFailure { decodes: decodes.take(), patterns: crate::pattern::images_left_out() - patterns };
                 self.image_left_out = image_left_out;
-                crate::pattern::restore_tile_counts(patterns, crate::pattern::stills_in_draft());
+                crate::pattern::restore_images_left_out(patterns);
                 if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected)) {
                     self.rasterize_band = band;
                 }
@@ -196,7 +196,7 @@ impl Renderer {
         if let Some(failure) = failure {
             self.image_left_out = self.image_left_out.map(|_| true);
             failure.decodes.count_again();
-            crate::pattern::restore_tile_counts(crate::pattern::images_left_out() + failure.patterns, crate::pattern::stills_in_draft());
+            crate::pattern::restore_images_left_out(crate::pattern::images_left_out() + failure.patterns);
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
             }
