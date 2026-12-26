@@ -843,13 +843,63 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
             panic!("v{version}: {:?}", doc.layers)
         };
-        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let ImageFile::Stored(joined) = &image.file else { panic!("v{version}: {:?}", image.file) };
+        assert_eq!(**joined, *file, "v{version}: the pieces are joined in the order of the list");
         let corners = |image: &Image| [image.origin, image.right, image.down];
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
-        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
+        assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The triangle is stored after the records that name the file, so it only comes back right when the
+/// reader took each of them whole.
+#[test]
+fn a_linked_image_names_its_file_and_keeps_its_place_in_every_version() {
+    for version in 8..=11u8 {
+        let bytes = synth::linked_image("logo.tif", br"C:\art\logo.tif", version);
+        let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        for (image, x) in [(image, 50.0), (again, 110.0)] {
+            assert_eq!([image.origin, image.right, image.down], [[x, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+            let ImageFile::Linked(file) = &image.file else { panic!("v{version}: {:?}", image.file) };
+            assert_eq!((file.name.as_str(), file.path.as_deref()), ("logo.tif", Some(r"C:\art\logo.tif")), "v{version}");
+        }
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The name decides which file is looked for, so it never holds a folder, and a path that ends in
+/// another name or cannot be read is not used.
+#[test]
+fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
+    let linked = |name: &str, path: &[u8]| {
+        let doc = read(&synth::linked_image(name, path, 9), Limits::default()).unwrap();
+        match doc.layers[0].items.first() {
+            Some(Item::Image(Image { file: ImageFile::Linked(file), .. })) => Some((file.name.clone(), file.path.clone())),
+            _ => {
+                assert_eq!(doc.warnings, ["placed images that name no file were left out (2)"], "{name:?}");
+                None
+            }
+        }
+    };
+    let found = |name: &str, path: Option<&str>| Some((name.to_string(), path.map(str::to_string)));
+    assert_eq!(linked("Logo.TIF", b"/art/logo.tif"), found("Logo.TIF", Some("/art/logo.tif")));
+    assert_eq!(linked("logo.tif", b"Disk:art:logo.tif"), found("logo.tif", Some("Disk:art:logo.tif")));
+    assert_eq!(linked("logo.tif", b"C:\\art\\other.tif"), found("logo.tif", None));
+    assert_eq!(linked("logo.tif", b""), found("logo.tif", None));
+    // The code page of the path is not known. The name is stored in Unicode.
+    assert_eq!(linked("caf\u{e9}.tif", b"C:\\art\\caf\xe9.tif"), found("caf\u{e9}.tif", None));
+    assert_eq!(linked(r"..\..\secret.tif", br"C:\art\secret.tif"), found("secret.tif", Some(r"C:\art\secret.tif")));
+    for name in ["", "..", r"C:\art\", "a\nb.tif"] {
+        assert_eq!(linked(name, b""), None, "{name:?}");
     }
 }
 
@@ -862,7 +912,8 @@ fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count(
         let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
             panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
         };
-        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+        let ImageFile::Stored(joined) = &image.file else { panic!("{size}: a stored file") };
+        assert!(**joined == file, "{size}: {} bytes came back", joined.len());
     }
 }
 

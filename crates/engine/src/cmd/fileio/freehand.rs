@@ -9,9 +9,10 @@ use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
+use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, hash_bytes, missing_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
@@ -44,6 +45,8 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// What every linked image shows until its file is read, and the hash of it.
+    placeholder: Option<(Arc<Vec<u8>>, String)>,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
     arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
@@ -66,7 +69,16 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0, arrows: HashMap::new() }
+        Self {
+            doc,
+            warnings: Vec::new(),
+            layer: 0,
+            images: HashMap::new(),
+            image_bytes: IMAGE_BYTES,
+            images_lost: 0,
+            placeholder: None,
+            arrows: HashMap::new(),
+        }
     }
 
     fn warn(&mut self, w: &str) {
@@ -162,7 +174,7 @@ impl Builder {
         }
     }
 
-    /// A placed image, embedded, or a warning that says why it was left out.
+    /// A placed image, embedded or linked as in the drawing, or a warning that says why it was left out.
     fn image(&mut self, image: &fh::Image) -> Option<Arc<Node>> {
         let node = self.image_node(image);
         node.map_err(|why| {
@@ -179,23 +191,61 @@ impl Builder {
         if !in_drawing_area(place) {
             return Err("a placed image outside the drawing area was left out");
         }
+        let bytes = match &image.file {
+            fh::ImageFile::Stored(bytes) => bytes,
+            fh::ImageFile::Linked(file) => return self.linked_node(file, place, image.color),
+        };
         // Instances of one image file share the stored image, which is decoded once.
-        let file = image.file.as_ptr() as usize;
+        let file = bytes.as_ptr() as usize;
         let Stored { key, width, height, turn, gray } = match self.images.get(&file) {
             Some((_, stored)) => stored.clone(),
             None => {
-                let stored = self.store(&image.file);
-                self.images.insert(file, (Arc::clone(&image.file), stored.clone()));
+                let stored = self.store(bytes);
+                self.images.insert(file, (Arc::clone(bytes), stored.clone()));
                 stored
             }
         }?;
         // The pixel grid fills that parallelogram.
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
         let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
-        if gray && image.color.is_some_and(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0) {
+        if gray && image.color.is_some_and(not_black) {
             self.warn("the color of a black-and-white or gray image was left off");
         }
         let object = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
+        Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
+    }
+
+    /// An image linked to `file` that fills the unit square under `place`. It shows a placeholder until
+    /// [`crate::cmd::links::resolve`] reads the file, which keeps the image's corners.
+    fn linked_node(&mut self, file: &fh::LinkedFile, place: Affine, color: Option<Rgba>) -> std::result::Result<Arc<Node>, &'static str> {
+        let (bytes, hash) = match &self.placeholder {
+            Some(made) => made.clone(),
+            None => {
+                let bytes = missing_placeholder().ok_or("linked images were left out")?;
+                let hash = hash_bytes(&bytes);
+                self.placeholder.insert((Arc::new(bytes), hash)).clone()
+            }
+        };
+        // Keep only local paths that can name a file on a current system. Classic Mac OS paths fall back to the file name.
+        let path = file
+            .path
+            .as_deref()
+            .filter(|path| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'])
+            .unwrap_or(&file.name);
+        // Use the stored path so links to different files stay apart. A kept path gives the same key as `links::unread_preview_key`.
+        let stored_path = file.path.as_deref().unwrap_or(&file.name);
+        let key = format!("{hash}-{}", hash_bytes(stored_path.as_bytes()));
+        if !self.doc.images.contains_key(&key) {
+            let blob = ImageBlob { mime: PROXY_MIME.into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
+            self.doc.images.insert(key.clone(), blob);
+        }
+        if color.is_some_and(not_black) {
+            self.warn("a linked image has a color in the drawing, which a black-and-white or gray image does not show");
+        }
+        let xf = place * Affine::scale(1.0 / f64::from(MISSING_SIDE));
+        // The file is looked for beside the drawing too.
+        let link = Some(LinkInfo { relative: Some(file.name.clone()), ..LinkInfo::new(path) });
+        let object = ImageObject { key, width: MISSING_SIDE, height: MISSING_SIDE, xf, link, placement: Default::default(), pixels: None };
         Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
@@ -406,6 +456,10 @@ fn in_drawing_area(place: Affine) -> bool {
     corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
 }
 
+fn not_black(c: Rgba) -> bool {
+    c.r > 0.0 || c.g > 0.0 || c.b > 0.0
+}
+
 /// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
@@ -596,7 +650,69 @@ mod tests {
     }
 
     fn placed(file: &[u8]) -> fh::Image {
-        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: Arc::new(file.to_vec()) }
+        let file = fh::ImageFile::Stored(Arc::new(file.to_vec()));
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file }
+    }
+
+    fn linked(name: &str, path: Option<&str>) -> fh::Image {
+        let file = fh::LinkedFile { name: name.into(), path: path.map(Into::into) };
+        fh::Image { file: fh::ImageFile::Linked(file), ..placed(b"") }
+    }
+
+    #[test]
+    fn a_linked_image_keeps_the_path_of_a_file_on_this_computer_only() {
+        for (path, kept) in [
+            (Some("/Users/ann/art/logo.tif"), "/Users/ann/art/logo.tif"),
+            (Some(r"C:\art\logo.tif"), r"C:\art\logo.tif"),
+            (Some("Disk:art:logo.tif"), "logo.tif"),
+            (Some(r"\\server\art\logo.tif"), "logo.tif"),
+            (Some("//server/art/logo.tif"), "logo.tif"),
+            (Some(r"\\.\pipe\logo.tif"), "logo.tif"),
+            (Some("https://example.com/logo.tif"), "logo.tif"),
+            (None, "logo.tif"),
+        ] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.image(&linked("logo.tif", path)).unwrap();
+            let NodeKind::Image(image) = &node.kind else { panic!("{:?}", node.kind) };
+            let link = image.link.as_ref().unwrap();
+            assert_eq!((link.path.as_str(), link.relative.as_deref()), (kept, Some("logo.tif")), "{path:?}");
+            assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+        }
+    }
+
+    #[test]
+    fn linked_images_with_different_dropped_paths_keep_distinct_keys() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let nodes =
+            ["Disk:one:logo.tif", "Disk:two:logo.tif", "Disk:one:logo.tif"].map(|path| builder.image(&linked("logo.tif", Some(path))).unwrap());
+        let [first, second, repeated] = nodes.each_ref().map(|node| {
+            let NodeKind::Image(image) = &node.kind else { panic!("{:?}", node.kind) };
+            image
+        });
+        assert_eq!(first.link.as_ref().unwrap().path, second.link.as_ref().unwrap().path);
+        assert_ne!(first.key, second.key);
+        assert_eq!(first.key, repeated.key);
+    }
+
+    /// The placeholder of a missing file is art, so the shape around it still clips it.
+    #[test]
+    fn a_shape_filled_with_a_linked_image_still_clips_it() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let picture = Item::Image(linked("logo.tif", None));
+        let node = builder.item(&Item::ClipGroup { clip: square(red), children: vec![picture] }).unwrap();
+        let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!(children.len(), 2);
+    }
+
+    #[test]
+    fn a_color_given_to_a_linked_image_is_reported() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        for (color, warned) in [(None, 0), (Some(black), 0), (Some(Rgba { b: 1.0, ..black }), 1)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert!(builder.image(&fh::Image { color, ..linked("logo.tif", None) }).is_some());
+            assert_eq!(builder.warnings.len(), warned, "{color:?}: {:?}", builder.warnings);
+        }
     }
 
     /// A PNG is stored as it is, in the buffer the reader joined it in. A BMP becomes a PNG, in a
@@ -609,7 +725,8 @@ mod tests {
             let picture = placed(&file);
             assert!(builder.image(&picture).is_some(), "{name}: {:?}", builder.warnings);
             let [blob] = builder.doc.images.values().collect::<Vec<_>>()[..] else { panic!("{name}: one stored image") };
-            assert_eq!(Arc::ptr_eq(&blob.bytes, &picture.file), shared, "{name}");
+            let fh::ImageFile::Stored(read) = &picture.file else { panic!("{name}: a stored file") };
+            assert_eq!(Arc::ptr_eq(&blob.bytes, read), shared, "{name}");
             assert_eq!(blob.mime, "image/png", "{name}");
         }
     }

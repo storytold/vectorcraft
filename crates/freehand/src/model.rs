@@ -103,8 +103,28 @@ pub struct Text {
     pub path: Option<Subpath>,
 }
 
-/// A placed image whose file is stored in the drawing. The picture fills the parallelogram that
-/// starts at `origin`, its top-left corner, and has the sides `right` and `down`, in y-down points.
+/// The file of a placed image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageFile {
+    /// The bytes of the file as it was placed, in its own format. This crate does not decode them.
+    /// Every instance of one stored file shares them.
+    Stored(Arc<Vec<u8>>),
+    /// The drawing only names the file.
+    Linked(LinkedFile),
+}
+
+/// A file outside the drawing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedFile {
+    /// The file name alone, with no folder.
+    pub name: String,
+    /// The full path the file had on the computer the drawing was saved on. It ends in `name`, whose
+    /// letters can differ in case. `None` when the drawing stores none that can be read.
+    pub path: Option<String>,
+}
+
+/// A placed image. The picture fills the parallelogram that starts at `origin`, its top-left
+/// corner, and has the sides `right` and `down`, in y-down points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub origin: [f64; 2],
@@ -113,9 +133,7 @@ pub struct Image {
     /// The solid fill of the picture's style. FreeHand draws a black-and-white or gray picture in
     /// this color.
     pub color: Option<Rgba>,
-    /// The image file as it was placed, in its own format. This crate does not decode it. Every
-    /// instance of one stored file shares the same bytes.
-    pub file: Arc<Vec<u8>>,
+    pub file: ImageFile,
 }
 
 /// One object on a layer, back to front within its parent.
@@ -246,6 +264,9 @@ struct Builder<'a> {
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
     files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// The name and the stored path of linked image files by the id of their record, `None` for one
+    /// without a file name.
+    links: HashMap<u32, Option<(&'a str, Option<&'a str>)>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -291,6 +312,7 @@ impl<'a> Builder<'a> {
             arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
+            links: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -772,7 +794,8 @@ impl<'a> Builder<'a> {
             self.note("placed images without a size were left out");
             return Ok(None);
         }
-        let file = match self.image_file(image.data) {
+        let file = if image.data == 0 { self.linked_file(image.link) } else { self.image_file(image.data).map(ImageFile::Stored) };
+        let file = match file {
             Ok(file) => file,
             Err(why) => {
                 self.note(why);
@@ -785,6 +808,28 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         Ok(Some(Item::Image(Image { origin, right, down, color, file })))
+    }
+
+    /// The file outside the drawing that record `id` names. Its name and path are spent from the text
+    /// budget before they are copied, for each image that shows it.
+    fn linked_file(&mut self, id: u32) -> Result<ImageFile, &'static str> {
+        let raw = self.raw;
+        let found = *self.links.entry(id).or_insert_with(|| {
+            let Some(Rec::LinkedFile { name, path }) = raw.get(id) else { return None };
+            let Some(Rec::Str(name)) = raw.get(*name) else { return None };
+            // Only the file name is taken, so that it cannot lead out of a folder it is looked for in.
+            let name = file_name(name);
+            if name.is_empty() || name == "." || name == ".." || name.chars().any(char::is_control) {
+                return None;
+            }
+            let path = path.as_deref().filter(|path| file_name(path).eq_ignore_ascii_case(name));
+            Some((name, path))
+        });
+        let (name, path) = found.ok_or("placed images that name no file were left out")?;
+        if !self.spend_text(name.len().saturating_add(path.map_or(0, str::len))) {
+            return Err("placed images past the safety limit were left out");
+        }
+        Ok(ImageFile::Linked(LinkedFile { name: name.to_string(), path: path.map(str::to_string) }))
     }
 
     /// The image file `list` holds, joined from its pieces once however often it is drawn.
@@ -800,7 +845,7 @@ impl<'a> Builder<'a> {
     fn join_pieces(&mut self, list: u32) -> Result<Arc<Vec<u8>>, &'static str> {
         let raw = self.raw;
         let Some(Rec::DataList(ids)) = raw.get(list) else {
-            return Err("placed images whose file is not stored in the drawing were left out");
+            return Err("placed images with missing data were left out");
         };
         let pieces: Option<Vec<&[u8]>> = ids
             .iter()
@@ -1818,6 +1863,11 @@ fn poly_line(pts: &[[f64; 2]], closed: bool) -> Subpath {
     Subpath { start, cubics, closed: closed && pts.len() >= 2 }
 }
 
+/// The file name in `path`, where classic Mac OS separates folders with colons.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\', ':']).next().unwrap_or(path)
+}
+
 /// Whether `items` hold anything but groups, painted or not.
 fn has_art(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
@@ -2149,7 +2199,8 @@ mod tests {
             let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
             Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
         };
-        let image = || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: Arc::default() });
+        let image =
+            || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: ImageFile::Stored(Arc::default()) });
         let clipped_by = |clip: Item| match clip {
             Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
             other => other,
@@ -2540,8 +2591,8 @@ mod tests {
         let file = image_pieces();
         let b = [0., 0., 20., 10.];
         for (data, b, matrix, note) in [
-            (0, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
-            (1, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
+            (0, b, IDENTITY, "placed images that name no file were left out"),
+            (1, b, IDENTITY, "placed images with missing data were left out"),
             (5, b, IDENTITY, "placed images with missing data were left out"),
             (6, b, IDENTITY, "placed images with missing data were left out"),
             (3, [0., 0., 0., 10.], IDENTITY, "placed images without a size were left out"),
@@ -2550,7 +2601,7 @@ mod tests {
             (3, b, [f64::MAX, 0., 0., 0., f64::MAX, 0.], "placed images without a size were left out"),
         ] {
             let mut builder = Builder::new(&file, &Limits::default());
-            assert_eq!(builder.image_item(ImageRec { style: 0, data, xform: 0, b }, matrix).unwrap(), None, "{note}");
+            assert_eq!(builder.image_item(ImageRec { style: 0, data, link: 0, xform: 0, b }, matrix).unwrap(), None, "{note}");
             assert_eq!(builder.notes.keys().collect::<Vec<_>>(), [note], "list {data}, {b:?}, {matrix:?}");
         }
     }
@@ -2559,15 +2610,27 @@ mod tests {
     fn joined_image_files_stop_at_the_budget_and_repeats_are_free() {
         let file = image_pieces();
         let mut builder = Builder::new(&file, &Limits { max_decompressed: 10, ..Limits::default() });
-        let image = |data| ImageRec { style: 0, data, xform: 0, b: [0., 0., 20., 10.] };
+        let image = |data| ImageRec { style: 0, data, link: 0, xform: 0, b: [0., 0., 20., 10.] };
         for _ in 0..3 {
             let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY).unwrap() else { panic!("the image fits") };
-            assert_eq!(*joined.file, [1, 2, 3, 4, 5, 6]);
+            assert_eq!(joined.file, ImageFile::Stored(Arc::new(vec![1, 2, 3, 4, 5, 6])));
         }
         assert_eq!(builder.image_budget, 4);
         assert_eq!(builder.image_item(image(4), IDENTITY).unwrap(), None);
         assert!(builder.notes.contains_key("placed images past the safety limit were left out"));
         assert_eq!(builder.image_budget, 4);
+    }
+
+    #[test]
+    fn each_linked_image_spends_its_name_and_path() {
+        let mut file = image_pieces();
+        file.recs.extend([Rec::Str("logo.tif".into()), Rec::LinkedFile { name: 7, path: Some("/art/logo.tif".into()) }]);
+        // The name and the path take 21 bytes together.
+        let mut builder = Builder::new(&file, &Limits { max_decompressed: 43, ..Limits::default() });
+        let image = ImageRec { style: 0, data: 0, link: 8, xform: 0, b: [0., 0., 20., 10.] };
+        let drawn = [(); 3].map(|()| builder.image_item(image, IDENTITY).unwrap().is_some());
+        assert_eq!(drawn, [true, true, false]);
+        assert_eq!(builder.notes.keys().collect::<Vec<_>>(), ["placed images past the safety limit were left out"]);
     }
 
     #[test]
@@ -2636,7 +2699,7 @@ mod tests {
     #[test]
     fn a_shape_can_be_filled_with_a_placed_image() {
         let mut file = image_pieces();
-        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, xform: 0, b: [0., 0., 20., 10.] }));
+        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.] }));
         let mut builder = Builder::new(&file, &Limits::default());
         let fill = Fill::Solid(rgba(1., 0., 0., 1.));
         let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke: None };
@@ -2659,7 +2722,7 @@ mod tests {
         file.names.push("MName".into());
         let mut builder = Builder::new(&file, &Limits::default());
         for (style, color) in [(10, Some(rgba(1., 0., 0., 1.))), (0, None)] {
-            let image = ImageRec { style, data: 3, xform: 0, b: [0., 0., 20., 10.] };
+            let image = ImageRec { style, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.] };
             let Some(Item::Image(image)) = builder.image_item(image, IDENTITY).unwrap() else { panic!("an image") };
             assert_eq!(image.color, color);
         }

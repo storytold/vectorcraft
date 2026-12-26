@@ -24,6 +24,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
+| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a placeholder and is listed as a missing link, which can be relinked. A color given to the image is left off, with a warning. As for any linked image, a photo's orientation tag turns it |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -34,8 +35,8 @@ These are skipped or approximated. Each kind is named once in the warnings, with
 Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
-Placed images are left out when the drawing only links to them, when they have no size, or when
-they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
+Placed images are left out when the drawing neither holds nor names their file, when they have no size, or when
+the file in the drawing is damaged or in a format VectorCraft does not read. A shape filled with such an image shows
 its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
@@ -176,6 +177,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **Linked images.** The reference gives the sizes in the `FileDescriptor` record and does not say what its
+  text holds. Read from stored records, it is the name of a platform and the full path, each ended by a zero. The first id is the file name in Unicode. The path is used only when it is
+  plain ASCII and ends in that name, because its code page is not stored.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
@@ -245,7 +249,7 @@ drawing may make 100_000 steps in all. Their art has an allowance as large as th
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
-run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
+run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each linked image. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is

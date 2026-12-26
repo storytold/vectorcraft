@@ -114,11 +114,12 @@ pub(crate) struct ParaRec {
 }
 
 /// A placed image. `data` names the list that holds the image file, and is 0 when the drawing
-/// only links to it.
+/// only links to it. `link` then names the [`Rec::LinkedFile`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageRec {
     pub style: u32,
     pub data: u32,
+    pub link: u32,
     pub xform: u32,
     /// Left, bottom, width and height before `xform`, in y-up points.
     pub b: [f64; 4],
@@ -205,6 +206,12 @@ pub(crate) enum Rec {
     Data(Piece),
     /// The pieces of one embedded file, in order.
     DataList(Vec<u32>),
+    /// A file outside the drawing. `name` is the id of its file name. `path` is its full path, when
+    /// that is plain ASCII: the record stores it in a code page it does not name.
+    LinkedFile {
+        name: u32,
+        path: Option<String>,
+    },
 }
 
 pub(crate) struct RawFile {
@@ -1221,7 +1228,7 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _format = x.c.id()?;
     }
     let data = x.c.id()?;
-    let _file = x.c.id()?;
+    let link = x.c.id()?;
     let xform = x.c.id()?;
     let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
     x.c.skip(18)?;
@@ -1231,7 +1238,7 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image(ImageRec { style, data, xform, b }))
+    Ok(Rec::Image(ImageRec { style, data, link, xform, b }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1367,13 +1374,20 @@ fn perspective_grid(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// The bytes at the end are the name of a platform, the full path, each ended by a zero, and bytes
+/// that mean nothing.
 fn file_descriptor(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _ = x.c.id()?;
+    let name = x.c.id()?;
     let _ = x.c.id()?;
     x.c.skip(5)?;
     let n = usize::from(x.c.u16()?);
-    x.c.skip(n)?;
-    Ok(Rec::None)
+    let mut parts = x.c.bytes(n)?.split(|b| *b == 0);
+    let _platform = parts.next();
+    // The last part has no zero after it.
+    let path = parts.next().filter(|_| parts.next().is_some());
+    let path = path.filter(|p| !p.is_empty() && p.iter().all(|b| (0x20..0x7F).contains(b)));
+    let path = path.and_then(|p| std::str::from_utf8(p).ok()).map(str::to_string);
+    Ok(Rec::LinkedFile { name, path })
 }
 
 fn fw_shadow(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
