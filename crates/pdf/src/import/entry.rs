@@ -385,6 +385,15 @@ fn read_with_reader_options(bytes: &[u8], opts: &ImportOptions, reader: &craft::
 #[cfg(any(test, feature = "read-count"))]
 static IMPORTS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Adds an import of the pages of `bytes` (tests).
+#[cfg(any(test, feature = "read-count"))]
+fn note_import(bytes: &[u8]) {
+    if let Ok(mut imports) = IMPORTS.lock() {
+        let n = imports.entry(bytes.as_ptr() as usize).or_default();
+        *n = n.saturating_add(1);
+    }
+}
+
 /// How many times the pages of `bytes`, at its address, have been imported on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
 pub fn imports_of(bytes: &[u8]) -> usize {
@@ -531,10 +540,7 @@ fn read_pages(
     retry: Option<(KeptFonts, usize)>,
 ) -> Result<Reading, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
-    if let Ok(mut imports) = IMPORTS.lock() {
-        let n = imports.entry(bytes.as_ptr() as usize).or_default();
-        *n = n.saturating_add(1);
-    }
+    note_import(bytes);
     let picked = crate::pages::picked(opts, original.pages().len())?;
     let total = picked.len();
     let offset = if retry.is_some() { total.saturating_sub(1) } else { 0 };
