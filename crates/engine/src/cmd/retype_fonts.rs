@@ -7,7 +7,8 @@
 //! installed fonts not loaded yet (`retype_installed.rs`), by the same matching as `type.retype`
 //! (exact matches for outlines, the existing image-letter tolerance for traced letters). An outline-only
 //! selection can also match non-plain shapes without exact matches against loaded fonts within the image-letter
-//! tolerance. The broad installed-font search remains exact whole-outline matching. Of two versions of one font, only the version its
+//! tolerance. The broad installed-font search matches whole outlines exactly, and traced letters at the
+//! image-letter tolerance. Of two versions of one font, only the version its
 //! family and style name gives is compared. A `script` limits the fonts and the characters compared
 //! to Roman or to Japanese ones ([`Script`]). The order is VectorCraft's own: a font ranks by how many
 //! of the shapes it matches, then by how closely, on average, and then by name. The query does not
@@ -32,7 +33,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, script?: all|roman|japanese (default all)} the fonts whose glyphs match the selected outlined text or lettering in selected readable placed images, as the Retype panel lists them: each selected shape (paths and compound paths, inside groups too) is compared with the glyphs of up to 96 loaded fonts, those of the document's live type first, by type.retype's matching (exact whole-shape matches for outlines; outline-only selections can fall back to near whole-shape matches of non-plain outlines against loaded fonts at the default image tolerance when no exact match exists for that shape; traced image letters use the default image tolerance and loaded fonts), a font whose glyphs match the shapes only as combining marks not listed, and, unless installed is false (true, omitted or null: compared), outlines are also compared exactly with the installed fonts not loaded yet, within type.retype's limits on reading them (every file within them is read, and the fonts that match are loaded while the list holds fewer than 96 fonts, loaded ones included); of two versions of a font, only the version its family and style name gives is compared, the one choosing the font sets; script limits the fonts and the characters compared, by VectorCraft's own rule: roman compares the Latin letters, digits, marks, signs and Western punctuation of the fonts with Latin letters, japanese the kana, kanji, Japanese punctuation, enclosed characters, symbols and full-width and half-width forms of the fonts with kana or made for Japanese (of the installed fonts not loaded yet, those of families that their names or tables mark as Japanese or that have a loaded font with kana; of the other families only names and tables are looked at, and they are not counted as skipped), and all (omitted or null too) sets no script limit; the fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style name; the document does not change → {fonts: [{family, style, matched (shapes it matches)}] (the first count), shapes (shapes compared), more (more fonts match than count), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or a script that is not all, roman, japanese or null, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, script?: all|roman|japanese (default all)} the fonts whose glyphs match the selected outlined text or lettering in selected readable placed images, as the Retype panel lists them: each selected shape (paths and compound paths, inside groups too) is compared with the glyphs of up to 96 loaded fonts, those of the document's live type first, by type.retype's matching (exact whole-shape matches for outlines; outline-only selections can fall back to near whole-shape matches of non-plain outlines against loaded fonts at the default image tolerance when no exact match exists for that shape; traced image letters use the default image tolerance), a font whose glyphs match the shapes only as combining marks not listed, and, unless installed is false (true, omitted or null: compared), outlines are also compared exactly, and traced image letters at the default image tolerance, with the installed fonts not loaded yet, within type.retype's limits on reading them (every file within them is read, and the fonts that match are loaded while the list holds fewer than 96 fonts, loaded ones included; for traced letters at most 32, those that match the most of up to 8 of the letters); of two versions of a font, only the version its family and style name gives is compared, the one choosing the font sets; script limits the fonts and the characters compared, by VectorCraft's own rule: roman compares the Latin letters, digits, marks, signs and Western punctuation of the fonts with Latin letters, japanese the kana, kanji, Japanese punctuation, enclosed characters, symbols and full-width and half-width forms of the fonts with kana or made for Japanese (of the installed fonts not loaded yet, those of families that their names or tables mark as Japanese or that have a loaded font with kana; of the other families only names and tables are looked at, and they are not counted as skipped), and all (omitted or null too) sets no script limit; the fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style name; the document does not change → {fonts: [{family, style, matched (shapes it matches)}] (the first count), shapes (shapes compared), more (more fonts match than count), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or a script that is not all, roman, japanese or null, is an error",
         has_searchable_text,
         retype_fonts
     )]
@@ -193,11 +194,12 @@ pub(super) fn listed_faces(db: &FontDb, d: &Document, script: Option<Script>) ->
     faces
 }
 
-/// The fonts of `faces` whose glyphs match the outlined `shapes` and traced `letters`, unranked. With `search_installed` those of
-/// the installed fonts not loaded yet that match the outlines, for the places left of [`MAX_COUNT`] (loading the ones that
-/// match), with what that search read. With `handed` (what a search for `script` made off the UI
-/// thread found, [`super::installed::RetypeFound`]) its faces are ranked instead, and the installed fonts are not
-/// read again. With `script`, only its characters are matched, in `faces` (already those of the
+/// The fonts of `faces` whose glyphs match the outlined `shapes` and traced `letters`, unranked. With
+/// `search_installed` those of the installed fonts not loaded yet that match the outlines exactly or
+/// the letters nearly, for the places left of [`MAX_COUNT`] (loading the ones that match), with what
+/// that search read. With `handed` (what a search for `script` made off the UI thread found,
+/// [`super::installed::RetypeFound`]) the ranking uses its faces and completed letter fits for the
+/// same trace. With `script`, only its characters are matched, in `faces` (already those of the
 /// script, [`listed_faces`]) and in the fonts of the script among the others.
 pub(super) fn rank_fonts(
     db: &FontDb,
@@ -210,8 +212,9 @@ pub(super) fn rank_fonts(
 ) -> Result<(Vec<Ranked>, Installed)> {
     // Whole outlined shapes keep exact matching. Traced letters use the same bounded near keys
     // and tolerance as Retype's image conversion.
+    let tolerance = super::image::DEFAULT_TOLERANCE;
     let wanted: BTreeSet<u64> = shapes.iter().chain(letters).filter_map(|s| shape_key(s)).collect();
-    let (_, near) = super::lookup_keys(letters.iter().map(|p| (*p, &[][..])), super::image::DEFAULT_TOLERANCE);
+    let (_, near) = super::lookup_keys(letters.iter().map(|p| (*p, &[][..])), tolerance);
     // Handed results keep matching faces that may have moved out of the current loaded list.
     let mut loaded = if let Some(handed) = &handed {
         let mut seen = BTreeSet::new();
@@ -219,28 +222,35 @@ pub(super) fn rank_fonts(
     } else {
         faces.clone()
     };
-    // No shape has a key: no font is read.
-    let index =
-        if wanted.is_empty() && near.is_empty() { RetypeIndex::default() } else { RetypeIndex::build_near_in(db, faces, &wanted, &near, script) };
+    let ordinary = |f: &Arc<FontFace>| !handed.as_ref().is_some_and(|found| found.covers_letters(f.id(), tolerance));
+    let index = if wanted.is_empty() && near.is_empty() {
+        RetypeIndex::default()
+    } else {
+        RetypeIndex::build_near_in(db, faces.into_iter().filter(ordinary), &wanted, &near, script)
+    };
     let mut ranked: Vec<Ranked> = vec![];
     let mut exact = rank(shapes, &mut ranked, |shape| index.all_matches(shape));
-    let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, super::image::DEFAULT_TOLERANCE));
+    let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, tolerance));
     // The installed fonts not loaded yet: those whose glyphs match a shape, of the version their
     // family and style name gives, up to 96 fonts listed in all. A font that matches only as
     // combining marks is not listed, so it takes no place.
     let room = MAX_COUNT.saturating_sub(ranked.iter().filter(|r| r.character).count());
-    let found = if let Some(handed) = handed {
+    let reused = handed.is_some();
+    let mut found = if let Some(handed) = handed {
         handed
     } else if !search_installed {
         Installed::default()
     } else if room == 0 {
         // The list is full: the installed faces a search would compare count as skipped, none
         // when no shape would start one.
-        let skipped = if super::installed::starts_search(shapes) { super::installed::unloaded(db, script)?.len() } else { 0 };
+        let skipped = if super::installed::starts_search(shapes, letters) { super::installed::unloaded(db, script)?.len() } else { 0 };
         Installed { skipped, ..Default::default() }
     } else {
-        super::installed::search_listed(db, shapes, room, script, &|f| by_name(db, f))?
+        super::installed::search_listed(db, shapes, letters, room, script, &|f| by_name(db, f))?
     };
+    if !reused {
+        super::complete_installed_letters(db, letters, &mut found, tolerance, script, &[], super::LETTER_REFIT_WORK)?;
+    }
     // A face found earlier (handed in) may be loaded and ranked already: it counts once.
     let more: Vec<_> = found.faces.iter().filter(|f| !ranked.iter().any(|r| r.face.id() == f.id())).cloned().collect();
     if !more.is_empty() {
@@ -250,12 +260,25 @@ pub(super) fn rank_fonts(
                 loaded.push(face.clone());
             }
         }
-        let index = RetypeIndex::build_near_in(db, more, &wanted, &near, script);
-        let matched = rank(shapes, &mut ranked, |shape| index.all_matches(shape));
-        for (was_exact, is_exact) in exact.iter_mut().zip(matched) {
-            *was_exact |= is_exact;
+        if !shapes.is_empty() {
+            let index = RetypeIndex::build_near_in(db, more.iter().cloned(), &wanted, &[], script);
+            let matched = rank(shapes, &mut ranked, |shape| index.all_matches(shape));
+            for (was_exact, is_exact) in exact.iter_mut().zip(matched) {
+                *was_exact |= is_exact;
+            }
         }
-        let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, super::image::DEFAULT_TOLERANCE));
+        if reused && !letters.is_empty() {
+            let indexed: BTreeSet<u32> = index.faces().iter().map(|f| f.id()).collect();
+            let ordinary = more.iter().filter(|f| !found.covers_letters(f.id(), tolerance) && !indexed.contains(&f.id()));
+            let index = RetypeIndex::build_near_in(db, ordinary.cloned(), &wanted, &near, script);
+            let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, tolerance));
+        }
+    }
+    if !letters.is_empty() {
+        let mut pending: Vec<_> = letters.iter().map(|&path| (path, Vec::new())).collect();
+        super::add_verified_letters(&mut pending, &found, tolerance);
+        let mut candidates = pending.into_iter();
+        let _ = rank(letters, &mut ranked, |_| candidates.next().map_or_else(Vec::new, |(_, ms)| ms));
     }
     if letters.is_empty() {
         let unmatched: Vec<_> = shapes.iter().zip(exact).filter_map(|(shape, matched)| (!matched && !is_plain(shape)).then_some(*shape)).collect();
@@ -277,14 +300,14 @@ fn rank_near_outlines(db: &FontDb, faces: Vec<Arc<FontFace>>, shapes: &[&BezPath
 }
 
 /// Adds matching fonts to `ranked` and reports whether each shape matched.
-fn rank(shapes: &[&BezPath], ranked: &mut Vec<Ranked>, matches: impl Fn(&BezPath) -> Vec<GlyphMatch>) -> Vec<bool> {
+fn rank<'a>(shapes: &[&'a BezPath], ranked: &mut Vec<Ranked>, mut matches: impl FnMut(&'a BezPath) -> Vec<GlyphMatch>) -> Vec<bool> {
     let mut matched = Vec::with_capacity(shapes.len());
-    for shape in shapes {
+    for &shape in shapes {
         // A shape can fit several glyphs or poses of one font: it counts once for the font, at its
         // closest fit.
         let mut best: Vec<(Arc<FontFace>, Hit)> = vec![];
         for m in matches(shape) {
-            let character = !vectorcraft_text::retype::is_combining_mark(m.ch);
+            let character = super::starts_line(&m);
             let at = match best.iter().position(|(f, _)| f.id() == m.face.id()) {
                 Some(at) => at,
                 None => {
@@ -342,7 +365,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
     let traced = super::installed::traced(s, &roots, threshold);
-    let handed = super::installed::handed(s, script);
+    let handed = super::installed::handed(s, C, script);
     let d = &s.doc()?.doc;
     let (pieces, truncated) = match traced {
         Some((pieces, truncated, _)) => (pieces, truncated),
