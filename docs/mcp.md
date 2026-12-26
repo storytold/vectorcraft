@@ -14945,7 +14945,7 @@ unless the edit also changes the direction of the spine at the key. One call mov
 by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
 `path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
-`text.reshapeArea`, `text.reshapePath`,
+`path.curvature` with `id`, `text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
@@ -14962,6 +14962,15 @@ direction of the spine at the key. Pattern tiles that move with the art move by 
 pixel-aligned object is snapped to the pixel grid after the move, so it can end up a fraction of a point from the
 offset; when pattern tiles move with the art, they follow the snap as the canvas shows it. Objects that a blend draws
 level with others keep their order.
+
+The `shape.*` commands that make a new object, `path.create`, `text.create`, `path.freehand`, and `path.curvature` and
+`path.quickPen` without `id` take the coordinates of new art as canvas places, so art drawn while a group in a turned key
+is isolated shows where it was sent, and the key's other art stays in place unless the new art changes the direction of
+the spine at the key. With `parent` or `memberOf`, the coordinates are those of that container's stored contents.
+`shape.curvatureCircle` without `drawn` puts the circle beside the stored path when the blend turns that path. New art
+that is pixel-aligned is snapped to the pixel grid where it is stored, as an edit of it is, so it can end up a fraction
+of a point from where it was drawn, and it can move the key's other art as little when it makes the key larger.
+
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
@@ -15629,6 +15638,7 @@ default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are of
   to that circle, and `dragThird` does not apply to it: switching `dragThird` keeps a placed center.
 - `tangentToStartPath` (Tangent to Start Path) on places the first point on the nearest editable path within picking
   tolerance and constrains the diameter to the normal there. The circle touches the path at that point, on either side.
+  The path is measured where the canvas draws it, on the parts that clipping masks show (all of it in Outline view).
   A start away from a path uses the usual Circle behavior. From Center retains its usual behavior because its first
   point is the center. Alt still rounds the diameter. The setting is taken when the first point is placed.
   A typed diameter keeps its size. The angle chooses the side of the normal; if it points along the path,
@@ -15656,7 +15666,7 @@ perspective grid shows with an active plane, a Shift-click opens the size dialog
 
 ## Curvature circle
 
-`shape.curvatureCircle {id, subpath?, segment, t, convex?, constantRadius?, anchors?}` draws the circle that touches
+`shape.curvatureCircle {id, subpath?, segment, t, convex?, constantRadius?, anchors?, drawn?}` draws the circle that touches
 path `id` at `t` (0 to 1) on segment `segment` of subpath `subpath` (0 when left out) and bends as the path bends there
 (its circle of curvature), as a live ellipse with the current paint, and selects it. The circle goes on the side the
 path bends toward; with `convex: true` it goes on the other side. A segment that is the usual cubic of a circular arc
@@ -15666,6 +15676,10 @@ circle itself. With `constantRadius: false` (true when left out), such a segment
 `t` instead. The circle's four anchors are at 0°, 90°, 180° and 270°; with `anchors: "touch"` (`"standard"` when left
 out) the circle is a plain path with an anchor where it touches the path and one every 90° from there. The result is
 `{id, cx, cy, radius, nominal}`, where `nominal` is true for such an arc, and one undo removes the circle.
+With `drawn: true` (false when left out) the circle touches the path where the blends that hold it place it, which
+differs from where it is stored when a blend moves or turns it along its spine. The Curvature Circle tool sends it for
+such a path. With either value the circle follows the path itself, not the outline that a live effect such as Offset
+Path gives it.
 The circle is not pixel-aligned, even while [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid) is on.
 The command returns an error and draws nothing on a straight segment or the turning point of an S curve, at a cusp,
 at an anchor whose handle is drawn back onto it, at a corner anchor (`t` 0 or 1 where two segments meet at an angle
@@ -15689,8 +15703,9 @@ The Curvature Circle tool, available in the Circle tool's flyout in the shipped 
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
-The tool shows the circle that matches the path there as a dashed outline (solid
-once it is more than 50,000 screen points around), a small cross at its center, a line from the center to the point
+The parts of a path that a clipping mask hides do not pull the pointer, unless the path or a group inside the mask that
+holds it is selected, the mask's group or a group inside it is isolated, or the view is Outline. The tool shows the
+circle that matches the path there as a dashed outline (solid once it is more than 50,000 screen points around), a small cross at its center, a line from the center to the point
 it touches and, with Measurement Labels on, its radius by the pointer, followed by an asterisk for an arc's own
 radius. A click draws the circle, and a press dragged 2 screen points or more, or canceled with Escape, draws nothing;
 Shift held at the press puts the circle on the other side of the path. On a straight segment, at a cusp, at a corner
@@ -20573,6 +20588,10 @@ copied art as it looks for one of these reasons or another the status bar notes,
 type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
+The Craft apps' objects have no symbols, so an instance is copied as the art it shows. One copy holds at most 262,144
+objects of such art, VectorCraft's own limit. Past it an object is copied as a PNG, unless it is too large for one or
+the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose its art, its
+effects or a group's own fill or stroke, Copy leaves out the Craft apps' objects and keeps the other formats.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default),
 `application/x-vectorcraft-legacy-paths` (eligible paths in the Windows app), `image/emf` (where the
@@ -27593,6 +27612,23 @@ the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
+In a selection on several planes, a resize with the handles, and Transform Again after it, change only the objects on
+the plane of the bounding box. The box uses the plane of the first selected object in perspective whose bounds can
+be measured on its plane, skipping empty groups. Selected objects on other planes, and objects not in perspective,
+keep their size and place. A selected path of a compound path in perspective counts as its compound path, also when
+it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
+selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
+by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
+measure their step on the plane of the box.
+`perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
+`onePlane: true` transforms every target. Without the option, `perspective.transform`
+turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
+of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
+selected object. The journal keeps `onePlane: true`. For Transform Again across planes, it records `onePlane: false`
+when the targets differ from the ordinary selection roots. With no object IDs, `perspective.move` and a saved
+`perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
+compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
+planes.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}
@@ -27604,11 +27640,13 @@ Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid 
 
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
-they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` in `perspective.transform`; `big`, `fine`
-and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
+`onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
+`big`, `fine` and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
-`affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is read as
-a key left out.
+`affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is refused
+the same way, except for `visible`, where it toggles the grid as the key left out does. A saved step reads a null as
+the key left out.
 
 Planes move along their normals: `perspective.plane.move {plane, offset | by, objects}` (`leftOffset`,
 `rightOffset`, `groundOffset` in the grid). The plane widgets (a diamond on each plane, drawn while the grid shows)
@@ -27944,8 +27982,22 @@ opacity mask. A nonclipping group blended to a path, compound path or live shape
 member with that shape, so each step is a group, and the shape's fills and strokes
 stay on the members. The original shapes of a Shaper group and the hidden source image of an Image Trace object take no part,
 and a group with no other members gives scaled copies of the nearer key against a shape. Steps draw what they make from hidden
-members, as they do from hidden keys. Paired paths and compound
+members, as they do from hidden keys (the steps of compound shapes, below, are the exception). Paired paths and compound
 paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+The steps between a compound shape and another compound shape, a path, a compound path or a live
+shape are compound shapes. Each member of a step has the shape mode of the member it comes from on the nearer key, the
+front one from halfway on. The first shown member that gives a shape is always added, whatever its own mode is; hidden members, guides,
+images and blank type below it do not count. A member hidden in the nearer key is hidden in the step and adds nothing to its area.
+The members only one key has grow out of the other key's center in their own shape mode, except that an Intersect member is
+hidden in the steps nearer the other key. A path, compound path or live shape counts as a compound shape of one member
+that has its fills, strokes, effects and opacity, except that a single point takes the fills and strokes of the compound shape, keeping
+its own painted ones where both paint. Smooth Color compares the fills and strokes of the compound shapes, and not
+those of their members. A compound shape blended to any other group, or to a path or compound path whose stroke draws an open
+contour, gives scaled copies of the nearer key with that key's own fills and strokes. A stroke that paints nothing, such as one of
+zero width, does not count, and neither does the stroke of a key that is a single point. An export warns when the
+blends and distorted Repeaters of the document make too many objects for the steps of such a blend; a PDF and a print
+job do so only when their pages show the blend, a symbol that holds it or an object that does. A PDF with editing data
+for other apps also warns when that data, which holds all the art, lacks the steps. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
@@ -28691,7 +28743,8 @@ Tools:
   to its Shared Edges section and puts the keyboard focus on Diameter with its value selected;
   `addon.pathtools.sharedEdgeTool` does not move the focus to Diameter.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
-  not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
+  not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment,
+  measured where the canvas draws it, on the parts that clipping masks show (all of it in Outline view);
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
   touch points (`center`, `radii`) and its radius, or a note that there is none. A click there draws the
   circle that is tangent to the first segment at the point clicked and touches the second (its center on the first

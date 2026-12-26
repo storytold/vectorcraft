@@ -11,6 +11,8 @@
 //! per-node transform; images keep theirs) and returns a [`Clipboard`] the existing paste path
 //! takes as it takes a same-app copy.
 
+mod budget;
+mod images;
 mod read;
 mod text;
 mod write;

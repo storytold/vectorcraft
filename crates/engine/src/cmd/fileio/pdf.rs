@@ -744,7 +744,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let left_out = super::super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -762,6 +762,7 @@ fn encode_carrying_at(
     }
     // The editing copy holds all of the art, whatever the pages show.
     let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
+    let left_out_before_copy = super::super::rasterfx::LeftOut::so_far();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -776,6 +777,7 @@ fn encode_carrying_at(
         }
     }
     let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
+    let blend_steps_in_copy = left_out_before_copy.lost_blend_steps();
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -859,8 +861,9 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
-    let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
-    notes.extend(lost.map(Note::loss));
+    let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
+    let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.into_iter().map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
