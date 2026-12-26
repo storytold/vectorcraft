@@ -20084,7 +20084,8 @@ type, the PNG goes before it. Type written as outlines and patterns written as t
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
 The Craft apps' objects have no symbols, so an instance is copied as the art it shows. One copy holds at most 262,144
-objects of such art, VectorCraft's own limit. Past it an object is copied as a PNG, unless it is too large for one or
+objects of such art, VectorCraft's own limit. A path counts as one more object for each 32 anchor points, an image for
+each 65,536 bytes, and type for each byte of its text. Past the limit an object is copied as a PNG, unless it is too large for one or
 the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose part of its
 look, such as its effects, a blending mode or a group's own fill or stroke, Copy leaves out the Craft apps' objects and
 keeps the other formats.

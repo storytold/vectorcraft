@@ -2931,6 +2931,26 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
     }
 }
 
+/// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can
+/// make, also when it is in an instance that is small again.
+#[test]
+fn pngs_count_the_most_steps_of_a_blend_in_a_symbol_placed_past_the_largest_scale() {
+    use vectorcraft_doc::BlendSpacing;
+
+    // Keys a millionth of a point apart are 1,000 pt apart at this scale.
+    let xf = Affine::scale(1e9);
+    let mut clip = doubling_symbols(1);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 1e-6)], BlendSpacing::Distance(1.0)));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf };
+    // The instance, the blend, its two keys and its steps.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "large");
+
+    clip.symbols[1].art = Arc::new(Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(1e-9) }));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S1".into(), xf };
+    // With both instances, the inner one also as an object of the art.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 6 + 1000, "small in large");
+}
+
 /// A shown member of an Intertwine group counts once more for each area where it is raised above the
 /// others. In a PNG each raised part is a group of its area, with the anchor points that has, and a copy
 /// of the member.

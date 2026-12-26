@@ -53,22 +53,29 @@ struct Counted {
     /// Count the objects themselves ([`SymbolBudget::drawn_weight`]), not the symbol art they show
     /// ([`SymbolBudget::shown`]).
     own: bool,
-    /// The scale the object is placed at, in quarter powers of two from -80 to 80. Each placement rounds
-    /// it up, so the steps of a Blend that depend on its size are not counted short. The few values it
-    /// can have keep [`SymbolBudget::arts`] small.
+    /// The scale the object is placed at, in quarter powers of two from -80 to 80, or
+    /// [`Self::PAST_SCALES`]. Each placement rounds it up, so the steps of a Blend that depend on its
+    /// size are not counted short. The few values it can have keep [`SymbolBudget::arts`] small.
     scale: i8,
 }
 
 impl Counted {
+    /// A scale past the largest one counted. What is in it stays past it, however small it is placed.
+    const PAST_SCALES: i8 = i8::MAX;
+
+    /// The scale, or one that gives a Blend spaced by distance the most steps past the largest.
     fn scale(self) -> f64 {
-        (f64::from(self.scale) / 4.0).exp2()
+        if self.scale == Self::PAST_SCALES { 200_f64.exp2() } else { (f64::from(self.scale) / 4.0).exp2() }
     }
 
     /// The same for art stretched up to `stretch` times more.
     fn resized(self, stretch: f64) -> Self {
+        if self.scale == Self::PAST_SCALES {
+            return self;
+        }
         // A rotation can stretch by a rounding error more than 1.
-        let quarters = (f64::from(self.scale) + 4.0 * stretch.log2() - 1e-6).ceil().clamp(-80.0, 80.0);
-        Self { scale: quarters as i8, ..self }
+        let quarters = (f64::from(self.scale) + 4.0 * stretch.log2() - 1e-6).ceil();
+        Self { scale: if quarters <= 80.0 { quarters.max(-80.0) as i8 } else { Self::PAST_SCALES }, ..self }
     }
 }
 
