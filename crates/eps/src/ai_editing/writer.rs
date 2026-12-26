@@ -59,12 +59,12 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{StyledMap, applied_groups, defined_groups, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{
     DEFINITION_STYLES, FOLDED_STYLES, LARGE_CANVAS_STYLES, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS,
     TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
+pub(super) use styles::{StyledMap, applied_groups, defined_groups, style_links, styled_definitions, styled_objects};
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
 pub(super) use variables::marked_objects;
 
