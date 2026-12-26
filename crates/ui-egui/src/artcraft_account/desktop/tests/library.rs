@@ -451,6 +451,29 @@ fn a_deleted_folder_leads_back_to_all_pictures() {
 }
 
 #[test]
+fn a_reading_of_the_folders_from_before_does_not_bring_a_deleted_folder_back() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.service.always(FOXES, marked(&[entry(&rig.service, "Fox")]));
+    rig.list("Foxes");
+    rig.see("Fox");
+    rig.jobs_end();
+    rig.service.always(FOXES, status(404, json!({"success": false})));
+    rig.service.shut(Some(FOXES));
+    let before = rig.service.hold_at(FOLDERS);
+    rig.click("Refresh");
+    rig.until(|rig| !rig.app.artcraft_account.library.folders_are_named());
+    rig.service.wait_for_held();
+    rig.service.always(FOLDERS, folders(&[]));
+    rig.service.shut(None);
+    rig.see("This folder is no longer available.");
+    let _ = before.send(folders(&["Foxes"]));
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    assert!(!rig.says("Foxes"));
+}
+
+#[test]
 fn folder_names_that_did_not_load_can_be_tried_again() {
     let mut rig = Rig::with_lakes(1);
     rig.service.always(FOLDERS, broken());
