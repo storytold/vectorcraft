@@ -3695,7 +3695,7 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// [`outline_nested_text`], keeping with `keep_marked_frames` the type frames that only Crop Marks
 /// draw ([`marked_frame_art`]). They stay out where the members' shapes are taken: in a clipping
 /// path, under a Pathfinder or 3D effect, and in a group with a fill or stroke of its own.
-fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_marked_frames: bool) {
+pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_marked_frames: bool) {
     let keep_marked_frames = keep_marked_frames
         && !clipping
         && !PathShapes::on()
@@ -3819,7 +3819,7 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
 /// export writes them. With `outline`, the characters become outlines even when the group has no
 /// geometry effects of its own. `None` for anything else, and for type with a 3D effect that builds
 /// art.
-fn marked_frame_art(doc: Option<&Document>, n: &Node, outline: bool) -> Option<Node> {
+pub(crate) fn marked_frame_art(doc: Option<&Document>, n: &Node, outline: bool) -> Option<Node> {
     n.type_path_shape().filter(|frame| crate::has_crop_marks(frame) && !frame.appearance.items.iter().any(crate::paints))?;
     if outline && doc.is_none() && (crate::has_solid(n) || crate::has_revolve(n)) {
         return None;

@@ -36,7 +36,7 @@ use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    outline_nested_text, paint_type_clip, reshape_leaves_carrying,
+    outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
@@ -2154,13 +2154,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
                     let _later = crate::reshape::later_effects_of(c);
-                    outline_nested_text(Some(d), Arc::make_mut(c), clipping);
+                    outline_nested_text_in(Some(d), Arc::make_mut(c), clipping, true);
                 } else if c.children().is_some() {
                     keep(d, Arc::make_mut(c), moves, clipping, kept);
                 }
                 continue;
             }
-            // Type that isn't copied is outlined as `outline_nested_text` outlines it.
+            // Type that isn't copied is outlined as `outline_nested_text_in` outlines it, with a frame
+            // that only Crop Marks draw.
             let copies = if clipping { None } else { moved_type(c, moves) };
             let art = match copies {
                 Some(mut copies) => {
@@ -2171,7 +2172,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                     }
                 }
                 None if clipping => clipping_text_outline(c),
-                None => as_art(Some(d), c, None),
+                None => crate::reshape::marked_frame_art(Some(d), c, true).or_else(|| as_art(Some(d), c, None)),
             };
             if let Some(o) = art {
                 *c = Arc::new(o);

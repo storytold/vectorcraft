@@ -145,13 +145,15 @@ fn crop_marks_of_an_unpainted_type_frame_are_drawn_and_measured() {
     let frame = Rect::new(60.0, 60.0, 140.0, 140.0);
     let reach = TrimMarks::of(MarkStyle::Roman).reach();
     let effect = |id: &str, params, visible| vectorcraft_doc::Effect { id: id.into(), params, visible };
-    for case in 0..9_u8 {
-        let (clips, marked, offset) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
-        let grouped = case == 8;
-        let marked = marked || grouped;
+    for case in 0..10_u8 {
+        // In the last two cases a Transform effect moves a group of the type, alone or with an Offset
+        // Path of its own beside plain type.
+        let (grouped, beside) = (case >= 8, case == 9);
+        let (clips, marked, offset) = (case & 1 != 0 && !grouped, case & 2 != 0 || grouped, case & 4 != 0 || beside);
         let what = format!("clips: {clips}, marks: {marked}, offset: {offset}, group transform: {grouped}");
         let mut d = Document::new(200.0, 200.0);
         let style = CharStyle { fill: Paint::None, ..CharStyle::default() };
+        let plain = vectorcraft_doc::TextObject::point(Point::new(90.0, 110.0), "H", style.clone());
         let mut t = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "H", style);
         t.kind = vectorcraft_doc::TextKind::Area { frame: rect(frame) };
         let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
@@ -166,7 +168,11 @@ fn crop_marks_of_an_unpainted_type_frame_are_drawn_and_measured() {
             let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 200.0, 200.0)), look);
             n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(art)], clip: true });
         } else if grouped {
-            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            let mut members = vec![Arc::new(n)];
+            if beside {
+                members.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(plain)))));
+            }
+            n = Node::group(d.alloc_id(), members);
             n.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5}), true));
         }
         let l = d.layers[0].id;
