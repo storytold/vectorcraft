@@ -2732,7 +2732,7 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which gives an envelope the art of an object in its contents.
-    fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = self.in_envelope.replace(true);
         let out = f();
         self.in_envelope.set(before);
@@ -3367,9 +3367,9 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
 }
 
 /// Clipping path `clip` of a clip group as a clipping path of the region it clips to
-/// ([`crate::clip_outline`]), with its id, name and visibility. For type that paints, the geometry
-/// effects of its fills and strokes reshape what they paint and leave that region as it is.
-/// `None` when it has nothing to clip by.
+/// ([`crate::clip_outline`]), with its id, name, visibility and text wrap options. For type that
+/// paints, the geometry effects of its fills and strokes reshape what they paint and leave that
+/// region as it is. `None` when it has nothing to clip by.
 pub fn clip_region_path(clip: &Node) -> Option<Node> {
     let (bp, rule) = crate::clip_outline(clip)?;
     let mut p = Node::path(clip.id, PathData::from_bezpath(&bp), Appearance::default());
@@ -3378,6 +3378,7 @@ pub fn clip_region_path(clip: &Node) -> Option<Node> {
     }
     p.name = clip.name.clone();
     p.visible = clip.visible;
+    p.take_text_wrap(clip);
     Some(p)
 }
 
@@ -3436,7 +3437,7 @@ fn separate_type_clip_with<E>(
 }
 
 /// Is a visible Outline Stroke effect among `effects`?
-fn outlines_stroke(effects: &[Effect]) -> bool {
+pub(crate) fn outlines_stroke(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
 }
 
