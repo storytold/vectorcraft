@@ -153,6 +153,12 @@ pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &st
     }
 }
 
+/// Ends a [`FloatGrowth`] when another workspace layout replaces the one its window opened in: a window of the new layout
+/// keeps the height it was saved with.
+pub(crate) fn end_float_growth(app: &mut VectorcraftApp) {
+    app.dock_rt.float_growth = None;
+}
+
 /// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
 /// the float area: at most as tall as the area, and moved up where it would pass the bottom, unless the command gave its
 /// top. A window outside the area, or one that was given another height since, stays as it is.
@@ -162,8 +168,7 @@ fn grow_new_float(app: &mut VectorcraftApp) {
     let Some(growth) = &app.dock_rt.float_growth else { return };
     let panel = growth.panel.clone();
     let Some(window) = floating_window(layout_of(&app.ui), &panel).filter(|window| window.panels().count() == 1) else {
-        // It was closed, docked or stacked first.
-        app.dock_rt.float_growth = None;
+        // It was closed first, or it docked or joined a window, which ends the growth in `settle`.
         return;
     };
     let Some(more) = growth.more else { return };
@@ -331,7 +336,8 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
 
 /// Drops what no longer fits the layout after a change: F-key group memory of panels shown again,
 /// a flyout of a panel no longer in a column collapsed to icons, a raise of a panel now closed and
-/// the models of closed rails. Records where each floating panel is ([`remember_float_rects`]).
+/// the models of closed rails. A [`FloatGrowth`] ends when its panel docks or shares a window, and waits while the panel
+/// is closed. Records where each floating panel is ([`remember_float_rects`]).
 fn settle(app: &mut VectorcraftApp) {
     let ui = &mut app.ui;
     let ws = &ui.dock_workspace;
@@ -347,6 +353,11 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    if app.dock_rt.float_growth.as_ref().is_some_and(|growth| {
+        layout.contains(&growth.panel) && floating_window(layout, &growth.panel).is_none_or(|window| window.panels().count() > 1)
+    }) {
+        app.dock_rt.float_growth = None;
+    }
     remember_float_rects(app);
     crate::panels::properties::cancel_inactive_focus(app);
 }
@@ -1391,20 +1402,16 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
             Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
-        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window. A panel put
-        // anywhere else leaves its new window.
+        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
         let placed = match &action {
             Action::Float { panel, .. }
             | Action::MoveFloating { panel, .. }
-            | Action::Move { panel, .. }
-            | Action::MovePanel { panel, .. }
-            | Action::MoveGroup { panel, .. }
-            | Action::MoveColumn { panel, .. }
-            | Action::MoveWindow { panel, .. }
-            | Action::OpenAt { panel, .. }
-            | Action::Restore { panel, .. } => Some(panel.clone()),
-            Action::Open { panel, .. } if !layout_of(&app.ui).contains(panel) => Some(panel.clone()),
+            | Action::MovePanel { panel, to: Target::Float { .. }, .. }
+            | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
+            | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
+            | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
             Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
+            Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
             _ => None,
         };
         let value = run(app, vec![action], reveal)?;
@@ -1476,8 +1483,11 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     let shown_with = floating_window(layout, &panel).map_or(0, |window| window.panels().count());
     let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
     let floats_new = remembered.is_none() && !reopens && floating_window(ws.layout(), &panel).is_none();
+    // Only this command gives a window a height or a top.
+    let sizes = id == "window.panel.float";
+    let (height_given, top_given) = (sizes && p.height.is_some(), sizes && p.y.is_some());
     let grows = MEASURED_FLOATS.contains(&panel.as_str())
-        && p.height.is_none()
+        && !height_given
         && match id {
             "window.panel.activate" => floats_new && shown_with == 1,
             "window.panel.float" => !joins && ((one_panel && shown_with > 1) || (floats_new && (one_panel || shown_with == 1))),
@@ -1529,16 +1539,14 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     }
     actions.extend(more);
     let height = floating_size(&panel).y.min(space.area.height());
-    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), height, keeps_top: p.y.is_some(), more: None });
-    // The panel leaves its new window, or the window is given a height.
-    let ends = joins || matches!(id, "window.panel.move" | "window.panel.dock") || p.height.is_some();
+    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), height, keeps_top: top_given, more: None });
     let growing = app.dock_rt.float_growth.as_ref().is_some_and(|growth| growth.panel == panel);
     let reveal = (!matches!(id, "window.panel.close" | "window.panel.minimize")).then_some(panel);
     let value = run(app, actions, reveal)?;
-    if grows || (growing && ends) {
+    if grows || (growing && height_given) {
         app.dock_rt.float_growth = growth;
     } else if growing
-        && p.y.is_some()
+        && top_given
         && let Some(growth) = &mut app.dock_rt.float_growth
     {
         growth.keeps_top = true;

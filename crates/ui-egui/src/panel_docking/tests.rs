@@ -2279,18 +2279,109 @@ fn a_float_with_a_height_of_its_own_does_not_grow() {
     }
 }
 
+/// Adds Stroke to Image Trace's new floating window before it is drawn.
+fn add_stroke_to_new_float(h: &mut Harness) {
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let action = Action::open_at("stroke".to_owned(), "imageTrace".to_owned(), DockPlacement::tab(None));
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2);
+}
+
+/// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
+/// given the shared window that height through either tab.
+#[test]
+fn a_new_float_that_another_tab_joined_does_not_grow() {
+    let window = Rect::from_min_size(pos2(200.0, 100.0), floating_size("imageTrace"));
+    let mut h = tall_trace_harness();
+    add_stroke_to_new_float(&mut h);
+    let action = Action::move_floating("stroke".to_owned(), window);
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+    assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"]);
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), window);
+}
+
 /// A window closed and opened again before it was first drawn still grows: nothing gave it the default height it had.
 #[test]
 fn a_new_float_closed_before_it_is_drawn_grows_when_it_opens_again() {
     let start = floating_size("imageTrace").y;
-    for show in ["window.panel", "window.panel.activate"] {
+    for (show, frames) in [("window.panel", 0), ("window.panel.activate", 0), ("window.panel.activate", 1)] {
         let mut h = tall_trace_harness();
         h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
         h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(frames);
         h.app.run(show, json!({"panel": "imageTrace"})).unwrap();
         h.frames(4);
         let height = float_rect(&h, "imageTrace").height();
-        assert!(height > start, "{show}: the window grew from {start} to {height}");
+        assert!(height > start, "{show}, {frames} frames closed: the window grew from {start} to {height}");
+    }
+}
+
+/// Activating a new window does not size it, so a height or a top given with that command leaves it free to grow.
+#[test]
+fn activating_a_new_float_with_a_height_does_not_stop_its_growth() {
+    let start = floating_size("imageTrace").y;
+    for opened in [false, true] {
+        let mut h = tall_trace_harness();
+        if opened {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        h.app.run("window.panel.activate", json!({"panel": "imageTrace", "y": 100, "height": start})).unwrap();
+        assert!(h.app.dock_rt.float_growth.as_ref().is_some_and(|growth| !growth.keeps_top), "opened {opened}");
+        h.frames(4);
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "opened {opened}: the window grew from {start} to {height}");
+    }
+}
+
+/// A window that a workspace brings back keeps the height it was saved with, though the panel waited to grow in a new
+/// window of the layout before.
+#[test]
+fn a_float_of_a_workspace_keeps_its_saved_height() {
+    let start = floating_size("imageTrace").y;
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
+    h.app.run("window.workspace.new", json!({"name": "Tracing"})).unwrap();
+    let saved = float_rect(&h, "imageTrace");
+    share_a_window_with_stroke(&mut h);
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    assert!(h.app.dock_rt.float_growth.is_some(), "the new window waits to grow");
+    h.app.run("window.workspace.reset", json!({})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), saved);
+}
+
+/// Opening a closed panel before its first draw preserves growth when it returns to a window of its own.
+#[test]
+fn opening_a_closed_new_float_preserves_growth_when_it_returns_alone() {
+    let start = floating_size("imageTrace").y;
+    let action = json!({"action": Action::open("imageTrace".to_owned(), None)});
+    let activate = json!({"panel": "imageTrace"});
+    for (shared, command, params) in [
+        (false, "window.panel.layout", &action),
+        (true, "window.panel.layout", &action),
+        (false, "window.panel.activate", &activate),
+        (true, "window.panel.activate", &activate),
+    ] {
+        let mut h = tall_trace_harness();
+        if shared {
+            add_stroke_to_new_float(&mut h);
+        } else {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        let window = float_rect(&h, "imageTrace");
+        assert_eq!(window.height(), start);
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run(command, params.clone()).unwrap();
+        assert_eq!(float_rect(&h, "imageTrace"), window, "{command}");
+        assert_eq!(window_of(&h.layout(), "imageTrace").len(), if shared { 2 } else { 1 }, "{command}");
+        if shared {
+            h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+        }
+        h.frames(4);
+        let height = float_rect(&h, "imageTrace").height();
+        assert_eq!(height > start, !shared, "{command}: from {start} to {height}, shared: {shared}");
     }
 }
 
