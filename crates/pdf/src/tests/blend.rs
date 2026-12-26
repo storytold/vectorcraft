@@ -1272,6 +1272,36 @@ fn a_blending_warp_piece_with_a_clipping_stroke_uses_soft_masks() {
     }
 }
 
+/// Beside a piece that blends, the stroke on the clipping path of a piece whose opacity and mask define
+/// its knockout shape erases the lower piece as much as it is painted. Only with an opaque stroke are
+/// the pieces a PDF knockout group.
+#[test]
+fn a_clipping_stroke_of_a_warp_piece_knocks_out_by_its_own_opacity() {
+    for (opacity, in_group, want) in [(1.0, true, [0, 255, 0]), (0.5, false, [0, 128, 128])] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 255, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], false, true);
+        upper.knockout_shape = true;
+        let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 40.0);
+        clip.appearance.stroke_mut().unwrap().opacity = opacity;
+        let mut corner = half_piece(&mut d, "corner", [0, 160, 0, 255], false, true);
+        corner.transform(craft_geom::Affine::translate((90.0, 90.0)), false);
+        corner.blend = BlendMode::Multiply;
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into(), corner.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let bytes = export(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).replace(' ', "").contains("/Ktrue"), in_group, "stroke at {opacity}");
+        let back = import(&bytes).unwrap();
+        for drawn in [&d, &back] {
+            let image = vectorcraft_testkit::raster::render_artboard(drawn);
+            // Under the stroke, outside the upper triangle and inside the lower one.
+            vectorcraft_testkit::raster::assert_rgb(&image, 35, 75, want, 4);
+        }
+    }
+}
+
 /// When the top piece knocks out by its outline, each lower piece needs one soft mask containing the
 /// top triangle. The export warns and omits masks past the comparison limit. When every piece knocks
 /// out by its own alpha, the export needs no soft masks and gives no overlap warning.

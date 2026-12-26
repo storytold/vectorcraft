@@ -389,8 +389,9 @@ impl Exporter<'_> {
     /// A PDF knockout group (`/K`) lets a piece mix with the art below the group along its antialiased
     /// edge (ISO 32000-1, 11.4.6). It requires a mixing piece above the lowest, clips or plain triangle
     /// masks, and full outline coverage for pieces whose alpha defines their knockout shape.
-    /// A piece above the lowest must paint within its outline, unless `knockout_shape` includes its
-    /// strokes in the knockout.
+    /// A piece above the lowest must paint within its outline. With `knockout_shape` on, its clipping
+    /// path can also paint past it with opaque paint, which a PDF knockout group erases the lower
+    /// pieces under completely.
     /// When `unread_warp_pieces` reports translucency, a mixing piece must overlap a lower piece over
     /// opaque pixels. Soft masks handle overlaps that show through ([`Self::warp_pieces`]).
     #[inline(never)]
@@ -402,9 +403,8 @@ impl Exporter<'_> {
         let mix = mixes.iter().skip(1).any(|m| *m);
         let by_outline = pieces.iter().enumerate().all(|(i, c)| !c.knockout_shape || unread.as_ref().is_some_and(|unread| !unread[i]));
         let cut = |c: &Node| c.extras().mask.as_deref().is_none_or(|m| m.disabled) || vectorcraft_effects::clipped_warp_piece(c).is_some();
-        let can_knock_out = mix
-            && by_outline
-            && pieces.iter().enumerate().all(|(i, c)| cut(c) && (i == 0 || c.knockout_shape || paints_within_knockout_outline(c)));
+        let erases_as_painted = |c: &Node| paints_within_knockout_outline(c) || c.knockout_shape && clip_paints_opaque(c);
+        let can_knock_out = mix && by_outline && pieces.iter().enumerate().all(|(i, c)| cut(c) && (i == 0 || erases_as_painted(c)));
         let can_show = vectorcraft_effects::warp_pieces_show_through(&pieces, unread.as_deref());
         let overlaps = (can_show || mix && !can_knock_out).then(|| WarpPieceOverlaps {
             outlines: PieceBoxes::new(pieces.iter().map(|c| vectorcraft_effects::knockout_outline_box(c)), 1.0),
@@ -2681,6 +2681,16 @@ fn paints_within_knockout_outline(piece: &Node) -> bool {
     })
 }
 
+/// Whether the clipping path of `piece` paints opaquely wherever it paints outside the clip: its
+/// strokes, and the type path behind clipping type. True for a piece without a clipping path.
+fn clip_paints_opaque(piece: &Node) -> bool {
+    let NodeKind::Group { children, clip: true } = &piece.kind else { return true };
+    children.first().is_none_or(|clip| {
+        let paint = clip.clip_paint();
+        [&paint.background, &paint.stroke].into_iter().flatten().all(member_opaque)
+    })
+}
+
 /// Whether piece `c` of a mesh-warped image is drawn with one painting operation: a clipping path that
 /// paints nothing around one image without effects, a color of its own or an opacity mask.
 fn is_one_image(c: &Node) -> bool {
@@ -2724,16 +2734,22 @@ fn paints_opaque(n: &Node) -> bool {
         let brush = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
         !i.visible() || (i.opacity() >= 1.0 && i.effects().is_empty() && !brush && opaque_paint(i.paint()))
     });
-    let member =
-        |c: &std::sync::Arc<Node>| !c.visible || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled) && paints_opaque(c));
     n.appearance.effects.is_empty()
         && items
         && match &n.kind {
             NodeKind::Path { .. } => true,
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(member),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
+                children.iter().all(|c| member_opaque(c))
+            }
             NodeKind::Mesh(m) => m.points.iter().all(|p| p.opacity >= 1.0),
             _ => false,
         }
+}
+
+/// Whether `c` is hidden, or paints opaquely ([`paints_opaque`]) at full opacity without an opacity
+/// mask.
+fn member_opaque(c: &Node) -> bool {
+    !c.visible || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled) && paints_opaque(c))
 }
 
 #[cfg(test)]
