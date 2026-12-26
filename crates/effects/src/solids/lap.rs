@@ -968,10 +968,10 @@ pub(super) struct Cuts<'a> {
 
 /// The part of a piece, filled under `rule`, that `cuts` hold, as a path on the page and the rule to
 /// fill it under. `at` takes a point of the cuts with that index onto the page. The part is cut to
-/// `rim`, the outline with its strips, or else to `outline`, the face's own when that is not the
-/// polygon of its corners. On a face without one, the part ends at the windows without the laps where
-/// the sweep budget `work` does not hold the cut to `rim` or the cut fails: the lap along an edge
-/// shared in part would go past the surface. The points cut again there add to `cut_points`: `None`
+/// `rim`, the outline with its strips, within the sweep budget `work`. Where that does not hold the
+/// cut or the cut fails, the part is cut to `outline`, the face's own when that is not the polygon of
+/// its corners. On a face without one, it then ends at the windows without the laps: the lap along an
+/// edge shared in part would go past the surface. The points cut again there add to `cut_points`: `None`
 /// past [`MAX_SURFACE_CUTS`].
 pub(super) fn part(
     mut cuts: Vec<Cuts<'_>>,
@@ -986,8 +986,10 @@ pub(super) fn part(
     }
     if let Some(rim) = rim {
         let points = points_in(&cuts).saturating_add(super::anchors(rim));
-        let cut = if outline.is_some() || charge_sweep(points, work) { inside(&path, rule, rim) } else { None };
-        let cut = cut.or_else(|| outline.filter(|own| !std::ptr::eq(*own, rim)).and_then(|own| inside(&path, rule, own)));
+        // The cut to the face's own outline is made at any cost, and one with strips within the budget.
+        let strips = outline != Some(rim);
+        let cut = if strips && charge_sweep(points, work) { inside(&path, rule, rim) } else { None };
+        let cut = cut.or_else(|| outline.and_then(|own| inside(&path, rule, own)));
         if let Some(cut) = cut {
             return Some((cut, FillRule::NonZero));
         }

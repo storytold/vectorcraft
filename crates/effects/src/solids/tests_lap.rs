@@ -613,6 +613,30 @@ fn laps_only_cover_the_shared_spans_of_cut_faces() {
 }
 
 #[test]
+fn a_part_past_the_sweep_budget_is_still_cut_to_the_outline_of_its_face() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let own = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 8.0).to_path(0.1));
+    let cut = Face { outline: Some(&own), ..face(0, &left) };
+    let [reach, _] = edges_of(&[cut, face(0, &right)]).reach(cut, SEAM);
+    let rim = with_strips(Some(&own), &left, &reach).unwrap();
+    let window = corners(Rect::new(-5.0, -5.0, 15.0, 15.0));
+    let steps = (window.len() + super::super::anchors(&rim)).pow(2);
+    for (start, rim, laps, charged) in [
+        (MAX_SURFACE_CUTS - steps, &rim, true, steps),
+        (MAX_SURFACE_CUTS - steps + 1, &rim, false, 0),
+        // The cut to the outline alone does not count.
+        (0, &own, false, 0),
+    ] {
+        let cuts = vec![Cuts { contours: vec![window.clone()], window: &window, own: &left }];
+        let (mut points, mut work) = (0, start);
+        let (path, _) = part(cuts, &|_, p| p, FillRule::NonZero, (Some(rim), Some(&own)), (&mut points, &mut work)).unwrap();
+        let covers = |x: f64, y: f64| path.winding(Point::new(x, y)) != 0;
+        assert_eq!((covers(10.1, 4.0), work - start, points), (laps, charged, 0), "{path:?}");
+        assert!(covers(9.9, 4.0) && !covers(9.9, 9.0) && !covers(10.1, 9.0), "{path:?}");
+    }
+}
+
+#[test]
 fn half_of_a_lapped_face_ends_at_the_moved_diagonal_and_at_the_face() {
     let face = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
     let toward = face[3];

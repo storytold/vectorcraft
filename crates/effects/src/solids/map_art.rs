@@ -286,7 +286,7 @@ impl<'a> MapArt<'a> {
                 if let std::collections::hash_map::Entry::Vacant(e) = flat.entry(cell.surface) {
                     e.insert(self.unrolled(m, surface, budget)?);
                 }
-                let Some(pieces) = flat.get(&cell.surface) else { continue };
+                let Some(pieces) = flat.get(&cell.surface).filter(|pieces| !pieces.is_empty()) else { continue };
                 let edges = edges.get_or_insert_with(|| {
                     let mut edges = lap::Edges::default();
                     for f in facets.iter().filter(|f| !f.away && f.end.is_none()) {
