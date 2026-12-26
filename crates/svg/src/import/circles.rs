@@ -840,6 +840,11 @@ fn is_in_text(n: XNode) -> bool {
     n.ancestors().map_while(svg_name).take_while(|name| is_text(name)).any(|name| name == "text")
 }
 
+/// Is `n` a span in a text?
+fn is_span(n: XNode) -> bool {
+    svg_name(n) != Some("text") && is_in_text(n)
+}
+
 /// The runs of text directly in `n`: a comment or an element ends one.
 fn runs<'a>(n: XNode<'a, '_>) -> impl Iterator<Item = &'a str> {
     n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).filter(|text| !text.is_empty())
@@ -1731,9 +1736,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Links filter `node` to the elements its `feImage`s show. usvg makes nothing of a span one names.
     fn link_images(&mut self, at: usize, node: XNode<'a, 'i>) {
-        let is_span = |n: &XNode| svg_name(*n) != Some("text") && is_in_text(*n);
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
-            if let Some(target) = self.shown_by(image).filter(|n| !is_span(n)) {
+            if let Some(target) = self.shown_by(image).filter(|n| !is_span(*n)) {
                 let to = self.part(target, true);
                 self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
