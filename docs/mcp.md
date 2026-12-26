@@ -18954,12 +18954,18 @@ with the defaults.
   document's native white fill and 1 pt black stroke. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
-  [Normal Character Style] take the new definitions and keep their overrides. New art then starts as `paint.default`
-  gives it, and new type in the profile's font. It returns `{name, changed, warnings?}`, and an error when the
-  profile's file can't be read, its [Normal Character Style] has attributes `charStyle.new` does not take, or the
-  composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
-  way). File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you
-  choose. Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
+  [Normal Character Style] take the new definitions. Linked objects whose look differs from the old definition keep
+  their look, and lose the link only when the profile changes the Default Graphic Style. Text in the other character styles takes profile attributes that its character style
+  and its paragraph's style leave unset, where the text's own value matches the value given by its old styles. Text in
+  [Normal Character Style] likewise keeps, as its overrides, the values that differ from what its old styles gave. Text
+  whose font changes does not keep its own font version, PostScript name or `fontAxes`. If the old styles set no
+  language, text in the document's language and text in English: USA both take a language that the profile starts to set.
+  New art then starts as `paint.default` gives it, and new type in the profile's font. It returns
+  `{name, changed, warnings?}`, and an error when the profile's file can't be read, its [Normal Character Style] has
+  attributes `charStyle.new` does not take, or the composite font it names can't join the document's composite fonts
+  (`type.compositeFonts.set` checks them the same way).
+  File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you choose.
+  Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
   A successful retry from the File menu without warnings clears the previous error or warning if the status bar still
   shows it. During action playback, the status bar lists the profile's warnings when its step supplies the first
   warning in the batch.
@@ -26033,6 +26039,15 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
+- A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`, and for the
+  character style `file.newProfiles.applyDefaults`) also reaches text in the other styles of its kind, for the
+  attributes that those styles do not set. Attributes set on the text stay, as do character attributes set by the paragraph's style.
+  An attribute set on the text to the value that its old styles give counts as theirs and takes the new value. For each
+  of Kinsoku and Mojikumi, the preset and custom set take the new values only if both match the old style values, and
+  the paragraph keeps both otherwise. A font version, a PostScript name and `fontAxes` go with their font, so text whose
+  font changes does not keep its own. When the Normal style starts to set a language that no style set before, text in
+  the document's language and text in English: USA both take it. English chosen for text in a German document then
+  changes to the new language too, but stays while no style sets a language.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
