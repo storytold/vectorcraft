@@ -13666,8 +13666,9 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, for a sublayer that
-  is a clipping path, or when art would leave a clipping path or go into one. Rows can merge between shown layers
+  stacking order; refused for the clipping path of another clip group or clipping layer, when a sublayer
+  that is a clipping path would be merged into another layer, or when art would leave a clipping path or go into one.
+  A layer inside such a sublayer can be merged into it under the conditions that follow. Rows can merge between shown layers
   and plain groups of the same clipping path when those have no effects, the clipping path has no Pathfinder effect
   other than Trap, and neither they nor the clipping path has a clipping mask of its own. A live object, such as a
   compound shape or a Live Paint group, is not a plain group. The menu turns Merge Selected off when the
