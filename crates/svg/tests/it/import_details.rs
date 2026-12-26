@@ -1488,9 +1488,9 @@ fn images_that_are_read_or_not_shown_give_no_warning_that_they_are_left_out() {
 
 /// The `<use>`s that link to art in another file are left out with one warning that counts them,
 /// each once however often the art or the SVG image it is in is shown or read. Distinct linked SVG
-/// files count separately. Hidden art comes in as hidden objects, so one there counts, but not in hidden
-/// art that a link names or that an SVG image holds. Those of art in the same SVG and those in art that
-/// isn't imported give none.
+/// files count separately. One in hidden art that comes in as hidden objects counts, but not one in other
+/// hidden art, such as art in a nested `<svg>`, art that a link names or art in an SVG image. Those of art
+/// in the same SVG and those in art that isn't imported give none.
 #[test]
 fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
     let one = "1 use element was left out: only links to art in the same SVG (href=\"#id\") are read";
@@ -1504,6 +1504,8 @@ fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
         ("hidden itself", r##"<use display="none" href="other.svg#a"/>"##.to_string(), vec![one]),
         ("hidden by a style", r##"<use style="display:none" href="other.svg#a"/>"##.to_string(), vec![one]),
         ("in hidden art that a link names", format!(r##"<g id="h" display="none">{outside}</g><use href="#h"/>"##), vec![]),
+        ("in hidden art of a nested svg", format!("<svg>{hidden}</svg>"), vec![]),
+        ("in a hidden nested svg", format!(r#"<svg display="none">{outside}</svg>"#), vec![]),
         ("in hidden art of an SVG image", image_of("image/svg+xml", &svg(hidden)), vec![]),
         ("in art shown twice", format!(r##"<defs><g id="g">{outside}</g></defs><use href="#g"/><use href="#g"/>"##), vec![two]),
         ("in an SVG image shown twice", embedded.repeat(2), vec![one]),
@@ -1555,13 +1557,14 @@ fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
 }
 
 /// Such a `<use>` in what a mask, a pattern, a clip path or a filter shows counts too, and so does each
-/// one that an XML entity makes or a symbol holds when a local `<use>` shows it.
+/// one that an XML entity makes or a symbol holds when a local `<use>` shows it. Hidden ones there don't.
 #[test]
 fn use_elements_linking_to_other_files_count_in_resources_and_entities() {
     let outside = r##"<use href="other.svg#a"/>"##;
+    let hidden = r##"<use display="none" href="other.svg#a"/>"##;
     let resources = format!(
-        r##"<defs><g id="g">{outside}</g><pattern id="p" width="9" height="9">{outside}</pattern></defs>
-        <mask id="m"><g fill="url(#p)"><rect width="9" height="9"/></g></mask><clipPath id="c">{outside}</clipPath>
+        r##"<defs><g id="g">{outside}</g><pattern id="p" width="9" height="9">{outside}{hidden}</pattern></defs>
+        <mask id="m">{hidden}<g fill="url(#p)"><rect width="9" height="9"/></g></mask><clipPath id="c">{outside}{hidden}</clipPath>
         <filter id="f"><feImage href="#g"/></filter><g mask="url(#m)" clip-path="url(#c)" filter="url(#f)"><rect width="9" height="9"/></g>"##
     );
     let entity = format!("<!DOCTYPE svg [<!ENTITY u '{outside}'>]>{}", svg("&u;<g>&u;</g>"));
@@ -1569,7 +1572,7 @@ fn use_elements_linking_to_other_files_count_in_resources_and_entities() {
         r##"<defs><pattern id="p" width="9" height="9">{outside}{outside}</pattern>
         <rect id="r" width="9" height="9" fill="context-fill"/></defs><use href="#r" fill="url(#p)"/>"##
     );
-    let symbol = format!(r##"<symbol id="s" systemLanguage="ja">{outside}{outside}</symbol><use href="#s"/>"##);
+    let symbol = format!(r##"<symbol id="s" systemLanguage="ja">{outside}{outside}{hidden}</symbol><use href="#s"/>"##);
     let cases = [("resources", svg(&resources), 3), ("entities", entity, 2), ("context fill", svg(&context_fill), 2), ("symbol", svg(&symbol), 2)];
     for (what, text, count) in cases {
         let (_, w) = import_with_report(&text).unwrap();
