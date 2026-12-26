@@ -1766,25 +1766,15 @@ pub(crate) fn in_reading_order(t: &TextObject, s: Spacing) -> Option<TextObject>
     Some(t)
 }
 
-/// The order of a line's characters that [`in_kept_fonts`] sets.
-#[derive(Clone, Copy)]
-pub(crate) enum LineOrder {
-    /// With the characters of each syllable in reading order.
-    Reading,
-    /// As the file draws them.
-    Drawn,
-}
-
 /// Type `t`, spaced from `s` with its characters in the order the file draws them, as it is once the
 /// fonts the file carries are kept with the document as `kept`, whose blobs are among `images`
-/// ([`keep_file_fonts`]), in `order`. `None` when no kept font is for it or its fonts are not all
-/// bound; in reading order, when that is the order drawn, is not certain, or is not supported for
-/// the line's placement; as drawn, when a sign to move may be set apart from its consonant, in
-/// another look. The caller compares the glyphs with the ones the file drew.
+/// ([`keep_file_fonts`]), with the characters of each syllable in reading order. `None` when no kept
+/// font is for it or its fonts are not all bound, or when a sign has to move and its place is not
+/// certain, its syllable is drawn in more than one look, or the line's placement doesn't support it.
+/// The caller compares the glyphs with the ones the file drew.
 pub(crate) fn in_kept_fonts(
     t: &TextObject,
     s: &Spacing,
-    order: LineOrder,
     kept: &HashMap<(String, String), String>,
     images: &HashMap<String, vectorcraft_doc::ImageBlob>,
 ) -> Option<TextObject> {
@@ -1792,12 +1782,12 @@ pub(crate) fn in_kept_fonts(
     if fonts.is_empty() {
         return None;
     }
-    let may_move = import_syllables::may_move(&t.plain_text()) && !s.in_reading_order();
-    let read = match (may_move, order) {
-        (false, LineOrder::Drawn) => None,
-        (true, LineOrder::Drawn) if s.runs.len() == 1 => None,
-        (true, LineOrder::Reading) if !t.vertical && matches!(t.kind, TextKind::Point) && s.along.is_some() => Some(reordered(s.clone())?),
-        _ => return None,
+    let read = if !import_syllables::may_move(&t.plain_text()) || s.in_reading_order() {
+        None
+    } else if !t.vertical && matches!(t.kind, TextKind::Point) && s.along.is_some() {
+        Some(reordered(s.clone())?)
+    } else {
+        return None;
     };
     let mut t = t.clone();
     set_in_file_fonts(&mut t, read.as_ref().unwrap_or(s), fonts, images).then_some(t)

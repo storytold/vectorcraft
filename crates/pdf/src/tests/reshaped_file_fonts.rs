@@ -148,16 +148,20 @@ fn a_conjunct_and_a_vowel_sign_in_a_font_the_file_carries_open_as_type() {
     assert_eq!(outlined(&report.document), 0);
 }
 
-/// A vowel sign with no consonant after it to belong to: the line keeps the file's glyphs, with the
-/// note, though the line above it opens as type.
+/// A vowel sign with no consonant after it to belong to, alone or at the end of a line, and two signs
+/// before one consonant: the line keeps the file's glyphs, with the note, though the line above it
+/// opens as type. Type of "i" or "iia" as drawn would show the file's glyphs in their places, with
+/// the sign stored before its consonant.
 #[test]
 fn a_line_of_uncertain_order_in_a_font_the_file_carries_stays_outlines() {
-    let (report, _) = open(&page(&["aa", "aai"]));
-    let lines = texts(&report.document);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_draws(&lines[0], "\u{0915}\u{0915}", "aa");
-    assert_eq!(outlined(&report.document), 1);
-    assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+    for letters in ["aai", "iai", "iia", "i"] {
+        let (report, _) = open(&page(&["aa", letters]));
+        let lines = texts(&report.document);
+        assert_eq!(lines.len(), 1, "{letters}: {lines:?}");
+        assert_draws(&lines[0], "\u{0915}\u{0915}", "aa");
+        assert_eq!(outlined(&report.document), 1, "{letters}");
+        assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{letters}: {:?}", report.warnings);
+    }
 }
 
 /// A vowel sign drawn at another size than the Ka after it is a run of its own, which would draw as

@@ -22,7 +22,7 @@ use vectorcraft_text::FontDb;
 
 use super::builder::paint_stops;
 use super::state::Builder;
-use crate::import_text::{LineFacts, LineOrder, Spacing, in_kept_fonts, in_reading_order};
+use crate::import_text::{LineFacts, Spacing, in_kept_fonts, in_reading_order};
 
 /// The budget for lines held for comparison in the kept fonts. Text bytes, glyphs, and gradient
 /// stops count one each, and each text run adds [`CARRIED_RUN`].
@@ -68,11 +68,10 @@ fn carried_size(text: &TextObject, spacing: &Spacing, ink: &[Rect]) -> usize {
 }
 
 impl KeptFonts {
-    /// Type `text` in these fonts when it draws the glyphs `ink` where the file does: in reading order,
-    /// else in the order drawn. Records the fonts such lines use.
+    /// Type `text` in these fonts, in reading order, when it draws the glyphs `ink` where the file does.
+    /// Records the fonts such lines use.
     fn set(&mut self, text: &TextObject, spacing: &Spacing, ink: &[Rect]) -> Option<TextObject> {
-        let drawn = |order| in_kept_fonts(text, spacing, order, &self.keys, &self.blobs).filter(|set| draws_as(set, ink));
-        let text = drawn(LineOrder::Reading).or_else(|| drawn(LineOrder::Drawn))?;
+        let text = in_kept_fonts(text, spacing, &self.keys, &self.blobs).filter(|set| draws_as(set, ink))?;
         for font in text.file_fonts_in_use() {
             if !self.used.contains(&font.key) {
                 self.used.insert(font.key.clone());
