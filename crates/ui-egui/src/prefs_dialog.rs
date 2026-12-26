@@ -780,6 +780,18 @@ pub(crate) fn imported(app: &mut VectorcraftApp, touch_workspace: bool) {
     }
 }
 
+/// Sets the on/off preference `key` to `on` from a control outside the window: the host is asked to save it, as OK in
+/// the window asks, and an open window shows it unless the person changed that row there.
+pub(crate) fn save_switch(app: &mut VectorcraftApp, key: &str, on: bool) -> Result<(), String> {
+    app.run("prefs.set", json!({ "key": key, "value": on }))?;
+    snapshot(app);
+    app.prefs_changed = true;
+    if let Some(w) = app.prefs.as_mut() {
+        w.read_external(key, &json!(on));
+    }
+    Ok(())
+}
+
 /// The default of each UI-only row ([`UI_FIELDS`]), by key. Enable Contextual Task Bar takes the value the current
 /// workspace was saved with, so a reset leaves the workspace as it was saved.
 fn default_ui_fields(ui: &crate::UiState) -> [(&'static str, bool); 3] {

@@ -2080,11 +2080,14 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
-/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads, and the switch shows it.
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
 fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
     for want in [true, false] {
         bar.click(name).settle();
         assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
         let target = bar.named(name);
         assert_eq!(bar.checked(&target), want, "{name} shows the preference");
     }
@@ -2095,7 +2098,7 @@ fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_e
 #[test]
 fn the_width_tools_start_arrow_switch_sets_its_preference() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let name = "Show a Start Arrow with the Width Tool";
+    let name = "Start Arrow";
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("selection");
@@ -2104,6 +2107,25 @@ fn the_width_tools_start_arrow_switch_sets_its_preference() {
     assert!(bar.find(name).is_none(), "the Selection tool has no start arrow");
     bar.app().select_tool("width");
     bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
     switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
 }
 

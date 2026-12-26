@@ -83,6 +83,8 @@ pub(super) struct Elsewhere {
     place: &'static str,
     /// What it needs while the Control bar can't show it, in English.
     off: &'static str,
+    /// What to do first while the window holds changes to apply, in English.
+    unapplied: &'static str,
 }
 
 /// The settings a search of the window finds in the Control bar.
@@ -93,6 +95,7 @@ pub(super) const ELSEWHERE: &[Elsewhere] = &[Elsewhere {
     tool: "width",
     place: "This switch is in the Control bar while the Width tool is active.",
     off: "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode.",
+    unapplied: "This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them.",
 }];
 
 /// The options dialog a row's button opened over the window.
@@ -582,14 +585,19 @@ impl Live<'_> {
     fn elsewhere_group(&self, elsewhere: &Elsewhere) -> Option<GroupSpec<'_>> {
         let setting = spec(elsewhere.setting)?;
         let row = self.row(elsewhere.row, tl!(setting.label), intern(format!("{} {}", setting.label, setting.key)), RowKind::Custom);
-        let help = if crate::toolbar::width_options_off(self.app).is_some() { elsewhere.off } else { elsewhere.place };
-        Some(GroupSpec::new(None, vec![row.help(tl!(help))]))
+        Some(GroupSpec::new(None, vec![row.help(tl!(self.elsewhere_blocked(elsewhere).unwrap_or(elsewhere.place)))]))
     }
 
-    /// Goes to the setting: its tool's options show, and the window closes unless it holds changes to apply.
+    /// Why the button that goes to the setting is disabled, in English: the Control bar can't show the setting, or the
+    /// window, which closes on the way there, holds changes to apply.
+    fn elsewhere_blocked(&self, elsewhere: &Elsewhere) -> Option<&'static str> {
+        if crate::toolbar::width_options_off(self.app).is_some() { Some(elsewhere.off) } else { self.differs().then_some(elsewhere.unapplied) }
+    }
+
+    /// Goes to the setting: its tool's options show, and the window closes.
     fn go_elsewhere(&mut self, elsewhere: &Elsewhere) {
         match self.app.run("tool.options", json!({ "tool": elsewhere.tool })) {
-            Ok(_) => self.w.leave = !self.differs(),
+            Ok(_) => self.w.leave = true,
             Err(e) => self.app.status(e),
         }
     }
@@ -828,7 +836,7 @@ impl PreferencesModel for Live<'_> {
             return false;
         }
         if let Some(elsewhere) = ELSEWHERE.iter().find(|e| e.row == key) {
-            let on = crate::toolbar::width_options_off(self.app).is_none();
+            let on = self.elsewhere_blocked(elsewhere).is_none();
             if Button::new(tl!("Show in the Control Bar")).enabled(on).show(ui).clicked() {
                 self.go_elsewhere(elsewhere);
             }
