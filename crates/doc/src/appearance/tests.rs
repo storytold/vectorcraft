@@ -162,6 +162,14 @@ fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
     let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
     assert!(effects_paint_without_input(&masked, true, |_| true));
     assert!(!effects_paint_without_input(&masked, false, |_| true));
+    let black = Paint::solid(Color::BLACK);
+    let fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(black.clone()) });
+    let stroke = |width| AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(black.clone(), width) });
+    for (mut item, paints) in [(fill, true), (stroke(1.0), true), (stroke(0.0), false)] {
+        item.effects_mut().extend_from_slice(&masked);
+        let appearance = Appearance { items: vec![item], ..Appearance::default() };
+        assert_eq!(appearance.paints_members(), paints);
+    }
     let filter = [effect("svg.filter", serde_json::json!({}))];
     assert!(effects_paint_without_input(&filter, false, |_| true));
     assert!(!effects_paint_without_input(&filter, false, |_| false));

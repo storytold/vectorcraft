@@ -83,11 +83,12 @@ impl AppearanceItem {
         }
     }
     /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
-    /// without painted input ([`Effect::paints_without_input`]), as those of a stroke of no weight have
-    /// to, with an outline that has no area ([`effects_paint_without_input`]). An SVG filter must
-    /// have XML with a plausible opening filter tag. The effect evaluator validates the XML.
+    /// without painted input ([`Effect::paints_without_input`]). A fill or a stroke with weight
+    /// provides an area for clipping ([`effects_paint_without_input`]). An SVG filter must have XML
+    /// with a plausible opening filter tag. The effect evaluator validates the XML.
     pub fn paints_without_input(&self) -> bool {
-        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), false, has_plausible_filter_xml)
+        let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, has_plausible_filter_xml)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
