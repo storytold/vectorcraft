@@ -1600,6 +1600,21 @@ mod tests {
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
     }
 
+    /// A click on an arrowhead row's picture picks the head, as a click on its name does (#13762).
+    #[test]
+    fn clicking_an_arrowheads_picture_picks_it() {
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        panel.click_part("Barbed", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        panel.click(tl!("End arrowhead"));
+        panel.click_part("Chevron", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        let st = current_stroke(&panel.app()).unwrap();
+        assert_eq!(st.start_arrow, Some(Arrowhead::Barbed), "the picture's head is the stroke's start head");
+        assert_eq!(st.end_arrow, Some(Arrowhead::Chevron), "the picture's head is the stroke's end head");
+    }
+
     /// Whether the latest frame paints the Profile select's tooltip.
     fn shows_profile_tip(panel: &Panel) -> bool {
         let tip = crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", tl!("Uniform"))]);
