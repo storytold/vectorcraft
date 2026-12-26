@@ -31,6 +31,31 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
     (d, art, Rect::new(0.0, 0.0, 40.0, 20.0))
 }
 
+/// The page of a [`blue_page`] file whose bytes are `brushed-` and then `file`.
+fn brushed_page(file: &[u8]) -> (Document, Node, Rect) {
+    let mut d = Document::new(40.0, 20.0);
+    let instance = |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let brush = if file.starts_with(b"stamp") {
+        let square = shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(square) });
+        let scatter = vectorcraft_brush::Scatter { art: instance(d.alloc_id(), "Stamp"), ..Default::default() };
+        vectorcraft_brush::Brush { kind: vectorcraft_brush::BrushKind::Scatter(scatter), ..nib(8.0) }
+    } else {
+        nib(if file.starts_with(b"wide") { 8.0 } else { 2.0 })
+    };
+    vectorcraft_brush::store(&mut d, &[brush]);
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let page = Node::path(d.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut line = nib_line(d.alloc_id(), 5.0, 35.0, if file.ends_with(b"edge") { 20.0 } else { 10.0 });
+    if file.starts_with(b"wide-symbol") || file.starts_with(b"thin-symbol") {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+        line = instance(d.alloc_id(), "Line");
+    }
+    let art = Node::group(d.alloc_id(), vec![Arc::new(page), Arc::new(line)]);
+    (d, art, frame)
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -64,27 +89,7 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
 /// art is another such rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if let Some(file) = bytes.strip_prefix(b"brushed-") {
-        let mut d = Document::new(40.0, 20.0);
-        let instance = |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
-        let brush = if file.starts_with(b"stamp") {
-            let square = shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0));
-            let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(square) });
-            let scatter = vectorcraft_brush::Scatter { art: instance(d.alloc_id(), "Stamp"), ..Default::default() };
-            vectorcraft_brush::Brush { kind: vectorcraft_brush::BrushKind::Scatter(scatter), ..nib(8.0) }
-        } else {
-            nib(if file.starts_with(b"wide") { 8.0 } else { 2.0 })
-        };
-        vectorcraft_brush::store(&mut d, &[brush]);
-        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
-        let page = Node::path(d.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
-        let mut line = nib_line(d.alloc_id(), 5.0, 35.0, if bytes.ends_with(b"edge") { 20.0 } else { 10.0 });
-        if file.starts_with(b"wide-symbol") || file.starts_with(b"thin-symbol") {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
-            line = instance(d.alloc_id(), "Line");
-        }
-        let art = Node::group(d.alloc_id(), vec![Arc::new(page), Arc::new(line)]);
-        return Some((d, art, frame));
+        return Some(brushed_page(file));
     }
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
