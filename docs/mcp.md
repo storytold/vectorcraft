@@ -22827,7 +22827,9 @@ written. Settings saved before these options load with their defaults.
 
 Every object keeps the angle of its own axes (counter-clockwise degrees; `document.inspect` reports it as a node's
 `rotation`, and the angle of the selection's box as `selectionRotation`: the angle the selected objects share, those
-inside another selected one left out, and 0 when their angles differ or anchors are selected). Transforms
+inside another selected one left out, and 0 when their angles differ or anchors are selected. Both take a key that a
+blend turns, or an object inside one, at the angle it is stored at, which can differ from the angle of the box that the
+canvas draws for it). Transforms
 turn it with the object while its path geometry is still baked, so after a rotation the bounding box and its handles
 stay square to it, as in the reference app. `object.distort` turns it as the warp turns the object at its center
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
