@@ -1083,21 +1083,9 @@ impl<'a> Reader<'a> {
                 let whole = !image || (!(moved && self.alpha_masked.contains(&object.id)) && crate::import::ai::image_look::can_compare(&ap, look));
                 let alike = whole && self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
-                    let bare = if image {
-                        crate::import::ai::image_look::without_raster_effects(object, &ap)
-                    } else {
-                        let mut bare = object.clone();
-                        bare.appearance = ap.clone().into();
-                        if bare.extras().mask.is_some() {
-                            bare.extras_mut().mask = None;
-                        }
-                        bare
-                    };
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
-                    let shown = !hidden && object.visible && look.visible;
-                    let on: &[Rect] = if shown { &pages } else { &[] };
-                    look_alike(&bare, &bare.appearance, look, None, ids, states, hidden, layer, &shared, on, &mut self.envelope_spent)
+                    shape_alike(object, &ap, look, ids, states, (hidden, layer, &shared, &pages), &mut self.envelope_spent)
                 };
                 alike.then_some(ap)
             }
@@ -1947,6 +1935,33 @@ fn look_alike(
         0 => crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent),
         copies => crate::import::ai::envelope::copied_alike(&live, &plain, copies, varied, layer, shared, spent),
     }
+}
+
+/// [`look_alike`] for an object that [`checks_shape`] says is checked for its effects, compared as its
+/// look is drawn: without an opacity mask, and an image without its shadows, glows, feathers and blurs
+/// ([`crate::import::ai::image_look::without_raster_effects`]). `pages` count only where both show.
+fn shape_alike(
+    object: &Node,
+    appearance: &Appearance,
+    look: &Node,
+    copies: (&HashSet<NodeId>, &HashSet<NodeId>),
+    states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
+    (hidden, layer, shared, pages): (bool, NodeId, &crate::import::ai::envelope::Shared<'_>, &[Rect]),
+    spent: &mut crate::import::ai::envelope::Spent,
+) -> bool {
+    let bare = if matches!(object.kind, NodeKind::Image(_)) {
+        crate::import::ai::image_look::without_raster_effects(object, appearance)
+    } else {
+        let mut bare = object.clone();
+        bare.appearance = appearance.clone().into();
+        if bare.extras().mask.is_some() {
+            bare.extras_mut().mask = None;
+        }
+        bare
+    };
+    let shown = !hidden && object.visible && look.visible;
+    let on = if shown { pages } else { &[] };
+    look_alike(&bare, &bare.appearance, look, None, copies, states, hidden, layer, shared, on, spent)
 }
 
 /// Is `object` with `appearance` an object other than type whose Transform makes copies?
@@ -3625,7 +3640,8 @@ mod tests {
 
     /// An image takes a style of one or several Transforms, with copies and with a Feather too, and
     /// one of a Warp with a Feather, and keeps their order. With an opacity mask it takes the
-    /// Transforms and not the Warp. A path takes none of these but one Transform without copies.
+    /// Transforms and not the Warp. A path takes none of these but one Transform; `style_marker`
+    /// compares one with copies with the drawn look.
     #[test]
     fn an_image_takes_transforms_and_effects_beside_them() {
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
@@ -3657,7 +3673,7 @@ mod tests {
         type Filters<'a> = &'a [(&'a str, &'a str)];
         let cases: [(Filters, &[&str], bool, bool); 7] = [
             (&[moved], &[t], true, true),
-            (&[copied], &[t], true, false),
+            (&[copied], &[t], true, true),
             (&[moved, copied], &[t, t], true, false),
             (&[feather, copied], &[f, t], true, false),
             (&[moved, feather], &[t, f], true, false),

@@ -793,7 +793,7 @@ impl<'a> Writer<'a> {
             asset_written: HashSet::new(),
             asset_order: vec![],
             asset_refused: HashSet::new(),
-            texts: texts::TextDoc::for_setup(&doc.setup),
+            texts: texts::TextDoc::for_document(doc),
             wraps_held: HashSet::new(),
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
@@ -1731,7 +1731,8 @@ impl<'a> Writer<'a> {
             self.kept_instances(n, &mut kept);
             self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&kept))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
             self.designs.give_back(&records);
             return None;
@@ -1773,7 +1774,8 @@ impl<'a> Writer<'a> {
         if !self.takes_graph(n) {
             return false;
         }
-        let Some(records) = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&HashSet::new())) else { return false };
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        let Some(records) = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&HashSet::new())) else { return false };
         self.designs.give_back(&records);
         records.designs.is_empty() && records.labels_as_text(n, &|label, t| texts::holds(label, t, false))
     }
@@ -3149,25 +3151,24 @@ impl<'a> Writer<'a> {
             s.push_str(if stroke { " XS" } else { " Xs" });
             return self.line(&s);
         }
-        let doc = self.doc;
         if let Some(name) = swatch
-            && let Some(sw) = doc.swatch(name).filter(|s| s.global || s.spot)
-            && let Paint::Solid { color: full, swatch: None, .. } = sw.paint
+            && let Some((full, spot)) = ai_ops::full_color(self.doc, name)
         {
             let mut s = String::new();
-            self.named(&mut s, name, full, *tint, sw.spot, stroke);
+            self.named(&mut s, name, full, *tint, spot, stroke);
             return self.body.push_str(&s);
         }
         self.plain_color(*color, stroke);
     }
 
-    /// A color that names no swatch: `g` (gray), `k` (CMYK), else `c m y k r g b Xa` (RGB, and Lab
-    /// as RGB, in the working RGB space), with its CMYK equivalent (an RGB color's from its
+    /// A color that names no swatch, in the document's color model ([`ai_ops::in_mode`]): `g`
+    /// (gray), `k` (CMYK, and any color but gray in a CMYK document), else `c m y k r g b Xa` (RGB,
+    /// and Lab as RGB, in the working RGB space), with its CMYK equivalent (an RGB color's from its
     /// values as written, a Lab color's from its Lab values).
     fn plain_color(&mut self, color: Color, stroke: bool) {
         let s = &mut self.body;
         let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
-        match color {
+        match ai_ops::in_mode(color, self.doc.color_mode) {
             // Gray is ink coverage; the format's gray is lightness.
             Color::Gray { k } => {
                 ps::push_num(s, f64::from(1.0 - unit(k)));
