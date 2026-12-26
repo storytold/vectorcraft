@@ -2108,12 +2108,19 @@ fn copies_carrying_raster(
         } else if container {
             effects::evaluate_container(Some(&*d), n)
         } else {
+            // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
+            let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
             effects::expand_outlined(Some(&*d), n, None)
         }
     });
     let Some(mut m) = art else { return Ok(CopiedArt::Unchanged) };
-    if copies && !container && needs_placed_resources(d, &m) {
-        return Ok(CopiedArt::FromPlacement);
+    if copies && !container {
+        if needs_placed_resources(d, &m) {
+            return Ok(CopiedArt::FromPlacement);
+        }
+        if let Some(plain) = without_placed_brushes(d, &m) {
+            m = plain;
+        }
     }
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
@@ -2146,6 +2153,14 @@ fn needs_placed_resources(d: &Document, n: &Node) -> bool {
 
     let missing_image = |key: &str| key.starts_with(RESOURCE_PREFIX) && !d.images.contains_key(key);
     let missing_symbol = |name: &str| name.starts_with(RESOURCE_PREFIX) && !d.symbols.iter().any(|s| s.name == name);
+    // A stroke whose file is read and has no brush of that name is drawn without one. The copies of an
+    // effect name the same brushes, so each brush is looked up once.
+    let mut looked_up = HashMap::<(String, String), bool>::new();
+    let mut missing_brush = |key: &str, name: &str| {
+        *looked_up.entry((key.into(), name.into())).or_insert_with(|| {
+            !d.prepared_placement(key) && (d.placed_brush_owner(key).is_none() || vectorcraft_brush::mounted_brush(d, key, name).is_some())
+        })
+    };
     let mut missing = false;
     walk_with_masks(n, &mut |c| {
         if missing {
@@ -2164,11 +2179,57 @@ fn needs_placed_resources(d: &Document, n: &Node) -> bool {
                 .chain(override_paints(c))
                 .any(|p| matches!(p, Paint::Pattern { pattern, .. } if pattern.starts_with(RESOURCE_PREFIX) && d.pattern(pattern).is_none()))
             || c.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).any(|item| match item {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => s.brush_placement.as_deref().is_some_and(|key| !d.holds_placed_resources(key)),
+                // A stroke at 0% opacity counts: a Rasterize effect can still clip its background to it.
+                AppearanceItem::Stroke(s) if effects::paints(item) => {
+                    s.brush.as_deref().zip(s.brush_placement.as_deref()).is_some_and(|(name, key)| missing_brush(key, name))
+                }
                 _ => false,
             });
     });
     missing
+}
+
+/// `n` with the strokes in it and in its opacity masks that name a brush of a placed file made plain,
+/// where `d` is not prepared with that file. [`needs_placed_resources`] found none that paints with such a brush.
+/// The name alone, which a save keeps, would give the stroke the brush of that name in `d`. `None`
+/// when no stroke names one; art without such a stroke stays shared with the other copies.
+fn without_placed_brushes(d: &Document, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::{Appearance, AppearanceItem};
+
+    let cleared = |look: &Appearance| {
+        let mut out: Option<Appearance> = None;
+        for (i, item) in look.items.iter().enumerate() {
+            if matches!(item, AppearanceItem::Stroke(s) if s.brush_placement.as_deref().is_some_and(|key| !d.prepared_placement(key)))
+                && let AppearanceItem::Stroke(s) = &mut out.get_or_insert_with(|| look.clone()).items[i]
+            {
+                (s.brush, s.brush_placement) = (None, None);
+            }
+        }
+        out
+    };
+    let mut out: Option<Node> = None;
+    if let Some(look) = cleared(&n.appearance) {
+        *out.get_or_insert_with(|| n.clone()).appearance = look;
+    }
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(look) = t.type_path_paint.as_deref().and_then(cleared)
+        && let NodeKind::Text(t) = &mut out.get_or_insert_with(|| n.clone()).kind
+    {
+        t.type_path_paint = Some(Box::new(look));
+    }
+    if let Some(art) = n.extras().mask.as_ref().and_then(|m| without_placed_brushes(d, &m.art))
+        && let Some(mask) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().mask
+    {
+        mask.art = Arc::new(art);
+    }
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        if let Some(c) = without_placed_brushes(d, c)
+            && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
+        {
+            children[i] = Arc::new(c);
+        }
+    }
+    out
 }
 
 /// Is `n` a group, layer or live object whose Transform effect's copies each carry the raster effects

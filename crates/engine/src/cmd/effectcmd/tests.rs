@@ -58,6 +58,18 @@ fn detects_missing_placed_resources() {
     d.images.insert(texture, ImageBlob::new("image/png", vec![]));
     assert!(!super::needs_placed_resources(&d, &textured));
     assert!(!super::needs_placed_resources(&d, &text));
+
+    // A brush of a file that is not read, on a stroke that paints and on a hidden one.
+    for visible in [true, false] {
+        let mut look = Appearance::default_art();
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.brush_placement, stroke.visible) = (Some("Nib".into()), Some("unread file".into()), visible);
+        let brushed = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        assert_eq!(super::needs_placed_resources(&d, &brushed), visible);
+        let plain = super::without_placed_brushes(&d, &brushed).expect("the stroke names a brush");
+        assert_eq!(plain.appearance.stroke().unwrap().brush, None, "visible {visible}");
+        assert!(super::without_placed_brushes(&d, &plain).is_none(), "visible {visible}");
+    }
 }
 
 /// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of

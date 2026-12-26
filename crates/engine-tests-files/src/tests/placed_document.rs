@@ -943,22 +943,96 @@ fn nib(size: f64) -> vectorcraft_brush::Brush {
     vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }
 }
 
-/// A document whose 48 pt brush `Nib` draws nothing of its own, with a placed file moved by a
-/// Transform effect: its 80 pt line is drawn with the 8 pt brush of the same name in the file.
-fn reshaped_nib(dir: &Folder) -> Session {
-    let src = dir.file("nib.vectorcraft");
+/// A document whose 48 pt brush `Nib` draws nothing of its own, with a placed file: its 80 pt line
+/// is drawn with the 8 pt brush of the same name in the file.
+fn placed_nib(dir: &Folder) -> (Session, NodeId) {
+    placed_nib_of(dir, "nib.vectorcraft", &[nib(8.0)], false)
+}
+
+/// [`placed_nib`] whose placed file `name` has the brushes `brushes`. With `masks`, the line is white
+/// in the opacity mask of a black rectangle, which shows only where the line is.
+fn placed_nib_of(dir: &Folder, name: &str, brushes: &[vectorcraft_brush::Brush], masks: bool) -> (Session, NodeId) {
+    let src = dir.file(name);
     let mut d = Document::new(100.0, 60.0);
-    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
-    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-    look.stroke_mut().unwrap().brush = Some("Nib".into());
-    let line = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
-    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    vectorcraft_brush::store(&mut d, brushes);
+    let ink = if masks { Color::WHITE } else { Color::BLACK };
+    let mut line_look = Appearance::basic(Paint::None, Paint::solid(ink), 1.0);
+    line_look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let mut art = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), line_look);
+    if masks {
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 5.0, 90.0, 55.0)), look([0; 3]));
+        art.extras_mut().mask = Some(Box::new(mask));
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
     let id = place(&mut s, &src);
     vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[nib(48.0)]);
+    (s, id)
+}
+
+/// [`placed_nib`] with the placed file moved by a Transform effect.
+fn reshaped_nib(dir: &Folder) -> Session {
+    let (mut s, id) = placed_nib(dir);
     s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
     s
+}
+
+/// Expand Appearance makes one image of a placed file whose stroke has a brush of that file when each
+/// copy of a Transform effect carries a blur or a shadow. The image shows the strokes with the
+/// file's 8 pt brush, not with the document's 48 pt brush of the same name or as plain 1 pt strokes.
+#[test]
+fn expanding_shadowed_copies_of_a_placed_file_draws_them_with_its_own_brush() {
+    let dir = Folder::new("placed-nib-copies");
+    for (effect, params) in [("blur.gaussian", json!({"radius": 1})), ("stylize.dropShadow", json!({"x": 0, "y": 15, "blur": 0, "opacity": 100}))] {
+        let (mut s, id) = placed_nib(&dir);
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": effect, "params": params})).unwrap();
+        let copies = json!({"moveV": 40, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": copies})).unwrap();
+        let before = picture(&s);
+        let dark = |picture: &[u8], y: usize| picture_at(picture, 200, y)[0] < 128;
+        // 3 pt from the middle of each line there is ink, and 8 pt above it there is none.
+        let lines = |picture: &[u8]| [150, 190].map(|y| (dark(picture, y - 3), dark(picture, y - 8)));
+        assert_eq!(lines(&before), [(true, false); 2], "{effect}: drawn with the file's brush");
+
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let expanded = &s.doc().unwrap().doc.node(id).unwrap().kind;
+        assert!(matches!(expanded, NodeKind::Image(_)), "{effect}: {expanded:?}");
+        let after = picture(&s);
+        assert_eq!(lines(&after), [(true, false); 2], "{effect}: expanded");
+        let share = changed(&before, &after);
+        assert!(share < 0.005, "{effect}: {share} of the picture changed");
+    }
+}
+
+/// A stroke that names a brush its file lacks draws plain, so Expand Appearance keeps its shadowed
+/// copies as objects. The document's 48 pt brush of that name does not draw them, in the copies or in
+/// their opacity masks, nor once the document is saved and opened again.
+#[test]
+fn expanding_shadowed_copies_of_a_placed_file_without_its_brush_keeps_them_objects() {
+    let dir = Folder::new("placed-nib-missing-copies");
+    for (name, masks) in [("missing.vectorcraft", false), ("missing-mask.vectorcraft", true)] {
+        let (mut s, id) = placed_nib_of(&dir, name, &[], masks);
+        let shadow = json!({"x": 0, "y": 15, "blur": 0, "opacity": 100});
+        for (effect, params) in [("stylize.dropShadow", shadow), ("distort.transform", json!({"moveV": 40, "copies": 1}))] {
+            s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": effect, "params": params})).unwrap();
+        }
+        // Whether each line has paint in its middle and 8 pt above it.
+        let lines = |doc: &Document| {
+            let picture = vectorcraft_render::Renderer::new().render_region(doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+            [150, 190].map(|y| [y, y - 8].map(|y| picture_at(&picture, 200, y)[0] < 250))
+        };
+        assert_eq!(lines(&s.doc().unwrap().doc), [[true, false]; 2], "{name}: drawn as plain lines");
+
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let expanded = &doc.node(id).unwrap().kind;
+        assert!(matches!(expanded, NodeKind::Group { .. }), "{name}: {expanded:?}");
+        assert_eq!(lines(doc), [[true, false]; 2], "{name}: expanded as plain lines");
+        let opened = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
+        assert_eq!(lines(&opened), [[true, false]; 2], "{name}: opened again");
+    }
 }
 
 /// The box around the dark pixels of `region` of `doc`, drawn 400 pixels wide on white, in the
