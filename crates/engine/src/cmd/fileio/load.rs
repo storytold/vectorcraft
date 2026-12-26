@@ -1057,9 +1057,10 @@ fn rebind_frame(
 /// thread's `fonts`, or as `saved` had them bound.
 fn faces_in_use(t: &TextObject, kept: &[FileFont], fonts: &[ThreadFont], saved: Option<&FileFonts>) -> Vec<(String, Arc<dyn FileFontFace>)> {
     let mut faces: Vec<(String, Arc<dyn FileFontFace>)> = vec![];
+    let mut seen = HashSet::new();
     for font in kept {
         let named = t.runs.iter().any(|r| r.style.font_family == font.family && r.style.font_style == font.style);
-        if !named || faces.iter().any(|(key, _)| *key == font.key) {
+        if !named || !seen.insert(font.key.as_str()) {
             continue;
         }
         if let Some(f) = fonts.iter().find(|f| f.reference.key == font.key) {

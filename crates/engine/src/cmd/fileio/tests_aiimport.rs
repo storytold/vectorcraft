@@ -4359,6 +4359,7 @@ fn an_edit_of_a_thread_in_a_carried_font_keeps_other_layouts() {
     if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_edit_of_a_thread_in_a_carried_font_keeps_other_layouts") {
         return;
     }
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let (s, [a, b], parts) = session_with_carried_thread();
     let before = (*s.doc().unwrap().doc).clone();
     let mut doc = before.clone();
