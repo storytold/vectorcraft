@@ -345,10 +345,11 @@ pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
 }
 
 /// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
-/// it is written, as wide once it is read back? Type that no stroke paints is read back without a
-/// stroke weight, so the change gives its characters 1 pt in the space it is read back in
-/// ([`read_space`]), while the canvas gives them their own weight, or 1 pt without one, in the type's
-/// space. A stroke without a weight that is painted gets 1 pt in both.
+/// it is written, as wide once it is read back? Type that no stroke paints is read back without its
+/// stroke weight where it turns a stroke of its styles off, so the change gives its characters 1 pt
+/// in the space it is read back in ([`read_space`]), while the canvas gives them their own weight, or
+/// 1 pt without one, in the type's space. A stroke without a weight that is painted gets 1 pt in
+/// both.
 pub(super) fn keeps_given_stroke(t: &TextObject, xf: Affine) -> bool {
     let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
     let kept = |width: f64| (width * a.hypot(b) - 1.0).abs() < 1e-9 && (width * c.hypot(d) - 1.0).abs() < 1e-9;
@@ -1076,7 +1077,7 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
 /// and in the character style `style_name`: every other attribute at its default. A run holds all its
 /// kerning besides ([`loses`]). `scripts` are the proportions the text settings hold.
 fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
-    drawn(CharStyle {
+    CharStyle {
         font_family: s.font_family.clone(),
         font_style: s.font_style.clone(),
         // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
@@ -1117,7 +1118,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         aki_left: held_aki(s.aki_left),
         aki_right: held_aki(s.aki_right),
         ..CharStyle::default()
-    })
+    }
 }
 
 /// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
@@ -1846,19 +1847,18 @@ impl TextDoc {
             d.push((54, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
-        if stroke.is_some() {
-            // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
-            // style sets one ([`char_sheets::unset`]).
-            if st.overprint_stroke {
-                d.push((60, V::Bool(true)));
-            }
-            d.extend([
-                (61, V::Int(cap_code(st.stroke_cap))),
-                (62, V::Int(join_code(st.stroke_join))),
-                (63, V::Small(st.stroke_width / scale)),
-                (64, real(miter_limit(st.stroke_miter_limit))),
-            ]);
+        // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's style
+        // sets one ([`char_sheets::unset`]). Type without a stroke writes those that differ from what
+        // it has without them ([`char_sheets::CharSheets::run`]).
+        if st.overprint_stroke {
+            d.push((60, V::Bool(true)));
         }
+        d.extend([
+            (61, V::Int(cap_code(st.stroke_cap))),
+            (62, V::Int(join_code(st.stroke_join))),
+            (63, V::Small(st.stroke_width / scale)),
+            (64, real(miter_limit(st.stroke_miter_limit))),
+        ]);
         dict(d)
     }
 

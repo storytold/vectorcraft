@@ -8489,8 +8489,8 @@ fn an_unstroked_run_with_a_stroke_style_loses_nothing() {
 }
 
 /// Overprint Stroke on type comes back from the editing data alone, run by run: on for a stroked
-/// run that overprints, off for a stroked run that knocks out. A run without a stroke draws no
-/// stroke to overprint, so its flag is not written and nothing is reported as left out.
+/// run that overprints, off for a stroked run that knocks out. A run without a stroke keeps it for a
+/// stroke given to it, and nothing is reported as left out.
 #[test]
 fn type_keeps_stroke_overprint_in_the_ai_editing_copy() {
     use vectorcraft_doc::{CharStyle, TextObject, TextRun};
@@ -8518,7 +8518,7 @@ fn type_keeps_stroke_overprint_in_the_ai_editing_copy() {
         })
         .flat_map(|t| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.has_stroke(), r.style.overprint_stroke))))
         .collect();
-    assert_eq!(flags, [('A', true, true), ('B', true, false), ('C', false, false)]);
+    assert_eq!(flags, [('A', true, true), ('B', true, false), ('C', false, true)]);
 }
 
 /// The text document has no Korean Line Break Anywhere: a paragraph with it on and Hangul in it
@@ -10746,13 +10746,10 @@ fn character_styles_the_reader_would_not_take_are_reported() {
         (json!({"akiLeft": 5000.0, "akiRight": 20.0}), vec!["akiRight"]),
         // A language the data has no number for.
         (json!({"language": "hr", "tracking": 5.0}), vec!["tracking"]),
-        // A stroke's attributes without a stroke.
-        (json!({"stroke_width": 2.0}), vec![]),
-        (json!({"stroke_cap": "Round"}), vec![]),
-        (json!({"stroke_join": "Bevel"}), vec![]),
-        (json!({"stroke_miter_limit": 3.0}), vec![]),
-        (json!({"overprint_stroke": true}), vec![]),
-        (json!({"stroke": Paint::None, "stroke_width": 2.0, "stroke_cap": "Round"}), vec!["stroke", "stroke_width"]),
+        // A weight and a miter limit past those the data has, without a stroke and with one.
+        (json!({"stroke_width": 1e9}), vec![]),
+        (json!({"stroke_width": -2.0, "stroke_cap": "Round"}), vec!["stroke_cap"]),
+        (json!({"stroke_miter_limit": 0.5}), vec![]),
         (json!({"stroke": red, "stroke_miter_limit": 0.5}), vec!["stroke", "stroke_width"]),
         // Written as an RGB color.
         (json!({"fill": lab}), vec!["fill"]),
@@ -10766,7 +10763,7 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     }
 
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
-    // a warning: type in the style looks the same. So are a stroke's attributes without a stroke.
+    // a warning: type in the style looks the same. A stroke's attributes at those values come back.
     let attrs = json!({
         "tracking": 5.0, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false,
         "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
@@ -10774,7 +10771,7 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
     let warned = warnings(&doc);
     assert!(warned.is_empty(), "{warned:?}");
-    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
+    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["overprint_stroke", "stroke_cap", "stroke_width", "tracking"]);
 
     // Optical kerning over a Normal style without automatic kerning, which one key holds.
     let styles = [("Body", json!({"tracking": 5.0, "opticalKerning": true})), (NORMAL_CHARACTER, json!({"kerning": 0.0}))];
@@ -11152,6 +11149,172 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
     for key in ["/1 18.5 ", "/8 10 "] {
         assert_eq!(decoded.matches(key).count(), 1, "only the sheet writes its style's {key}: {decoded}");
     }
+}
+
+/// The attributes of a stroke that styles set without one, each alone, all together and beside a
+/// stroke turned off.
+fn stroke_attributes() -> [serde_json::Value; 7] {
+    use serde_json::json;
+    use vectorcraft_doc::{LineCap, LineJoin};
+    [
+        json!({"stroke_width": 2.5}),
+        json!({"stroke_cap": LineCap::Round}),
+        json!({"stroke_join": LineJoin::Bevel}),
+        json!({"stroke_miter_limit": 3.0}),
+        json!({"overprint_stroke": true}),
+        json!({
+            "stroke_width": 2.5, "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel, "stroke_miter_limit": 3.0,
+            "overprint_stroke": true,
+        }),
+        json!({"stroke": Paint::None, "stroke_width": 0.0, "stroke_cap": LineCap::Square}),
+    ]
+}
+
+/// The stroke of characters `s` and its attributes.
+fn stroke_look(s: &vectorcraft_doc::CharStyle) -> (String, [String; 2], vectorcraft_doc::LineCap, vectorcraft_doc::LineJoin, bool) {
+    (paint(&s.stroke), [s.stroke_width, s.stroke_miter_limit].map(r3), s.stroke_cap, s.stroke_join, s.overprint_stroke)
+}
+
+/// Three paragraphs, each in the paragraph style and the character style `styles` gives it, over the
+/// paragraph styles `paras` and the character styles `chars`. The second has a blue stroke of its own.
+fn stroked_by_styles(
+    paras: &[(&str, serde_json::Value)],
+    chars: &[(&str, serde_json::Value)],
+    styles: [(Option<&str>, Option<&str>); 3],
+) -> Document {
+    use vectorcraft_doc::{CharStyle, TextRun};
+    let lines = ["One\n", "Two\n", "Three"].map(|text| TextRun::new(text, CharStyle::default()));
+    let mut doc = in_type_styles((200.0, 100.0), paras, &styles.map(|(para, _)| para), lines.to_vec());
+    doc.char_styles = in_character_styles((200.0, 100.0), chars, vec![]).char_styles;
+    let given = vectorcraft_doc::text::TypeStyles::of(&doc);
+    let mut looks = styles.map(|(para, name)| CharStyle { style_name: name.map(Into::into), ..given.layered(para, name) });
+    looks[1].stroke = solid(Color::rgb(0.0, 0.0, 1.0));
+    if looks[1].stroke_width == 0.0 {
+        looks[1].stroke_width = 1.5;
+    }
+    let id = doc.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        for (run, look) in t.runs.iter_mut().zip(looks) {
+            run.style = look;
+        }
+    }
+    doc
+}
+
+/// `doc` read back from its editing data, whose save reports nothing and whose type has the strokes it
+/// had. Its first and third paragraphs, which `styles` names the styles of, have no overrides of them.
+fn strokes_read_back(doc: &Document, styles: [(Option<&str>, Option<&str>); 3], what: &serde_json::Value) -> Document {
+    let warnings = export_ai_editing(doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{what}: {warnings:?}");
+    let back = read_back(doc);
+    let looks = |d: &Document| first_type(d).runs.iter().map(|r| stroke_look(&r.style)).collect::<Vec<_>>();
+    let read = looks(&back);
+    assert_eq!(read.len(), 3, "{what}");
+    assert_eq!(read, looks(doc), "{what}");
+    let given = vectorcraft_doc::text::TypeStyles::of(&back);
+    for i in [0, 2] {
+        let (para, name) = styles[i];
+        assert_eq!(read[i], stroke_look(&given.layered(para, name)), "{what}: paragraph {i}");
+    }
+    back
+}
+
+/// A character style that sets an attribute of a stroke without a stroke comes back setting it, and
+/// type in the style has it: without a stroke, with one of its own and with its paragraph style's.
+#[test]
+fn a_strokes_attributes_come_back_from_a_character_style_without_a_stroke() {
+    use serde_json::json;
+    let outlined = json!({"stroke": solid(Color::rgb(1.0, 0.0, 0.0)), "stroke_width": 1.5});
+    let styles = [(None, Some("Body")), (None, Some("Body")), (Some("Outlined"), Some("Body"))];
+    for set in stroke_attributes() {
+        let doc = stroked_by_styles(&[("Outlined", outlined.clone())], &[("Body", set.clone())], styles);
+        let back = strokes_read_back(&doc, styles, &set);
+        assert_eq!(set_attributes(&back.char_styles, "Body"), numbers(&set), "{set}");
+    }
+}
+
+/// A paragraph style that gives type an attribute of a stroke without a stroke comes back giving it,
+/// and type in the style has it: without a stroke, with one of its own and with its character style's.
+#[test]
+fn a_strokes_attributes_come_back_from_a_paragraph_style_without_a_stroke() {
+    use serde_json::json;
+    let outlined = json!({"stroke": solid(Color::rgb(1.0, 0.0, 0.0)), "stroke_width": 1.5});
+    let styles = [(Some("Body"), None), (Some("Body"), None), (Some("Body"), Some("Outlined"))];
+    for set in stroke_attributes() {
+        let doc = stroked_by_styles(&[("Body", set.clone())], &[("Outlined", outlined.clone())], styles);
+        let back = strokes_read_back(&doc, styles, &set);
+        assert_eq!(type_attributes(&back, "Body"), numbers(&set), "{set}");
+    }
+}
+
+/// A weight that a style sets beside a stroke turned off is written as none, as nothing draws it, and
+/// nothing is reported.
+#[test]
+fn a_weight_beside_a_stroke_turned_off_comes_back_as_none() {
+    use serde_json::json;
+    let read = numbers(&json!({"stroke": Paint::None, "stroke_width": 0.0}));
+    for width in [0.0, 3.0] {
+        let set = json!({"stroke": Paint::None, "stroke_width": width});
+        let doc = stroked_by_styles(&[("Body", set.clone())], &[("Body", set)], [(Some("Body"), None), (None, None), (None, Some("Body"))]);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{width}: {warnings:?}");
+        let back = read_back(&doc);
+        assert_eq!(set_attributes(&back.char_styles, "Body"), read, "character style, {width}");
+        assert_eq!(type_attributes(&back, "Body"), read, "paragraph style, {width}");
+    }
+}
+
+/// Type without a stroke keeps its own weight, cap, join, miter limit and overprint in no style, and
+/// over a style that gives it others, the Normal character style too.
+#[test]
+fn type_without_a_stroke_keeps_its_stroke_attributes_over_its_styles() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, LineCap, LineJoin};
+    let set = stroke_attributes()[5].clone();
+    // The data has no weight of the Normal style's own without a stroke.
+    let mut normal = set.clone();
+    normal.as_object_mut().unwrap().remove("stroke_width");
+    for (paras, chars, styles, widths) in [
+        (vec![], vec![("Body", set.clone())], (None, Some("Body")), [0.0, 4.0]),
+        (vec![("Body", set.clone())], vec![], (Some("Body"), None), [0.0, 4.0]),
+        (vec![], vec![(NORMAL_CHARACTER, normal.clone())], (None, None), [0.0, 4.0]),
+    ] {
+        let mut doc = stroked_by_styles(&paras, &chars, [styles; 3]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            for (i, width) in [(0, widths[0]), (2, widths[1])] {
+                t.runs[i].style = CharStyle { style_name: styles.1.map(Into::into), stroke_width: width, ..CharStyle::default() };
+            }
+        }
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{styles:?}: {warnings:?}");
+        let back = read_back(&doc);
+        let looks = |d: &Document| first_type(d).runs.iter().map(|r| stroke_look(&r.style)).collect::<Vec<_>>();
+        assert_eq!(looks(&back), looks(&doc), "{styles:?}");
+        if !chars.is_empty() && styles.1.is_none() {
+            let read = set_attributes(&back.char_styles, NORMAL_CHARACTER);
+            for (key, value) in normal.as_object().unwrap() {
+                assert_eq!(read[key], numbers(value), "Normal's {key}");
+            }
+        }
+    }
+
+    let own = CharStyle {
+        stroke_width: 2.5,
+        stroke_cap: LineCap::Round,
+        stroke_join: LineJoin::Bevel,
+        stroke_miter_limit: 3.0,
+        overprint_stroke: true,
+        ..CharStyle::default()
+    };
+    let doc = in_character_styles((200.0, 100.0), &[], vec![own.clone(), CharStyle::default()]);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let read: Vec<_> = first_type(&read_back(&doc)).runs.iter().map(|r| stroke_look(&r.style)).collect();
+    assert_eq!(read, [own, CharStyle::default()].map(|s| stroke_look(&s)), "in no style");
+
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"stroke_width": 2.0}))], vec![]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::CHARACTER_STYLES]);
 }
 
 /// A paragraph style with a font family or a font style alone comes back with the inherited other set too, which the

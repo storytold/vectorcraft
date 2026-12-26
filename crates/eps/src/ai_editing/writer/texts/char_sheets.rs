@@ -11,7 +11,7 @@ use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
 use super::para_sheets::CHARACTERS;
 use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource, same, value};
-use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
+use super::{TextDoc, V, clone_v, dict, held_char, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
 /// What the text document leaves out of the document's character styles.
@@ -31,11 +31,14 @@ pub(super) struct CharSheets {
     /// set, by the place of its sheet ([`TextDoc::set_para_characters`]). Empty when no style
     /// written has any.
     given: Vec<Attributes>,
+    /// The stroke weight that each paragraph style gives type without a stroke ([`weight`]), by the
+    /// same places.
+    weights: Vec<Option<V>>,
 }
 
 impl Default for CharSheets {
     fn default() -> Self {
-        Self { sheets: normal(normal_attributes(), false), own_normal: false, normal: CharStyle::default(), given: vec![] }
+        Self { sheets: normal(normal_attributes(), false), own_normal: false, normal: CharStyle::default(), given: vec![], weights: vec![] }
     }
 }
 
@@ -56,6 +59,8 @@ impl CharSheets {
     /// sets, then those its paragraph's style gives, then Normal's, and it keeps the ones that differ.
     /// One in no style that is written keeps those that Normal has too. An attribute that `features`
     /// leaves out as it is without a key ([`unset`]) is written where the run would have another value.
+    /// So are the attributes of a stroke in a run without one, but for its weight where the run turns
+    /// a stroke of its sheets off.
     pub(super) fn run(&self, style: Option<&str>, features: V, paragraph: usize) -> (V, usize) {
         let place = self.sheets.place(style);
         let at = place.unwrap_or(0);
@@ -63,8 +68,28 @@ impl CharSheets {
         let given = |key: u32| value(self.given.get(paragraph)?, key);
         let has = |key: u32| place.and_then(|at| self.sheets.own(at, key)).or_else(|| given(key)).or_else(|| self.sheets.normal_value(key));
         d.extend(unset(&d).into_iter().filter(|(k, v)| has(*k).is_some_and(|h| !same(h, v))));
-        d.sort_by_key(|(k, _)| *k);
+        let mut own_weight = None;
+        if !matches!(value(&d, 57), Some(V::Bool(true))) {
+            own_weight = d.iter().position(|(k, _)| *k == 63).map(|i| d.remove(i).1);
+            // At the values type without their keys has, the others need none.
+            let unset = [(60, V::Bool(false)), (61, V::Int(0)), (62, V::Int(0)), (64, V::Small(10.0))];
+            d.retain(|(k, v)| has(*k).is_some() || !unset.iter().any(|(key, value)| key == k && same(value, v)));
+        }
         d.retain(|(k, v)| (place.is_none() && given(*k).is_none()) || has(*k).is_none_or(|h| !same(h, v)));
+        if let Some(own) = own_weight {
+            let of_style = place.and_then(|at| weight(|key| self.sheets.own(at, key)));
+            let of_sheets = of_style.or_else(|| self.weights.get(paragraph)?.as_ref().map(clone_v));
+            let differs = !same(of_sheets.as_ref().unwrap_or(&V::Small(0.0)), &own);
+            // The reader takes no weight from attributes that turn the stroke off, or from sheets
+            // under them.
+            if of_sheets.is_some() || differs {
+                d.retain(|(k, v)| *k != 57 || has(57).is_none_or(|h| !same(h, v)));
+            }
+            if differs && value(&d, 57).is_none() && matches!(own, V::Small(w) if (0.0..MAX_WEIGHT).contains(&w)) {
+                d.push((63, own));
+            }
+        }
+        d.sort_by_key(|(k, _)| *k);
         (dict(d), at)
     }
 
@@ -102,6 +127,11 @@ impl TextDoc {
         // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
         // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
         held &= !style.standard_vertical_roman;
+        // Nor a weight without a stroke: its sheet turns the stroke off.
+        if style.stroke.is_none() && own.iter().any(|(k, _)| *k == 63) {
+            own.retain(|(k, _)| *k != 63);
+            held &= style.stroke_width == 0.0;
+        }
         // The font new type starts in is the first, whichever Normal has.
         self.font(&style);
         if !self.style_room(&resource(NORMAL_CHAR_STYLE, &over(&start, &own), ATTRIBUTES, None), fonts) {
@@ -116,7 +146,7 @@ impl TextDoc {
             let (_, own, held) = self.char_defined(&style, &d.attrs, scales.scale(&d.name));
             self.style_room(&resource(&d.name, &own, ATTRIBUTES, None), fonts).then_some((own, held))
         });
-        self.char_sheets = CharSheets { sheets, own_normal: style != base, normal: style, given: vec![] };
+        self.char_sheets = CharSheets { sheets, own_normal: style != base, normal: style, given: vec![], weights: vec![] };
     }
 
     /// Write the character attributes of the paragraph styles of `doc` in their sheets (key 32), as
@@ -138,6 +168,7 @@ impl TextDoc {
         self.font(&base);
         let mut lost = false;
         let mut given: Vec<Attributes> = vec![];
+        let mut weights: Vec<Option<V>> = vec![];
         for (at, name) in self.para_sheets.0.names().iter().enumerate() {
             let mut own = vec![];
             if let Some(d) = defs.get(name.as_str()).filter(|d| !d.char_attrs.is_empty()) {
@@ -157,12 +188,14 @@ impl TextDoc {
                 }
             }
             given.push(over(given.first().map_or(&[], Vec::as_slice), &own));
+            weights.push(weight(|key| value(&own, key)).or_else(|| weights.first()?.as_ref().map(clone_v)));
         }
         if given.iter().all(Vec::is_empty) {
             given.clear();
         }
         self.char_sheets.sheets.under = given.iter().map(|g| g.iter().map(|(k, _)| *k).collect()).collect();
         self.char_sheets.given = given;
+        self.char_sheets.weights = weights;
         let first = lost && !self.para_sheets.0.lost;
         self.para_sheets.0.lost |= lost;
         first
@@ -218,16 +251,12 @@ impl TextDoc {
             other => other.clone(),
         };
         let paints = [color(&style.fill), color(&style.stroke)];
-        // The reader gives a stroke's attributes only with the stroke. Without one they draw
-        // nothing, but a style that sets them gives them to type it doesn't take the stroke from. A
-        // weight beside a stroke turned off says nothing: files give 0.
-        if style.stroke.is_none() {
-            let unstroked = CharStyle::default();
-            for name in STROKE {
-                let Some(v) = attrs.remove(name) else { continue };
-                let said = name != "stroke_width" || !attrs.contains_key("stroke");
-                held &= !said || read(&unstroked, &Map::from_iter([(name.to_string(), v)])).0 == unstroked;
-            }
+        // Without a stroke, its attributes draw nothing, but the style gives them to type it doesn't
+        // take the stroke from. A weight beside a stroke turned off says nothing: files give 0.
+        let beside_none = style.stroke.is_none() && attrs.contains_key("stroke");
+        if style.stroke.is_none() && !beside_none && !(0.0..MAX_WEIGHT).contains(&(style.stroke_width / scale)) {
+            // One the reader takes for another weight.
+            held &= attrs.remove("stroke_width").is_none();
         }
         let mut kept = held_char(&style, paints, None, self.scripts);
         // Key 12 holds one of the two: All Caps is read back without the small capitals.
@@ -245,7 +274,7 @@ impl TextDoc {
             ("language", kept.language != style.language),
             ("akiLeft", kept.aki_left != style.aki_left),
             ("akiRight", kept.aki_right != style.aki_right),
-            ("stroke_miter_limit", !style.stroke.is_none() && kept.stroke_miter_limit != style.stroke_miter_limit),
+            ("stroke_miter_limit", kept.stroke_miter_limit != style.stroke_miter_limit),
         ];
         let set = attrs.len();
         attrs.retain(|k, _| !differs.contains(&(k.as_str(), true)));
@@ -260,7 +289,7 @@ impl TextDoc {
             aki_left: kept.aki_left,
             aki_right: kept.aki_right,
             stroke_miter_limit: kept.stroke_miter_limit,
-            ..drawn(style.clone())
+            ..style.clone()
         };
         held &= attrs.len() == set && kept == rest && (!sets_font || self.resolved.kept(&style));
         // The font record holds Variable Font settings, as a run's does. The reader takes none from
@@ -268,22 +297,27 @@ impl TextDoc {
         kept.font_axes = style.font_axes.clone();
         let V::Dict(mut own) = self.char_features(&kept, scale) else { return (kept, vec![], false) };
         own.extend(unset(&own));
-        own.retain(|(k, _)| sets(&attrs, *k));
+        own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none));
         own.sort_by_key(|(k, _)| *k);
-        // A style that adds a stroke to Normal's type gives it the weight Normal has for one.
-        (CharStyle { stroke_width: style.stroke_width, ..kept }, own, held)
+        (kept, own, held)
     }
+}
+
+/// The stroke weight that the attributes `value` gives by key give type without a stroke: none where
+/// they turn the stroke off, as the reader's `Texts::character_style` takes it. `None`: they leave it
+/// to those under them.
+fn weight<'a>(value: impl Fn(u32) -> Option<&'a V>) -> Option<V> {
+    if matches!(value(57), Some(V::Bool(false))) { Some(V::Small(0.0)) } else { value(63).map(clone_v) }
 }
 
 /// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
 /// leaves out of them, at the values type without their keys has: upright (10), the font's own
 /// kerning (11), the default language, English: USA (38), no aki added (49, 50) and Overprint Stroke
-/// off (60). Overprint is one of them only with a stroke, as the reader takes none without.
+/// off (60).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
-    let stroked = features.iter().any(|(k, v)| *k == 57 && matches!(v, V::Bool(true)));
     [(10, V::Small(0.0)), (11, V::Int(1)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
         .into_iter()
-        .filter(|(k, _)| (*k != 60 || stroked) && !features.iter().any(|(f, _)| f == k))
+        .filter(|(k, _)| !features.iter().any(|(f, _)| f == k))
         .collect()
 }
 
@@ -350,8 +384,8 @@ fn normal_attributes() -> Attributes {
 /// The attributes that make up a style's font.
 const FONT: [&str; 5] = ["font_family", "font_style", "font_version", "font_postscript", "fontAxes"];
 
-/// The attributes of a stroke that type without one has none of.
-const STROKE: [&str; 5] = ["stroke_width", "stroke_cap", "stroke_join", "stroke_miter_limit", "overprint_stroke"];
+/// The reader takes a stroke weight this wide, or wider, in units of the text document as 1.
+const MAX_WEIGHT: f64 = 1e4;
 
 /// Does a style that sets the attributes `attrs` write the text document's attribute `key`? Only
 /// those the reader's catalog takes from a sheet are written: type in the style writes the others

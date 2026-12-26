@@ -5586,7 +5586,7 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
     // type the file strokes with round or bevel joins, or a lower limit, drew spikes at its corners.
     // Four runs over "abcdefgh": "ab" stroked with round caps and joins at a miter limit of 4, "cd"
     // with projecting caps and bevel joins at 2.5, "ef" stroked without the keys (the defaults), and
-    // "gh" with the keys but no stroke.
+    // "gh" with the keys but no stroke, which a stroke given to it takes.
     use vectorcraft_doc::{LineCap, LineJoin};
     let doc = text_document(&[("abcdefgh\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let run = |n: u32, own: &str| {
@@ -5619,7 +5619,7 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
             ("ab".to_string(), 3.0, LineCap::Round, LineJoin::Round, 4.0),
             ("cd".to_string(), 3.0, LineCap::Square, LineJoin::Bevel, 2.5),
             ("ef".to_string(), 3.0, LineCap::Butt, LineJoin::Miter, 10.0),
-            ("gh".to_string(), 0.0, LineCap::Butt, LineJoin::Miter, 10.0),
+            ("gh".to_string(), 0.0, LineCap::Round, LineJoin::Round, 4.0),
         ]
     );
 }
@@ -5650,7 +5650,7 @@ fn stroked_type_keeps_its_stroke_overprint() {
         .flat_map(|r| r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, r.style.overprint_stroke)))
         .map(|(c, on)| if on { c.to_ascii_uppercase() } else { c })
         .collect();
-    assert_eq!(flags, "ABcdefgh");
+    assert_eq!(flags, "ABcdefGH");
 }
 
 #[test]

@@ -716,6 +716,8 @@ struct Style {
     /// colour linked to its swatch. `None` for any other paint, which keeps its colour.
     fill_paint: Option<Paint>,
     stroke_paint: Option<Paint>,
+    /// Key 63, the stroke's weight. Type without a stroke has one where its own attributes or those
+    /// of a style other than `[Normal Character Style]` give it one, and else 0.
     stroke_width: f64,
     /// Key 61, the stroke's cap: 0 butt, 1 round, 2 projecting (square).
     stroke_cap: LineCap,
@@ -1018,7 +1020,6 @@ impl Texts {
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes.
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
-        let unstroked_normal = char_style(&self.character_style(None, 0, &[]), scale, Affine::IDENTITY).stroke.is_none();
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -1031,7 +1032,7 @@ impl Texts {
                     Affine::scale(scale),
                 );
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(s.get("5"), &self.char_sheets));
-                let attrs = set_char_attrs(&c, &set, unstroked_normal, name == NORMAL_CHAR_STYLE)?;
+                let attrs = set_char_attrs(&c, &set, name == NORMAL_CHAR_STYLE)?;
                 (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
@@ -1045,9 +1046,6 @@ impl Texts {
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
-        // Has type an unstroked look under the Normal paragraph style, and in it?
-        let unstroked = |given: &[&Val]| char_style(&self.character_style(None, 0, given), scale, Affine::IDENTITY).stroke.is_none();
-        let (under_normal, in_normal) = (unstroked(&[]), unstroked(&self.para_characters(None)));
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
@@ -1065,8 +1063,7 @@ impl Texts {
                 if !characters.is_empty() {
                     let given = self.para_characters(Some(sheet));
                     let c = char_style(&self.character_style(None, 0, &given), own_scale, Affine::scale(scale));
-                    let unstroked_normal = if name == NORMAL_PARA_STYLE { under_normal } else { in_normal };
-                    def.char_attrs = set_char_attrs(&c, &characters, unstroked_normal, false).unwrap_or_default();
+                    def.char_attrs = set_char_attrs(&c, &characters, false).unwrap_or_default();
                 }
                 Some(def)
             })
@@ -1547,7 +1544,8 @@ impl Texts {
             at = under.and_then(|i| self.char_sheets.get(i));
         }
         chain.extend(given);
-        chain.extend(self.char_sheets.first().and_then(|s| s.get("6")));
+        let normal = self.char_sheets.first().and_then(|s| s.get("6"));
+        chain.extend(normal);
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.defaults.get(k));
         let num = |k: &str| pick(k).and_then(Val::num);
         let on = |k: &str| !matches!(pick(k), Some(Val::Bool(false)));
@@ -1563,6 +1561,16 @@ impl Texts {
             .and_then(Option::as_ref)
             .filter(|name| name.as_str() != NORMAL_CHAR_STYLE)
             .cloned();
+        let stroke = if matches!(pick("57"), Some(Val::Bool(true))) { pick("54").and_then(paint) } else { None };
+        let weight = |v: &Val| v.num().filter(|v| *v >= 0.0 && *v < 1e4).unwrap_or(1.0);
+        // Type without a stroke has the weight that the nearest attributes over Normal's give: none
+        // where they turn the stroke off, as files write 0 or Normal's 1 beside that.
+        let unstroked_weight = || {
+            let from_normal = |s: &Val| normal.is_some_and(|n| std::ptr::eq(n, s));
+            let given = |s: &Val| if matches!(s.get("57"), Some(Val::Bool(false))) { Some(0.0) } else { s.get("63").map(weight) };
+            chain.iter().copied().filter(|s| !from_normal(s)).find_map(given).unwrap_or(0.0)
+        };
+        let stroke_width = if stroke.is_some() { pick("63").map_or(1.0, weight) } else { unstroked_weight() };
         Style {
             style_name,
             font: font.map(|f| f.font().clone()),
@@ -1576,10 +1584,10 @@ impl Texts {
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(self.default_black)) } else { None },
-            stroke: if matches!(pick("57"), Some(Val::Bool(true))) { pick("54").and_then(paint) } else { None },
+            stroke,
             fill_paint: styled("53"),
             stroke_paint: styled("54"),
-            stroke_width: num("63").filter(|v| *v >= 0.0 && *v < 1e4).unwrap_or(1.0),
+            stroke_width,
             // Numbered as PostScript's `setlinecap` and `setlinejoin` operators number them
             // (PostScript Language Reference, 3rd ed.): in users' files the page strokes type with
             // the cap and join these give, and with key 64 as its miter limit. No file had a bevel
@@ -2853,9 +2861,6 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         (Some(_), Some(linked @ Paint::Solid { swatch: Some(_), .. })) => linked.clone(),
         (color, _) => color.map_or(Paint::None, Paint::solid),
     };
-    // Type without a stroke keeps the stroke's defaults, as its weight is 0.
-    let (stroke_cap, stroke_join, stroke_miter_limit) =
-        if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
     let mut style = CharStyle {
         style_name: s.style_name.clone(),
         font_family: family,
@@ -2877,11 +2882,12 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         v_scale: s.v_scale * 100.0,
         fill: paint(s.fill, &s.fill_paint),
         stroke: paint(s.stroke, &s.stroke_paint),
-        stroke_width: if s.stroke.is_some() { s.stroke_width * scale } else { 0.0 },
-        stroke_cap,
-        stroke_join,
-        stroke_miter_limit,
-        overprint_stroke: s.stroke.is_some() && s.overprint_stroke,
+        // A stroke's attributes draw nothing in type without one. A stroke given to it has them.
+        stroke_width: s.stroke_width * scale,
+        stroke_cap: s.stroke_cap,
+        stroke_join: s.stroke_join,
+        stroke_miter_limit: s.stroke_miter_limit,
+        overprint_stroke: s.overprint_stroke,
         all_caps: s.caps == 2,
         small_caps: (s.caps == 1).then_some(s.small_caps_size),
         position: s.position,
@@ -2995,9 +3001,8 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
 }
 
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
-/// `set`, at the values of `c`, type in the style. `unstroked_normal`: type without the style has no
-/// stroke. `normal`: the style is `[Normal Character Style]`.
-fn set_char_attrs(c: &CharStyle, set: &[&Val], unstroked_normal: bool, normal: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
+/// `set`, at the values of `c`, type in the style. `normal`: the style is `[Normal Character Style]`.
+fn set_char_attrs(c: &CharStyle, set: &[&Val], normal: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
     let values = char_attrs(c)?;
     let sets = |key: &str| {
         let used = match key {
@@ -3008,21 +3013,20 @@ fn set_char_attrs(c: &CharStyle, set: &[&Val], unstroked_normal: bool, normal: b
             "35" => !normal || !c.standard_vertical_roman,
             // A number that gives no language is passed over ([`Texts::character_style`]).
             "38" => set.iter().any(|features| features.get(key).and_then(Val::num).and_then(dictionary_language).is_some()),
-            // Type without a stroke has none of a stroke's attributes ([`char_style`]).
-            "60" | "61" | "62" | "63" | "64" => !c.stroke.is_none(),
+            // Type without a stroke has no weight from the Normal style ([`Texts::character_style`]).
+            "63" => !normal || !c.stroke.is_none(),
             _ => true,
         };
         used && set.iter().any(|features| features.get(key).is_some())
     };
-    // A Normal style without a stroke has none of the stroke's attributes that its sheet
-    // gives type: a style that adds a stroke has them.
-    let unset = if !c.stroke.is_none() && unstroked_normal { char_attrs(&CharStyle::default()) } else { None };
-    let from_normal = |keys: &[&str], fields: &[&str]| {
-        let stroked = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
-        stroked && unset.as_ref().is_some_and(|unset| fields.iter().any(|field| values.get(*field) != unset.get(*field)))
+    // The Normal style has those of a stroke's attributes that the document's defaults give type too.
+    let unset = if normal { char_attrs(&CharStyle::default()) } else { None };
+    let from_defaults = |keys: &[&str], fields: &[&str]| {
+        let stroke = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
+        stroke && unset.as_ref().is_some_and(|unset| fields.iter().any(|field| values.get(*field) != unset.get(*field)))
     };
     let mut attrs = serde_json::Map::new();
-    for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_normal(keys, fields)) {
+    for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_defaults(keys, fields)) {
         for field in *fields {
             // A run places the source pattern in its own text frame.
             // A reusable style has no source frame of its own.
@@ -3582,8 +3586,8 @@ mod tests {
                 (NORMAL_PARA_STYLE, json!({"tracking": 20.0})),
                 ("Body", json!({"size": 18.0, "leading": 22.0})),
                 ("Lead", json!({"size": 30.0, "leading": 22.0, "tateChuYoko": false, "standardVerticalRoman": true})),
-                // With the cap that Normal's sheet gives type with a stroke.
-                ("Outlined", json!({"stroke": red, "stroke_width": 2.0, "stroke_cap": LineCap::Round})),
+                // Without the cap that Normal's sheet gives type.
+                ("Outlined", json!({"stroke": red, "stroke_width": 2.0})),
                 ("Plain", json!({})),
                 ("Number", json!({})),
                 ("List", json!({})),
@@ -3654,9 +3658,9 @@ mod tests {
 
     /// A character style sheet gives the attributes of the keys it and the sheets it is based on
     /// hold, at the values type in the style has, and none of the Normal style's. A leading under
-    /// Auto leading, a stroke's attributes without a stroke, and the Standard baseline direction of
-    /// the Normal sheet are not attributes of the style. A value that can't be read is the one type
-    /// with it has.
+    /// Auto leading, and the Standard baseline direction of the Normal sheet are not attributes of
+    /// the style. A stroke's attributes are without a stroke too, but for a weight beside a stroke
+    /// turned off. A value that can't be read is the one type with it has.
     #[test]
     fn character_sheets_give_the_attributes_that_they_set() {
         use serde_json::json;
@@ -3717,7 +3721,7 @@ mod tests {
             ("/63 3", json!({"stroke_width": 6.0})),
             ("/64 4", json!({"stroke_miter_limit": 4.0})),
             ("/64 1e9", json!({"stroke_miter_limit": 500.0})),
-            ("/57 false /61 1 /63 3", json!({"stroke": Paint::None, "stroke_width": 0.0})),
+            ("/57 false /61 1 /63 3", json!({"stroke": Paint::None, "stroke_width": 0.0, "stroke_cap": LineCap::Round})),
             ("", json!({})),
         ];
         let names: Vec<_> = (0..cases.len()).map(|i| format!("Case {i}")).collect();
@@ -3735,14 +3739,14 @@ mod tests {
         assert_eq!(read_defs[0].name, NORMAL_CHAR_STYLE);
         assert_eq!(json!(read_defs[0].attrs), normal);
 
-        // Without Normal's stroke, a style has a stroke's attributes with a stroke of its own only,
-        // or that of the sheet it is based on.
+        // Without Normal's stroke, a style has the stroke's attributes it sets, with a stroke or
+        // without one.
         let bare = "/60 true /61 1 /62 1 /63 3 /64 4";
         let sheets = [
             ("Bare", format!("/5 0 /6 << {bare} >>")),
             ("Stroked", format!("/5 1 /6 << {stroke} >>")),
             ("Turned", "/5 2 /6 << /10 45 >>".to_string()),
-            // The cap and join that Normal's sheet gives type with a stroke.
+            // The cap and join are Normal's.
             ("Own", format!("/5 0 /6 << {stroke} >>")),
         ];
         let read_defs = defs("/57 false /61 1 /62 2", &sheets);
@@ -3755,11 +3759,13 @@ mod tests {
             all
         };
         let given: Vec<_> = read_defs.iter().map(|def| (def.name.as_str(), json!(def.attrs))).collect();
-        let normal = json!({"stroke": Paint::None, "stroke_width": 0.0});
-        let own = json!({"stroke": red, "stroke_width": 2.0, "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel});
+        let normal = json!({"stroke": Paint::None, "stroke_width": 0.0, "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel});
+        let mut bare = all(json!({}));
+        bare.as_object_mut().unwrap().remove("stroke");
+        let own = json!({"stroke": red, "stroke_width": 2.0});
         assert_eq!(
             given,
-            [(NORMAL_CHAR_STYLE, normal), ("Bare", json!({})), ("Stroked", all(json!({}))), ("Turned", all(json!({"rotation": 45.0}))), ("Own", own)]
+            [(NORMAL_CHAR_STYLE, normal), ("Bare", bare), ("Stroked", all(json!({}))), ("Turned", all(json!({"rotation": 45.0}))), ("Own", own)]
         );
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.
@@ -4048,7 +4054,7 @@ mod tests {
     /// Keys 61, 62 and 64 of a character style are its stroke's cap (0 butt, 1 round, 2
     /// projecting), join (0 miter, 1 round, 2 bevel) and miter limit, from the run, its character
     /// style or the document's defaults. A value that isn't one of theirs keeps the default, a miter
-    /// limit past 500 is 500, and type without a stroke keeps the defaults.
+    /// limit past 500 is 500, and type without a stroke has them too.
     #[test]
     fn a_run_keeps_its_stroke_cap_join_and_miter_limit() {
         let texts = Texts {
@@ -4087,7 +4093,53 @@ mod tests {
         ] {
             assert_eq!(stroke(bad), (LineCap::Butt, LineJoin::Miter, 10.0), "{}", String::from_utf8_lossy(bad));
         }
-        assert_eq!(stroke(b"/5 1 /6 << /57 false >>"), (LineCap::Butt, LineJoin::Miter, 10.0), "no stroke");
+        assert_eq!(stroke(b"/5 1 /6 << /57 false >>"), (LineCap::Round, LineJoin::Round, 4.0), "no stroke");
+    }
+
+    /// Type without a stroke has the stroke weight that the nearest of its own attributes, its
+    /// character style's and its paragraph style's give, and none where that one turns the stroke
+    /// off or where only the Normal character style gives one. Stroked type has Normal's too.
+    #[test]
+    fn type_without_a_stroke_takes_the_weight_its_styles_give() {
+        let sheets = [
+            ("Normal", "/5 << >>"),
+            ("Heavy", "/5 << /32 << /63 5 >> >> /6 0"),
+            ("Off", "/5 << /32 << /57 false /63 5 >> >> /6 0"),
+        ];
+        let mut texts = with_para_sheets("/57 false /63 2", &sheets, "");
+        for sheet in ["/0 (Bold) /5 0 /6 << /63 3 >>", "/0 (Bare) /5 0 /6 << /57 false /63 3 >>", "/0 (Plain) /5 0 /6 << /61 1 >>"] {
+            texts.char_sheets.push(read(sheet.as_bytes()).unwrap());
+        }
+        texts.char_style_names.extend(["Bold", "Bare", "Plain"].map(|name| Some(name.to_string())));
+        let weight = |paragraph: usize, run: &str| {
+            let given = texts.para_characters(texts.para_sheets.get(paragraph));
+            let s = texts.character_style(Some(&read(run.as_bytes()).unwrap()), MAX_SHEETS_BASED_ON, &given);
+            char_style(&s, 10.0, Affine::IDENTITY).stroke_width
+        };
+        let stroked = "/57 true /54 << /0 << /0 0 /1 [ 1.0 1.0 ] >> >>";
+        for (paragraph, run, expected) in [
+            (0, "/5 0 /6 << >>".to_string(), 0.0),
+            (0, format!("/5 0 /6 << {stroked} >>"), 20.0),
+            (0, "/5 0 /6 << /63 4 >>".to_string(), 40.0),
+            (0, "/5 0 /6 << /57 false /63 4 >>".to_string(), 0.0),
+            (0, "/5 1 /6 << >>".to_string(), 30.0),
+            (0, "/5 1 /6 << /57 false >>".to_string(), 0.0),
+            (0, format!("/5 1 /6 << {stroked} >>"), 30.0),
+            (0, "/5 2 /6 << >>".to_string(), 0.0),
+            (0, "/5 3 /6 << >>".to_string(), 0.0),
+            (1, "/5 0 /6 << >>".to_string(), 50.0),
+            (1, "/5 1 /6 << >>".to_string(), 30.0),
+            (1, "/5 2 /6 << >>".to_string(), 0.0),
+            (1, "/5 3 /6 << >>".to_string(), 50.0),
+            (2, "/5 0 /6 << >>".to_string(), 0.0),
+            (2, "/5 1 /6 << >>".to_string(), 30.0),
+            (2, format!("/5 0 /6 << {stroked} >>"), 50.0),
+            // A weight that isn't one is that of a stroke without the key.
+            (0, "/5 0 /6 << /63 -1 >>".to_string(), 10.0),
+            (0, "/5 0 /6 << /63 (4) >>".to_string(), 10.0),
+        ] {
+            assert_eq!(weight(paragraph, &run), expected, "paragraph sheet {paragraph}, {run}");
+        }
     }
 
     /// What `f` gives, and how many times it calls [`Val::num`] ([`NUMBERS_READ`]).
@@ -5268,7 +5320,7 @@ mod tests {
                     stroke: None,
                     fill_paint: None,
                     stroke_paint: None,
-                    stroke_width: 1.0,
+                    stroke_width: 0.0,
                     stroke_cap: LineCap::Butt,
                     stroke_join: LineJoin::Miter,
                     stroke_miter_limit: 10.0,
