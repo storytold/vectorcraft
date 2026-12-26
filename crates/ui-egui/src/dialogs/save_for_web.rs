@@ -639,7 +639,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     // The framework keeps the result line while the settings are the ones it found; the art is the app's.
     let art = art_key(app);
-    if app.web_export.optimized.is_some() && optimized_result(&app.web_export.optimized, &art).is_none() {
+    let page_view = app.session.last_web_settings().output_settings.page_view;
+    let page_changed = std::mem::replace(&mut app.web_export.page_view, page_view) != page_view;
+    // The page view decides which images a save writes, so a result measured for another one no longer holds.
+    if app.web_export.optimized.is_some() && (page_changed || optimized_result(&app.web_export.optimized, &art).is_none()) {
         on_dialog(&host, HostedSaveForWeb::forget_optimized);
         app.web_export.optimized = None;
     }
@@ -668,8 +671,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
     let look = Look::of(app);
-    let page_view = app.session.last_web_settings().output_settings.page_view;
-    let page_changed = std::mem::replace(&mut app.web_export.page_view, page_view) != page_view;
     let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed;
     let has_requests = !wanted.is_empty();
     if has_requests {
