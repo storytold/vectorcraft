@@ -1542,7 +1542,7 @@ impl Exporter<'_> {
         self.gradients_in_group |= opacity < 1.0;
         self.gradients_cover |= self.keeps_inks_below() && self.gradient_covers_tiles(def);
         let object_blends = self.object_blends;
-        self.object_blends &= opacity >= 1.0;
+        self.object_blends = (object_blends || mode != BlendMode::Normal) && opacity >= 1.0;
         self.tile_instances(s, def, at, area);
         self.object_blends = object_blends;
         (self.gradients_in_group, self.gradients_cover) = (outer_group, outer_cover);
@@ -2176,7 +2176,7 @@ impl Exporter<'_> {
                 pushes += 1;
             }
             let object_blends = ex.object_blends;
-            ex.object_blends &= st.opacity >= 1.0;
+            ex.object_blends = (object_blends || blend_mode != BlendMode::Normal) && st.opacity >= 1.0;
             let tagging = std::mem::take(&mut ex.tagging);
             for piece in &art {
                 ex.node(s, piece, page, false);
