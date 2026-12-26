@@ -286,7 +286,7 @@ fn cmd_layers() -> Result<(), String> {
 }
 
 /// Workspace packages that must build for wasm32: all L0–L5 crates, the egui
-/// shell, and the web app and its plug-in worker (their wasm-only code is compiled by nothing
+/// shell and its dialogs, and the web app and its plug-in worker (their wasm-only code is compiled by nothing
 /// else). Each comes with its
 /// package id, which `-p` takes where the name would be ambiguous: craft-libs builds against this
 /// repo's geom and pathops by git, so the graph can hold a second, older copy of a workspace crate.
@@ -297,7 +297,7 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
     layers::from_metadata(&meta)?
         .into_iter()
         .filter(|c| match layers::classify(&c.name) {
-            Some(layers::Class::Layer(l)) => l <= 5 || layers::short_name(&c.name) == "ui-egui",
+            Some(layers::Class::Layer(l)) => l <= 5 || matches!(layers::short_name(&c.name), "ui-egui" | "ui-dialogs"),
             Some(layers::Class::Standalone) => true,
             _ => matches!(layers::short_name(&c.name), "web" | "plugin-worker"),
         })
