@@ -2286,6 +2286,7 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
         ("section properties outside the file", Word97 { fc_sepx: outside, ..new() }, "1 2 3", "1", true),
         ("sections that fall", Word97 { section_cps: vec![5, 0], ..new() }, "1 2 3", "1", true),
         ("sections that start together", Word97 { section_cps: vec![0, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start after the text does", Word97 { section_cps: vec![1, 5], ..new() }, "1 2 3", "1", true),
         ("sections that end before the text does", Word97 { section_cps: vec![0, 5, 7], ..new() }, "1 2 3", "1", true),
         ("section properties cut short", cut(new()), "I II III", "I", true),
         ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
@@ -2307,6 +2308,12 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
     assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
     let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // Notes whose lists are damaged or that are marked with text of their own don't take numbers either.
+    let mut own_marks = shared(0x0101);
+    own_marks.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
+    for doc in [Word97 { note_cps: Default::default(), ..shared(0x0101) }, own_marks] {
+        assert!(place_doc(&mut s, &doc).is_ok_and(|r| r.0.trim_start().starts_with(',')));
+    }
     // Notes marked with text of their own have no numbers to warn about.
     let mut marked = Word97 { fc_sepx: outside, ..new() };
     marked.note_refs[0].iter_mut().for_each(|r| r.1 = 0);

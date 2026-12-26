@@ -201,19 +201,20 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     // or are not placed.
     let mut stored = fib.ccp_text as usize;
     let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
-    // Only notes, and headers and footers whose own list can be read, need the sections.
-    let [footnotes, headers, _, endnotes, ..] = fib.stories;
-    let has_notes = [footnotes, endnotes] != [0, 0];
-    let needed = if has_notes && numbers::by_section(&fib) {
+    // Only notes that are numbered automatically, and headers and footers whose own list can be read,
+    // need the sections.
+    let numbered = notes::numbered(text.get(..main).unwrap_or_default(), &table, &pieces, &fib, cmd);
+    let [_, headers, ..] = fib.stories;
+    let needed = if numbered && numbers::by_section(&fib) {
         sections::Needed::ByNotes
     } else if headers > 0 && headers::has_list(&table, &fib, cmd) {
         sections::Needed::ByHeaders
     } else {
         sections::Needed::No
     };
-    let sections = if has_notes || needed != sections::Needed::No { sections::read((&wd, &table), &fib, needed, &mut prl_left, cmd)? } else { None };
+    let sections = if numbered || needed != sections::Needed::No { sections::read((&wd, &table), &fib, needed, &mut prl_left, cmd)? } else { None };
     let numbering = numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd);
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &numbering, &mut stored, cmd)?;
+    let notes = notes::append((&mut text, main), (&wd, &table), &pieces, &fib, &numbering, &mut stored, cmd)?;
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, sections.as_ref(), &mut stored, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {

@@ -163,8 +163,7 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
 /// before the notes' text is read, and counts text that can't be read. `numbering` numbers them.
 pub(super) fn append(
-    text: &mut Vec<Char>,
-    main: usize,
+    (text, main): (&mut Vec<Char>, usize),
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
@@ -172,55 +171,77 @@ pub(super) fn append(
     stored: &mut usize,
     cmd: &str,
 ) -> Result<[Option<Notes>; 2]> {
-    let [footnotes, headers, comments, endnotes, ..] = fib.stories;
-    let start = [footnotes, headers, comments].into_iter().try_fold(fib.ccp_text, u32::checked_add);
     let mut out = [None, None];
-    let stories = [(Some(fib.ccp_text), footnotes), (start, endnotes)];
-    for (kind, ((slot, (start, len)), plcs)) in out.iter_mut().zip(stories).zip(PLCS).enumerate() {
+    for (kind, slot) in out.iter_mut().enumerate() {
+        let Some((start, len)) = story(kind, pieces, fib) else { continue };
         if len == 0 {
             *slot = Some(Notes::default());
             continue;
         }
-        let part = |index: usize| fib.part(table, index, cmd).ok().flatten();
-        let rule = |cp| numbering.rule(kind, cp);
-        let listed = part(plcs.0).zip(part(plcs.1)).and_then(|(refs, txt)| listed(text.get(..main)?, refs, txt, len, rule));
+        let listed = lists(kind, table, fib, cmd).and_then(|(refs, txt)| listed(text.get(..main)?, refs, txt, len));
         let Some(Listed { notes, starts, end }) = listed else { continue };
-        // The pieces hold all of the story.
-        let Some(cps) = start.and_then(|s| Some((s, s.checked_add(len)?))).filter(|(_, e)| pieces.last().is_some_and(|p| p.end >= *e)) else {
-            continue;
-        };
         *stored = stored.saturating_add(end as usize);
         if *stored > text::MAX_TEXT {
             return Err(too_long(cmd));
         }
-        let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };
+        let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { continue };
         let Some(places) = places(&chars, &starts) else { continue };
         let from = text.len();
-        let list = notes
-            .into_iter()
-            .zip(places)
-            .map(|((reference, automatic, rule), at)| Note { at: from + at, reference, automatic, rule, shown: false, covered: false, number: None })
-            .collect();
+        let note = |((reference, automatic, cp), at): ((usize, bool, u32), usize)| {
+            let rule = numbering.rule(kind, cp)?;
+            Some(Note { at: from + at, reference, automatic, rule, shown: false, covered: false, number: None })
+        };
+        let Some(list) = notes.into_iter().zip(places).map(note).collect::<Option<Vec<_>>>() else { continue };
         *slot = Some(Notes { list, unread: numbering.unread(kind), ..Notes::default() });
         text.extend(chars);
     }
     Ok(out)
 }
 
+/// Does a document of the main text `main`, whose tables are in the stream `table`, refer to a note
+/// that is numbered automatically and that its lists and `pieces` give?
+pub(super) fn numbered(main: &[Char], table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> bool {
+    (0..PLCS.len()).any(|kind| {
+        let Some((_, len)) = story(kind, pieces, fib).filter(|s| s.1 > 0) else { return false };
+        let listed = lists(kind, table, fib, cmd).and_then(|(refs, txt)| listed(main, refs, txt, len));
+        listed.is_some_and(|l| l.notes.iter().any(|n| n.1))
+    })
+}
+
+/// The CP the notes of `kind` (0: footnotes, 1: endnotes) start at and how many characters they
+/// have; None when `pieces` don't hold them all.
+fn story(kind: usize, pieces: &[Piece], fib: &Fib) -> Option<(u32, u32)> {
+    let [footnotes, headers, comments, endnotes, ..] = fib.stories;
+    let (before, len) = if kind == 0 { ([0; 3], footnotes) } else { ([footnotes, headers, comments], endnotes) };
+    if len == 0 {
+        return Some((0, 0));
+    }
+    let start = before.into_iter().try_fold(fib.ccp_text, u32::checked_add)?;
+    let end = start.checked_add(len)?;
+    pieces.last().is_some_and(|p| p.end >= end).then_some((start, len))
+}
+
+/// The lists of the notes of `kind`, of their references and of their text, in the stream `table`.
+fn lists<'a>(kind: usize, table: &'a [u8], fib: &Fib, cmd: &str) -> Option<(&'a [u8], &'a [u8])> {
+    let part = |index: usize| fib.part(table, index, cmd).ok().flatten();
+    let &(refs, txt) = PLCS.get(kind)?;
+    part(refs).zip(part(txt))
+}
+
 /// The notes the lists of one kind give.
 struct Listed {
-    /// Each one's reference's place in the main text, whether it is numbered automatically, and how.
-    notes: Vec<(usize, bool, Rule)>,
+    /// Each one's reference's place in the main text, whether it is numbered automatically, and the
+    /// CP of the reference.
+    notes: Vec<(usize, bool, u32)>,
     /// The CPs their text starts at, and the one it ends at.
     starts: Vec<u32>,
     end: u32,
 }
 
 /// The notes the lists `refs` (PlcffndRef or PlcfendRef) and `txt` (PlcffndTxt or PlcfendTxt) give
-/// a document of the main text `main`, whose notes of this kind are `len` characters long and are
-/// numbered as `rule` says for the character position of the reference. None when the lists are
-/// damaged.
-fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32, rule: impl Fn(u32) -> Option<Rule>) -> Option<Listed> {
+/// a document of the main text `main`, whose notes of this kind are `len` characters long. None when
+/// the lists are damaged.
+fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
     // Each note has a character of its own in the main text and in the story, so more notes than
     // either has characters are damaged, and nothing is kept for them.
     let n = entries(refs, INDEX).filter(|n| *n <= main.len().min(len as usize))?;
@@ -242,12 +263,12 @@ fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32, rule: impl Fn(u32) -
     }
     let mut notes = vec![];
     let references = cps(refs)?;
-    for (i, (place, cp)) in places(main, &references)?.into_iter().zip(&references).enumerate() {
+    for (i, (place, cp)) in places(main, &references)?.into_iter().zip(references).enumerate() {
         let automatic = u16_at(refs, CP * (n + 1) + INDEX * i)? != 0;
         if automatic && main.get(place)?.0 != '\u{2}' {
             return None;
         }
-        notes.push((place, automatic, rule(*cp)?));
+        notes.push((place, automatic, cp));
     }
     Some(Listed { notes, starts, end })
 }

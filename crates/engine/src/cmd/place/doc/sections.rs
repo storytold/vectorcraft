@@ -28,7 +28,7 @@ const MAX_START: u16 = 16_383;
 
 /// The sections of the main text.
 pub(super) struct Sections {
-    /// The CP each one starts at; None when they don't rise, or end before the main text does.
+    /// The CP each one starts at; None when they don't rise from 0 to the main text's end or past it.
     pub(super) starts: Option<Vec<u32>>,
     /// Their properties; None when nothing needs them or they can't be read.
     pub(super) list: Option<Vec<Section>>,
@@ -107,7 +107,8 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_l
     let Some(n) = count(table, fib, cmd) else { return Ok(None) };
     // The last CP is at the end of the main text or past it, and starts no section.
     let cps = (0..=n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>();
-    let mut starts = cps.filter(|cps| cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text));
+    let covers = |cps: &Vec<u32>| cps.first() == Some(&0) && cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text);
+    let mut starts = cps.filter(covers);
     if let Some(cps) = &mut starts {
         cps.pop();
     }
