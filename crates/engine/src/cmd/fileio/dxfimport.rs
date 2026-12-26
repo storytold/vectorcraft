@@ -121,10 +121,8 @@ pub(super) fn import(bytes: &[u8], o: &ImportOptions, path: Option<&str>, xrefs:
             let xrefs = Xrefs {
                 path: path.as_deref(),
                 read: &|stored, from, max| {
-                    let key = document_path(stored, from).map_or_else(
-                        |_| XrefKey::Unresolved(stored.to_owned(), from.map(str::to_owned)),
-                        XrefKey::Stored,
-                    );
+                    let key =
+                        document_path(stored, from).map_or_else(|_| XrefKey::Unresolved(stored.to_owned(), from.map(str::to_owned)), XrefKey::Stored);
                     kept.keep(key, max, read_xref(stored, from, max))
                 },
                 given: &|path, max| kept.keep(XrefKey::Given(path.to_owned()), max, read_given_xref(path, max)),

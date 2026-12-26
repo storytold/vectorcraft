@@ -156,8 +156,7 @@ fn a_drawing_laid_out_again_keeps_the_references_inside_one_that_was_copied() {
 #[cfg(unix)]
 fn a_drawing_laid_out_again_skips_a_kept_self_reference_even_when_the_host_is_replaced() {
     let blocks = [(0, "BLOCK"), (2, "Plan"), (70, "4"), (10, "0"), (20, "0"), (3, "Plan"), (1, "link.dxf"), (0, "ENDBLK")];
-    let entities =
-        [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "5"), (0, "INSERT"), (8, "0"), (2, "Plan"), (10, "0"), (20, "0")];
+    let entities = [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "5"), (0, "INSERT"), (8, "0"), (2, "Plan"), (10, "0"), (20, "0")];
     let first = dxf(&blocks, &entities);
     for (host, replacement) in [("unchanged", None), ("damaged", Some(&b"damaged"[..])), ("same bytes", Some(first.as_slice()))] {
         for (symlink, replace) in [("removed", false), ("replaced", true)] {
@@ -246,8 +245,7 @@ fn reference_cycles_compare_file_identities_through_hard_links() {
 #[cfg(unix)]
 fn a_drawing_that_is_gone_skips_a_self_reference_through_a_hard_link() {
     let blocks = [(0, "BLOCK"), (2, "Plan"), (70, "4"), (10, "0"), (20, "0"), (3, "Plan"), (1, "link.dxf"), (0, "ENDBLK")];
-    let entities =
-        [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "5"), (0, "INSERT"), (8, "0"), (2, "Plan"), (10, "0"), (20, "0")];
+    let entities = [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "5"), (0, "INSERT"), (8, "0"), (2, "Plan"), (10, "0"), (20, "0")];
     for damaged in [false, true] {
         let dir = Folder::new("laid-out-again-hard-link");
         let path = dir.write("host.dxf", &dxf(&blocks, &entities));
