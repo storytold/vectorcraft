@@ -41,11 +41,9 @@ use vectorcraft_doc::{
     PatternDef, StrokeAlign, StrokeLayer,
 };
 
-use super::masked_type::{InMask, compared_in_masks, fits, objects_in_masks, page_draws, replace_in_masks, with_looks_in};
+use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
 use super::obj::Obj;
-use crate::import::native::compare::{
-    MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black, non_printing_in,
-};
+use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
 /// The plugin that writes envelopes.
 pub(crate) const PLUGIN: &str = "Adobe Deform Plugin"; // brand-ok: the plugin name the files use
@@ -1076,7 +1074,7 @@ pub struct WarpedType {
     /// The pages the art may be compared with, each with its own share of the budget ([`Spent`]).
     pub(super) pages: Vec<Rect>,
     /// Whether those pages draw the layers that show and don't print ([`Self::compared`]). They draw no
-    /// template layer ([`super::masked_type::page_draws`]).
+    /// template layer ([`Around::draws`]).
     pub(super) non_printing: bool,
     /// [`super::Structure::type_clips`]: type in an envelope's contents clips its clipping group too.
     pub(super) type_clips: HashMap<NodeId, NodeId>,
@@ -1143,7 +1141,7 @@ impl WarpedType {
             return settled;
         }
         let mut shown = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, self.non_printing, &mut shown));
+        doc.layers.iter().for_each(|l| collect_shown(l, Around::layers(self.non_printing), &mut shown));
         let envelopes = std::mem::take(&mut self.envelopes);
         let mut waiting = envelopes.len();
         for (place, envelope) in envelopes.into_iter().enumerate() {
@@ -1309,7 +1307,7 @@ impl WarpedType {
             return settled;
         }
         let mut shown = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, self.non_printing, &mut shown));
+        doc.layers.iter().for_each(|l| collect_shown(l, Around::layers(self.non_printing), &mut shown));
         // What isn't among the layers' objects is in masks, and so are its look and the group of both.
         let on_layers = doc.index_paths(dashed.iter().map(|(id, _)| *id));
         let elsewhere: HashSet<NodeId> = dashed
@@ -1444,7 +1442,7 @@ impl WarpedType {
         let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
         let looks = std::mem::take(looks);
         let mut shown_ids = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, non_printing, &mut shown_ids));
+        doc.layers.iter().for_each(|l| collect_shown(l, Around::layers(non_printing), &mut shown_ids));
         let looks: Vec<([NodeId; 2], WarpedLook)> = looks
             .into_iter()
             .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
@@ -1525,11 +1523,11 @@ impl WarpedType {
     /// [`MAX_PAGE_COMPARISONS`]), with that look, the deepest first and those as deep in the order they
     /// were read. They are in the opacity masks of `doc`'s layers and of the art kept `aside` (each with
     /// how deep it would be), whose shown art the comparisons with the page see. An object in a mask that
-    /// doesn't show, or that is on a layer the page doesn't draw, takes no share, and one that shows only
-    /// in others of them is compared as part of those ([`compared_in_masks`]). One whose place takes no
-    /// other object ([`can_go`]), as where it clips the group around it, stays with what it holds, and so
-    /// does one whose look would nest past the depth limit; what they differ by counts all the same.
-    /// Returns how many were replaced.
+    /// doesn't show, or that is in or on what the page doesn't draw (a layer, or an object at 0% opacity),
+    /// takes no share, and one that shows only in others of them is compared as part of those
+    /// ([`compared_in_masks`]). One whose place takes no other object ([`can_go`]), as where it clips the
+    /// group around it, stays with what it holds, and so does one whose look would nest past the depth
+    /// limit; what they differ by counts all the same. Returns how many were replaced.
     pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
         let masked = std::mem::take(&mut self.masked);
         if masked.is_empty() || self.pages.is_empty() {
@@ -1651,13 +1649,12 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
     }
 }
 
-/// Add to `out` the ids of `n` and what is in it, unless hidden or on a layer that the page doesn't draw
-/// ([`page_draws`], `non_printing` as there).
-fn collect_shown(n: &Node, non_printing: bool, out: &mut BTreeSet<NodeId>) {
-    if page_draws(n, non_printing) {
+/// Add to `out` the ids of `n`, with `around` it, and what is in it, unless the page doesn't draw them
+/// ([`Around::draws`]).
+fn collect_shown(n: &Node, around: Around, out: &mut BTreeSet<NodeId>) {
+    if around.draws(n) {
         out.insert(n.id);
-        let non_printing = non_printing_in(n, non_printing);
-        n.children().into_iter().flatten().for_each(|c| collect_shown(c, non_printing, out));
+        n.children().into_iter().flatten().enumerate().for_each(|(at, c)| collect_shown(c, around.child(n, at), out));
     }
 }
 
@@ -2678,7 +2675,7 @@ mod tests {
                 }
                 let what = format!("template {template}, printable {printable}, {non_printing}, nested {nested}, shared {shared}");
                 let mut shown = BTreeSet::new();
-                doc.layers.iter().for_each(|l| collect_shown(l, non_printing, &mut shown));
+                doc.layers.iter().for_each(|l| collect_shown(l, Around::layers(non_printing), &mut shown));
                 assert_eq!(shown.contains(&object_id), drawn, "{what}");
                 let found = objects_in_masks(&doc.layers, &[], &HashSet::from([art.id]), non_printing);
                 assert_eq!(found[&art.id].shown, drawn || shared, "{what}");
@@ -2687,6 +2684,75 @@ mod tests {
                 assert_eq!(warped.settle_masked(&mut doc, &mut []), 0, "{what}");
                 assert_eq!(warped.spent.compared, usize::from(drawn || shared), "{what}");
             }
+        }
+    }
+
+    /// What is at 0% opacity, or in or on something that is, paints nothing, so the objects in masks there
+    /// take no comparison and none of the page's share. An object at 0% that knocks out what is below it, that
+    /// clips, or whose outline a stroke of its group paints, shows by its shape and takes one, and so does an
+    /// object whose mask art shows elsewhere too.
+    #[test]
+    fn objects_in_masks_at_no_opacity_take_no_share() {
+        for (clear, around, drawn) in [
+            ("layer", "", false),
+            ("group", "", false),
+            ("masked object", "", false),
+            ("masked object", "shared", true),
+            ("mask's root", "", false),
+            ("object in the mask", "", false),
+            ("object in the mask", "knockout", true),
+            ("object in the mask", "knockout by opacity", false),
+            ("object in the mask", "clips", true),
+            ("object in the mask", "stroked", true),
+            ("object in the mask", "in a group that clips", true),
+            ("nothing", "", true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (mut live, look) = square_and_look(&mut doc, 2.0);
+            let id = live.id;
+            let opacity = |what: &str| if what == clear { 0.0 } else { 1.0 };
+            live.opacity = opacity("object in the mask");
+            live.knockout_shape = around == "knockout by opacity";
+            if around == "in a group that clips" {
+                live = Node::group(doc.alloc_id(), vec![Arc::new(live)]);
+                live.knockout = Knockout::Off;
+            }
+            let clip = matches!(around, "clips" | "in a group that clips");
+            let mut children = vec![Arc::new(live), Arc::new(square_node(doc.alloc_id().0, Some(1.0)))];
+            if !clip {
+                // Over the other square, which it knocks out in a knockout group.
+                children.reverse();
+            }
+            let mut root = Node::new(doc.alloc_id(), NodeKind::Group { children, clip });
+            root.opacity = opacity("mask's root");
+            match around {
+                "knockout" | "knockout by opacity" => root.knockout = Knockout::On,
+                "stroked" => root.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into(),
+                _ => {}
+            }
+            let art = Arc::new(root);
+            let mut object = masked_square(&mut doc, &art);
+            object.opacity = opacity("masked object");
+            let object_id = object.id;
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+            group.opacity = opacity("group");
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            doc.node_mut(layer).unwrap().opacity = opacity("layer");
+            if around == "shared" {
+                let other = masked_square(&mut doc, &art);
+                doc.insert(Some(layer), 1, other).unwrap();
+            }
+            let what = format!("{clear} {around}");
+            let mut shown = BTreeSet::new();
+            doc.layers.iter().for_each(|l| collect_shown(l, Around::layers(false), &mut shown));
+            assert_eq!(shown.contains(&object_id), !matches!(clear, "layer" | "group" | "masked object"), "{what}");
+            let found = objects_in_masks(&doc.layers, &[], &HashSet::from([id]), false);
+            assert_eq!(found[&id].shown, drawn, "{what}");
+            let pages = vec![Rect::new(0.0, 0.0, 100.0, 100.0)];
+            let mut warped = WarpedType { pages, masked: BTreeMap::from([(id, look)]), ..Default::default() };
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), 0, "{what}");
+            assert_eq!(warped.spent.compared, usize::from(drawn), "{what}");
         }
     }
 
