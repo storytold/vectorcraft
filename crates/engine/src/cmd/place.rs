@@ -1137,8 +1137,14 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 /// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
 /// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
 /// installed fonts, which would take the carried font from them and move their text.
+///
+/// A connector among the copies is attached to the copies of its objects, and to nothing at an end
+/// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
 pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
-    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let mut children = d.reid_connector_parts(&parts);
+    children.iter_mut().for_each(Node::keep_connector_routes);
+    let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
     let mut frames = std::collections::HashMap::new();
     let mut in_file_fonts = std::collections::HashSet::new();
     if !threads.is_empty() {

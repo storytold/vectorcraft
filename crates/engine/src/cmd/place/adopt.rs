@@ -1325,7 +1325,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
-            def.art = Arc::new(dst.reid(&def.art));
+            def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -1335,8 +1335,8 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             for a in &mut def.art {
                 refs(Arc::make_mut(a), &mut rename);
-                *a = Arc::new(dst.reid(a));
             }
+            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }

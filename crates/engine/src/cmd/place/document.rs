@@ -1181,7 +1181,7 @@ fn replace_placed(d: &mut Document, out: Node, dimensions: bool) -> Result<()> {
         return Ok(());
     }
     let dimension = dimensions || out.extras().dimension.is_some();
-    // Document::reid clears connectors in ordinary descendants. The root keeps its extras.
+    // Document::reid_connector_parts notes the connectors in the copied art. The root keeps its extras.
     let connector = out.extras().connector.is_some();
     *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     d.dimensions |= dimension;

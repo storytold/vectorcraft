@@ -28858,6 +28858,9 @@ Direct Selection detaches that end. Deleting a target leaves its endpoint where 
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
 released artwork. The connector reroutes when a retained port moves.
+Placing a file as editable art and Break Link keep a connector attached to the placed copies of its shapes,
+with the drawn route it has in the file. An end whose shape was not placed stays where it is, attached to nothing.
+Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
 to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
