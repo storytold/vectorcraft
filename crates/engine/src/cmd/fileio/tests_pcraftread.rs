@@ -1,8 +1,9 @@
 //! Reading `.pcraft` documents built here from scratch (a hand-written manifest, PNG previews
-//! encoded here and layers whose surfaces are one default pixel, in a stored ZIP archive): the
-//! full-size composite is the image when the bundle has one; otherwise visible Normal raster layers
-//! are combined at the canvas's size; otherwise the preview is read, with a note when it is smaller
-//! than the canvas. Damaged and unreadable bundles are refused with a message.
+//! encoded here and layers whose surfaces are one default pixel, one with a tile over it, in a
+//! stored ZIP archive). The full-size composite is used when the bundle has one. Otherwise,
+//! visible Normal raster layers are combined at the canvas's size if possible. The preview is
+//! the fallback, with a note when it is smaller than the canvas. Damaged and unreadable bundles
+//! are refused with a message.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
@@ -218,8 +219,91 @@ fn a_layer_mask_hides_by_its_density_unless_it_is_off() {
     assert!(w.is_empty() && red > 100 && blue > 100, "half hidden: {red} {blue}");
     let (w, [red, _, blue, _]) = blue_at(&mask(false, 0.0));
     assert!(w.is_empty() && red == 0 && blue == 255, "a mask that is off hides nothing: {red} {blue}");
+    // The pixels of a mask that is off are not read, so a color mode masks aren't read in is no error.
+    let unread = mask(false, 0.0).replace(r#""Grayscale""#, r#""Cmyk""#).replace(r#""default":"00""#, r#""default":"00000000""#);
+    let (w, [red, _, blue, _]) = blue_at(&unread);
+    assert!(w.is_empty() && red == 0 && blue == 255, "a mask that is off is not read: {red} {blue}");
     let (w, [red, ..]) = blue_at(&mask(true, 4.0));
     assert!(w.iter().any(|w| w.contains("feathered layer mask")) && red == 9, "a feathered mask leaves the preview: {w:?}");
+}
+
+/// Two layers that name the same tile file are both drawn with it.
+#[test]
+fn layers_that_share_a_tile_are_each_drawn_with_it() {
+    // A tile of 256 × 256 RGBA pixels of 128, half opaque: a zstd frame (its size, then two blocks
+    // that each repeat one byte 131,072 times) and the BLAKE3 hash of its samples.
+    let frame = b"\x28\xb5\x2f\xfd\xa0\x00\x00\x04\x00\x02\x00\x10\x80\x03\x00\x10\x80";
+    let hash = "35279805f2762d7ec270e30492b2005fae8dce0b82b00ee801a429270dfbcfd8";
+    let tiled = rgba8([0; 4]).replace(r#""tiles":[]"#, &format!(r#""tiles":[{{"tx":0,"ty":0,"hash":"{hash}"}}]"#));
+    let alpha = |layers: usize| {
+        let file = Bundle::new(vec![layer(true, "Normal", 1.0, &raster(&tiled), ""); layers]).bytes();
+        let mut files = super::zip::entries(&file).unwrap();
+        files.push((format!("tiles/{hash}.zst"), frame.to_vec()));
+        let (r, _, pixels) = place(&super::zip::store(&files).unwrap());
+        assert!(warnings(&r).is_empty(), "{r}");
+        let pixels = pixels.to_rgba8();
+        assert_eq!(pixels.get_pixel(290, 5).0, [0; 4], "right of the tile");
+        let [gray @ .., alpha] = pixels.get_pixel(5, 5).0;
+        assert_eq!(gray, [128; 3]);
+        alpha
+    };
+    let (one, two) = (alpha(1), alpha(2));
+    assert!(one == 128 && two > one, "{one}, then {two}");
+}
+
+/// A document whose layers are all hidden is a transparent canvas, also when a hidden layer's
+/// samples are of a type this version doesn't read. It has no layers to read, so nothing counts
+/// toward the file's allowance.
+#[test]
+fn a_document_without_visible_layers_is_transparent() {
+    use super::pcraftread::{image_within, limits};
+    let odd = rgba8([255; 4]).replace(r#""sample":"U8""#, r#""sample":"U24""#);
+    let file = Bundle::new(vec![layer(false, "Normal", 1.0, &raster(&odd), "")]).bytes();
+    let (r, _, pixels) = place(&file);
+    assert!(warnings(&r).is_empty() && pixels.width() == 300, "{r}");
+    assert_eq!(pixels.to_rgba8().get_pixel(150, 100).0, [0; 4]);
+    assert_eq!(image_within(&file, &limits(), 0).unwrap().width, 300);
+}
+
+/// Each layer may take the bytes of one read: layers that are larger together are combined, and one
+/// that is larger alone is refused, also when the layers below it took less.
+#[test]
+fn each_layer_may_take_the_bytes_of_one_read() {
+    use super::pcraftread::{image_within, limits};
+    let read = |layers: Vec<String>| {
+        let mut limits = limits();
+        limits.max_total = 280_000;
+        image_within(&Bundle::new(layers).bytes(), &limits, u64::MAX).map(|img| img.width).map_err(|e| e.to_string())
+    };
+    // A layer of the 300 × 200 canvas is 240,000 bytes, and its layer mask 60,000.
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let mask = format!(r#"{{"surface":{},"enabled":true,"linked":true,"density":1.0,"feather":0.0}}"#, surface("U8", "Grayscale", false, "ff"));
+    let masked = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
+    assert_eq!(read(vec![red(), red(), red()]), Ok(300));
+    let refused = read(vec![red(), masked]);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("limit exceeded")), "{refused:?}");
+}
+
+/// Opening the file again for a layer counts toward the file's allowance: past it the preview is
+/// read.
+#[test]
+fn reopening_a_reader_counts_against_the_work_limit() {
+    use super::pcraftread::{image_within, limits};
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let name = "n".repeat(20_000);
+    let hidden = layer(false, "Normal", 1.0, &raster(&rgba8([0; 4])), "").replacen(r#""name":"L""#, &format!(r#""name":"{name}""#), 1);
+    let file = Bundle::new(vec![red(), red(), red(), hidden]).bytes();
+    let max_work = 3 * 512 * 256 + 40_000;
+    let mut limits = limits();
+    let combined = image_within(&file, &limits, max_work).unwrap();
+    assert_eq!((combined.width, combined.note), (300, None));
+
+    // Each layer needs 240,000 bytes. The 40,000 allowance covers one opening of more than
+    // 20,000 bytes. The next opening exceeds the work limit.
+    limits.max_total = 280_000;
+    let preview = image_within(&file, &limits, max_work).unwrap();
+    assert_eq!(preview.width, 30);
+    assert!(preview.note.as_deref().is_some_and(|note| note.contains("too many to combine")));
 }
 
 #[test]
@@ -270,12 +354,12 @@ fn layers_that_cant_be_combined_leave_the_preview_with_a_note() {
 /// the preview is read, with a note that says why.
 #[test]
 fn layers_past_the_files_allowance_leave_the_preview() {
-    use super::pcraftread::image_within;
+    use super::pcraftread::{image_within, limits};
     // Room for three layers over the two 256-pixel tiles of a 300 × 200 canvas, without the bytes
-    // that are read again for each layer.
+    // that opening the file reads.
     let allowance = 3 * 512 * 256;
     let read = |file: &[u8]| {
-        let img = image_within(file, allowance).unwrap();
+        let img = image_within(file, &limits(), allowance).unwrap();
         (img.width, img.note.unwrap_or_default())
     };
     let left = |(width, note): (u32, String)| assert!(width == 30 && note.contains("too many to combine"), "{width}: {note}");
@@ -294,28 +378,35 @@ fn layers_past_the_files_allowance_leave_the_preview() {
     assert!(super::pcraftread::image(&broken).is_err());
     left(read(&broken));
 
-    // A layer mask counts as a layer does, also while it is off.
-    let mask = format!(r#"{{"surface":{},"enabled":false,"linked":true,"density":1.0,"feather":0.0}}"#, surface("U8", "Grayscale", false, "00"));
-    let masked = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
-    left(read(&Bundle::new(vec![red(), masked]).bytes()));
+    // A layer mask counts as a layer does while it is on. One that is off is not read.
+    let masked = |on: bool| {
+        let gray = surface("U8", "Grayscale", false, "00");
+        let mask = format!(r#"{{"surface":{gray},"enabled":{on},"linked":true,"density":1.0,"feather":0.0}}"#);
+        let top = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
+        read(&Bundle::new(vec![red(), top]).bytes())
+    };
+    left(masked(true));
+    assert_eq!(masked(false), (300, String::new()));
 
-    // So does what is read again for each layer: the manifest, hidden layers included, and the
-    // archive's list of files.
-    let long = Bundle::new(vec![red(), red(), hidden(&"n".repeat(70_000))]).bytes();
+    // The manifest, hidden layers included, and the archive's list of files count once for all
+    // layers. Two layers leave room for about 130,000 bytes.
+    let named = |bytes: usize| Bundle::new(vec![red(), red(), hidden(&"n".repeat(bytes))]).bytes();
+    assert_eq!(read(&named(70_000)), (300, String::new()), "twice that would be too long");
+    let long = named(140_000);
     left(read(&long));
     // A file named as the manifest is in another case isn't the one read.
     let mut files = super::zip::entries(&long).unwrap();
     files.insert(0, ("MANIFEST.JSON".into(), b"{}".to_vec()));
     left(read(&super::zip::store(&files).unwrap()));
-    let mut files = super::zip::entries(&two).unwrap();
-    files.extend(["a", "b"].map(|n| (n.repeat(40_000), vec![])));
-    left(read(&super::zip::store(&files).unwrap()));
-    // The list is read twice for each layer: one that fits once is too long.
+    // The list is gone through twice, so one of 80,000 bytes is too long.
     let mut files = super::zip::entries(&two).unwrap();
     files.push(("a".repeat(40_000), vec![]));
+    assert_eq!(read(&super::zip::store(&files).unwrap()), (300, String::new()));
+    files.push(("b".repeat(40_000), vec![]));
     left(read(&super::zip::store(&files).unwrap()));
 
-    // And what the archive's files are larger packed than the archive says they are unpacked.
+    // What the archive's files are larger packed than the archive says they are unpacked counts for
+    // each layer, as layers may share files: 80,000 bytes are too many for two layers.
     let mut files = super::zip::entries(&two).unwrap();
     files.push(("pad".into(), vec![0; 80_000]));
     let mut padded = super::zip::store(&files).unwrap();

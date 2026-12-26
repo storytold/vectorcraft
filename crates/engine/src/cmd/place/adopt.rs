@@ -21,7 +21,7 @@ use super::super::links::{SpotPlates, document_plate_usage, mapped_plate_names, 
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
-pub(super) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
+pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
     f(n);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         each_mut(Arc::make_mut(&mut m.art), f);
@@ -342,6 +342,7 @@ fn clear_layout_caches(art: &mut Node) {
             text.cached_bounds = None;
             text.cached_baselines.clear();
             text.cached_ink = None;
+            text.cached_fit = None;
         }
     });
 }

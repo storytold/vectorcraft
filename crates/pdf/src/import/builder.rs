@@ -19,7 +19,7 @@ use super::{
     mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::{LineFacts, in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
@@ -166,6 +166,7 @@ impl<'p> Builder<'p> {
             split_points_left: MAX_MASK_COPY_POINTS,
             cover_corners_left: MAX_COVER_CORNERS,
             below_frames_left: MAX_BELOW_FRAMES,
+            line_pairs_left: crate::import_reach::MAX_LINE_PAIRS,
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
@@ -1941,6 +1942,9 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
+                if h.actual.is_some() {
+                    line.note_stroke(h.opacity, || h.glyph.as_ref().map(GlyphRun::ink));
+                }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
@@ -2006,16 +2010,26 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// Whether a stroke over an earlier ActualText span of the open line, which comes in as an object
+    /// over that line ([`TextLine::split_strokes`]), would be over the glyph `drawn` next too if it
+    /// went on the line: the file has the glyph on top, so it starts another line.
+    pub(super) fn under_strokes(&mut self, drawn: impl FnOnce() -> Option<GlyphRun>) -> bool {
+        let Some(line) = self.text.as_mut().filter(|line| line.has_strokes_over()) else { return false };
+        drawn().is_some_and(|glyph| line.covers(glyph.reach(), || glyph.ink(), &mut self.line_pairs_left))
+    }
+
     /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
     /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
-    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: Vec<TextLine>) {
+    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: LineStrokes) {
         let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
-        let over = strokes.into_iter().filter_map(TextLine::finish).map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, ..told };
+        let line = self.id();
+        let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
+            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
-            let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
+            let id = if facts.over.is_some() { self.id() } else { line };
+            let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
             n.opacity = opacity;
             self.lines.insert(n.id, facts);
             self.push_node(n);
@@ -3189,7 +3203,7 @@ impl<'p> Builder<'p> {
             && stroking
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text(opacity));
-            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
+            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: None, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }
@@ -3210,7 +3224,8 @@ impl<'p> Builder<'p> {
         if stroking {
             self.end_fills();
         }
-        if !self.text.as_mut().is_some_and(|line| line.over_fill == over_fill && place(line)) {
+        let covered = self.under_strokes(|| glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, GlyphText::default()));
+        if !self.text.as_mut().is_some_and(|line| !covered && line.over_fill == over_fill && place(line)) {
             self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
             line.over_fill = over_fill;
