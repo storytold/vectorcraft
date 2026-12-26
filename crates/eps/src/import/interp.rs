@@ -1472,8 +1472,13 @@ impl<'a> Interp<'a> {
             },
             Bitshift => {
                 let (s, v) = (self.pop_int()?, self.pop_int()?);
-                let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
-                self.push(Obj::Int(r.unwrap_or(0)))?;
+                let bits = v as u64;
+                let r = if s >= 0 {
+                    u32::try_from(s).ok().and_then(|n| bits.checked_shl(n))
+                } else {
+                    u32::try_from(s.unsigned_abs()).ok().and_then(|n| bits.checked_shr(n))
+                };
+                self.push(Obj::Int(r.unwrap_or(0) as i64))?;
             }
             Exec => {
                 let o = self.pop()?;
