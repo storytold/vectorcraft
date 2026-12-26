@@ -639,9 +639,12 @@ fn effect_source(n: &Node) -> Node {
 }
 
 /// Pixels per point of the image of the raster effects of `n`: the document's raster effects
-/// resolution, or a Rasterize effect's finer one, which is rendered at its own.
+/// resolution, or a Rasterize effect's finer one, which is rendered at its own. A Rasterize effect
+/// of type's painted frame or path counts: an image of type holds what the frame paints.
 fn image_scale(d: &Document, n: &Node) -> f64 {
-    raster_fx(n).iter().filter_map(|fx| if let RasterFx::Rasterize(r) = fx { r.ppi } else { None }).fold(effects_scale(d), |s, ppi| s.max(ppi / 72.0))
+    let frame = if effects::has_painted_type_frame(n) { n.type_path_shape() } else { None };
+    let fx = std::iter::once(n).chain(&frame).flat_map(raster_fx);
+    fx.filter_map(|fx| if let RasterFx::Rasterize(r) = fx { r.ppi } else { None }).fold(effects_scale(d), |s, ppi| s.max(ppi / 72.0))
 }
 
 /// The most images [`raster_image`] makes of the raster effects of `n` in `d` with `below` and
@@ -1022,6 +1025,26 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
     loses_row_or_shadow_blend(n) || loses_inner_glow(n)
 }
 
+/// Does `item`, a fill or stroke of `n`, draw anything: does it paint, or do effects of a stroke of no
+/// weight create pixels, as the white background of a Rasterize or an SVG filter does? Type draws
+/// such a stroke only as its outlines ([`effects::has_type_row_raster`]).
+fn draws_row(n: &Node, item: &AppearanceItem) -> bool {
+    let creates_pixels = |fx: &RasterFx| match fx {
+        RasterFx::Rasterize(r) => r.white && !r.clipping_mask,
+        fx => matches!(fx, RasterFx::Pixel(effects::PixelFx::Svg(_))),
+    };
+    let on_outlines = || !matches!(n.kind, NodeKind::Text(_)) || effects::has_type_row_raster(n);
+    effects::paints(item)
+        || (effects::draws_effects(n, item) && on_outlines() && effects::raster_effects(item.effects()).iter().any(creates_pixels))
+}
+
+/// Does the image that effects `fx` of a fill or stroke make have an opaque white background over all
+/// that the fill or stroke covers? No effect after that Rasterize effect changes its pixels.
+fn opaque_background(fx: &[RasterFx]) -> bool {
+    let changes = fx.iter().rev().find(|fx| effects::changes_pixels(fx));
+    matches!(changes, Some(RasterFx::Rasterize(r)) if r.white && !r.clipping_mask)
+}
+
 /// Does shadow or outer glow `fx` paint with a blend mode?
 fn blends_below(fx: &RasterFx) -> bool {
     fx.is_below() && effects::paints_with_mode(fx) && fx.mode() != Some(BlendMode::Normal)
@@ -1033,7 +1056,7 @@ fn loses_row_or_shadow_blend(n: &Node) -> bool {
         return true;
     }
     let shadows = |effects: &[Effect]| effects::raster_effects(effects).iter().any(blends_below);
-    let row_blends = |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
+    let row_blends = |i: &AppearanceItem| draws_row(n, i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
     let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
     !n.isolate && (shadows(&n.appearance.effects) || rows())
 }
@@ -1054,9 +1077,13 @@ fn inner_glow_blends(n: &Node) -> bool {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && effects::raster_effects(&n.appearance.effects).iter().any(blends)
     {
-        // An opaque fill with hard edges covers all that the glow paints on, and a stroke does not.
-        let covers_glow = |i: &AppearanceItem| i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
-        let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
+        // An opaque fill with hard edges covers all that the glow paints on, and a stroke does not. So does
+        // a fill with the white background of a Rasterize effect, where no geometry effect moves it.
+        let covers_glow = |i: &AppearanceItem| {
+            let fx = effects::raster_effects(i.effects());
+            i.is_fill() && ((!translucent(i) && !soft_edges(&fx)) || (opaque_background(&fx) && !effects::has_geometry(i.effects())))
+        };
+        let mut rows = n.appearance.items.iter().filter(|i| draws_row(n, i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
         let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
@@ -1066,7 +1093,7 @@ fn inner_glow_blends(n: &Node) -> bool {
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
             let fx = effects::raster_effects(i.effects());
-            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft_edges(&fx))
+            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft_edges(&fx)) && !opaque_background(&fx)
         })
 }
 
@@ -1548,7 +1575,10 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
     if let Some(group) = effects::placed_image_group(n) {
         // Shadows and outer glows stay effects of the group, around the images in it.
         if below_only(&group) {
-            let mut images = staged(out, &group, report)?;
+            let outer = std::mem::replace(&mut report.alone, only_image(out, n, &group));
+            let images = staged(out, &group, report);
+            report.alone = outer;
+            let mut images = images?;
             separate_ids(out, &mut images);
             return Some(images);
         }
@@ -1578,6 +1608,23 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         changed = true;
     }
     changed.then_some(m)
+}
+
+/// The member of `group`, the images of `n` ([`effects::placed_image_group`]), whose image has nothing
+/// under it: `n` isolates its blending, casts no shadow or glow under the group, and has one member,
+/// whose image is placed once.
+fn only_image(doc: &Document, n: &Node, group: &Node) -> Option<NodeId> {
+    if !n.isolate || !effects::raster_effects(&group.appearance.effects).is_empty() {
+        return None;
+    }
+    let [member] = group.children()?.as_slice() else { return None };
+    let mut placements = None;
+    let _ = vectorcraft_doc::live::dropping_unused_copies(|| {
+        let stage = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(doc, member));
+        placements = stage.map(|(_, maps)| maps.len());
+        None::<()>
+    });
+    placements.is_none_or(|count| count <= 1).then_some(member.id)
 }
 
 /// Give the members of `group`, the images and paths of several fills and strokes of one object
@@ -1610,7 +1657,7 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
         _ => &image,
     };
     report.record(n, first);
-    if loses_blend(n) {
+    if report.alone != Some(n.id) && loses_blend(n) {
         report.record_blend_loss(out, &image);
     }
     vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
@@ -1721,19 +1768,20 @@ pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
 }
 
 /// [`flatten_raster_effects`], with the images that failed to decode in the effects of each object
-/// that lost any, and the images that staging makes for later effects. A piece the flattening
-/// makes is listed as the innermost object of `doc` around it.
+/// that lost any, the images that staging makes for later effects, and the images that lose a blend
+/// mode. A piece the flattening makes is listed as the innermost object of `doc` around it.
 pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>, RasterImageNotes) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
     let mut report = FlattenReport::new(Which::All, doc);
     let flat = flatten(doc, &mut report);
-    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images, blends_lost: report.blends_lost })
 }
 
 pub(super) struct RasterImageNotes {
     pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
     pub staged_images: Vec<ImageBlob>,
+    pub blends_lost: BlendLosses,
 }
 
 #[cfg(test)]
@@ -1864,7 +1912,16 @@ pub fn export_pdf_with_report(
     let (flat, fallback) = effects::stroke::with_lobe_fallback(|| flatten(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
-    let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
+    let written = flat.as_ref().unwrap_or(doc);
+    let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
+    if !report.blends_lost.is_empty() {
+        use super::fileio::HiddenArtwork;
+        // An image in a symbol or pattern that nothing uses is not in the file.
+        let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+        if !super::fileio::writes_blend_loss(written, &[], hidden, &report.blends_lost) {
+            report.blends_lost.clear();
+        }
+    }
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;
     if fallback && !exported.warnings.iter().any(|w| w == warning) {

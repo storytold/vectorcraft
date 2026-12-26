@@ -2503,8 +2503,14 @@ fn outline_text_art<E>(
     }
     let (below, above) = n.appearance.split_contents();
     let boundary = strokes.as_ref().map(|(_, all)| all).filter(|path| *path != &all);
+    // Past the limit on copies, fills and strokes share the stroke boundary, which fills the same area.
+    let shared = boundary.filter(|path| !row_copies_fit(&[below, above], &all, path));
+    let (fill_path, boundary) = shared.map_or((&all, boundary), |path| (path, None));
     let outlined = outlines_stroke(&n.appearance.effects);
-    let glyphs = |items| outlined_type_rows(n.id, items, &all, boundary, (bounds, t.xf), outlined, &reserve);
+    let glyphs = |items: &[AppearanceItem]| {
+        let drawn = shared.is_some().then(|| drawn_type_rows(items, outlined));
+        outlined_type_rows(n.id, drawn.as_deref().unwrap_or(items), fill_path, boundary, (bounds, t.xf), outlined, &reserve)
+    };
     let below = glyphs(below)?;
     let below_count = below.len();
     children.splice(..0, below);
@@ -2634,6 +2640,39 @@ fn outlined_type_rows<E>(
         pieces.push(Arc::new(piece));
     }
     Ok(pieces)
+}
+
+/// Keep the runs of fills or strokes that paint on the shared path. Outline Stroke on a fill uses
+/// the topmost original stroke, even when its run paints nothing.
+fn drawn_type_rows(items: &[AppearanceItem], outlined: bool) -> Vec<AppearanceItem> {
+    let mut drawn: Vec<_> = type_row_runs(items).filter(|run| run.iter().any(crate::paints)).flatten().cloned().collect();
+    if drawn.iter().any(|i| i.is_fill() && (outlined || outlines_stroke(i.effects())))
+        && let Some(run) = type_row_runs(items).rfind(|run| !run[0].is_fill()).filter(|run| !run.iter().any(crate::paints))
+        && let Some(AppearanceItem::Stroke(stroke)) = run.last()
+    {
+        drawn.push(hidden_stroke(stroke));
+    }
+    drawn
+}
+
+fn type_row_runs(items: &[AppearanceItem]) -> impl DoubleEndedIterator<Item = &[AppearanceItem]> {
+    items.chunk_by(|a, b| a.is_fill() == b.is_fill())
+}
+
+/// Do the outlines that [`outlined_type_rows`] copies for `parts`, the fills and strokes below and
+/// above the characters, fit the limit on copied outlines? A run that paints takes a copy of
+/// `glyphs` for fills or `boundary` for strokes.
+fn row_copies_fit(parts: &[&[AppearanceItem]], glyphs: &kurbo::BezPath, boundary: &kurbo::BezPath) -> bool {
+    let (fills, strokes) = (glyphs.elements().len(), boundary.elements().len());
+    let copied = parts
+        .iter()
+        .flat_map(|&items| type_row_runs(items))
+        .filter(|run| run.iter().any(crate::paints))
+        .map(|run| if run[0].is_fill() { fills } else { strokes })
+        .fold(0, usize::saturating_add);
+    // No outline is left out past the limit, so the evaluation does not count one as cut.
+    copied <= crate::distort::MAX_COPY_ANCHORS
+        && vectorcraft_doc::live::dropping_unused_copies(|| vectorcraft_doc::live::copies_fit(copied).then_some(())).is_some()
 }
 
 fn type_row_split(appearance: &Appearance) -> (usize, usize) {

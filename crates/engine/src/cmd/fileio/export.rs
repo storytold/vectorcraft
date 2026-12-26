@@ -303,11 +303,16 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return None;
+    }
     let quoted = |name: &str| serde_json::to_string(name).unwrap_or_default();
     let mut rest = doc.clone();
     let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
     let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
     let mut references = rest.clone();
+    // Pixels name no symbol or pattern.
+    references.images.clear();
     references.layers = rest.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
     let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
     references.swatches.retain(is_not_pattern);
@@ -536,22 +541,110 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
     image_bytes(used.as_ref().unwrap_or(&over)).iter().any(vectorcraft_render::holds_band_fallback)
 }
 
+/// `node` without transparent objects or members of plain groups and layers that miss the written
+/// area. Leading construction inputs stay, and opacity mask art keeps its own coordinate space.
+fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool) -> Option<Arc<Node>> {
+    if node.opacity <= 0.0 {
+        return None;
+    }
+    let mut kept = node.clone();
+    if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+        && node.appearance.items.is_empty()
+        && node.appearance.effects.is_empty()
+    {
+        let children = node.children()?;
+        let leading = node.clips() || node.editing_children().len() < children.len();
+        let filtered: Vec<_> = children
+            .iter()
+            .enumerate()
+            .filter_map(|(i, child)| {
+                if leading && i == 0 {
+                    Some(child.clone())
+                } else if reaches(child) {
+                    blend_reference_art(child, reaches)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if filtered.len() != children.len() || filtered.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            *Arc::make_mut(&mut kept).children_mut()? = filtered;
+        }
+    }
+    if let Some(mask) = &node.extras().mask {
+        let art = blend_reference_art(&mask.art, &|_| true);
+        if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
+            Arc::make_mut(&mut kept).extras_mut().mask = art.map(|art| {
+                let mut mask = mask.clone();
+                mask.art = art;
+                mask
+            });
+        }
+    }
+    Some(kept)
+}
+
+/// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
+/// the file hold, or a symbol or pattern that art uses, holds one of the images `lost`, which lose a
+/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]).
+pub(crate) fn writes_blend_loss(
+    prepared: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    lost: &crate::cmd::rasterfx::BlendLosses,
+) -> bool {
+    if lost.is_empty() {
+        return false;
+    }
+    let lost: HashSet<_> = lost.values().map(Arc::as_ptr).collect();
+    let layer_image_over = |n: &Node| {
+        regions.is_empty() || n.geometric_bounds().is_some_and(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
+    };
+    let symbols = (!regions.is_empty()).then(|| prepared.symbol_boxes());
+    let reaches = |n: &Node| {
+        symbols.as_ref().is_none_or(|symbols| {
+            vectorcraft_render::drawn_bounds_with(symbols, n).is_none_or(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
+        })
+    };
+    let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
+    let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches));
+    over.layers = over.layers.iter().filter_map(layer_art).collect();
+    for symbol in &mut over.symbols {
+        symbol.art = blend_reference_art(&symbol.art, &|_| true).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+    }
+    for pattern in &mut over.patterns {
+        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true)).collect();
+    }
+    super::super::clipboard::resources::retain_art_symbols_and_patterns(&mut over);
+    image_bytes_with_layer_filter(&over, layer_image_over).iter().any(|bytes| lost.contains(&Arc::as_ptr(bytes)))
+}
+
 /// The encoded bytes of the images in the layers, symbols and patterns of `doc`, opacity masks
 /// included.
 pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
+    image_bytes_with_layer_filter(doc, |_| true)
+}
+
+/// [`image_bytes`], with `layer_image` filtering the layer images outside opacity masks.
+fn image_bytes_with_layer_filter(doc: &Document, layer_image: impl Fn(&Node) -> bool) -> Vec<Arc<Vec<u8>>> {
+    fn look(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node) -> bool>, bytes: &mut Vec<Arc<Vec<u8>>>) {
+        if let NodeKind::Image(im) = &n.kind
+            && filter.is_none_or(|filter| filter(n))
+            && let Some(blob) = doc.image_blob(im)
+        {
+            bytes.push(blob.bytes.clone());
+        }
+        if let Some(mask) = &n.extras().mask {
+            look(doc, &mask.art, None, bytes);
+        }
+        for child in n.children().into_iter().flatten() {
+            look(doc, child, filter, bytes);
+        }
+    }
     let mut bytes = vec![];
-    let mut look = |n: &Node| {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            if let NodeKind::Image(im) = &n.kind
-                && let Some(blob) = doc.image_blob(im)
-            {
-                bytes.push(blob.bytes.clone());
-            }
-        });
-    };
-    doc.layers.iter().for_each(|l| look(l));
-    doc.symbols.iter().for_each(|s| look(&s.art));
-    doc.patterns.iter().flat_map(|p| &p.art).for_each(|n| look(n));
+    doc.layers.iter().for_each(|l| look(doc, l, Some(&layer_image), &mut bytes));
+    doc.symbols.iter().for_each(|s| look(doc, &s.art, None, &mut bytes));
+    doc.patterns.iter().flat_map(|p| &p.art).for_each(|n| look(doc, n, None, &mut bytes));
     bytes
 }
 

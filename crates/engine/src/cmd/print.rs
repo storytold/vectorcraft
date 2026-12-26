@@ -1099,6 +1099,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
     let (flat, notes) = super::rasterfx::flatten_raster_effects_noting(warning_art);
+    let blends_lost = notes.blends_lost;
     let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
@@ -1140,6 +1141,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        warnings.extend(printed_blend_warning(doc, &printed_areas, &blends_lost, bitmap));
         super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1223,6 +1225,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(transparency_warning);
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
+    warnings.extend(printed_blend_warning(doc, &areas, &blends_lost, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1277,11 +1280,25 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     if areas.is_empty() {
         return None;
     }
-    // Vector pages write objects within 1 pt of their area.
-    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
     let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
-        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &written_areas(areas, bitmap));
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
+/// The warning of a print job for the images `lost` of raster effects, which lose a blend mode,
+/// when `art` over the printed `areas` shows one of them. `art` is the document whose raster effects
+/// are images.
+fn printed_blend_warning(art: &Document, areas: &[Rect], lost: &super::rasterfx::BlendLosses, bitmap: bool) -> Option<String> {
+    // No area means that no artwork was printed.
+    let printed =
+        !areas.is_empty() && super::fileio::writes_blend_loss(art, &written_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted, lost);
+    printed.then(|| super::rasterfx::BLENDS_LOST.to_owned())
+}
+
+/// The areas of the art that a print job of the printed `areas` writes: vector pages write objects
+/// within 1 pt of their area.
+fn written_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
+    if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
 }
 
 #[cfg(test)]

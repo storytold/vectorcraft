@@ -256,6 +256,53 @@ fn round_joined_character_strokes_have_no_miter_spikes() {
     assert!(reach(miter) > reach(round) + 2, "miter joins spike: {miter:?} vs {round:?}");
 }
 
+/// Type with 20 fills and 20 strokes in turn over its characters, one of them with a shadow, copies its
+/// outline for each while the copies fit. Past the limit they share the outline that strokes follow, and
+/// the picture stays the same.
+#[test]
+fn type_rows_with_raster_effects_share_an_outline_past_the_copy_limit() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let cream = Paint::solid(Color::rgb(0.92, 0.86, 0.76));
+    let mut items = vec![];
+    for _ in 0..20 {
+        items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(cream.clone())));
+        items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 3.0)));
+    }
+    items[0].effects_mut().push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 0, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),
+        visible: true,
+    });
+    let style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: cream, ..Default::default() };
+    let (doc, id) = text_doc("H", style, items);
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    // The paths of the type's art, the fills and strokes on them, and its picture.
+    let art = |room: usize| {
+        let (art, made) = vectorcraft_doc::live::with_copy_room(room, || effects::reshape(Some(&doc), doc.node(id).unwrap(), None).unwrap());
+        let (mut paths, mut rows) = (0, 0);
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                paths += 1;
+                rows += n.appearance.items.len();
+            }
+        });
+        let mut drawn = doc.clone();
+        *drawn.node_mut(id).unwrap() = art;
+        (paths, rows, made.cut, Renderer::new().render(&drawn, SIZE, SIZE, Affine::IDENTITY, &opts))
+    };
+    let (paths, rows, _, copied) = art(1_000_000);
+    let (shared_paths, shared_rows, cut, shared) = art(100);
+    // The characters are one path, and the fills and strokes one each or one in all.
+    assert_eq!((paths, shared_paths), (41, 2));
+    assert_eq!(shared_rows, rows, "every fill and stroke stays");
+    assert!(!cut, "nothing is left out");
+    assert!(dark(&copied, 50, 108) && !dark(&copied, 60, 108), "the strokes follow the outside of the glyph");
+    assert_eq!(copied.pixels.len(), shared.pixels.len());
+    let worst = copied.pixels.iter().zip(&shared.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(worst.is_some_and(|d| d <= 2), "the pictures differ by {worst:?}");
+}
+
 #[test]
 fn character_and_object_strokes_on_type_are_dashed() {
     // An "I" without a fill: its outline drawn with 8/8 dashes breaks up along the left stem edge.

@@ -21,7 +21,7 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
         let mut calls = 0;
         let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
             calls += 1;
-            crate::flatten_raster_effects(d)
+            (crate::flatten_raster_effects(d), Default::default())
         });
         (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
     };
@@ -63,6 +63,47 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = Rect::new(0.0, 0.0, 0.0, 100.0);
     let e = s.execute("document.export", &json!({"format": "emf", "useArtboards": true})).unwrap_err().to_string();
     assert!(e.contains("the export region is empty"), "{e}");
+}
+
+/// Print jobs and the metafile exports warn once when an image they write loses the Multiply mode of a
+/// shadow, and not when that art is on another artboard. EPS art under such a shadow is flattened with
+/// it, so its export does not warn.
+#[test]
+fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
+    let mut s = two_boards();
+    let left = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    let x = s.doc().unwrap().doc.artboards[1].rect.x0 + 50.0;
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let multiply = json!({"x": 4, "y": 4, "blur": 0, "opacity": 75, "mode": "multiply"});
+    for (effect, params) in [("stylize.dropShadow", multiply), ("blur.gaussian", json!({"radius": 2}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id], "item": 0})).unwrap();
+    }
+    let count = |s: &mut Session, command: &str, p: Value| {
+        let reply = s.execute(command, &p).unwrap_or_else(|e| panic!("{command} {p}: {e}"));
+        reply["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str() == Some(crate::cmd::rasterfx::BLENDS_LOST)).count()
+    };
+    for artboard in [0, 1] {
+        for format in ["emf", "wmf", "pict"] {
+            assert_eq!(count(&mut s, "document.export", json!({"format": format, "artboard": artboard})), artboard, "{format}, artboard {artboard}");
+        }
+        assert_eq!(count(&mut s, "document.export", json!({"format": "eps", "artboard": artboard})), 0, "eps, artboard {artboard}");
+        let range = (artboard + 1).to_string();
+        for bitmap in [false, true] {
+            for format in ["pdf", "postscript"] {
+                let settings = json!({"artboards": "range", "range": range, "advanced": {"printAsBitmap": bitmap}});
+                let job = json!({"format": format, "settings": settings});
+                assert_eq!(count(&mut s, "file.print", job), artboard, "{format}, bitmap {bitmap}, artboard {artboard}");
+            }
+        }
+    }
+    // The clipping group spans both artboards. The symbol instance on the second draws the shadow.
+    let instance = s.execute("symbol.new", &json!({"name": "Shadow", "ids": [id]})).unwrap()["id"].clone();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": x + 50.0, "height": 100})).unwrap()["id"].clone();
+    s.execute("object.clippingMask.make", &json!({"ids": [left, instance, clip]})).unwrap();
+    for artboard in [0, 1] {
+        let args = json!({"format": "emf", "artboard": artboard});
+        assert_eq!(count(&mut s, "document.export", args), artboard, "clipping group, artboard {artboard}");
+    }
 }
 
 /// A placeable WMF of 1 × 1 inch: a rectangle filled with a cross hatch.

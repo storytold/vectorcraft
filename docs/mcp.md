@@ -13792,7 +13792,11 @@ a shadow or outer glow has one, each fill and stroke becomes an object or an ima
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
 fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
-result and the export include a `warning` (VectorCraft's own rule). When a Transform effect moves the image
+result and the export include a `warning` (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it
+too, and each output gives it only for images it writes: not for a symbol or pattern that nothing uses, nor for art on
+artboards it leaves out. When the outlines that the fills and strokes of type copy for their raster effects pass
+2,000,000 path elements, fills use the outline that strokes follow, without the overlaps inside a glyph (also
+VectorCraft's own rule). When a Transform effect moves the image
 of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
 strokes, or a shadow or glow beside that image. Type with a geometry effect (Outline Object included) or with fills
 and strokes of its own is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays

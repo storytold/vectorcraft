@@ -9,6 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::Document;
 use vectorcraft_metafile::Kind;
 
+use super::super::rasterfx::{BLENDS_LOST, BlendLosses};
 use super::super::{Result, bad};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -20,17 +21,20 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
-    encode_flattening(doc, p, use_artboards, kind, crate::flatten_raster_effects)
+    encode_flattening(doc, p, use_artboards, kind, |doc| {
+        let (flat, notes) = crate::cmd::rasterfx::flatten_raster_effects_noting(doc);
+        (flat, notes.blends_lost)
+    })
 }
 
-/// [`encode`] with `flatten` turning raster effects into images. The chosen artboards are checked
-/// first, so an export that is refused does not call `flatten`.
+/// [`encode`] with `flatten` turning raster effects into images and returning those that lose a blend
+/// mode. The chosen artboards are checked first, so an export that is refused does not call `flatten`.
 pub(super) fn encode_flattening(
     doc: &Document,
     p: &Value,
     use_artboards: Option<bool>,
     kind: Kind,
-    flatten: impl FnOnce(&Document) -> Option<Document>,
+    flatten: impl FnOnce(&Document) -> (Option<Document>, BlendLosses),
 ) -> Result<Encoded> {
     let f = super::format(kind.id()).ok_or_else(|| bad(C, "no metafile format"))?;
     let pick: ArtboardPick = super::encode::options(f, p)?;
@@ -51,27 +55,30 @@ pub(super) fn encode_flattening(
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
     // the pixels it produced.
-    let mut band = None;
+    let (mut band, mut blends_lost) = (None, false);
+    let hidden = super::export::HiddenArtwork::Omitted;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let write = || {
-        // Raster effects are prepared for the whole document; the band warning covers the art
-        // over the chosen artboards.
-        let (flat, warning) = super::export::with_band_warning_over(
-            doc,
-            doc,
-            &rects,
-            super::export::HiddenArtwork::Omitted,
-            || flatten(doc),
-            |_| None,
-            crate::flatten_raster_effects,
-        );
+        // Raster effects are prepared for the whole document; the band and blend mode warnings cover
+        // the art over the chosen artboards.
+        let ((flat, lost), warning) =
+            super::export::with_band_warning_over(doc, doc, &rects, hidden, || flatten(doc), |_| None, crate::flatten_raster_effects);
         band = warning;
-        vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
+        let doc = flat.as_ref().unwrap_or(doc);
+        blends_lost = !lost.is_empty() && {
+            // The writer leaves opacity masks out, and writes the tiles of patterns only in EMF.
+            let mut written = doc.clone();
+            written.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
+            if kind != Kind::Emf {
+                written.patterns.clear();
+            }
+            super::export::writes_blend_loss(&written, &rects, hidden, &lost)
+        };
+        vectorcraft_metafile::export_regions(doc, &rects, kind)
     };
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
     // The writer makes the dots of the whole document too.
-    let hidden = super::export::HiddenArtwork::Omitted;
     enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, hidden, uncut_before).map(str::to_owned));
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
@@ -88,6 +95,8 @@ pub(super) fn encode_flattening(
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     enc.warnings.extend(band.map(str::to_owned));
+    enc.warnings.extend(blends_lost.then(|| BLENDS_LOST.to_owned()));
+    enc.metafile_changes_look |= blends_lost;
     enc.areas = Some(regions);
     Ok(enc)
 }

@@ -27,6 +27,9 @@ pub(super) struct FlattenReport {
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
     pub blends_lost: BlendLosses,
+    /// The object being staged whose image has nothing under it in an object that isolates its
+    /// blending, so that it loses no blend mode.
+    pub alone: Option<NodeId>,
 }
 
 #[derive(Default)]
@@ -107,6 +110,7 @@ impl FlattenReport {
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             blends_lost: Default::default(),
+            alone: None,
         }
     }
 
@@ -117,7 +121,7 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        let track_blends = matches!(self.which, Which::Pixel { .. }) && !self.blends_lost.is_empty();
+        let track_blends = !self.blends_lost.is_empty();
         if self.svg_previews.is_none() && !track_blends {
             return;
         }

@@ -777,6 +777,145 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
     }
 }
 
+/// How often the PDF export of `d` warns that an image loses a blend mode.
+fn blend_warnings(d: &Document) -> usize {
+    let r = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
+    r.warnings.iter().filter(|w| *w == crate::cmd::rasterfx::BLENDS_LOST).count()
+}
+
+fn white_rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true }
+}
+
+/// A Rasterize effect with a white background covers the soft edges of a blurred fill, so a Multiply
+/// Inner Glow over it has nothing behind the object to blend with. A blur after it softens the edges of
+/// the background too.
+#[test]
+fn pdf_does_not_warn_of_an_inner_glow_over_a_white_rasterize_background() {
+    let inner =
+        Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    for on_object in [false, true] {
+        for (what, fx, warnings) in [("white last", [blur(), white_rasterize()], 0), ("blur last", [white_rasterize(), blur()], 1)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects = fx.to_vec();
+            if on_object {
+                n.appearance.effects.push(inner.clone());
+            } else {
+                fill.effects.push(inner.clone());
+            }
+            add(&mut d, n);
+            assert_eq!(blend_warnings(&d), warnings, "{what}, on the object: {on_object}");
+        }
+    }
+}
+
+/// Nothing lies behind the one image of a path that isolates its blending, so a Multiply fill whose
+/// Rasterize image a Transform effect moves loses nothing there. With a copy, one image lies over the
+/// other.
+#[test]
+fn pdf_does_not_warn_of_the_only_image_of_an_isolated_path() {
+    for (isolate, copies, warnings) in [(true, 0, 0), (true, 1, 1), (false, 0, 1)] {
+        let (mut d, mut n) = over_blue_square(false);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects = vec![
+            Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
+            Effect { params: json!({"mode": "normal", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() },
+            Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": copies}), visible: true },
+        ];
+        n.isolate = isolate;
+        add(&mut d, n);
+        assert_eq!(blend_warnings(&d), warnings, "isolated: {isolate}, copies: {copies}");
+    }
+}
+
+/// A stroke of no weight draws the white background of its Rasterize effect, so its image loses the
+/// Multiply mode of the stroke. Without a background it draws nothing.
+#[test]
+fn pdf_warns_of_a_blended_stroke_of_no_weight_with_a_white_rasterize() {
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    for (what, blend, fx, warnings) in [
+        ("a Multiply stroke", multiply, vec![white_rasterize()], 1),
+        ("a Normal stroke", Default::default(), vec![white_rasterize()], 0),
+        ("a Multiply stroke without a background", multiply, vec![Effect { params: json!({}), ..white_rasterize() }], 0),
+    ] {
+        let (mut d, mut n) = over_blue_square(false);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        stroke.blend = blend;
+        stroke.effects = fx;
+        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        add(&mut d, n);
+        assert_eq!(blend_warnings(&d), warnings, "{what}");
+    }
+}
+
+/// PDF export warns only when artwork with nonzero opacity uses the symbol or pattern.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_in_symbols_and_patterns_it_writes() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for in_pattern in [false, true] {
+        for (opacity, warnings) in [(None, 0), (Some(0.0), 0), (Some(1.0), 1)] {
+            let (mut d, mut n) = over_blue_square(false);
+            n.appearance.effects = vec![multiply.clone(), blur()];
+            let name = "Blurred square";
+            Arc::make_mut(&mut d.layers[0]).name = Some(name.into());
+            d.title = name.into();
+            let user = if in_pattern {
+                let tile = Rect::new(40.0, 40.0, 140.0, 140.0);
+                d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(n)]) });
+                let mut user = rect(&mut d, Rect::new(20.0, 20.0, 180.0, 180.0), Color::BLACK);
+                user.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+                user
+            } else {
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(n), dynamic: false });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+            };
+            if let Some(opacity) = opacity {
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(user)]);
+                group.opacity = opacity;
+                add(&mut d, group);
+            }
+            assert_eq!(blend_warnings(&d), warnings, "in a pattern: {in_pattern}, group opacity: {opacity:?}");
+        }
+    }
+}
+
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_in_groups_that_show_art() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for (opacity, warnings) in [(0.0, 0), (1.0, 1)] {
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance.effects = vec![multiply.clone(), blur()];
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        group.opacity = opacity;
+        add(&mut d, group);
+        assert_eq!(blend_warnings(&d), warnings, "group opacity: {opacity}");
+    }
+}
+
+/// One image of area type and its painted frame has the resolution that the frame's Rasterize effect
+/// asks for, which is finer than the document's.
+#[test]
+fn an_image_of_type_and_its_frame_has_the_resolution_of_the_frames_rasterize() {
+    let (mut d, _) = over_blue_square(true);
+    d.raster_effects_ppi = 72.0;
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 144}), visible: true };
+    let mut n = type_over_blue_frame(&mut d, vec![rasterize]);
+    n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    fill.blend = vectorcraft_color::BlendMode::Multiply;
+    fill.effects.push(blur());
+    let id = n.id;
+    add(&mut d, n);
+    // Without room for the outlines of the fill, the type and its frame go into one image.
+    let (flat, _) = vectorcraft_doc::live::with_copy_room(1, || crate::flatten_raster_effects(&d).unwrap());
+    let NodeKind::Image(image) = &flat.node(id).unwrap().kind else { panic!("one image") };
+    let [a, b, ..] = image.xf.as_coeffs();
+    let ppi = 72.0 / a.hypot(b);
+    assert!((ppi - 144.0).abs() < 1.0, "{ppi} ppi");
+}
+
 #[test]
 fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
     for (stroke, layer) in [(false, false), (false, true), (true, false), (true, true)] {

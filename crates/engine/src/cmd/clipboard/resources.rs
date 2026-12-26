@@ -164,8 +164,19 @@ const STYLE_FAMILY: &str = "font_family";
 
 /// Every reference in the subtree of `n` (opacity-mask art included).
 fn node_refs(n: &Node, f: Visit) {
+    node_refs_with_paints(n, false, f);
+}
+
+fn node_refs_with_paints(n: &Node, extra_paints: bool, f: Visit) {
     n.walk(&mut |m| {
         appearance_refs(&m.appearance, f);
+        if extra_paints {
+            let extras = m.extras();
+            let own = [extras.colorize.as_deref(), extras.repeater_color.as_deref()].into_iter().flatten();
+            for paint in vectorcraft_doc::swatches::override_paints(m).chain(own) {
+                paint_refs(paint, f);
+            }
+        }
         if let Some(dimension) = &m.extras().dimension {
             f(Ref::DimensionFamily(&dimension.options.font_family));
         }
@@ -173,7 +184,7 @@ fn node_refs(n: &Node, f: Visit) {
             f(Ref::Style(id));
         }
         if let Some(mask) = &m.extras().mask {
-            node_refs(&mask.art, f);
+            node_refs_with_paints(&mask.art, extra_paints, f);
         }
         // A color-masked image's masked pixels go with it.
         if let Some(cm) = Document::color_mask_of(m) {
@@ -403,6 +414,7 @@ enum Source<'a> {
 /// The resources a set of objects uses, through the definitions they lead to.
 #[derive(Default)]
 pub(super) struct Used {
+    extra_paints: bool,
     names: BTreeMap<Res, BTreeSet<String>>,
     image_plates: BTreeSet<String>,
     mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
@@ -447,11 +459,12 @@ impl Used {
 
     /// Note the references of `todo`'s sources and of the definitions they lead to.
     fn follow<'a>(&mut self, defs: &Defs<'a>, mut todo: Vec<Source<'a>>) {
+        let extra_paints = self.extra_paints;
         while let Some(src) = todo.pop() {
             let mut found = |r: Ref<'_>| self.note(defs, r, &mut todo);
             match src {
-                Source::Node(n) => node_refs(n, &mut found),
-                Source::Placed(n) => node_refs(&n, &mut found),
+                Source::Node(n) => node_refs_with_paints(n, extra_paints, &mut found),
+                Source::Placed(n) => node_refs_with_paints(&n, extra_paints, &mut found),
                 Source::Appearance(a) => appearance_refs(a, &mut found),
                 Source::Attrs(a) => attrs_refs(a, &mut found),
                 Source::Paint(p) => paint_refs(p, &mut found),
@@ -580,6 +593,25 @@ impl Used {
         let named = is_base(w) || matches!(w.paint, Paint::Gradient(_));
         !w.is_reserved() && (named && self.has(Res::Swatch, &w.name) || w.tint_of().is_some_and(|(b, t)| self.has_tint(b, t)))
     }
+}
+
+/// Keep the symbols and patterns that `doc`'s layers use directly or through the definitions they
+/// reach. Follow paints from colorized images, Repeater colors and symbol overrides in that art.
+pub(in crate::cmd) fn retain_art_symbols_and_patterns(doc: &mut Document) {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return;
+    }
+    let used = used_by_art(doc);
+    doc.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+    doc.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+}
+
+fn used_by_art(doc: &Document) -> Used {
+    let brushes = OnceCell::new();
+    let defs = Defs::of(doc, &brushes);
+    let mut used = Used { extra_paints: true, ..Used::default() };
+    used.follow(&defs, doc.layers.iter().map(|n| Source::Node(n)).collect());
+    used
 }
 
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
