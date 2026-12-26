@@ -658,7 +658,7 @@ The rule does not report a list of numbers and characters, such as a matrix or t
 
 A test that looks for `"keep the colors they were read with"` repeats a part of the constant that holds the warning. When another change rewords the constant, the test fails after the merge. A test that asserts the words are absent goes on passing without checking anything. The lint also fails on a hit of `copied-message`, which reports `contains`, `starts_with` and `ends_with` in test code with a text of 3 or more words and 18 or more bytes that is a part of a `const` or `static` `&str` in the shipped code of the same crate. Compare with the constant: `w.contains(INKS_KEPT)`.
 
-The rule does not find a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
+The rule does not find a raw string (`r"…"`), a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
 ### Inexact turns and silent limits
 

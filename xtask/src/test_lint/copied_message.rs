@@ -10,9 +10,9 @@
 //! the `contains`, `starts_with` and `ends_with` calls of its test code. It reports a call whose text has
 //! [`MIN_WORDS`] or more words and [`MIN_LENGTH`] or more bytes and is a part of one of the constants.
 //!
-//! It does not report a text of several lines, such as the usage text of a command line, or a message
-//! that the code makes with `format!` or writes where it gives it. A crate that only holds tests of
-//! another crate (`crates/engine-tests-files`) is not read: the constants are not its own.
+//! It does not read a raw string (`r"…"`), a text of several lines, such as the usage text of a command
+//! line, or a message that the code makes with `format!` or writes where it gives it. A crate that only
+//! holds tests of another crate (`crates/engine-tests-files`) is not read: the constants are not its own.
 
 use std::collections::HashMap;
 

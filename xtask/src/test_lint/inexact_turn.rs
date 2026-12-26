@@ -17,9 +17,9 @@
 
 use std::cell::OnceCell;
 
-use super::flow::{Source, Span, arguments, callables, path_start, receiver, source, unborrowed};
+use super::flow::{Source, Span, arguments, callables, receiver, source, unborrowed};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, is_ident, norm, words};
+use super::{File, Hit, Rule, calls_at, char_before, contains, ident_char, is_ident, norm, words};
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !contains(&file.m, b"Affine::rotate") {
@@ -30,7 +30,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let all = OnceCell::new();
     let mut hits = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        if method || !matches!(name.as_str(), "rotate" | "rotate_about") || !m[path_start(m, at)..at].ends_with(b"Affine::") {
+        if method || !matches!(name.as_str(), "rotate" | "rotate_about") {
+            continue;
+        }
+        let Some(start) = at.checked_sub(b"Affine::".len()) else { continue };
+        if &m[start..at] != b"Affine::" || char_before(m, start).is_some_and(ident_char) {
             continue;
         }
         let Some(&angle) = arguments(m, at).first() else { continue };
@@ -145,6 +149,7 @@ mod tests {
             "Affine::rotate((c - grid.at).atan2())",
             "painter.rotate(angle.to_radians())",
             "Rot2::rotate(angle.to_radians())",
+            "MyAffine::rotate(angle.to_radians())",
         ] {
             assert_eq!(lines(body), NONE, "{body}");
         }

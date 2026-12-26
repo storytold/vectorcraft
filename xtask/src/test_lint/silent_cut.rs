@@ -18,7 +18,7 @@
 
 use super::flow::{Callable, Span, arguments, callables, path_start, receiver};
 use super::loops::{Loop, constant, loops, shipped};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_turbofish, skip_ws, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, ident_char, is_ident, matching, norm, skip_turbofish, skip_ws, words};
 
 /// The crates that read a format, without an `import` folder.
 const CRATES: &[&str] = &["crates/affinity/", "crates/freehand/"];
@@ -98,9 +98,11 @@ fn stops(m: &[u8], at: usize) -> Option<usize> {
     // The rest of the condition.
     let open = end + m[end..].iter().position(|c| matches!(c, b'{' | b'}' | b';'))?;
     let close = matching(m, open).filter(|_| m[open] == b'{' && !contains(&m[end..open], b"=>"))?;
-    let body = norm(&m[open + 1..close]);
-    let body = body.trim_end_matches(';');
-    let leaves = matches!(body, "return" | "break") || body.starts_with("break'");
+    let body = String::from_utf8_lossy(&m[open + 1..close]);
+    let body = body.trim_start().trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+    let label =
+        body.strip_prefix("break").and_then(|rest| rest.trim_start().strip_prefix('\'')).map(|label| label.strip_prefix("r#").unwrap_or(label));
+    let leaves = matches!(body, "return" | "break") || label.is_some_and(|label| !label.is_empty() && label.chars().all(ident_char));
     (leaves && is_condition(m, at, open)).then_some(close)
 }
 
@@ -122,8 +124,7 @@ fn is_condition(m: &[u8], at: usize, open: usize) -> bool {
     true
 }
 
-/// Where the `take` at `at` ends, and its limit, when a `for` goes through what it takes or the chain
-/// collects it.
+/// The closing `)` of `collect` or the opening `{` of the `for` body, and the limit passed to `take`.
 fn takes(m: &[u8], all: &[Loop], at: usize) -> Option<(usize, String)> {
     let [(from, to)] = arguments(m, at)[..] else { return None };
     let limit = m[from..to].trim_ascii();
@@ -133,16 +134,19 @@ fn takes(m: &[u8], all: &[Loop], at: usize) -> Option<(usize, String)> {
     }
     // From the `)` of the call: a `,` can stand after the limit.
     let mut next = skip_ws(m, matching(m, skip_turbofish(m, skip_ws(m, at + "take".len())))? + 1);
-    let mut collects = false;
+    let limit = String::from_utf8_lossy(limit.rsplit(|&c| c == b':').next().unwrap_or(limit)).into_owned();
     // The methods after it: `.map(…).collect::<Vec<_>>()`.
-    while m.get(next) == Some(&b'.') && !collects {
+    while m.get(next) == Some(&b'.') {
         let name = skip_ws(m, next + 1);
         let end = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
-        collects = &m[name..end] == b"collect";
-        next = skip_ws(m, matching(m, skip_turbofish(m, skip_ws(m, end)))? + 1);
+        let open = skip_turbofish(m, skip_ws(m, end));
+        let close = matching(m, open).filter(|_| m[open] == b'(')?;
+        if &m[name..end] == b"collect" {
+            return Some((close, limit));
+        }
+        next = skip_ws(m, close + 1);
     }
-    let name = String::from_utf8_lossy(limit.rsplit(|&c| c == b':').next().unwrap_or(limit)).into_owned();
-    (collects || all.iter().any(|l| l.open == next)).then_some((to, name))
+    all.iter().any(|l| l.open == next).then_some((next, limit))
 }
 
 /// Whether the path names a constant for the most of something: `MAX_ROWS`, `brush::MAX_BRUSHES`.
@@ -230,6 +234,7 @@ mod tests {
     fn a_limit_that_leaves_nothing_of_the_list_out_is_not_reported() {
         for body in [
             "if self.rows.len() >= MAX_ROWS { self.flush(); }",
+            "let rows = 'out: loop { if self.rows.len() >= MAX_ROWS { break 'out rows; } self.rows.push(row); };",
             "if self.rows.len() >= MAX_ROWS { self.flush(); } else if done { return; }",
             "if self.full(self.rows.len() >= MAX_ROWS) && done { return; }",
             "if !(self.rows.len() >= MAX_ROWS) { return; }",
@@ -276,5 +281,9 @@ mod tests {
         let allowed = src.replace("if out", "// test-lint: allow silent-cut the rows after these are never shown\nif out");
         assert_ne!(src, allowed);
         assert_eq!(hits_in("crates/x/src/import.rs", &allowed), []);
+
+        let src = "fn rows(list: Vec<Row>) -> Vec<Row> {\n    list.into_iter().take(MAX_ROWS)\n        .collect()\n}\n";
+        let found = hits_in("crates/x/src/import.rs", src);
+        assert_eq!(found.iter().map(|h| (h.line, h.last)).collect::<Vec<_>>(), [(2, 3)]);
     }
 }
