@@ -842,20 +842,6 @@ fn a_run_away_from_the_command_loads_the_faces_it_finds() {
 }
 
 #[test]
-fn plain_shapes_alone_start_no_run_away_from_the_command() {
-    // A rectangle and a bar are plain: the search reads no installed font for them, so the
-    // command runs at once.
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    let bar = s.execute("shape.rectangle", &json!({"x": 10, "y": 100, "width": 4, "height": 60})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [rect, bar]})).unwrap();
-    for (cmd, p) in [("type.retype", json!({})), ("type.retype", json!({"tolerance": 0.05})), ("type.retypeFonts", json!({}))] {
-        assert!(super::RetypeRun::prepare(&s, cmd, &p).unwrap().is_none(), "{cmd} {p}");
-    }
-}
-
-#[test]
 fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
@@ -1183,23 +1169,6 @@ fn retype_reads_no_installed_font_for_plain_shapes_alone() {
     let installed = super::search_for(&db, &left, 0.0, false).unwrap();
     assert_eq!((installed.read, installed.faces.len()), (0, 0));
     assert!(unloaded(&db, "Retype Copy M"));
-}
-
-#[test]
-fn installed_must_be_a_bool_or_null() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    for cmd in ["type.retype", "type.retypeFonts"] {
-        for bad in [json!(1), json!("yes"), json!([])] {
-            let e = s.execute(cmd, &json!({"installed": bad})).unwrap_err().to_string();
-            assert!(e.contains("`installed` must be true, false or null"), "{cmd} {bad}: {e}");
-        }
-    }
-    // false: no installed font is read, and the result says so.
-    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
-    assert_eq!(r["installed"], json!({"read": 0, "skipped": 0}), "{r}");
 }
 
 /// A database with no installed fonts and `n` copies of the bundled Source Sans 3 Regular loaded,

@@ -207,10 +207,19 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
-/// Does command `id` change the fonts available and lay the type of the open documents out again as it runs? A selected
-/// range of text can then be lost, and the reply may hold a warning about the fonts.
+/// Does command `id` change the fonts available or the Language packs and lay the type of the open documents out again
+/// as it runs? A selected range of text can then be lost, and the reply may hold a warning about it.
 pub fn refreshes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts" | "document.installFont" | "document.removeInstalledFont")
+    matches!(
+        id,
+        "text.rescanFonts"
+            | "text.addFontFiles"
+            | "text.useDocumentFonts"
+            | "document.installFont"
+            | "document.removeInstalledFont"
+            | "proof.installPack"
+            | "proof.removePack"
+    )
 }
 
 /// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's

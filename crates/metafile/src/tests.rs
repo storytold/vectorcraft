@@ -1015,23 +1015,176 @@ fn inline_graphics_of_type_keep_its_look() {
     }
 }
 
-/// An image colored with a fill is written in its own colors, which is reported where the image is
-/// written and not for the shapes of a CMX file, which leave images out.
+/// An image colored with a fill keeps its look, and neither the metafile nor the shapes of a CMX
+/// file, which leave images out, say anything about it.
 #[test]
-fn an_image_colored_with_a_fill_changes_its_look() {
-    for colored in [false, true] {
+fn an_image_colored_with_a_fill_keeps_its_look() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = colored(image_node(&mut d, png(4, 4, [90, 90, 90, 255]), 4, 4, Affine::translate((20.0, 20.0))), red(), false);
+    add(&mut d, image);
+    let out = emf(&d);
+    assert!(!out.changes_look && out.warnings.is_empty(), "{:?}", out.warnings);
+    let shapes = painted_layers(&d, d.artboards[0].rect).unwrap();
+    assert!(shapes.images && shapes.warnings.is_empty(), "{:?}", shapes.warnings);
+}
+
+/// `image` colored with the fill `paint`, its white pixels paper white when `opaque`.
+fn colored(mut image: Node, paint: Paint, opaque: bool) -> Node {
+    let mut extras = image.extras_mut();
+    (extras.colorize, extras.colorize_opaque) = (Some(Box::new(paint)), opaque);
+    drop(extras);
+    image
+}
+
+/// A 4 × 1 PNG: black, mid gray, white, and black at half opacity.
+fn grays_png() -> Vec<u8> {
+    let pixels = [[0, 0, 0, 255], [127, 127, 127, 255], [255, 255, 255, 255], [0, 0, 0, 128]].concat();
+    let img = craft_image_codecs::Image::from_raw(4, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, pixels).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// The pixels of each image that a `kind` file of `d` draws, in paint order.
+fn image_pixels(d: &Document, kind: Kind) -> Vec<Vec<[u8; 4]>> {
+    let (ops, _) = scene_for(d, d.artboards[0].rect, kind).run();
+    let images = ops.iter().filter_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None });
+    images.map(|i| i.rgba.as_chunks::<4>().0.to_vec()).collect()
+}
+
+/// Every format writes an image colored with a fill in that color: each pixel as opaque as it is
+/// dark, or for an opaque one in the tint its darkness gives over paper white, with its own alpha.
+/// The same image without the fill, or with another one, keeps its own pixels.
+#[test]
+fn an_image_colored_with_a_fill_is_written_in_that_color() {
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
         let mut d = doc_with(100.0, 100.0, vec![]);
-        let mut image = image_node(&mut d, png(4, 4, [90, 90, 90, 255]), 4, 4, Affine::translate((20.0, 20.0)));
-        if colored {
-            image.extras_mut().colorize = Some(Box::new(red()));
+        let plain = image_node(&mut d, grays_png(), 4, 1, Affine::translate((20.0, 20.0)));
+        for n in [plain.clone(), colored(plain.clone(), red(), false), colored(plain.clone(), red(), true), colored(plain, blue(), false)] {
+            add(&mut d, n);
         }
-        add(&mut d, image);
-        let out = emf(&d);
-        assert_eq!(out.changes_look, colored, "{:?}", out.warnings);
-        assert_eq!(out.warnings.iter().any(|w| w.contains("colored with a fill")), colored, "{:?}", out.warnings);
-        let shapes = painted_layers(&d, d.artboards[0].rect).unwrap();
-        assert!(shapes.images && shapes.warnings.is_empty(), "{:?}", shapes.warnings);
+        let want = [
+            vec![[0, 0, 0, 255], [127, 127, 127, 255], [255, 255, 255, 255], [0, 0, 0, 128]],
+            vec![[255, 0, 0, 255], [255, 0, 0, 128], [255, 0, 0, 0], [255, 0, 0, 128]],
+            vec![[255, 0, 0, 255], [255, 127, 127, 255], [255, 255, 255, 255], [255, 0, 0, 128]],
+            vec![[0, 0, 255, 255], [0, 0, 255, 128], [0, 0, 255, 0], [0, 0, 255, 128]],
+        ];
+        assert_eq!(image_pixels(&d, kind), want, "{kind:?}");
     }
+}
+
+/// An opaque image in a CMYK color is tinted in its inks before they are converted: its mid gray
+/// has the color of a fill of about half of each ink.
+#[test]
+fn an_opaque_image_in_a_cmyk_color_tints_its_inks() {
+    let half = 128.0 / 255.0;
+    let tint = path(shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0)), Paint::solid(Color::cmyk(half, half, 0.0, 0.0)), Paint::None, 0.0);
+    let mut d = doc_with(100.0, 100.0, vec![tint]);
+    let image = image_node(&mut d, grays_png(), 4, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), true));
+    let (ops, _) = scene_for(&d, d.artboards[0].rect, Kind::Emf).run();
+    let fill = ops.iter().find_map(|o| if let crate::scene::Op::Fill { rgb, .. } = o { Some(*rgb) } else { None }).expect("the fill");
+    let pixels = image_pixels(&d, Kind::Emf);
+    assert_eq!(pixels[0][1][..3], fill);
+}
+
+/// A distorted image colored with a fill is in that color, in the pieces an EMF file holds and in
+/// the one image a WMF file does.
+#[test]
+fn a_distorted_image_colored_with_a_fill_is_written_in_that_color() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, png(4, 4, [0, 0, 0, 255]), 4, 4, Affine::scale(10.0));
+    add(&mut d, colored(image, red(), false));
+    let id = d.layers[0].children().unwrap()[0].id;
+    let corners = [(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(id).unwrap().set_image_corners(corners).unwrap();
+    let (emf, wmf) = (image_pixels(&d, Kind::Emf), image_pixels(&d, Kind::Wmf));
+    assert!(emf.len() > 1 && wmf.len() == 1, "{} and {} images", emf.len(), wmf.len());
+    let other = emf.iter().chain(&wmf).flatten().find(|p| **p != [255, 0, 0, 255]);
+    assert_eq!(other, None);
+}
+
+/// A linked image that shows a full-color preview is written in the preview's colors, though it
+/// keeps a fill for its file.
+#[test]
+fn a_color_preview_of_an_image_with_a_fill_keeps_its_colors() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, png(2, 2, [10, 120, 30, 255]), 2, 2, Affine::translate((20.0, 20.0)));
+    for blob in d.images.values_mut() {
+        blob.proxy = Some(blob.bytes.clone());
+    }
+    add(&mut d, colored(image, red(), false));
+    assert_eq!(image_pixels(&d, Kind::Emf), [vec![[10, 120, 30, 255]; 4]]);
+}
+
+/// The darkness of an image that embeds an ICC profile is that of its pixels in sRGB: the mid gray
+/// of a profile with a gamma of 1.8 is lighter there than its samples say.
+#[test]
+fn an_image_with_a_profile_and_a_fill_is_as_dark_as_it_is_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = Image::from_u8(1, 1, ChannelLayout::Rgb, vec![128; 3]).unwrap().with_icc(Some(icc));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, bytes, 1, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, red(), false));
+    let pixels = image_pixels(&d, Kind::Emf);
+    // 128 / 255 to the power of 1.8 is 0.289 of the light, which sRGB holds as 146: 109 from white.
+    let [r, g, b, a] = pixels[0][0];
+    assert_eq!([r, g, b], [255, 0, 0]);
+    assert!(a.abs_diff(109) <= 3, "{a}");
+}
+
+/// A gray ICC profile (version 2.1, display class, D50 white) whose tone curve is a straight line.
+fn linear_gray_profile() -> Vec<u8> {
+    let mut icc = vec![0u8; 192];
+    icc[..4].copy_from_slice(&192u32.to_be_bytes());
+    icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    icc[12..24].copy_from_slice(b"mntrGRAYXYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+    for (e, (sig, at, len)) in [(132, (b"kTRC", 156u32, 14u32)), (144, (b"wtpt", 172, 20))] {
+        icc[e..e + 4].copy_from_slice(sig);
+        icc[e + 4..e + 8].copy_from_slice(&at.to_be_bytes());
+        icc[e + 8..e + 12].copy_from_slice(&len.to_be_bytes());
+    }
+    icc[156..160].copy_from_slice(b"curv");
+    icc[164..168].copy_from_slice(&1u32.to_be_bytes());
+    icc[168..170].copy_from_slice(&0x0100u16.to_be_bytes());
+    icc[172..176].copy_from_slice(b"XYZ ");
+    for (i, v) in [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D].into_iter().enumerate() {
+        icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        icc[180 + i * 4..184 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    icc
+}
+
+/// The dark tones of a 16-bit image are converted from its profile before they become 8-bit: a
+/// linear gray too dark for the first 8-bit step is a visible step from black in sRGB.
+#[test]
+fn a_16_bit_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let img = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap().with_icc(Some(linear_gray_profile()));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, bytes, 2, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, red(), false));
+    let pixels = image_pixels(&d, Kind::Emf);
+    // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
+    let [black, dark] = [pixels[0][0], pixels[0][1]];
+    assert_eq!(black, [255, 0, 0, 255]);
+    assert_eq!(dark[..3], [255, 0, 0]);
+    assert!(dark[3].abs_diff(249) <= 1, "{}", dark[3]);
+}
+
+/// An image colored with a fill that can't be decoded is left out with the warning a plain one
+/// gives.
+#[test]
+fn an_undecodable_image_with_a_fill_is_reported() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, b"not a png".to_vec(), 10, 10, Affine::IDENTITY);
+    add(&mut d, colored(image, red(), true));
+    assert!(image_pixels(&d, Kind::Emf).is_empty());
+    let out = emf(&d);
+    assert!(out.warnings.iter().any(|w| w.contains("couldn't be decoded")), "{:?}", out.warnings);
 }
 
 /// The images of a see-through group show through one another only in the metafile, and only where

@@ -8,10 +8,10 @@ use crate::view_items::ViewItems;
 
 use super::bounds::{
     brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
-    holds_view_items, image_outline, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
+    group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
-    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
+    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
 };
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -157,11 +157,20 @@ fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
     drawn_bounds(symbols, node)
 }
 
-/// The path and its paints supply the geometry. Brush art, plug-ins and 3D use other inputs.
+/// The art of the symbol that `n` shows, when it is an instance of a symbol of the document.
+fn shown_symbol<'a>(symbols: &SymbolBoxes<'a>, n: &Node) -> Option<&'a Arc<Node>> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    symbols.symbol(symbol).map(|s| &s.art)
+}
+
+/// The path and its paints supply the geometry, and [`PaintedWith`] holds what its brush art reads.
+/// Plug-ins and 3D use other inputs. The bounds of a path without geometry effects or brush art are
+/// quick to measure again.
 fn keeps_painted_bounds(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects::has_geometry(i.effects())))
-        && !vectorcraft_brush::has_brush(n)
+        && (effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| effects::has_geometry(i.effects()))
+            || vectorcraft_brush::has_brush(n))
         && !effects::has_plugin_effect(n)
         && !effects::has_revolve(n)
         && !effects::has_solid(n)
@@ -738,7 +747,7 @@ impl Renderer {
     /// (then `true` in the third place: the stage is kept, and so are its caches).
     fn rasterize_stage_of(&mut self, f: &Frame, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, Arc<[Affine]>, bool)> {
         // Checked first: this runs for every path with effects drawn.
-        effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
+        effects::rasterize_stage(n)?;
         let Some(owner) = owner else {
             return rasterize_stage(f.symbols.document(), n).map(|(stage, maps)| (Arc::new(stage), maps.into(), false));
         };
@@ -906,9 +915,9 @@ impl Renderer {
         let mut entry = found.unwrap_or_else(|| {
             #[cfg(test)]
             PLACED_MEASURES.set(PLACED_MEASURES.get() + 1);
-            let member = group.children().and_then(|c| c.first());
+            let members = group.children().into_iter().flatten().filter_map(|c| cull_bounds(symbols, c)).reduce(|a, b| a.union(b));
             let bounds = drawn_bounds(symbols, group);
-            let reach = craft_geom::union_opt(member.and_then(|c| cull_bounds(symbols, c)), bounds);
+            let reach = craft_geom::union_opt(members, bounds);
             PlacedReach { group: group.clone(), at, own: !Reads::of(group).any(), reach, bounds, stamp }
         });
         entry.stamp = stamp;
@@ -922,7 +931,7 @@ impl Renderer {
         (measured.0, measured.1, outline)
     }
 
-    /// The outline of the images in `group` ([`image_outline`]), kept with the clip regions
+    /// The outline of the images in `group` ([`group_outline`]), kept with the clip regions
     /// ([`Self::clip_of`]) and within their byte budget while `group` is `kept`: it can hold as many
     /// anchors as geometry effects may make. [`Self::placed_reach`] drops it when it measures
     /// `group` again. The places of a stage that is not kept share it ([`StagePlaces`]).
@@ -943,10 +952,9 @@ impl Renderer {
             }
             return region.clone();
         }
-        let image = group.children().and_then(|c| c.first())?;
         #[cfg(test)]
         PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
-        let (outline, fallback) = with_lobe_fallback(|| image_outline(symbols, image).map(Arc::new));
+        let (outline, fallback) = with_lobe_fallback(|| group_outline(symbols, group).map(Arc::new));
         if let Some(places) = &places {
             let _ = places.outline.set((outline.clone(), fallback));
         }
@@ -956,6 +964,16 @@ impl Renderer {
             self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
         }
         Some(outline)
+    }
+
+    /// What the painted bounds of path or compound path `n` are measured with in frame `f`.
+    fn painted_with(&mut self, f: &Frame, n: &Node) -> PaintedWith {
+        let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
+        let brush_art = vectorcraft_brush::has_brush(n).then(|| {
+            let at = (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+            (self.raster_inputs(f, n, Reads::of(n)), at)
+        });
+        PaintedWith { ppi, brush_art }
     }
 
     /// [`Self::draw_shape_fx`] on the effected geometry `g`, with its geometry and bounds cache:
@@ -989,12 +1007,16 @@ impl Renderer {
         let drawn = if rfx.is_empty() {
             None
         } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
-            let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
-            match cache.painted_bounds {
-                Some((at, bounds)) if at == ppi => bounds,
+            let with = self.painted_with(f, n);
+            match &cache.painted_bounds {
+                Some((was, bounds)) if *was == with => *bounds,
                 _ => {
+                    #[cfg(test)]
+                    {
+                        self.brushes.measured += usize::from(with.brush_art.is_some());
+                    }
                     let bounds = measure_shape_bounds(f.symbols, n);
-                    cache.painted_bounds = Some((ppi, bounds));
+                    cache.painted_bounds = Some((with, bounds));
                     bounds
                 }
             }
@@ -1036,7 +1058,7 @@ impl Renderer {
     pub(crate) fn draw_object_fx(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
         let (opacity, blend) = self.object_composite(f, a);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
-            let blends = self.blends_through(a);
+            let blends = self.blends_through(f.symbols, a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
             let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
@@ -1076,7 +1098,7 @@ impl Renderer {
         {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if !self.charge_fx_instance(f.symbols, a) {
+        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) || !self.charge_fx_instance(f.symbols, a) {
             return;
         }
         // A path whose Transform effects after its Rasterize effect hold options that reach its
@@ -1110,7 +1132,8 @@ impl Renderer {
         let images = match draws {
             FxDraw::Object => None,
             FxDraw::Stage => Some(GroupImages { image, inside: None, group: false }),
-            FxDraw::Group => Some(GroupImages { image, inside, group: true }),
+            // The images that placements share are those of one member.
+            FxDraw::Group => Some(GroupImages { image, inside: inside.filter(|_| a.children().is_some_and(|c| c.len() == 1)), group: true }),
         };
         let places = self.fx_places.clone().filter(|p| p.holds(a) || p.is_unkept_stage(a));
         let art = match &places {
@@ -1424,9 +1447,10 @@ impl Renderer {
     }
 
     /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
-    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// Transform effects left out, or of a 3D effect whose copies carry the object's raster effects
+    /// ([`effects::finish_solids`], [`Renderer::drawn_effects`]); `None` for any other art, which
     /// has its object's own ([`effects::outer_effects`]).
-    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+    pub(crate) fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
         let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
         std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
     }
@@ -1563,6 +1587,14 @@ impl Renderer {
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
+        let draft = self.three_d_draft;
+        let (art, solids) = effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a)));
+        self.stats.three_d_built += solids;
+        art
+    }
+
+    /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
@@ -1604,7 +1636,7 @@ impl Renderer {
             },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
-        let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
+        let (mut art, around) = if has_three_d { effects::finish_solids(Some(doc), art) } else { (art, None) };
         // A 3D effect on a fill or stroke that built nothing (Revolve after Roughen, a solid too
         // complex) draws the item as without it: left in the art, it would draw the art as an
         // object with effects again, and that art again, without end.
@@ -1623,10 +1655,10 @@ impl Renderer {
             effects::pin_transforms(&mut art);
         }
         // Its raster effects are drawn around it; kept here when they are not its object's own.
-        let drawn = match effects::drawn_outer_effects(a, &art) {
+        let drawn = around.or_else(|| match effects::drawn_outer_effects(a, &art) {
             std::borrow::Cow::Owned(drawn) => Some(drawn),
             std::borrow::Cow::Borrowed(_) => None,
-        };
+        });
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;
@@ -1657,10 +1689,19 @@ impl Renderer {
     }
 
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
-    /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
+    /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`. For an
+    /// instance, `art` is drawn as the art of its symbol ([`Self::in_symbol_art`]), unless the
+    /// instance itself is in it, as Crop Marks leaves it: that then draws as an instance does.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
         if f.opts.shadows_only {
             return;
+        }
+        if let Some(shown) = shown_symbol(f.symbols, a) {
+            let itself = |n: &Node| n.id == a.id && shown_symbol(f.symbols, n).is_some_and(|s| Arc::ptr_eq(s, shown));
+            let holds = art.try_walk(&mut |n| if itself(n) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) });
+            if holds.is_continue() {
+                return self.in_symbol_art(shown, |r| r.draw_node(ctx, f, art, true));
+            }
         }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));

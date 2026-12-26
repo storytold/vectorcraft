@@ -272,6 +272,18 @@ impl Walk<'_> {
     }
 }
 
+impl Node {
+    /// Roughly how many bytes of heap this object and its descendants hold, whether or not another
+    /// object shares them, without the art of opacity masks: what keeping art made of an object costs
+    /// at most (see the [module docs](self)).
+    pub fn held_bytes(&self) -> usize {
+        let mut counted = HashSet::new();
+        let mut bytes = 0usize;
+        self.walk(&mut |n| bytes = bytes.saturating_add(node_bytes(n, None, &mut counted)));
+        bytes
+    }
+}
+
 /// One node's own heap: the node, and what it owns besides its children and mask art (counted
 /// as nodes of their own). Its appearance counts unless `other`, its other version, shares it, or
 /// another node of the same side shares it and was counted already (its address is in `counted`).
@@ -505,6 +517,19 @@ mod tests {
             }
             assert!(appearance_heap_bytes(&a) >= base + 100 * size_of::<(f64, f64)>(), "recording {i}");
         }
+    }
+
+    /// What a node holds counts the anchors and the effect params of all of its members.
+    #[test]
+    fn held_bytes_count_the_members_with_their_effects() {
+        let doc = doc_with_rects(2);
+        let [a, b] = [0, 1].map(|i| doc.layers[0].children().unwrap()[i].clone());
+        let both = Node::group(a.id, vec![a.clone(), b.clone()]).held_bytes();
+        assert!(a.held_bytes() >= size_of::<Node>() + 4 * size_of::<Anchor>());
+        assert!(both > a.held_bytes() + b.held_bytes());
+        let mut filtered = Node::clone(&b);
+        filtered.appearance.effects.push(Effect { id: "svg".into(), params: serde_json::json!({"xml": "x".repeat(1 << 20)}), visible: true });
+        assert!(Node::group(a.id, vec![a, Arc::new(filtered)]).held_bytes() >= both + (1 << 20));
     }
 
     #[test]
