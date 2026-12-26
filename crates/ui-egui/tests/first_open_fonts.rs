@@ -48,8 +48,13 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
 
 /// Whether the Production Preflight panel says it waits for the fonts.
 fn preflight_waits(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    says_fonts_load(app, ctx, panels::preflight::show)
+}
+
+/// Whether the panel that `show` draws says "Loading fonts…".
+fn says_fonts_load(app: &mut VectorcraftApp, ctx: &egui::Context, show: fn(&mut VectorcraftApp, &mut egui::Ui)) -> bool {
     let raw = RawInput { focused: true, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))), ..Default::default() };
-    let mut output = ctx.run_ui(raw, |ui| panels::preflight::show(app, ui));
+    let mut output = ctx.run_ui(raw, |ui| show(app, ui));
     output.textures_delta.clear();
     let update = output.platform_output.accesskit_update.expect("accessibility is on");
     update.nodes.iter().any(|(_, node)| [node.label(), node.value()].into_iter().flatten().any(|text| text.contains("Loading fonts…")))
@@ -105,7 +110,8 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     let ctx = egui::Context::default();
     embed::install(&ctx, craft::ui::testing::install_spec(), &ui_fonts()).unwrap();
     ctx.enable_accesskit();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (requests, received) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(received);
     frame(&mut app, &ctx);
 
     open(&mut app, "/art/installed.vectorcraft", type_file(FAMILY));
@@ -114,6 +120,28 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
         assert!(!frame(&mut app, &ctx), "a font still being looked for is not missing");
     }
     assert!(preflight_waits(&mut app, &ctx), "no font is reported missing yet");
+    for category in ["fonts", "fontDetails"] {
+        app.run("ui.docInfo.category", json!({ "category": category })).unwrap();
+        assert!(says_fonts_load(&mut app, &ctx, panels::doc_info::show), "{category}: nor in Document Info");
+    }
+    // An automation request can cancel a file that waits for the fonts too, while one that reads the
+    // document waits for them.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text y="20" font-family="Late Scan Sans">Type</text></svg>"#;
+    opening::start(&mut app, "/art/waits.svg", svg.as_bytes().to_vec());
+    let (cancel, canceled) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "file.cancelOpen"}));
+    requests.send(cancel).unwrap();
+    let reply = (0..10).find_map(|_| {
+        frame(&mut app, &ctx);
+        canceled.try_recv().ok()
+    });
+    assert_eq!(reply.map(|reply| reply["result"]["cancelled"].clone()), Some(json!(1)));
+    assert!(!opening::any_shown(&app));
+    let (inspect, inspected) = craft::automation::ControlRequest::new("document.inspect", json!({}));
+    requests.send(inspect).unwrap();
+    for _ in 0..4 {
+        frame(&mut app, &ctx);
+    }
+    assert!(inspected.try_recv().is_err(), "the inspection waits for the fonts");
     assert!(!db.installed_fonts_ready(), "a frame waited for the scan");
     assert_eq!(app.ui.pending_fonts.len(), 2, "both documents are looked at when the scan ends");
     assert!(app.session.awaits_fonts());
@@ -174,9 +202,19 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     edited.session.poll_fonts();
     recovery::frame(&mut edited, 122.0);
     assert_eq!(copies(&store), 2, "the document with type is copied before the next round");
+    assert!(!says_fonts_load(&mut app, &ctx, panels::doc_info::show), "Document Info says which fonts are missing");
+    let announcements = craft::ui::runtime::frame::take_output(&ctx).announcements;
+    assert_eq!(announcements.iter().filter(|text| text.as_str() == "Font information updated.").count(), 1);
+    assert!(!says_fonts_load(&mut app, &ctx, panels::doc_info::show));
+    assert!(!craft::ui::runtime::frame::take_output(&ctx).announcements.iter().any(|text| text == "Font information updated."));
     assert!((0..4).any(|_| frame(&mut app, &ctx)), "the font that is missing is asked about");
     assert!(app.ui.pending_fonts.is_empty(), "the document whose font is installed is not");
     assert!(!preflight_waits(&mut app, &ctx));
+    let inspection = (0..10).find_map(|_| {
+        frame(&mut app, &ctx);
+        inspected.try_recv().ok()
+    });
+    assert!(inspection.is_some_and(|reply| reply["result"]["layers"].is_array()), "the inspection is answered after the scan");
     assert!(!app.session.awaits_fonts() && app.session.documents().iter().all(|st| !st.is_dirty()));
 
     // Export As, while the Dimension tool waits for its second point, writes type laid out in a font

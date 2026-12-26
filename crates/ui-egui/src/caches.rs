@@ -405,9 +405,9 @@ pub(crate) struct PatchCache {
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
-/// (and so the paths' area asked for), the Artboard tool's options) and the `document.info` result
-/// fetched for them.
-pub type DocInfoCache = ((u64, u64, bool, bool, Value), Arc<Value>);
+/// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are
+/// still being read) and the `document.info` result fetched for them.
+pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
 /// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
 pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
