@@ -97,11 +97,11 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, drawing_three_d_members, draws_effects, evaluate_container,
-    evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder, has_paths_only_effects_around,
-    has_plain_group_paint, is_pathfinder, keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints,
-    paints_when_shown, pathfinder_children, pinned_container_appearance, reshapes_three_d_members, shape_art, solids_may_carry_raster, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws_effects,
+    evaluate_container, evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder,
+    has_paths_only_effects_around, has_plain_group_paint, is_pathfinder, keeps_members_three_d, measuring_three_d_members, member_leaves,
+    member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, reshapes_three_d_members, shape_art,
+    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -160,7 +160,8 @@ pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
 pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
-    ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
+    ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,
+    stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
