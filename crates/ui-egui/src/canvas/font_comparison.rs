@@ -310,7 +310,7 @@ struct PictureKey {
 fn pictures(ctx: &egui::Context) -> Thumbnails<PictureKey> {
     let options = ThumbnailOptions::new().max_side(MAX_PICTURE);
     // Without lanes the pictures are drawn between frames, so a test's frames do not race worker threads.
-    let options = if cfg!(test) { options.lanes(0) } else { options };
+    let options = if crate::under_test() { options.lanes(0) } else { options };
     Thumbnails::in_context(ctx, "vc-font-comparison", options)
 }
 

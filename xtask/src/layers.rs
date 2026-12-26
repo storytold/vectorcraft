@@ -77,8 +77,15 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-tests-paint", Class::Testkit),
     ("engine-tests-files", Class::Testkit),
     ("engine-tests-session", Class::Testkit),
+    ("ui-egui-tests", Class::Testkit),
+    ("eps-read", Class::Layer(3)),
     ("zip", Class::Layer(1)),
     ("font", Class::Layer(4)),
+    ("ui-dialogs", Class::Layer(6)),
+    ("engine-base", Class::Layer(2)),
+    ("engine-art", Class::Layer(3)),
+    ("graph", Class::Layer(4)),
+    ("import", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -91,12 +98,13 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["pathops", "effects"],
     &["pathops", "trace"],
     &["text", "effects"],
-    &["render", "eps"],
+    // The EPS writer checks what it writes against the reader, and exports the reader's functions.
+    &["render", "eps-read", "eps"],
     // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
     &["render", "svg"],
-    &["metafile", "eps"],
+    &["metafile", "eps-read"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
-    &["pdf", "eps"],
+    &["pdf", "eps-read", "eps"],
     &["plugins", "effects"],
     &["three-d", "effects"],
     // Inflate cuts its surface's grid cells to the shape with Pathfinder's booleans.
@@ -104,6 +112,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // Dialogs that reach the app through a trait, which the egui front end implements.
+    &["ui-dialogs", "ui-egui"],
+    // The crate of the interface tests that need only its public items.
+    &["ui-egui", "ui-egui-tests"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -266,6 +278,40 @@ pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
     Ok(out)
 }
 
+/// The interface crate and the feature of it that holds the harness of its tests. The crate's own
+/// tests have the harness without the feature.
+pub const HARNESS: (&str, &str) = ("vectorcraft-ui-egui", "testing");
+
+/// What turns the [`HARNESS`] feature on in `cargo metadata --no-deps` output, other than
+/// dev-dependencies, whose features no shipped app is built with.
+pub fn harness_in_a_product(meta: &Value) -> Result<Vec<String>, String> {
+    let (krate, feature) = HARNESS;
+    let texts = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let mut out = Vec::new();
+    for p in meta["packages"].as_array().ok_or("metadata: no packages array")? {
+        let name = p["name"].as_str().ok_or("package without name")?;
+        for d in p["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == krate) {
+            if d["kind"] != "dev" && texts(&d["features"]).iter().any(|f| f == feature) {
+                out.push(format!("{name}: only a dev-dependency may turn on the feature `{feature}` of {krate}, which is for tests"));
+            }
+            let dep = d["rename"].as_str().unwrap_or(krate);
+            for (own, list) in p["features"].as_object().into_iter().flatten() {
+                if texts(list).iter().any(|f| *f == format!("{dep}/{feature}") || *f == format!("{dep}?/{feature}")) {
+                    out.push(format!("{name}: its feature `{own}` turns on the feature `{feature}` of {krate}, which is for tests"));
+                }
+            }
+        }
+        if name == krate {
+            for (own, list) in p["features"].as_object().into_iter().flatten() {
+                if texts(list).iter().any(|f| f == feature) {
+                    out.push(format!("{name}: its feature `{own}` turns on its feature `{feature}`, which is for tests"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn describe(class: Option<Class>) -> String {
     match class {
         Some(Class::Layer(l)) => format!("L{l}"),
@@ -353,6 +399,36 @@ mod tests {
         // testkit itself may use anything up to L5 but not L6 crates.
         assert!(check(&[c("vectorcraft-testkit", &[("vectorcraft-engine", Normal, true)])]).is_empty());
         assert!(!check(&[c("vectorcraft-testkit", &[("vectorcraft-ui-egui", Normal, true)])]).is_empty());
+    }
+
+    #[test]
+    fn only_the_interfaces_test_crate_uses_it_from_a_test_crate() {
+        assert!(check(&[c("vectorcraft-ui-egui-tests", &[("vectorcraft-ui-egui", Dev, true)])]).is_empty());
+        assert!(!check(&[c("vectorcraft-engine-tests-draw", &[("vectorcraft-ui-egui", Dev, true)])]).is_empty());
+    }
+
+    #[test]
+    fn only_a_dev_dependency_turns_the_harness_on() {
+        let found = |name: &str, dep: &str, features: &str| {
+            let meta = format!(r#"{{"packages":[{{"name":"{name}","dependencies":[{dep}],"features":{features}}}]}}"#);
+            harness_in_a_product(&serde_json::from_str(&meta).unwrap()).unwrap()
+        };
+        let dep = |kind: &str, features: &str| format!(r#"{{"name":"vectorcraft-ui-egui","kind":{kind},"rename":null,"features":[{features}]}}"#);
+        assert_eq!(found("vectorcraft-ui-egui-tests", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
+        assert_eq!(found("vectorcraft", &dep("null", r#""bundled-fonts""#), r#"{"default":["vectorcraft-ui-egui/bundled-fonts"]}"#), [""; 0]);
+        assert_eq!(found("vectorcraft", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0], "an app's own tests");
+        let shown = "vectorcraft: only a dev-dependency may turn on the feature `testing` of vectorcraft-ui-egui, which is for tests";
+        assert_eq!(found("vectorcraft", &dep("null", r#""testing""#), "{}"), [shown]);
+        assert_eq!(found("vectorcraft", &dep(r#""build""#, r#""testing""#), "{}"), [shown], "a build dependency");
+        assert_eq!(found("vectorcraft-ui-egui-tests", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
+        for list in [r#""vectorcraft-ui-egui/testing""#, r#""vectorcraft-ui-egui?/testing""#] {
+            let shown = "vectorcraft-web: its feature `full` turns on the feature `testing` of vectorcraft-ui-egui, which is for tests";
+            assert_eq!(found("vectorcraft-web", &dep("null", ""), &format!(r#"{{"full":[{list}]}}"#)), [shown], "{list}");
+        }
+        let renamed = r#"{"name":"vectorcraft-ui-egui","kind":null,"rename":"ui","features":[]}"#;
+        assert_eq!(found("vectorcraft-web", renamed, r#"{"full":["ui/testing"]}"#).len(), 1, "the dependency under another name");
+        let own = found("vectorcraft-ui-egui", "", r#"{"default":["interface-fonts","testing"],"testing":["craft/ui-testing"]}"#);
+        assert_eq!(own, ["vectorcraft-ui-egui: its feature `default` turns on its feature `testing`, which is for tests"]);
     }
 
     #[test]
