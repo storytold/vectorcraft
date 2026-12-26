@@ -47,12 +47,59 @@ fn paint_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     appearances(n).flat_map(|a| a.items.iter())
 }
 
-/// Whether removing resolved wrap shapes moves the lines of area type.
-fn has_wrapped_lines(n: &Node) -> bool {
-    let NodeKind::Text(t) = &n.kind else { return false };
-    if !matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) || t.wrap.is_empty() {
+/// The type of `n` when it is area type with wrap shapes.
+fn wrapped_type(n: &Node) -> Option<&TextObject> {
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) && !t.wrap.is_empty() => Some(t),
+        _ => None,
+    }
+}
+
+/// Whether wrap shapes move the lines of the text in `frames` (its type object, or the frames of the
+/// threaded text in order) in a frame, or its words from one frame to another.
+fn flows_around(doc: &Document, frames: &[&Node]) -> bool {
+    frames.iter().any(|n| has_wrapped_lines(n)) || moves_words_between(doc, frames)
+}
+
+/// Whether the wrap shapes of the frames of a threaded text push some of its words into other frames.
+/// The whole text flows again without the shapes, in the fonts reflow measures it in. When that moves
+/// words, it flows again with them, and only a split that comes out as the document has it counts: a
+/// file can bring a text split where no wrap shape splits it.
+fn moves_words_between(doc: &Document, frames: &[&Node]) -> bool {
+    if frames.len() < 2 || !frames.iter().any(|n| wrapped_type(n).is_some()) {
         return false;
     }
+    // Where each frame's part of the text ends in it.
+    let split = |d: &Document| -> Vec<usize> {
+        let mut end = 0;
+        let parts = frames.iter().filter_map(|n| text_in(d, n.id).ok().flatten());
+        parts
+            .map(|t| {
+                end += edit::runs_len(&t.runs);
+                end
+            })
+            .collect()
+    };
+    let flowed = |keep_wrap: bool| {
+        let mut again = doc.clone();
+        for n in frames {
+            // A frame reached for a change counts as changed, so its text flows again.
+            if let Some(NodeKind::Text(t)) = again.node_mut(n.id).map(|n| &mut n.kind)
+                && !keep_wrap
+            {
+                t.wrap.clear();
+            }
+        }
+        super::super::fileio::reflow_threads_keeping_file_fonts(doc, &mut again);
+        split(&again)
+    };
+    let (held, plain) = (split(doc), flowed(false));
+    held != plain && held.iter().zip(&plain).zip(flowed(true)).any(|((held, plain), wrapped)| *held == wrapped && held != plain)
+}
+
+/// Whether removing resolved wrap shapes moves the lines of area type.
+fn has_wrapped_lines(n: &Node) -> bool {
+    let Some(t) = wrapped_type(n) else { return false };
     let lines = |t: &TextObject| {
         vectorcraft_text::layout(FontDb::global(), t)
             .lines
@@ -61,32 +108,54 @@ fn has_wrapped_lines(n: &Node) -> bool {
             .collect::<Vec<_>>()
     };
     let wrapped = lines(t);
-    let mut plain = (**t).clone();
+    let mut plain = t.clone();
     plain.wrap.clear();
     wrapped != lines(&plain)
 }
 
-/// Something a text item does not keep, in the words of a message, and whether a type object, or a
-/// group or layer around one, has it.
-type Loss = (&'static str, fn(&Node) -> bool);
+/// How to tell whether a text has something a text item does not keep.
+enum Has {
+    /// From one of its type objects, or a group or layer around one.
+    Object(fn(&Node) -> bool),
+    /// From all of its frames in the document, in order.
+    Text(fn(&Document, &[&Node]) -> bool),
+}
 
-/// All that a text item does not keep. Attributes are a URL, a note, an image map, SVG events and the like.
-const LOSSES: [Loss; 9] = [
-    ("effects", |n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))),
-    ("transparency", has_transparency),
-    ("fills", |n| paint_rows(n).any(AppearanceItem::is_fill)),
-    ("strokes", |n| paint_rows(n).any(|i| !i.is_fill())),
-    ("perspective", |n| n.extras().perspective.is_some()),
-    ("flow around wrap objects", has_wrapped_lines),
-    ("text wrap", |n| n.extras().wrap.is_some()),
-    ("slice options", |n| n.extras().slice.is_some()),
-    ("attributes (such as a URL or note)", |n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default())),
+/// All that a text item does not keep, in the words of a message. Attributes are a URL, a note, an
+/// image map, SVG events and the like.
+const LOSSES: [(&str, Has); 9] = [
+    ("effects", Has::Object(|n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())))),
+    ("transparency", Has::Object(has_transparency)),
+    ("fills", Has::Object(|n| paint_rows(n).any(AppearanceItem::is_fill))),
+    ("strokes", Has::Object(|n| paint_rows(n).any(|i| !i.is_fill()))),
+    ("perspective", Has::Object(|n| n.extras().perspective.is_some())),
+    ("flow around wrap objects", Has::Text(flows_around)),
+    ("text wrap", Has::Object(|n| n.extras().wrap.is_some())),
+    ("slice options", Has::Object(|n| n.extras().slice.is_some())),
+    ("attributes (such as a URL or note)", Has::Object(|n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default()))),
 ];
 
-/// Which of the [`LOSSES`] `nodes` have, the type objects of a text or the groups and layers around them too.
+/// The names of all that a text item does not keep, as `library.add` and Save list them.
+pub const TEXT_ITEM_LOSSES: [&str; LOSSES.len()] = {
+    let mut names = [""; LOSSES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = LOSSES[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// Which of the [`LOSSES`] `nodes` have: the type objects of a text, in the order of its frames, with
+/// or without the groups and layers around them.
 fn left_behind(doc: &Document, nodes: &[&Node]) -> Vec<&'static str> {
     let _fonts = (!doc.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
-    LOSSES.iter().filter(|(_, has)| nodes.iter().any(|n| has(n))).map(|(name, _)| *name).collect()
+    let frames: Vec<&Node> = nodes.iter().copied().filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+    let lost = |has: &Has| match has {
+        Has::Object(has) => nodes.iter().any(|n| has(n)),
+        Has::Text(has) => has(doc, &frames),
+    };
+    LOSSES.iter().filter(|(_, has)| lost(has)).map(|(name, _)| *name).collect()
 }
 
 /// `parts` as a list in a sentence: "a", "a and b", "a, b and c".

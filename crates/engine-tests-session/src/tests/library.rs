@@ -1898,6 +1898,43 @@ fn stored(g: &cmd::library::LibraryGraphic) -> vectorcraft_doc::Document {
     vectorcraft_format::load(&vectorcraft_format::base64_decode(&g.data).unwrap()).unwrap()
 }
 
+/// A graphic is stacked as its art is in the document, each object once, in whatever order `ids`
+/// lists the objects.
+#[test]
+fn a_graphic_added_by_ids_is_stacked_as_in_the_document() {
+    let mut s = session();
+    let back = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100}))["id"].clone();
+    let front = run(&mut s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 80, "height": 80}))["id"].clone();
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic", "ids": [front, back]}))["existing"], false);
+    let doc = stored(&graphic(&s, "Brand"));
+    let widths: Vec<i64> = doc.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().width().round() as i64).collect();
+    assert_eq!(widths, [100, 80], "the larger square lies below");
+    for ids in [json!([back, front]), json!([back, front, back])] {
+        let r = run(&mut s, "library.add", json!({"kind": "graphic", "ids": ids}));
+        assert_eq!(r["existing"], true, "{ids} is the same graphic");
+    }
+}
+
+/// Area type added by `ids` after the wrap object above it still flows around that object where the
+/// graphic is placed.
+#[test]
+fn a_graphic_added_by_ids_keeps_type_flowing_around_its_wrap_object() {
+    let mut s = session();
+    let text = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+    let text = run(&mut s, "text.create", text)["id"].clone();
+    let art = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [art, text]}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert_eq!(objects(&s), 2);
+    let placed = s.doc().unwrap().doc.layers[0].children().unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &placed[0].kind else { panic!("the type is not below its wrap object") };
+    assert_eq!(t.wrap.len(), 1, "the type flows around the object above it");
+    assert!(placed[1].extras().wrap.is_some());
+}
+
 /// `library.editGraphic` opens a graphic as a document of its own, once, and `document.save` there
 /// puts the changed art back in its place: the graphic keeps its id, name and group, and the
 /// copies placed before stay as they are.

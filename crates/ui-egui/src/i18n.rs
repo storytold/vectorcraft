@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
+use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
 
 pub use craft::i18n::Lang;
 
@@ -812,19 +813,6 @@ const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
 
 /// The catalog context of [`TEXT_ITEM_LOSSES`].
 const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
-
-/// The setting names in `LOSSES` in `crates/engine/src/cmd/library/text.rs`.
-const TEXT_ITEM_LOSSES: [&str; 9] = [
-    "effects",
-    "transparency",
-    "fills",
-    "strokes",
-    "perspective",
-    "flow around wrap objects",
-    "text wrap",
-    "slice options",
-    "attributes (such as a URL or note)",
-];
 
 /// Translates a list of text item settings with the engine's commas and final "and".
 fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
