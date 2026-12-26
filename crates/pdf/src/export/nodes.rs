@@ -1469,7 +1469,8 @@ impl Exporter<'_> {
                         // One copy at a time: art this large can reach the area from many tiles.
                         for (n, _) in art {
                             let mut n = n.clone();
-                            // The placement scales strokes and effects, as in the space of the tile.
+                            // The placement scales strokes and effects, as in the space of the tile. An
+                            // uneven one scales them by its mean scale, as it scales any art.
                             let scaling = vectorcraft_doc::Scaling {
                                 strokes: true,
                                 effects: Some(vectorcraft_effects::scale_effect),

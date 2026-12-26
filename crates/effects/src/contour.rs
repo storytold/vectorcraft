@@ -77,23 +77,28 @@ impl ContourRaster {
         let rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
         let outward = contour.direction == ContourDirection::Outward;
         let grow = (hard_edges && outward).then_some(contour.distance);
+        // The region with its measures, resolved at `large` times the size of the path.
+        let measured = |large: f64| {
+            let Some(region) = clean_region(path, rule, grow, large)? else { return Ok(None) };
+            let shape = region.path.bounding_box();
+            let bounds = contour.bounds(shape);
+            if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                return Err(ContourRasterError);
+            }
+            let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ContourRasterError);
+            }
+            let outline = edges(&region.path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
+            Ok(Some((region, bounds, scale, outline)))
+        };
         let large = enlargement(path, contour);
-        let mut region = clean_region(path, rule, grow, large);
+        let mut region = measured(large);
         if region.is_err() && large > 1.0 {
             // The enlarged path keeps pieces that merge at its own size, which can be too many.
-            region = clean_region(path, rule, grow, 1.0);
+            region = measured(1.0);
         }
-        let Some((path, grown)) = region? else { return Ok(None) };
-        let shape = path.bounding_box();
-        let bounds = contour.bounds(shape);
-        if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let outline = edges(&path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
+        let Some((CleanRegion { path, grown }, bounds, scale, outline)) = region? else { return Ok(None) };
         let budget = MAX_EDGE_SAMPLES / outline.len();
         let (width, height) = raster_size(bounds, scale, pixels_per_point, contour, budget);
         let dx = bounds.width() / f64::from(width);
@@ -160,10 +165,16 @@ impl ContourRaster {
     }
 }
 
-/// The clean region `path` fills, resolved at `large` times its size, and that region grown by
-/// `grow`, both at its own size. `None` for a path that fills nothing.
-#[allow(clippy::type_complexity)]
-fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: f64) -> Result<Option<(BezPath, Option<BezPath>)>, ContourRasterError> {
+/// The region a path fills, without overlaps, at the path's own size.
+struct CleanRegion {
+    path: BezPath,
+    /// The region grown by the distance asked for.
+    grown: Option<BezPath>,
+}
+
+/// The region `path` fills, resolved and grown by `grow` at `large` times its size. `None` for a path
+/// that fills nothing.
+fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: f64) -> Result<Option<CleanRegion>, ContourRasterError> {
     // Resolve nonzero overlaps and holes before measuring distances. An internal edge
     // can cross the original path and still leave the same fill on both sides.
     let region = craft_pathops::try_normalize(&PathData::from_bezpath(&(Affine::scale(large) * path)), rule).map_err(|_| ContourRasterError)?;
@@ -182,7 +193,7 @@ fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: f64) -
         }
         None => None,
     };
-    Ok(Some((clean, grown)))
+    Ok(Some(CleanRegion { path: clean, grown }))
 }
 
 /// How many times to enlarge `path` before its overlaps are resolved and it is grown by `contour`:
