@@ -71,17 +71,17 @@
 //! moves its anchors.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::{Affine, Anchor, BezPath, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
-    AncestorClips, Hit, HitKind, WHOLE_SEGMENT, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at,
-    symbol_part_outline_in_view, walk_drawn,
+    AncestorClips, Hit, HitKind, HitOptions, WHOLE_SEGMENT, compound_part_hit, drawn_object, drawn_transform, hit_test, painted_stroke_hit,
+    selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
-use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
+use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, symbol_overrides};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -325,14 +325,32 @@ struct HoverPoint {
     owner: NodeId,
     /// What the owner was selected with when the point was picked ([`selected_with`]).
     selected_with: Option<NodeId>,
+    /// Where the masks around the owner counted from then ([`masks_from`]).
+    masks_from: Option<NodeId>,
     /// The position of the marked point.
     point: Point,
     /// The pointer position in document coordinates.
     pointer: Point,
+    /// The modifier keys held then.
+    mods: Mods,
     /// The view frame in which the tool picks the point.
     screen: Option<ScreenFrame>,
     /// Outline view, the isolated object and stroke trimming when the point was picked.
     scope: HoverScope,
+}
+
+/// What decides whether a press still takes a marked point ([`DirectSelectionTool::still_picked`]).
+#[derive(Clone, Copy, PartialEq)]
+struct HoverCheck {
+    revision: (u64, u64),
+    /// Where the masks around the point's owner count from ([`masks_from`]).
+    masks_from: Option<NodeId>,
+    /// What a press can hit, such as guides, and how far it reaches.
+    options: HitOptions,
+    /// How far a press reaches for a point.
+    point_tol: f64,
+    /// Whether several selected anchors show their handles, whose ends take a press first.
+    handles_multiple: bool,
 }
 
 pub struct DirectSelectionTool {
@@ -383,6 +401,8 @@ pub struct DirectSelectionTool {
     /// The drag snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
     hover: Option<HoverPoint>,
+    /// What [`Self::still_picked`] found for `hover`.
+    hover_checked: Cell<Option<(HoverCheck, bool)>>,
     /// A visible direction-handle tip that would take a press, with its view and revision.
     handle_hover: Option<HandleHover>,
     segment_hover: Option<SegmentEdit>,
@@ -504,6 +524,7 @@ impl DirectSelectionTool {
             partial_grid: None,
             snapped: false,
             hover: None,
+            hover_checked: Cell::default(),
             handle_hover: None,
             segment_hover: None,
             segment_drag: None,
@@ -808,9 +829,7 @@ impl<'a, 'd> Masks<'a, 'd> {
         }
         let doc = self.cx.doc;
         let chain = doc.ancestry(id)?;
-        let inside = self.cx.isolation.and_then(|scope| chain.iter().position(|id| *id == scope)).map_or(0, |i| i + 1);
-        let first = innermost_picked(self.cx, &chain).unwrap_or(0).max(inside);
-        let counted = chain.get(first..)?;
+        let counted = chain.get(counted_from(self.cx, &chain)..)?;
         let key = counted.windows(2).rev().find_map(|pair| clipping_child(doc, pair))?;
         // Outline view leaves out the masks it does not draw, which can be all of them.
         let any = |masks: Rc<AncestorClips>| (!masks.is_empty()).then_some(masks);
@@ -859,13 +878,26 @@ fn selected_with(cx: &ToolContext, id: NodeId) -> Option<NodeId> {
     chain.get(innermost_picked(cx, &chain)?).copied()
 }
 
-/// Whether a clipping mask around object `id` counts ([`Masks`]) with the object selected with
-/// `now` that did not with `before` ([`selected_with`]). It reads no mask's shape.
-fn masks_return(cx: &ToolContext, id: NodeId, before: Option<NodeId>, now: Option<NodeId>) -> bool {
+/// Where in `chain`, an object's ancestry down to itself, the containers whose clipping masks count
+/// begin ([`Masks`]): at the innermost selected object, and inside the isolated container.
+fn counted_from(cx: &ToolContext, chain: &[NodeId]) -> usize {
+    let inside = cx.isolation.and_then(|scope| chain.iter().position(|id| *id == scope)).map_or(0, |i| i + 1);
+    innermost_picked(cx, chain).unwrap_or(0).max(inside)
+}
+
+/// The outermost container of object `id` whose clipping mask would count ([`counted_from`]).
+fn masks_from(cx: &ToolContext, id: NodeId) -> Option<NodeId> {
+    let chain = cx.doc.ancestry(id)?;
+    chain.get(counted_from(cx, &chain)).copied()
+}
+
+/// Whether a clipping mask around object `id` counts now that did not when they counted from
+/// `before` ([`masks_from`]). It reads no mask's shape.
+fn masks_return(cx: &ToolContext, id: NodeId, before: Option<NodeId>) -> bool {
     let chain = cx.doc.ancestry(id).unwrap_or_default();
-    let at = |picked: Option<NodeId>| chain.iter().position(|id| Some(*id) == picked).unwrap_or(0);
-    let lifted = chain.get(at(now)..=at(before)).unwrap_or_default();
-    !cx.outline && lifted.windows(2).filter_map(|pair| clipping_child(cx.doc, pair)).any(|(_, own)| !own)
+    let before = chain.iter().position(|id| Some(*id) == before).unwrap_or(0);
+    let returned = chain.get(counted_from(cx, &chain)..=before).unwrap_or_default();
+    !cx.outline && returned.windows(2).filter_map(|pair| clipping_child(cx.doc, pair)).any(|(_, own)| !own)
 }
 
 /// Where a line's end anchor `grab`bed for a drag leaves from, when it is one: the only anchor
@@ -1080,6 +1112,8 @@ fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, craft_geom:
 thread_local! {
     /// How many paths [`over_selected_part`] has measured on this thread.
     static MEASURED_PARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times [`DirectSelectionTool::still_picked`] has looked a mark up on this thread.
+    static MARKS_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Is `p` within a press's reach of an anchor of type on a path's path? The anchor wins over a
@@ -1530,14 +1564,14 @@ fn partial_grid(cx: &ToolContext) -> MoveSnap {
 
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke. Where a clipping
 /// mask hides its nearest point ([`Masks`]), it is the one whose shown part comes nearest within the
-/// selection tolerance; where none does, the hidden one if its stroke paints `p`.
+/// selection tolerance; where none does, the hidden one if its stroke paints `p` ([`stroke_paints`]).
 fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     let masks = Masks::new(cx);
     let pd = drawn::path(cx.doc, id)?;
     let (si, seg, t, at, _) = pd.nearest(p)?;
     let hidden = !masks.show(id)(at);
     let shown = if hidden { masks.nearest_segment(id, &pd, p, cx.pick_tol()) } else { None };
-    if hidden && shown.is_none() && !stroke_paints(cx, id, p) {
+    if hidden && shown.is_none() && !stroke_paints(cx, id, p, (&pd, si, seg, at)) {
         return None;
     }
     let (si, seg, t) = shown.unwrap_or((si, seg, t));
@@ -1563,10 +1597,69 @@ fn segment_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool 
     held(shown).zip(held(now)).is_some_and(|((was, a), (is, b))| was == is && a.distance(b) <= now.tol(0.01))
 }
 
-/// Whether a stroke of path `id`, or of the compound path it is a part of, paints `p` itself.
-fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point) -> bool {
-    hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol: 0.0, ..cx.selection_hit_options() })
-        .is_some_and(|h| h.kind == HitKind::Stroke && cx.doc.ancestry(id).is_some_and(|chain| chain.contains(&h.leaf)))
+/// Whether a stroke of path `id`, or of the compound path it is a part of, paints `p` itself. Segment
+/// `seg` of subpath `si` of its path `pd` comes nearest to `p`, at `at`: past an open end, which a butt
+/// cap leaves bare, the stroke along that segment alone has to paint `p`, and not only one along
+/// another segment.
+fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&PathData, usize, usize, Point)) -> bool {
+    /// How far the nearest point and the end may be apart, and `p` and the paint (document units).
+    const NEAR: f64 = 1e-6;
+    let hit = hit_test(cx.doc, p, HitOptions { tol: 0.0, ..cx.selection_hit_options() });
+    let Some(hit) = hit.filter(|h| h.kind == HitKind::Stroke && cx.doc.ancestry(id).is_some_and(|chain| chain.contains(&h.leaf))) else {
+        return false;
+    };
+    let Some(sp) = pd.subpaths.get(si) else { return false };
+    let c = sp.segment(seg);
+    let (first, last) = (seg == 0, seg + 1 == sp.segment_count());
+    let at_end = first && at.distance(c.p0) <= NEAR || last && at.distance(c.p3) <= NEAR;
+    if sp.closed || !at_end {
+        return true;
+    }
+    let Some(n) = drawn_object(cx.doc, hit.leaf) else { return false };
+    // The stroke runs along every path of a compound path, one after another.
+    let (paths, rule): (Vec<(NodeId, &PathData)>, _) = match &n.kind {
+        NodeKind::Path { path, rule, .. } => (vec![(n.id, path)], *rule),
+        NodeKind::Compound { children, rule } => (children.iter().filter_map(|c| Some((c.id, c.path_data()?))).collect(), *rule),
+        _ => return true,
+    };
+    let Some(before) = paths.iter().position(|(of, _)| *of == id) else { return true };
+    // Which of the subpaths that arrowheads are placed among this one is, and whether the last of all
+    // is closed, which decides how an aligned stroke is drawn.
+    let lines = |subs: &[craft_geom::SubPath]| subs.iter().filter(|sp| sp.anchors.len() > usize::from(!sp.closed)).count();
+    let index = paths[..before].iter().map(|(_, path)| lines(&path.subpaths)).sum::<usize>() + lines(&pd.subpaths[..si]);
+    let count = paths.iter().map(|(_, path)| lines(&path.subpaths)).sum();
+    let closed = paths.iter().flat_map(|(_, path)| &path.subpaths).rfind(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed);
+    let bez = |sp: craft_geom::SubPath| PathData::single(sp).to_bezpath();
+    let segment = bez(craft_geom::SubPath::new(vec![sp.anchors[seg], sp.anchors[seg + 1]], false));
+    let paints = |s: &StrokeLayer, path: &BezPath| painted_stroke_hit(s, path, rule, p, NEAR);
+    // A live effect can draw the stroke elsewhere: then no stroke along the path itself paints `p`.
+    let Some(whole) = n.stroke_path() else { return true };
+    let mut painting = n.appearance.painted_strokes().filter(|s| paints(s, &whole)).peekable();
+    if painting.peek().is_none() {
+        return true;
+    }
+    painting.any(|s| {
+        // A width profile, dashes and a brush run along the whole subpath, and the cap at a doubled
+        // end anchor points along the segment past it, so there the subpath is measured whole.
+        let along = s.profile.is_some() || s.dash.is_some() || s.brush.is_some() || c.p0.distance(c.p3) <= NEAR;
+        let own = if along { Cow::Owned(bez(sp.clone())) } else { Cow::Borrowed(&segment) };
+        let mut alone = s.clone();
+        if !(first || along) || index != 0 {
+            alone.start_arrow = None;
+        }
+        if !(last || along) || index != s.end_arrow_index(count) {
+            alone.end_arrow = None;
+        }
+        alone.end_arrow_subpath = None;
+        let mut on_own = paints(&alone, &own);
+        if !on_own && s.brush.is_none() && s.body(closed).1.is_some() {
+            // The body is drawn twice as wide and cut to one side by the fill of the whole path.
+            (alone.start_arrow, alone.end_arrow) = (None, None);
+            (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);
+            on_own = paints(&alone, &own);
+        }
+        on_own
+    })
 }
 
 /// With General › Double-Click Adds Anchor Points on, a plain
@@ -2362,14 +2455,17 @@ impl DirectSelectionTool {
         if !self.group && cx.smart_guides && cx.anchor_path_labels {
             self.handle_hover = self.hovered_handle(cx, p, mods).map(|point| HandleHover::new(cx, point));
         }
+        self.hover_checked.take();
         self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
             None
         } else {
             self.hovered_point(cx, p, mods).map(|(owner, point)| HoverPoint {
                 owner,
                 selected_with: selected_with(cx, owner),
+                masks_from: masks_from(cx, owner),
                 point,
                 pointer: p,
+                mods,
                 screen: cx.screen,
                 scope: HoverScope::of(cx),
             })
@@ -2397,21 +2493,43 @@ impl DirectSelectionTool {
         Some(if out { anchor.h_out } else { anchor.h_in })
     }
 
+    /// Whether [`Self::hovered_point`] still finds the point `hover` marks where the pointer rests. Looked
+    /// up once for what a [`HoverCheck`] names.
+    fn still_picked(&self, cx: &ToolContext, hover: &HoverPoint) -> bool {
+        let now = HoverCheck {
+            revision: cx.revision,
+            masks_from: masks_from(cx, hover.owner),
+            options: cx.selection_hit_options(),
+            point_tol: cx.point_tol(),
+            handles_multiple: cx.handles_multiple,
+        };
+        if let Some((_, picked)) = self.hover_checked.get().filter(|(at, _)| *at == now) {
+            return picked;
+        }
+        #[cfg(test)]
+        MARKS_CHECKED.set(MARKS_CHECKED.get() + 1);
+        let picked = self.hovered_point(cx, hover.pointer, hover.mods) == Some((hover.owner, hover.point));
+        self.hover_checked.set(Some((now, picked)));
+        picked
+    }
+
     /// The mark to show now: none once the view, the [`HoverScope`] or whether its owner is selected
-    /// differs from when the point was picked, or once another selected container makes more clipping
-    /// masks count ([`masks_return`]). A visible Plane Switching Widget takes priority at the cached
-    /// pointer position, even if it appears after the pointer comes to rest.
+    /// differs from when the point was picked, or once a clipping mask that did not count then does
+    /// ([`masks_return`]) and a press no longer takes the point ([`Self::still_picked`]). A visible Plane
+    /// Switching Widget takes priority at the cached pointer position, even if it appears after the
+    /// pointer comes to rest.
     fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
         let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
         if hover.scope != HoverScope::of(cx) {
             return None;
         }
         let picked = selected_with(cx, hover.owner);
-        if picked != hover.selected_with {
-            let itself = Some(hover.owner);
-            if picked == itself || hover.selected_with == itself || masks_return(cx, hover.owner, hover.selected_with, picked) {
-                return None;
-            }
+        let itself = Some(hover.owner);
+        if picked != hover.selected_with && (picked == itself || hover.selected_with == itself) {
+            return None;
+        }
+        if masks_return(cx, hover.owner, hover.masks_from) && !self.still_picked(cx, &hover) {
+            return None;
         }
         if self.over_focused_spine_handle(cx, hover.pointer) {
             return None;
