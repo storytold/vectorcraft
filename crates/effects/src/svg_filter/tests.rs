@@ -1025,6 +1025,29 @@ fn a_large_filter_region_keeps_the_object_drawn_over_it() {
 }
 
 #[test]
+fn input_only_primitives_keep_clear_input_clear() {
+    let w = 8;
+    for primitives in [
+        r#"<feOffset in="SourceGraphic" dx="1"/>"#,
+        r#"<feGaussianBlur in="SourceAlpha" stdDeviation="1"/>"#,
+        r#"<feOffset result="shifted"/><feMerge><feMergeNode in="shifted"/><feMergeNode/></feMerge>"#,
+        r#"<feMorphology operator="erode" radius="1"/>"#,
+        r#"<feTile/>"#,
+        r#"<feDropShadow flood-color="red"/>"#,
+    ] {
+        let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(f.needs_input(), "{primitives}");
+        let mut pixels = vec![0; w * w * 4];
+        f.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
+        assert_eq!(pixels, vec![0; w * w * 4], "{primitives}");
+    }
+    for primitives in [r#"<feOffset in="FillPaint"/>"#, r#"<feMerge><feMergeNode in="BackgroundImage"/></feMerge>"#, "<feFlood/>"] {
+        let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(!f.needs_input(), "{primitives}");
+    }
+}
+
+#[test]
 fn draws_nothing_new_without_content_or_a_readable_filter() {
     let w = 8;
     let mut empty = vec![0; w * w * 4];

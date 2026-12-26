@@ -2073,8 +2073,8 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 }
 
 /// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight whose own
-/// effects create pixels without painted input, such as a Rasterize on white or an SVG filter that
-/// can be read ([`crate::raster::item_paints_without_input`])?
+/// effects create pixels without painted input, such as a Rasterize on white or an SVG filter with
+/// a flood ([`crate::raster::item_paints_without_input`])?
 pub fn draws(item: &AppearanceItem) -> bool {
     paints(item) || (item.visible() && !item.paint().is_none() && crate::raster::item_paints_without_input(item))
 }

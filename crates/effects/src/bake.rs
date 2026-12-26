@@ -2368,13 +2368,15 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it, so
 /// its shadows and outer glows can show through its paint. Effects that paint without input keep
-/// them on the row, as does a drawn transparent Bitmap Rasterize that uses row opacity for its cutoff.
+/// them on the row. A readable SVG filter on a painted row takes the row's opacity as input, as
+/// does a drawn transparent Bitmap Rasterize for its cutoff.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
     {
         let fx = crate::raster_effects(item.effects());
-        if crate::raster::item_paints_without_input(item)
+        if (!item.paint().is_none() && fx.iter().any(|f| matches!(f, crate::RasterFx::Pixel(crate::PixelFx::Svg(_)))))
+            || crate::raster::item_paints_without_input(item)
             || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below))
             || crate::raster::drawn_rasterize(&fx)
                 .iter()

@@ -54,15 +54,16 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     n
 }
 
-/// Where the art draws nothing, or the fill the effects are on is at 0% opacity, a white Rasterize
-/// background still draws, and a blur does not.
+/// A white Rasterize background and an SVG flood draw on clear input. Blur and SVG Offset need
+/// painted input, including when the effect is on a fill at 0% opacity.
 #[test]
-fn raster_effects_draw_without_art_only_for_a_white_background() {
+fn raster_effects_draw_without_art_when_they_create_pixels() {
     let blur = || fx("blur.gaussian", json!({}));
     let white = || fx("rasterize", json!({"background": "white"}));
+    let flood = fx(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
     let d = Document::new(100.0, 100.0);
     let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
-    for (effect, alone) in [(blur(), false), (white(), true)] {
+    for (effect, alone) in [(blur(), false), (white(), true), (placed_filter(), false), (flood, true)] {
         let on_object = square(1, vec![effect.clone()]);
         assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
         assert_eq!(raster_effects_draw(&on_object, false), alone, "{}", effect.id);
@@ -72,6 +73,19 @@ fn raster_effects_draw_without_art_only_for_a_white_background() {
         assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
         on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
         assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
+}
+
+#[test]
+fn raster_effects_draw_the_white_image_from_before_a_visible_transform() {
+    let d = Document::new(100.0, 100.0);
+    let limit = vectorcraft_doc::appearance::MAX_RASTERIZE;
+    let clear = fx("rasterize", json!({"background": "transparent"}));
+    for visible in [true, false] {
+        let mut n = square(1, vec![fx("rasterize", json!({"background": "white"})), Effect { visible, ..transform(json!({"moveH": 10})) }]);
+        n.appearance.fill_mut().unwrap().opacity = 0.0;
+        n.appearance.effects.extend(std::iter::repeat_n(clear.clone(), limit));
+        assert_eq!(raster_effects_draw(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), visible);
     }
 }
 

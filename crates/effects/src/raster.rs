@@ -628,10 +628,15 @@ pub fn has_raster_effects(n: &Node) -> bool {
 }
 
 /// Whether `effects`, those of an object whose art paints nothing, leave pixels: a Rasterize on
-/// white or an SVG filter that can be read among them ([`effects_paint_without_input`]). The outline
-/// of the object is taken to have an area.
+/// white or an SVG filter that can create pixels ([`effects_paint_without_input`]). The outline
+/// of the object is taken to have an area. A Transform effect can place the image of the effects
+/// before it ([`rasterize_stage`]), which the limit on Rasterize effects then counts apart, so with
+/// a visible one any effect that can create pixels counts.
 pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
-    effects_paint_without_input(effects, true, can_be_read)
+    if effects.iter().any(|e| e.visible && e.id == "distort.transform") {
+        return effects.iter().any(|e| e.paints_without_input() && can_create_pixels(e));
+    }
+    effects_paint_without_input(effects, true, can_create_pixels)
 }
 
 /// Do the effects of `item` itself, whether it is visible or not, leave pixels where its paint gives
@@ -639,7 +644,7 @@ pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
 /// Clipping Mask to clip to.
 pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
-    effects_paint_without_input(item.effects(), !weightless, can_be_read)
+    effects_paint_without_input(item.effects(), !weightless, can_create_pixels)
 }
 
 /// Do the opacity and blend mode of `item` act on its paint alone, under pixels that its effects
@@ -647,20 +652,20 @@ pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
 /// and on a stroke of no weight, which has no paint for them to act on, when its effects draw.
 pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
-    effects_paint_without_input(item.effects(), !weightless, |e| (weightless || e.id == crate::RASTERIZE) && can_be_read(e))
+    effects_paint_without_input(item.effects(), !weightless, |e| (weightless || e.id == crate::RASTERIZE) && can_create_pixels(e))
 }
 
-/// Does `e` hold what it draws with? An SVG filter does when its filter can be read.
-fn can_be_read(e: &Effect) -> bool {
-    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some()
+/// An SVG filter can create pixels when it is readable and may draw without painted input.
+fn can_create_pixels(e: &Effect) -> bool {
+    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some_and(|f| !f.needs_input())
 }
 
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
-/// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
-/// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
-/// effects. What is looked at comes off `left`, as in [`crate::art_draws`].
+/// SVG filter that can create pixels draw. `brush_art` gives the art of a stroke's brush, which
+/// draws under a gradient with only clear stops too, and may place no copy. It is asked only about
+/// brushed strokes with raster effects. What is looked at comes off `left`, as in [`crate::art_draws`].
 pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     let draw = |effects: &[Effect], drawn: bool| {
         if drawn {

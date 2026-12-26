@@ -6172,19 +6172,21 @@ fn a_weightless_stroke_that_draws_reshapes_a_member_with_its_fill() {
 
 /// A stroke of no weight draws when the effects that count, taken in their order, leave pixels: a
 /// Create Clipping Mask clips an image without an outline to nothing, only the last 16 Rasterize
-/// effects are drawn, and an SVG filter has to be readable.
+/// effects are drawn, and an SVG filter must be able to draw on clear input.
 #[test]
 fn a_stroke_of_no_weight_draws_when_its_effects_in_order_leave_pixels() {
     let image = |background: &str, mask: bool| effect("rasterize", serde_json::json!({"background": background, "clippingMask": mask}));
     let filter = |xml: &str| effect(crate::SVG_FILTER, serde_json::json!({"xml": xml}));
-    let readable = r#"<filter id="f"><feFlood flood-color="red"/></filter>"#;
+    let flood = r#"<filter id="f"><feFlood flood-color="red"/></filter>"#;
+    let offset = r#"<filter id="f"><feOffset dx="4"/></filter>"#;
     let white_under = |count: usize| -> Vec<Effect> {
         std::iter::once(image("white", false)).chain(std::iter::repeat_n(image("transparent", false), count)).collect()
     };
-    let cases: [(&str, Vec<Effect>, bool); 8] = [
+    let cases = [
         ("a white image", vec![image("white", false)], true),
         ("a clear image", vec![image("transparent", false)], false),
-        ("a readable filter", vec![filter(readable)], true),
+        ("a flood filter", vec![filter(flood)], true),
+        ("an offset filter", vec![filter(offset)], false),
         ("an unreadable filter", vec![filter("no filter")], false),
         ("a masked white image and an unreadable filter", vec![image("white", true), filter("no filter")], false),
         ("a white image under 15 clear ones", white_under(15), true),

@@ -612,6 +612,21 @@ fn a_baked_stroke_keeps_its_raster_effects() {
 }
 
 #[test]
+fn expand_keeps_transparency_on_a_painted_row_with_an_input_only_svg_filter() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut doc = Document::new(100.0, 100.0);
+    let fill = n.appearance.fill_mut().unwrap();
+    let transparency = (0.4, vectorcraft_doc::color::BlendMode::Multiply);
+    (fill.opacity, fill.blend) = transparency;
+    fill.effects = vec![fx(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feOffset dx="4"/></filter>"#}))];
+    let expanded = expand_leaf(&mut doc, &n, &mut |_, _, _, _| None).unwrap();
+    let [piece, _] = expanded.children().unwrap().as_slice() else { panic!("expanded fill and stroke") };
+    let row = &piece.appearance.items[0];
+    assert!(piece.has_default_transparency());
+    assert_eq!((row.opacity(), row.blend()), transparency);
+}
+
+#[test]
 fn expand_keeps_transparency_on_the_row_for_a_drawn_bitmap() {
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     let mut doc = Document::new(100.0, 100.0);
