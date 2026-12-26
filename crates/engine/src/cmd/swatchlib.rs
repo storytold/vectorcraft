@@ -1674,7 +1674,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             for n in &restore {
                 let Some(b) = lib_by_name.get(n.as_str()) else { continue };
                 let name = free_in(&mut taken, &b.name);
-                d.swatches.push(Swatch { name: name.clone(), ..(*b).clone() });
+                let sw = Swatch { name: name.clone(), ..(*b).clone() };
+                pattern_swatches.push(0, &sw);
+                d.swatches.push(sw);
                 links.insert(n.clone(), name.clone());
                 brought.push(n.clone(), name);
             }

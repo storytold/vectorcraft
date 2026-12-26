@@ -11,7 +11,7 @@
 
 use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -100,24 +100,36 @@ fn placed_symbols(n: &Node) -> Vec<&str> {
     out
 }
 
+/// The variant that `value` of [`SYMBOL_VARIANTS`] describes; `None` when it does not read.
+fn read_variant(value: &serde_json::Value) -> Option<SymbolVariant> {
+    #[cfg(test)]
+    tests::VARIANTS_READ.with(|n| n.set(n.get() + 1));
+    SymbolVariant::deserialize(value).ok()
+}
+
 /// The symbols and stored variants of a document by name, for work that goes through many of them:
-/// each kind is read once, by the first lookup that needs it. It answers for that document only. After
-/// it has answered, a variant is changed with [`Self::set`], a symbol added at the end is noted with
-/// [`Self::added`], and no symbol may be renamed, moved or removed.
+/// the symbols' names are read once, by the first lookup that needs them, and each stored variant once,
+/// by the first lookup of its name. It answers for that document only. After it has answered, a variant
+/// is changed with [`Self::set`], a symbol added at the end is noted with [`Self::added`], and no symbol
+/// may be renamed, moved or removed.
 #[derive(Debug, Default)]
 pub struct VariantLookup {
     /// The place in [`Document::symbols`] of the first symbol of each name.
     places: OnceCell<HashMap<String, usize>>,
-    /// The stored variants that read, by the variant's name.
-    stored: OnceCell<HashMap<String, SymbolVariant>>,
+    /// The stored variants looked up so far, by the variant's name; `None` for one that does not read.
+    stored: RefCell<HashMap<String, Option<Arc<SymbolVariant>>>>,
 }
 
 impl VariantLookup {
-    fn stored(&self, doc: &Document) -> &HashMap<String, SymbolVariant> {
-        self.stored.get_or_init(|| {
-            let stored = doc.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object());
-            stored.into_iter().flatten().filter_map(|(name, v)| Some((name.clone(), SymbolVariant::deserialize(v).ok()?))).collect()
-        })
+    /// The variant stored for symbol `name`, when it reads.
+    fn stored(&self, doc: &Document, name: &str) -> Option<Arc<SymbolVariant>> {
+        let value = doc.unknown.get(SYMBOL_VARIANTS)?.get(name)?;
+        if let Some(known) = self.stored.borrow().get(name) {
+            return known.clone();
+        }
+        let v = read_variant(value).map(Arc::new);
+        self.stored.borrow_mut().insert(name.to_string(), v.clone());
+        v
     }
 
     /// The place in [`Document::symbols`] of the first symbol named `name`.
@@ -132,12 +144,11 @@ impl VariantLookup {
 
     /// [`Document::variant_base`].
     pub fn base<'d>(&self, doc: &'d Document, name: &str) -> Option<&'d str> {
-        let stored = self.stored(doc);
-        let of = stored.get(name)?.of.as_str();
-        if of == name || stored.contains_key(of) {
+        let v = self.stored(doc, name)?;
+        if v.of == name || self.stored(doc, &v.of).is_some() {
             return None;
         }
-        self.symbol(doc, of).map(|s| s.name.as_str())
+        self.symbol(doc, &v.of).map(|s| s.name.as_str())
     }
 
     /// [`Document::base_symbol`].
@@ -151,19 +162,15 @@ impl VariantLookup {
     }
 
     /// What makes symbol `name` a variant, as [`Document::symbol_variant`] gives it.
-    pub fn variant(&self, doc: &Document, name: &str) -> Option<&SymbolVariant> {
+    pub fn variant(&self, doc: &Document, name: &str) -> Option<Arc<SymbolVariant>> {
         self.base(doc, name)?;
-        self.stored(doc).get(name)
+        self.stored(doc, name)
     }
 
     /// [`Document::set_symbol_variant`], which the lookups that follow take in.
     pub fn set(&mut self, doc: &mut Document, name: &str, v: Option<&SymbolVariant>) {
         doc.set_symbol_variant(name, v);
-        let Some(stored) = self.stored.get_mut() else { return };
-        match doc.stored_variant(name) {
-            Some(v) => stored.insert(name.to_string(), v),
-            None => stored.remove(name),
-        };
+        self.stored.get_mut().remove(name);
     }
 
     /// Note the symbol just added at the end of [`Document::symbols`].
@@ -270,7 +277,7 @@ impl VariantLookup {
 impl Document {
     /// The variant stored for symbol `name`, when it reads.
     fn stored_variant(&self, name: &str) -> Option<SymbolVariant> {
-        SymbolVariant::deserialize(self.unknown.get(SYMBOL_VARIANTS)?.get(name)?).ok()
+        read_variant(self.unknown.get(SYMBOL_VARIANTS)?.get(name)?)
     }
 
     /// The symbol that `name` is a variant of; `None` for an ordinary symbol. A stored variant that
@@ -335,7 +342,7 @@ impl Document {
         let variants = VariantLookup::default();
         let holds = |name: &str| {
             let (Some(v), Some(sym)) = (variants.variant(self, name), variants.symbol(self, name)) else { return false };
-            variants.holds(self, &sym.art, v)
+            variants.holds(self, &sym.art, &v)
         };
         let broken: Vec<String> = stored.keys().filter(|name| !holds(name)).cloned().collect();
         for name in broken {
@@ -347,7 +354,11 @@ impl Document {
     pub fn symbol_variants(&self) -> Vec<(String, SymbolVariant)> {
         let Some(m) = self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()) else { return vec![] };
         let variants = VariantLookup::default();
-        m.keys().filter(|n| variants.place(self, n).is_some()).filter_map(|n| Some((n.clone(), variants.variant(self, n)?.clone()))).collect()
+        let variant = |n: &String| {
+            let v = variants.variant(self, n)?;
+            Some((n.clone(), SymbolVariant::clone(&v)))
+        };
+        m.keys().filter(|n| variants.place(self, n).is_some()).filter_map(variant).collect()
     }
 
     /// The base symbols of the document's variants.
@@ -374,9 +385,14 @@ impl Document {
             }
             copy.children()?.iter().zip(own.children()?).find_map(|(copy, own)| find(copy, own, id))
         }
-        let symbols = VariantLookup::default();
-        let art = |name: &str| symbols.symbol(self, name).map(|s| &s.art);
-        self.symbol_variants().iter().find_map(|(name, v)| find(art(name)?, art(&v.of)?, id))
+        let stored = self.unknown.get(SYMBOL_VARIANTS)?.as_object()?;
+        let variants = VariantLookup::default();
+        let art = |name: &str| variants.symbol(self, name).map(|s| &s.art);
+        stored.keys().find_map(|name| {
+            let copy = art(name)?;
+            let v = variants.variant(self, name)?;
+            find(copy, art(&v.of)?, id)
+        })
     }
 
     /// Make symbol `name` the variant `v`, or an ordinary symbol with `None`. The map goes when it is
@@ -434,6 +450,11 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many stored variants [`read_variant`] has read on this thread.
+        pub(super) static VARIANTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn instance(id: u64, symbol: &str) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) }))
@@ -666,8 +687,44 @@ mod tests {
             variants.set(&mut d, name, v.as_ref());
             assert_eq!(variants.base(&d, "Moon"), base, "{v:?}");
             assert_eq!(d.variant_base("Moon"), base, "{v:?}");
-            assert_eq!(variants.variant(&d, "Moon").cloned(), d.symbol_variant("Moon"), "{v:?}");
+            assert_eq!(variants.variant(&d, "Moon").as_deref(), d.symbol_variant("Moon").as_ref(), "{v:?}");
         }
+    }
+
+    /// Looking for a stored object reads the variants whose art it passes, and none for an object it
+    /// finds before them. One lookup reads each variant once, and only those it is asked for.
+    #[test]
+    fn only_the_variants_a_lookup_comes_to_are_read() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = |id: u64| Arc::new(Node::group(NodeId(id), vec![]));
+        for (i, name) in ["Card", "Card a", "Star", "Card b", "Card c", "Dot"].into_iter().enumerate() {
+            d.symbols.push(Symbol { name: name.into(), art: art(101 + i as u64), dynamic: true });
+            if name.starts_with("Card ") {
+                d.set_symbol_variant(name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+            }
+        }
+        let read = |work: &mut dyn FnMut()| {
+            let before = VARIANTS_READ.with(std::cell::Cell::get);
+            work();
+            VARIANTS_READ.with(std::cell::Cell::get) - before
+        };
+        // Card, Star after one variant, Dot after all three, and an object of a variant's art.
+        for (id, passed, found) in [(101, 0, true), (103, 1, true), (106, 3, true), (102, 3, false)] {
+            assert_eq!(read(&mut || assert_eq!(d.stored_node(NodeId(id)).is_some(), found, "{id}")), passed, "{id}");
+        }
+        // The source of an object of the first variant's art, of the last one's and of no variant's.
+        for (id, passed, source) in [(102, 1, Some(NodeId(101))), (105, 3, Some(NodeId(101))), (106, 3, None)] {
+            assert_eq!(read(&mut || assert_eq!(d.variant_source(NodeId(id)), source, "{id}")), passed, "{id}");
+        }
+        let variants = VariantLookup::default();
+        assert_eq!(read(&mut || assert_eq!(variants.base(&d, "Dot"), None)), 0);
+        assert_eq!(read(&mut || assert_eq!(variants.base(&d, "Card b"), Some("Card"))), 1);
+        assert_eq!(read(&mut || assert!(variants.variant(&d, "Card b").is_some())), 0);
+        // One that does not read is looked at once too.
+        d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({ "Card a": { "of": "Card", "swaps": 0 } }));
+        let variants = VariantLookup::default();
+        let ordinary = || assert_eq!(variants.base(&d, "Card a"), None);
+        assert_eq!(read(&mut || (0..2).for_each(|_| ordinary())), 1);
     }
 
     /// A symbol whose art is one instance has it replaced at an empty path, which holds while that

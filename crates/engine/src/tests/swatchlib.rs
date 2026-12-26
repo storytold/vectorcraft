@@ -650,9 +650,10 @@ fn the_colors_a_pattern_brings_move_without_a_search_for_each() {
 }
 
 /// Many pattern swatches added in one call each come in with their pattern, and are found again by the
-/// next call, with the document's swatches read once for all of them.
+/// next call. The index their swatches are found in takes the document's swatches once for all of them,
+/// and then those that come in.
 #[test]
-fn many_library_patterns_are_added_with_one_read_of_the_swatches() {
+fn many_library_patterns_are_added_with_one_index_of_the_swatches() {
     use crate::cmd::swatchlib::counts::swatches_noted;
     use vectorcraft_doc::pattern::pattern_paint;
     const N: usize = 40;
@@ -679,14 +680,14 @@ fn many_library_patterns_are_added_with_one_read_of_the_swatches() {
     let r = run(&mut s, "swatch.library.add", json!({"library": id, "names": names}));
     // The document's, the swatch each pattern brings, and the library swatch that takes its place.
     let noted = swatches_noted() - before;
-    assert!(noted <= had + 2 * N, "{noted} swatches read");
+    assert!(noted <= had + 2 * N, "{noted} swatches indexed");
     assert_eq!((&r["added"], &r["existing"]), (&json!(names), &json!([])), "{r}");
     assert_eq!(doc(&s).swatches.iter().rev().take(N).rev().map(|w| w.name.clone()).collect::<Vec<_>>(), names);
     assert_eq!((doc(&s).swatches_iter().count(), doc(&s).patterns.len()), (had + N, had_patterns + N));
     let before = swatches_noted();
     let again = run(&mut s, "swatch.library.add", json!({"library": id, "names": names}));
     let noted = swatches_noted() - before;
-    assert!(noted <= had + N, "{noted} swatches read");
+    assert!(noted <= had + N, "{noted} swatches indexed");
     assert_eq!((&again["added"], &again["existing"]), (&json!([]), &json!(names)), "{again}");
 }
 
@@ -1077,6 +1078,40 @@ fn a_numbered_tint_whose_color_the_document_deleted_brings_the_color_back() {
     assert_eq!((&r["added"], &r["existing"]), (&json!(["Ink"]), &json!(["Ink half 2"])), "{r}");
     assert!(is_global(&s, "Ink", "#0000ff"), "{r}");
     assert_eq!(tint_base(&s, "Ink half 2").as_deref(), Some("Ink"), "{r}");
+}
+
+/// A swatch brought back for a tint that links to it can paint a pattern. A swatch of that pattern
+/// picked in the same call is then the one brought back, not a second one.
+#[test]
+fn a_pattern_swatch_brought_back_for_a_tint_stands_for_the_picked_one() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::pattern::pattern_paint;
+    let mut s = session();
+    s.edit("Pattern", |d, _| {
+        let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), square, black));
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![square]) });
+        let half = Paint::Solid { color: Color::rgb8(0x80, 0x34, 0x56), swatch: Some("Weave".into()), tint: 0.5 };
+        d.swatches.push(Swatch { name: "Weave".into(), paint: pattern_paint("Squares"), global: true, spot: false });
+        d.swatches.push(Swatch { name: "Half".into(), paint: half, global: false, spot: false });
+        d.swatches.push(Swatch { name: "Squares".into(), paint: pattern_paint("Squares"), global: false, spot: false });
+        Ok(())
+    })
+    .unwrap();
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    let id = run(&mut s, "swatch.library.load", json!({"dataBase64": b64, "name": "Weave.vectorcraft"}))["library"].clone();
+    s.edit("Delete Swatches", |d, _| {
+        d.swatches.retain(|w| w.name != "Weave" && w.name != "Squares");
+        Ok(())
+    })
+    .unwrap();
+    let r = run(&mut s, "swatch.library.add", json!({"library": id, "names": ["Half", "Squares"]}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Weave"]), &json!(["Half", "Weave"])), "{r}");
+    let d = doc(&s);
+    let painted: Vec<&str> = d.swatches_iter().filter(|w| w.paint == pattern_paint("Squares")).map(|w| w.name.as_str()).collect();
+    assert_eq!(painted, ["Weave"], "{r}");
 }
 
 /// A deleted color that a document tint found here links to keeps its name when the call also
