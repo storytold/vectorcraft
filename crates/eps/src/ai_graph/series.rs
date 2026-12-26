@@ -184,8 +184,8 @@ mod tests {
     use super::super::sample::{by_hand, edit_graphs, kept, painted_in_records, painted_kinds, spec};
     use super::super::{Designs, records};
     use super::*;
-    use vectorcraft_color::gradient::Gradient;
     use vectorcraft_color::GradientPaint;
+    use vectorcraft_color::gradient::Gradient;
     use vectorcraft_doc::{Dash, Document};
 
     /// The operators of an RGB paint.
