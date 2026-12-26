@@ -1332,7 +1332,8 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
-    let legacy_extent = s.replaying() && p.get("repeaterExtent").is_none_or(Value::is_null);
+    // A repeat that a filter plug-in calls could not note the option, so its replay takes it as the live call did.
+    let unnoted_extent = s.replaying() && s.keeps_notes() && p.get("repeaterExtent").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -1351,7 +1352,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A saved repeat without repeaterExtent resized each Repeater as its own option says, whatever the transform
         // it repeats did.
-        if legacy_extent && let Some(o) = options.as_object_mut() {
+        if unnoted_extent && let Some(o) = options.as_object_mut() {
             o.remove("repeaterExtent");
         }
         options
