@@ -470,9 +470,14 @@ fn simplified_curves_of_repeated_midpoints_are_reported() {
     };
     // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
     let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
-    let cases =
-        [(GradientMethod::Classic, even, 3, false), (GradientMethod::Classic, even, 100, true), (GradientMethod::HueClockwise, mirrored, 100, true)];
-    for (method, spread, repeats, reported) in cases {
+    // A fill with it is written as an image, which leaves out no stops. Along a stroke, it is written
+    // as slices of those stops.
+    let cases = [
+        (GradientMethod::Classic, even, 3, [false, false]),
+        (GradientMethod::Classic, even, 100, [true, true]),
+        (GradientMethod::HueClockwise, mirrored, 100, [false, true]),
+    ];
+    for (method, spread, repeats, [in_fill, along_stroke]) in cases {
         let g = Gradient {
             midpoints: vectorcraft_color::MidpointCurve::Smooth,
             method,
@@ -487,7 +492,7 @@ fn simplified_curves_of_repeated_midpoints_are_reported() {
         look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
         let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
         along.insert(Some(along.layers[0].id), 0, n).unwrap();
-        for (d, what) in [(gold_doc(g), "fill"), (along, "stroke")] {
+        for (d, what, reported) in [(gold_doc(g), "fill", in_fill), (along, "stroke", along_stroke)] {
             let r = export_with_report(&d, &PdfOptions::default()).unwrap();
             let warned = r.warnings.iter().any(|w| w.contains("fewer stops along the curves of their Smooth midpoints"));
             assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", r.warnings);
