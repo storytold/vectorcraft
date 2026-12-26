@@ -247,6 +247,7 @@ fn map_art_reports_surface_errors_for_placement_and_still_removes_stored_maps() 
     use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
     use std::sync::Arc;
     use vectorcraft_doc::NodeKind;
+    use vectorcraft_render::effects;
 
     let (mut s, id) = revolved(json!({"angle": 1, "cap": false, "surface": "none"}));
     // Subdivide the top edges of two nested rectangles without adding corners.
@@ -266,7 +267,7 @@ fn map_art_reports_surface_errors_for_placement_and_still_removes_stored_maps() 
     *path = PathData::new(contours);
     let (before, history) = (params(&s, id), undo_len(&s));
     let doc = &s.doc().unwrap().doc;
-    vectorcraft_effects::validate_three_d_at_in(Some(doc), doc.node(id).unwrap(), vectorcraft_effects::CLASSIC_REVOLVE, &before, (None, 0)).unwrap();
+    effects::validate_three_d_at_in(Some(doc), doc.node(id).unwrap(), effects::CLASSIC_REVOLVE, &before, (None, 0)).unwrap();
     let err = s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark"})).unwrap_err();
     assert!(err.to_string().contains("Revolve profile is too complex"), "{err}");
     assert_eq!(params(&s, id), before);
