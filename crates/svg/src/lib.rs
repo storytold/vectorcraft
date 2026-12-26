@@ -784,7 +784,8 @@ pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 /// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
-/// How [`import_with`] reads the files an SVG's `<image>` elements link to.
+/// How [`import_with`] reads the files an SVG's `<image>` elements link to, and the SVG files its `<use>`
+/// elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
 /// vector art. A file that can't be read imports as a placeholder that keeps the link (and a

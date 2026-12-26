@@ -1,0 +1,418 @@
+//! SVG import reads the art that `<use>` elements link to in other SVG files
+//! (<https://www.w3.org/TR/SVG2/struct.html#UseElement>).
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use craft_svg::tree::draw::resvg;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Document, LinkInfo, NodeKind};
+use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_READS, import_with};
+use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+
+const ONE_LEFT_OUT: &str = "1 use element was left out: the art it links to in another file wasn't read";
+
+fn svg(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
+}
+
+/// What importing an SVG gave.
+struct Opened {
+    doc: Document,
+    warnings: Vec<String>,
+    /// The files asked for, in order, each as its folder's name and its own.
+    asked: Vec<String>,
+}
+
+/// Import SVG text `text`, which is in a folder with `files`.
+fn open(text: &str, files: &[(&str, String)]) -> Opened {
+    open_in("/art", text, files)
+}
+
+fn open_in(folder: &str, text: &str, files: &[(&str, String)]) -> Opened {
+    let asked = Mutex::new(vec![]);
+    let read = |path: &str| {
+        let path = Path::new(path);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
+        asked.lock().unwrap().push(format!("{folder}/{name}"));
+        let (_, text) = files.iter().find(|(file, _)| path.ends_with(*file))?;
+        Some((text.clone().into_bytes(), LinkInfo::new(path.to_string_lossy().into_owned())))
+    };
+    let (doc, warnings) = import_with(text, &ImportOptions { folder: Some(folder), read: Some(&read) }).unwrap();
+    Opened { doc, warnings, asked: asked.into_inner().unwrap() }
+}
+
+/// The fill and stroke of each path, in paint order.
+fn paints(doc: &Document) -> Vec<(Paint, Paint)> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if n.path_data().is_some() {
+            out.push((n.appearance.fill_paint(), n.appearance.stroke_paint()));
+        }
+    });
+    out
+}
+
+fn left_out(warnings: &[String]) -> Vec<&str> {
+    warnings.iter().map(String::as_str).filter(|w| w.contains("left out")).collect()
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Paint {
+    Paint::solid(Color::rgb8(r, g, b))
+}
+
+/// The SVG rendered by resvg on white at 1 px/pt.
+fn resvg_render(svg: &str) -> Image {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixels = resvg::tiny_skia::Pixmap::new(200, 120).unwrap();
+    pixels.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+    Image { width: 200, height: 120, rgba: pixels.data().to_vec() }
+}
+
+/// Two files that use one id and one class name each keep their own colors, and the type selector of the
+/// SVG's style sheet doesn't reach the other file's art.
+#[test]
+fn ids_and_style_sheets_keep_to_their_file() {
+    let body = r##"<style>.a{fill:#0000ff} rect{stroke:#00ff00}</style>
+        <rect id="r" class="a" width="20" height="20"/><use href="other.svg#r" x="50"/><use href="#r" x="100"/>"##;
+    let other = svg(r#"<style>.a{fill:#ff0000}</style><rect id="r" class="a" width="20" height="20"/>"#);
+    let opened = open(&svg(body), &[("other.svg", other)]);
+    let own = (rgb(0, 0, 255), rgb(0, 255, 0));
+    assert_eq!(paints(&opened.doc), [own.clone(), (rgb(255, 0, 0), Paint::None), own]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+}
+
+/// Empty and padded stylesheet types leave linked art visible and leave local paint alone.
+#[test]
+fn ignored_stylesheet_types_allow_linked_art() {
+    let files = [("other.svg", svg(r##"<rect id="r" width="9" height="9" fill="#0000ff"/>"##))];
+    for kind in ["", " text/css "] {
+        let text = svg(&format!(
+            r##"<style type="{kind}">rect{{fill:#00ff00}}</style>
+            <rect width="9" height="9" fill="#ff0000"/><use href="other.svg#r" x="20"/>"##
+        ));
+        let opened = open(&text, &files);
+        assert_eq!(paints(&opened.doc), [(rgb(255, 0, 0), Paint::None), (rgb(0, 0, 255), Paint::None)], "{kind:?}");
+        assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+    }
+}
+
+/// The art looks as it does in one file, with the gradient, the clip path and the `<use>` of its own
+/// file, though the SVG has others with the same ids.
+#[test]
+fn linked_art_keeps_the_resources_of_its_file() {
+    let own = r##"<linearGradient id="g"><stop stop-color="#0f0"/><stop offset="1" stop-color="#0f0"/></linearGradient>
+        <clipPath id="c"><rect width="5" height="5"/></clipPath><path id="dot" d="M0 0h5v5z"/>
+        <rect y="100" width="20" height="20" fill="url(#g)"/>"##;
+    let art = |gradient: &str, clip: &str, dot: &str| {
+        let defs = format!(
+            r##"<defs><linearGradient id="{gradient}"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>
+            <clipPath id="{clip}"><circle cx="40" cy="40" r="30"/></clipPath><rect id="{dot}" width="20" height="20"/></defs>"##
+        );
+        let badge = format!(
+            r##"<g id="badge"><rect width="80" height="80" fill="url(#{gradient})" style="clip-path:url( '#{clip}' )"/>
+            <use xlink:href="#{dot}" x="90" fill="green"/></g>"##
+        );
+        format!("{defs}{badge}")
+    };
+    let text = svg(&format!(r##"{own}<use href="other.svg#badge" x="10" y="10"/>"##));
+    let opened = open(&text, &[("other.svg", svg(&art("g", "c", "dot")))]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+    let one_file = svg(&format!(r##"{own}<defs>{}</defs><use href="#badge" x="10" y="10"/>"##, art("g2", "c2", "dot2")));
+    assert_similar(&render_artboard(&opened.doc), &resvg_render(&one_file), 24.0, 0.003);
+}
+
+/// Linked art inherits from the `<use>`, not from the elements around it in its file. A pattern inherits
+/// from those around it, and nothing from the SVG's root.
+#[test]
+fn linked_art_inherits_from_the_use_and_its_patterns_from_their_file() {
+    let other = r##"<svg xmlns="http://www.w3.org/2000/svg" fill="#ff0000"><rect id="plain" width="20" height="20"/>
+        <g fill="#0000ff"><pattern id="dots" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="10" height="10"/></pattern></g>
+        <rect id="dotted" width="20" height="20" fill="url(#dots)"/></svg>"##;
+    let text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" fill="none"><g fill="#00ff00"><use href="other.svg#plain"/></g>
+        <use href="other.svg#dotted" x="50"/></svg>"##;
+    let opened = open(text, &[("other.svg", other.to_string())]);
+    let fills: Vec<Paint> = paints(&opened.doc).into_iter().map(|(fill, _)| fill).collect();
+    let [plain, Paint::Pattern { pattern, .. }] = &fills[..] else { panic!("{fills:?}") };
+    assert_eq!((plain, pattern.as_str()), (&rgb(0, 255, 0), "dots"));
+    let mut tiles = vec![];
+    for art in &opened.doc.patterns[0].art {
+        art.walk(&mut |n| {
+            if n.path_data().is_some() && !n.appearance.fill_paint().is_none() {
+                tiles.push(n.appearance.fill_paint());
+            }
+        });
+    }
+    assert_eq!(tiles, [rgb(0, 0, 255)]);
+}
+
+#[test]
+fn linked_text_takes_type_properties_from_the_use_or_its_own_resource() {
+    let other = svg(r##"<pattern id="tile" patternUnits="userSpaceOnUse" width="100" height="80">
+        <text y="20">Default</text><g font-size="18" font-family="serif"><text y="50">Styled</text></g></pattern>
+        <rect id="r" width="100" height="80" fill="url(#tile)"/><text id="t" y="110">Shown</text>"##);
+    let body = r##"<use href="other.svg#r"/><use href="other.svg#t" font-size="22" font-family="monospace"/>"##;
+    let text = svg(body).replacen("<svg ", "<svg style='font-size:48px;font-family:sans-serif' ", 1);
+    let files = [("other.svg", other)];
+    let opened = open(&text, &files);
+    let default = open(&svg(body), &files);
+    let mut shown = vec![];
+    opened.doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            shown.extend(t.runs.iter().map(|r| r.style.size));
+        }
+    });
+    assert_eq!(shown, [22.0]);
+    let tile_styles = |doc: &Document| {
+        let mut styles = vec![];
+        for art in &doc.patterns[0].art {
+            art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    styles.extend(t.runs.iter().map(|r| (r.style.size, r.style.font_family.clone())));
+                }
+            });
+        }
+        styles
+    };
+    let styles = tile_styles(&opened.doc);
+    assert_eq!(styles, tile_styles(&default.doc));
+    assert_eq!(styles.iter().map(|(size, _)| *size).collect::<Vec<_>>(), [12.0, 18.0]);
+}
+
+/// A `<use>` of another file's `<symbol>` becomes an instance of a symbol with that symbol's name.
+#[test]
+fn a_symbol_of_another_file_keeps_its_name() {
+    let other = svg(r##"<symbol id="leaf" overflow="visible"><rect width="20" height="20" fill="#ff0000"/></symbol>"##);
+    let opened = open(&svg(r##"<use href="other.svg#leaf"/><use href="other.svg#leaf" x="50"/>"##), &[("other.svg", other)]);
+    let names: Vec<&str> = opened.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["leaf"]);
+    let mut instances = 0;
+    opened.doc.walk(|n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!((instances, opened.asked), (2, vec!["art/other.svg".to_string()]));
+}
+
+/// A placed symbol brings in its linked art, and an unused symbol leaves its file unread.
+#[test]
+fn only_the_placed_symbol_reads_linked_art() {
+    let text = svg(r##"<defs><symbol id="unused"><use href="unused.svg#r"/></symbol>
+        <symbol id="badge" overflow="visible"><use href="badge.svg#r"/></symbol></defs><use href="#badge"/>"##);
+    let rect = svg(r##"<rect id="r" width="9" height="9" fill="#0000ff"/>"##);
+    let opened = open(&text, &[("unused.svg", rect.clone()), ("badge.svg", rect)]);
+    assert_eq!(opened.asked, ["art/badge.svg"]);
+    assert_eq!(opened.doc.symbols.len(), 1);
+    let badge = &opened.doc.symbols[0];
+    assert_eq!(badge.name, "badge");
+    let mut fills = vec![];
+    badge.art.walk(&mut |n| {
+        if n.path_data().is_some() {
+            fills.push(n.appearance.fill_paint());
+        }
+    });
+    assert_eq!(fills, [rgb(0, 0, 255)]);
+}
+
+/// The links of a linked file are found in its own folder, and a file that several of them lead to is read
+/// once.
+#[test]
+fn links_in_a_linked_file_start_in_its_folder() {
+    let sheet = svg(r##"<g id="a"><image href="100%25%20dot.png" width="9" height="9"/><use href="more.svg#b"/><use href="./more.svg#c"/></g>"##);
+    let more = svg(r#"<rect id="b" width="9" height="9"/><rect id="c" width="5" height="5"/>"#);
+    let opened = open(&svg(r##"<use href="img/sheet.svg#a"/>"##), &[("sheet.svg", sheet), ("more.svg", more)]);
+    assert_eq!(opened.asked, ["img/sheet.svg", "img/more.svg", "img/100% dot.png"]);
+    assert_eq!(paints(&opened.doc).len(), 2, "{:?}", opened.warnings);
+}
+
+/// A copied group skips unused definitions and draws the shape it references from its defs once.
+#[test]
+fn a_copied_group_only_takes_definitions_it_references() {
+    let sheet = svg(r##"<g id="group">
+        <defs><rect id="dot" width="9" height="9"/><use href="unused-defs.svg#a"/></defs>
+        <symbol id="unused"><use href="unused-symbol.svg#a"/></symbol>
+        <pattern id="tile" width="1" height="1"><use href="unused-pattern.svg#a"/></pattern>
+        <use href="#dot" x="20"/>
+        </g>"##);
+    let opened = open(&svg(r##"<use href="sheet.svg#group"/>"##), &[("sheet.svg", sheet)]);
+    assert_eq!(opened.asked, ["art/sheet.svg"]);
+    assert_eq!(paints(&opened.doc).len(), 1);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+}
+
+/// Links to elements a use cannot show count as left out while a link to a shape still draws.
+#[test]
+fn linked_elements_that_a_use_cannot_show_are_left_out() {
+    let sheet = svg(r#"<title id="title">Sheet</title><linearGradient id="gradient"/><clipPath id="clip"/>
+        <defs id="defs"/><rect id="shape" width="9" height="9"/>"#);
+    let files = [("sheet.svg", sheet)];
+    for id in ["title", "gradient", "clip", "defs"] {
+        let body = format!(r##"<use href="sheet.svg#{id}"/><use href="sheet.svg#shape"/>"##);
+        let opened = open(&svg(&body), &files);
+        assert_eq!(paints(&opened.doc).len(), 1, "{id}");
+        assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{id}");
+    }
+}
+
+/// Files whose art leads back to itself show it once.
+#[test]
+fn a_circle_across_files_stops_where_it_leads_back() {
+    let linking = |other: &str| svg(&format!(r##"<g id="a"><rect width="9" height="9"/><use href="{other}#a" x="10"/></g>"##));
+    let files = [("one.svg", linking("two.svg")), ("two.svg", linking("one.svg")), ("self.svg", linking("self.svg")), ("local.svg", linking(""))];
+    for (file, shapes) in [("one.svg", 2), ("self.svg", 1), ("local.svg", 1)] {
+        let opened = open(&svg(&format!(r##"<use href="{file}#a"/><rect width="5" height="5"/>"##)), &files);
+        assert_eq!(paints(&opened.doc).len(), shapes + 1, "{file}");
+        assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{file}");
+        assert_eq!(opened.asked.len(), shapes, "{file}: each file is read once");
+    }
+}
+
+#[test]
+fn a_circle_across_files_can_close_through_a_group() {
+    let one = svg(r##"<g id="group"><rect width="5" height="5"/><use id="first" href="two.svg#second"/></g>"##);
+    let two = svg(r##"<g id="second"><rect width="9" height="9"/><use href="one.svg#group" x="10"/></g>"##);
+    let opened = open(&svg(r##"<use href="one.svg#first"/>"##), &[("one.svg", one), ("two.svg", two)]);
+    assert_eq!(paints(&opened.doc).len(), 1);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// A link of an SVG to its own file is one to its own art, which is left out where it leads back to art
+/// around the `<use>`. Element names may have a namespace prefix.
+#[test]
+fn a_link_to_the_file_itself_shows_the_art_in_it() {
+    let text = svg(r##"<style>rect{fill:#ff0000}</style><g id="a"><rect id="r" width="9" height="9"/><use href="own.svg#a" x="20"/></g>
+        <use href="own.svg#r" x="40"/><use href="prefixed.svg#r" x="60"/>"##);
+    let prefixed = r##"<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect id="r" width="9" height="9" fill="#0000ff"/></s:svg>"##;
+    let opened = open(&text, &[("own.svg", text.clone()), ("prefixed.svg", prefixed.to_string())]);
+    let red = (rgb(255, 0, 0), Paint::None);
+    assert_eq!(paints(&opened.doc), [red.clone(), red, (rgb(0, 0, 255), Paint::None)]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// Of two matching files, the first resolves locally and the second supplies its own copy.
+#[test]
+fn the_first_matching_file_stays_local() {
+    let text = svg(r##"<defs><g id="a"><use href="leaf.svg#r"/></g><rect id="r" width="9" height="9" fill="#0000ff"/></defs>
+        <use href="own.svg#a"/><use href="duplicate.svg#r" x="20"/>"##);
+    let leaf = svg(r##"<rect id="r" width="9" height="9" fill="#ff0000"/>"##);
+    let opened = open(&text, &[("own.svg", text.clone()), ("duplicate.svg", text.clone()), ("leaf.svg", leaf)]);
+    assert_eq!(paints(&opened.doc), [(rgb(255, 0, 0), Paint::None), (rgb(0, 0, 255), Paint::None)]);
+    assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+}
+
+/// Links are followed through four files. The `<use>` that leads to a fifth is left out, unless a shorter
+/// way leads to the same art.
+#[test]
+fn links_through_more_than_four_files_are_left_out() {
+    let names = ["1.svg", "2.svg", "3.svg", "4.svg", "5.svg", "6.svg"];
+    let files: Vec<(&str, String)> = names
+        .windows(2)
+        .map(|pair| (pair[0], svg(&format!(r##"<g id="a"><rect width="9" height="9"/><use href="{}#a" x="10"/></g>"##, pair[1]))))
+        .collect();
+    let opened = open(&svg(r##"<use href="1.svg#a"/>"##), &files);
+    assert_eq!(opened.asked, ["art/1.svg", "art/2.svg", "art/3.svg", "art/4.svg"]);
+    assert_eq!(paints(&opened.doc).len(), 4);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+    // The fifth file's own link is to a sixth that isn't there.
+    let opened = open(&svg(r##"<use href="1.svg#a"/><use href="5.svg#a"/>"##), &files);
+    assert_eq!(paints(&opened.doc).len(), 6);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// A `<use>` whose art can't be read is left out with a warning, and the rest of the SVG opens.
+#[test]
+fn art_that_cannot_be_read_is_left_out_with_a_warning() {
+    let ring = r##"<pattern id="p" width="4" height="4"><rect width="2" height="2" fill="url(#q)"/></pattern>
+        <pattern id="q" width="4" height="4"><rect width="2" height="2" fill="url(#p)"/></pattern>
+        <rect id="a" width="9" height="9" fill="url(#p)"/>"##;
+    let good = svg(r#"<rect id="a" width="9" height="9"/>"#);
+    let files = [("good.svg", good), ("ring.svg", svg(ring)), ("broken.svg", "<svg><g id='a'></svg>".into())];
+    let cases = [
+        ("missing.svg#a", 1),
+        ("good.svg#b", 1),
+        ("good.svg", 0),
+        ("good.svg#", 0),
+        ("broken.svg#a", 1),
+        ("ring.svg#a", 1),
+        ("https://example.com/good.svg#a", 0),
+        ("data:image/svg+xml,good.svg#a", 0),
+    ];
+    for (link, asked) in cases {
+        let opened = open(&svg(&format!(r##"<use href="{link}"/><rect width="5" height="5"/>"##)), &files);
+        assert_eq!(paints(&opened.doc).len(), 1, "{link}");
+        assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{link}");
+        assert_eq!(opened.asked.len(), asked, "{link}");
+    }
+}
+
+/// Art that would make the SVG expand past the limits is left out, and so are the files past the limit on
+/// how many are read.
+#[test]
+fn linked_art_counts_toward_the_import_limits() {
+    let large = svg(&format!(r#"<g id="a">{}</g>"#, r#"<rect width="9" height="9"/>"#.repeat(2_000)));
+    let uses = r##"<use href="large.svg#a"/>"##;
+    let own = r#"<rect width="5" height="5"/>"#;
+    let opened = open(&svg(&format!("{uses}{own}")), &[("large.svg", large.clone())]);
+    assert_eq!((paints(&opened.doc).len(), opened.warnings), (2_001, vec![]));
+    let opened = open(&svg(&format!("{}{own}", uses.repeat(600))), &[("large.svg", large)]);
+    assert_eq!(paints(&opened.doc).len(), 1);
+    assert_eq!(left_out(&opened.warnings), ["600 use elements were left out: the art they link to in another file wasn't read"]);
+    assert_eq!(opened.asked, ["art/large.svg"]);
+
+    let many: String = (0..MAX_NESTED_SVG_READS + 10).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
+    let opened = open(&svg(&format!("{many}{own}")), &[]);
+    assert_eq!((opened.asked.len(), paints(&opened.doc).len()), (MAX_NESTED_SVG_READS, 1));
+}
+
+/// The drawing and its dependencies read their files while unused definitions leave theirs unread.
+#[test]
+fn only_shown_uses_read_files() {
+    let unused: String = (0..MAX_NESTED_SVG_READS).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
+    let text = svg(&format!(
+        r##"<defs>{unused}<g id="shown"><use href="sheet.svg#a"/></g></defs><use href="direct.svg#a"/><use href="#shown"/>"##
+    ));
+    let rect = svg(r#"<rect id="a" width="9" height="9"/>"#);
+    let sheet = svg(r##"<use id="a" href="nested.svg#a"/>"##);
+    let opened = open(&text, &[("direct.svg", rect.clone()), ("sheet.svg", sheet), ("nested.svg", rect)]);
+    assert_eq!(opened.asked, ["art/sheet.svg", "art/direct.svg", "art/nested.svg"]);
+    assert_eq!(paints(&opened.doc).len(), 2);
+    assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+}
+
+/// Aliases of one SVG resolve its relative links from each alias's folder.
+#[cfg(unix)]
+#[test]
+fn file_aliases_in_different_folders_resolve_their_own_links() {
+    let dir = vectorcraft_testkit::temp_dir("svg-linked-use-alias-folders");
+    let file = dir.join("shared.svg");
+    std::fs::write(&file, "").unwrap();
+    for folder in ["one", "two"] {
+        let folder = dir.join(folder);
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&file, folder.join("sheet.svg")).unwrap();
+    }
+    let text = svg(r##"<use href="one/sheet.svg#a"/><use href="two/sheet.svg#a" x="20"/>"##);
+    let files = [
+        ("sheet.svg", svg(r##"<use id="a" href="more.svg#b"/>"##)),
+        ("one/more.svg", svg(r##"<rect id="b" width="9" height="9" fill="#ff0000"/>"##)),
+        ("two/more.svg", svg(r##"<rect id="b" width="9" height="9" fill="#0000ff"/>"##)),
+    ];
+    let opened = open_in(dir.to_str().unwrap(), &text, &files);
+    assert_eq!(paints(&opened.doc), [(rgb(255, 0, 0), Paint::None), (rgb(0, 0, 255), Paint::None)]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+}
+
+/// An alias in the same folder shares its file's read at the read limit.
+#[cfg(unix)]
+#[test]
+fn a_file_alias_reuses_a_read_at_the_limit() {
+    let dir = vectorcraft_testkit::temp_dir("svg-linked-use-alias");
+    let file = dir.join("first.svg");
+    let alias = dir.join("alias.svg");
+    std::fs::write(&file, "").unwrap();
+    std::os::unix::fs::symlink(&file, &alias).unwrap();
+    let missing: String = (1..MAX_NESTED_SVG_READS).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
+    let text = svg(&format!(r##"<use href="first.svg#a"/>{missing}<use href="alias.svg#a" x="20"/>"##));
+    let opened = open_in(dir.to_str().unwrap(), &text, &[("first.svg", svg(r#"<rect id="a" width="9" height="9"/>"#))]);
+    assert_eq!(opened.asked.len(), MAX_NESTED_SVG_READS);
+    assert_eq!(paints(&opened.doc).len(), 2);
+}

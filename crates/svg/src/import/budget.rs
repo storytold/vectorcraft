@@ -210,8 +210,13 @@ pub(super) fn is_part(n: &XNode) -> bool {
 
 /// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
 pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    link_attribute(n).map(|a| a.value())
+}
+
+/// The attribute with the link of `n` ([`link_of`]).
+pub(super) fn link_attribute<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
-    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+    given(None).or_else(|| given(Some(XLINK_NS)))
 }
 
 /// The id `<use>` `u` refers to, as usvg reads it.

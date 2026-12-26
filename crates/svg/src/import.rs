@@ -63,6 +63,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod linked_uses;
 mod nesting;
 mod scan;
 mod server_transform;
@@ -228,8 +229,27 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
-/// object named after it), by element id, and the placeholders of the linked images not read.
+/// object named after it), by element id, and the placeholders of the linked images not read. The
+/// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]).
 pub(crate) fn import_finding(
+    svg: &str,
+    opts: &ImportOptions,
+    max_nodes: usize,
+    wanted: &HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
+    if let Some((joined, before)) = linked_uses::joined(svg, opts)
+        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
+    {
+        return Ok(imported);
+    }
+    import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
+}
+
+/// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
+/// reading those found.
+fn import_after(
+    before: linked_uses::Before,
     svg: &str,
     opts: &ImportOptions,
     max_nodes: usize,
@@ -243,7 +263,10 @@ pub(crate) fn import_finding(
     // which keeps the declarations of each element it reads; measured again below on the text usvg
     // reads when that differs.
     let mut texts = Texts::default();
-    let Source { svg, scan, xml, spent, mut warnings, unread, written } = Source::read(svg, &mut texts)?;
+    let Source { svg, scan, xml, spent, mut warnings, mut unread, written } = Source::read(svg, &mut texts)?;
+    let found_before: Vec<String> = before.warnings.into_iter().filter(|w| !warnings.contains(w)).collect();
+    warnings.extend(found_before);
+    unread.extend(&before.unread);
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -252,10 +275,10 @@ pub(crate) fn import_finding(
     let original = written.as_ref().unwrap_or(&xml);
     let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
     let moves = budget::moves(original);
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, before.read, intact)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
-    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml)).or(before.foreign);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {

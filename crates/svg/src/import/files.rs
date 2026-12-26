@@ -222,6 +222,20 @@ struct SvgFile {
     sources: HashMap<String, Source>,
 }
 
+/// What was read of the files `<use>` elements link to ([`linked_uses`](super::linked_uses)), which
+/// counts toward the limits on linked files.
+#[derive(Default)]
+pub(in crate::import) struct Spent {
+    /// How many files were asked for.
+    pub files: usize,
+    /// The bytes of the files and of what was made of them.
+    pub text: u64,
+    /// The bytes SVGZ files unpacked to.
+    pub unpacked: AtomicU64,
+    /// The links of the images in the art of those files, read as those of linked SVG files are.
+    pub images: HashSet<String>,
+}
+
 /// The state of [`Files::read`] across the SVG files it reads the links of.
 struct Reading<'a, 'w> {
     opts: &'a ImportOptions<'a>,
@@ -244,6 +258,8 @@ struct Reading<'a, 'w> {
     /// SVG links to aren't counted.
     svg_reads: usize,
     svg_text: u64,
+    /// The links of the imported SVG that count as those of a linked SVG file ([`Spent::images`]).
+    copied: HashSet<String>,
     /// What the linked SVG files measured for their links make, all together ([`budget`]); of one
     /// past what is left, the selector tests it made.
     measured: budget::Cost,
@@ -283,14 +299,14 @@ fn file_href<'a>(n: roxmltree::Node<'a, '_>) -> Option<&'a str> {
 /// Is href `h` a data URL, whole or not? The scheme is read in any case, after any white space and
 /// control characters, and without the tabs and line breaks in it, which URLs ignore
 /// (<https://url.spec.whatwg.org/#url-parsing>).
-fn is_data(h: &str) -> bool {
+pub(super) fn is_data(h: &str) -> bool {
     let h = h.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
     !matches!(data_url::DataUrl::process(h), Err(data_url::DataUrlError::NotADataUrl))
 }
 
 /// The identity of an SVG file: its path with links and `..` resolved, or the path as given when
 /// that can't be found.
-fn identity(file: &str) -> Arc<str> {
+pub(super) fn identity(file: &str) -> Arc<str> {
     std::fs::canonicalize(file).map_or_else(|_| Arc::from(file), |p| Arc::from(p.to_string_lossy().as_ref()))
 }
 
@@ -335,7 +351,7 @@ pub(crate) fn percent_decoded(s: &str) -> String {
 /// written (decoded) when the folder does not change the path it resolves to, and the path found
 /// when it does (a relative path, or on Windows a path rooted without a drive); the link of a
 /// `file:` URL keeps the path it names.
-fn target(h: &str, folder: Option<&str>) -> (String, Option<String>) {
+pub(super) fn target(h: &str, folder: Option<&str>) -> (String, Option<String>) {
     let h = h.trim();
     // `craft_docpath` decodes a `file:` URL itself; any other href is decoded here, once.
     let file_url = h.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
@@ -367,9 +383,17 @@ fn key(bytes: &Arc<Vec<u8>>) -> usize {
 impl Files {
     /// Read the files the `<image>` elements of `xml` (the text `svg`) link to. Placeholders
     /// stretch to the image's box (`preserveAspectRatio="none"`), which the file fills once
-    /// relinked. The data URLs of its images are changed to keys ([`Files::take_data_urls`]).
-    pub(in crate::import) fn read(svg: &str, xml: &roxmltree::Document, opts: &ImportOptions, edits: &mut Edits, warnings: &mut Vec<String>) -> Self {
-        let mut files = Files::default();
+    /// relinked. The data URLs of its images are changed to keys ([`Files::take_data_urls`]). `before`
+    /// is what was read of linked files already.
+    pub(in crate::import) fn read(
+        svg: &str,
+        xml: &roxmltree::Document,
+        opts: &ImportOptions,
+        before: Spent,
+        edits: &mut Edits,
+        warnings: &mut Vec<String>,
+    ) -> Self {
+        let mut files = Files { unpacked: before.unpacked, ..Files::default() };
         let mut reading = Reading {
             opts,
             warnings,
@@ -377,8 +401,9 @@ impl Files {
             by_file: HashMap::new(),
             active: vec![],
             placed: false,
-            svg_reads: 0,
-            svg_text: 0,
+            svg_reads: before.files,
+            svg_text: before.text,
+            copied: before.images,
             measured: budget::Cost::default(),
         };
         files.sources = files.links_of(svg, xml, opts.folder, None, edits, &mut reading);
@@ -451,7 +476,8 @@ impl Files {
                     Some(outcome) => Some(outcome),
                     None => {
                         let around = std::mem::replace(&mut reading.placed, false);
-                        let outcome = self.file(file.as_deref(), xml, &mut inside, reading);
+                        let nested = nested || reading.copied.contains(h);
+                        let outcome = self.file(file.as_deref(), nested, xml, &mut inside, reading);
                         // Kept unless what it shows depends on where it is.
                         let placed = reading.placed;
                         reading.placed |= around;
@@ -475,7 +501,10 @@ impl Files {
                         self.too_much_svg_read.store(true, Ordering::Relaxed);
                         continue;
                     }
-                    (None, None) => continue,
+                    (None, None) => {
+                        self.too_much_linked.store(true, Ordering::Relaxed);
+                        continue;
+                    }
                     (Some(outcome), _) => outcome.source,
                 };
                 let source = source.or_else(|why| {
@@ -501,10 +530,17 @@ impl Files {
     /// a linked SVG file each file read counts toward [`MAX_NESTED_SVG_TEXT`] before it is looked
     /// at, and once the files read for links pass [`MAX_NESTED_SVG_READS`] or
     /// [`MAX_NESTED_SVG_TEXT`] no file is read there; a raster whose read passes them is left out
-    /// undecoded. Every file the imported SVG links to is read.
-    fn file(&mut self, file: Option<&str>, xml: &roxmltree::Document, inside: &mut Option<usize>, reading: &mut Reading<'_, '_>) -> Option<Outcome> {
+    /// undecoded. Every file the imported SVG links to is read. `nested`: the link is in a linked SVG
+    /// file, or in art copied from one.
+    fn file(
+        &mut self,
+        file: Option<&str>,
+        nested: bool,
+        xml: &roxmltree::Document,
+        inside: &mut Option<usize>,
+        reading: &mut Reading<'_, '_>,
+    ) -> Option<Outcome> {
         let (Some(file), Some(read)) = (file, reading.opts.read) else { return Some(Outcome::not_read("not found")) };
-        let nested = !reading.active.is_empty();
         if nested && reading.spent() {
             return None;
         }
@@ -773,8 +809,8 @@ impl Files {
     fn outside_note(&self) -> Option<String> {
         match self.outside.lock().map_or(0, |uses| uses.values().sum::<usize>()) {
             0 => None,
-            1 => Some("1 use element was left out: only links to art in the same SVG (href=\"#id\") are read".into()),
-            n => Some(format!("{n} use elements were left out: only links to art in the same SVG (href=\"#id\") are read")),
+            1 => Some("1 use element was left out: the art it links to in another file wasn't read".into()),
+            n => Some(format!("{n} use elements were left out: the art they link to in another file wasn't read")),
         }
     }
 
@@ -1743,6 +1779,7 @@ mod tests {
             placed: false,
             svg_reads: reads,
             svg_text: text,
+            copied: HashSet::new(),
             measured: budget::Cost::default(),
         };
         let mut files = Files::default();
@@ -1933,7 +1970,7 @@ mod tests {
     fn read_keyed(svg: &str, spent: u64) -> (Files, Vec<Arc<Vec<u8>>>) {
         let xml = super::super::parse(svg).unwrap();
         let mut edits = Edits::default();
-        let files = Files::read(svg, &xml, &ImportOptions::default(), &mut edits, &mut vec![]);
+        let files = Files::read(svg, &xml, &ImportOptions::default(), Spent::default(), &mut edits, &mut vec![]);
         files.data_bytes.store(spent, Ordering::Relaxed);
         let text = edits.apply(svg).into_owned();
         let tree = {

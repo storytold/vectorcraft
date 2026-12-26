@@ -1144,9 +1144,11 @@ impl Importer {
         children.extend(content);
         let art = self.named("", NodeKind::Group { children, clip: true });
         let Some(art) = art else { return Paint::None };
-        let base = if pt.id().is_empty() { "Pattern" } else { pt.id() };
+        // A pattern of another file is under an id made up for it, with its own as its label.
+        let id = if made_up(pt.id()) { self.name_of(pt.id()) } else { pt.id() };
+        let base = if id.is_empty() || made_up(id) { "Pattern" } else { id }.to_string();
         let doc = &self.doc;
-        let name = unique_name(base, &mut self.pattern_suffixes, |n| doc.pattern(n).is_some());
+        let name = unique_name(&base, &mut self.pattern_suffixes, |n| doc.pattern(n).is_some());
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);

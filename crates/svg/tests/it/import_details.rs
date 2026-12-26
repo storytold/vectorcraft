@@ -1489,8 +1489,8 @@ fn images_that_are_read_or_not_shown_give_no_warning_that_they_are_left_out() {
 /// in the same SVG and those in art that isn't imported give none.
 #[test]
 fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
-    let one = "1 use element was left out: only links to art in the same SVG (href=\"#id\") are read";
-    let two = "2 use elements were left out: only links to art in the same SVG (href=\"#id\") are read";
+    let one = "1 use element was left out: the art it links to in another file wasn't read";
+    let two = "2 use elements were left out: the art they link to in another file wasn't read";
     let outside = r##"<use href="other.svg#a"/><use xlink:href="other.svg"/>"##;
     let embedded = image_of("image/svg+xml", &svg(r##"<use href="other.svg#a"/>"##));
     let hidden = r##"<g display="none"><use href="other.svg#a"/></g>"##;
@@ -1572,7 +1572,7 @@ fn use_elements_linking_to_other_files_count_in_resources_and_entities() {
     let cases = [("resources", svg(&resources), 3), ("entities", entity, 2), ("context fill", svg(&context_fill), 2), ("symbol", svg(&symbol), 2)];
     for (what, text, count) in cases {
         let (_, w) = import_with_report(&text).unwrap();
-        let expected = format!("{count} use elements were left out: only links to art in the same SVG (href=\"#id\") are read");
+        let expected = format!("{count} use elements were left out: the art they link to in another file wasn't read");
         assert_eq!(left_out(&w), [expected], "{what}");
     }
 }
