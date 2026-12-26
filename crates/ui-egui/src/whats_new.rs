@@ -128,9 +128,13 @@ pub(crate) fn command_state(app: &VectorcraftApp) -> Option<CommandState> {
 }
 
 /// What the command's state depends on, for the menus: the number of unread entries and whether they put a dot on the
-/// bell.
+/// bell. `None` until the window's first pass has ended: [`command_state`] has no dot before then, so the state is read
+/// again after it.
 pub(crate) fn state_key(app: &VectorcraftApp) -> Option<(usize, bool)> {
     let ((_, list), ctx) = (app.whats_new.listed.as_ref()?, app.ui_ctx.as_ref()?);
+    if ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT) == 0 {
+        return None;
+    }
     Some((list.unread(ctx), craft::ui::patterns::whats_new::dot_enabled(ctx)))
 }
 

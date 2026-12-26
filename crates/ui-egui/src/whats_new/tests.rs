@@ -125,6 +125,16 @@ fn a_first_start_has_nothing_unread_and_a_later_one_has_the_new_entries() {
     assert_eq!(unread(false), Some(FEATURES.len()));
 }
 
+/// The menus read the command's state again when its key changes. The state has no dot in the window's first pass, so the
+/// key of that pass is not the one of the entries.
+#[test]
+fn the_first_pass_has_no_key_for_the_entries() {
+    let mut app = app();
+    app.ui_ctx = Some(egui::Context::default());
+    assert!(!listed(&mut app).is_empty());
+    assert_eq!(state_key(&app), None);
+}
+
 #[test]
 fn only_an_interface_never_saved_is_a_first_start() {
     let first = UiState::default();
