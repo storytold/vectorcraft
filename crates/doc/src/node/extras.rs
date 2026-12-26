@@ -164,6 +164,8 @@ pub struct NodeExtras {
     pub series_index: Option<u32>,
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
+    /// A generated Filled Lines band (`Some(true)`) or another path in its series (`Some(false)`).
+    pub filled_line: Option<bool>,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
@@ -402,6 +404,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     graph: None,
     series_index: None,
     graph_design_art: false,
+    filled_line: None,
     type_outlines: false,
     inline_art: false,
     converted_type: false,

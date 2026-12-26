@@ -15,8 +15,8 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use super::super::super::appearance::{count_changed, series_children_in_paint_order, without_design_art};
 use super::super::super::edit::{outermost, refuse_symbol_part, roots_of};
 use super::super::super::graph::{
-    RowWrites, capture_line_row_writes, capture_series_opacity, capture_series_overprint, capture_series_top_paints, graph_line, is_series_group,
-    kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_banded_series,
+    RowWrites, SeriesBands, SeriesCounts, capture_line_row_writes, capture_series_opacity, capture_series_overprint, capture_series_top_paints,
+    graph_line, in_graph, kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_bands,
 };
 use super::super::super::overprint::edit_counted;
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
@@ -305,7 +305,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Fold Line",
             ["Object", "Plug-ins", "Packaging Tools"],
             None,
-            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; a series that draws Filled Lines bands keeps no stroke, and giving its marks a role returns their IDs in notKept and a warning that the role is lost when the graph is drawn again. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed (the number of target nodes changed), storedChanged (whether stored graph strokes change), skipped, notKept?, warning?}",
+            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; it keeps no stroke for its Filled Lines bands and its drop shadows, and giving them a role returns their IDs in notKept and a warning that the role is lost when the graph is drawn again. The markers and legend swatch beside Filled Lines bands keep theirs, which becomes the stroke of the series' line when Filled Lines is turned off. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed (the number of target nodes changed), storedChanged (whether stored graph strokes change), skipped, notKept?, warning?}",
             has_selection,
             set_role
         ),
@@ -314,7 +314,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fold Lines",
             [],
             None,
-            "{ids?: [id…] (default: the selection)} the fold line roles → {roles: [{role: cut|crease|partialCut|perforation, name, swatch (the swatch that carries it), exists (the document has the swatch), count}], scope: ids|selection|document, selected (objects given or selected), foldLines, foldAngle, ownAngles, storedAngles}; count is how many of the paths, compound paths and live shapes among the objects (through groups, locked and hidden members included, each object once) have the role, or among every object of the document while nothing is selected and ids is left out. foldLines is how many of the Crease, Partial Cut and Perforation lines among them addon.packaging.setFoldAngle can change (those not locked or hidden; none while nothing is selected and ids is left out, or while the selection holds only a layer and objects in it), foldAngle the angle in degrees they all fold at (their own or their role's), null when they fold at different angles or there are none, ownAngles how many of them have an angle of their own, and storedAngles how many hold stored angle text, an angle or not, which setFoldAngle's reset: true removes",
+            "{ids?: [id…] (default: the selection)} the fold line roles → {roles: [{role: cut|crease|partialCut|perforation, name, swatch (the swatch that carries it), exists (the document has the swatch), count}], scope: ids|selection|document, selected (objects given or selected), foldLines, foldAngle, ownAngles, storedAngles}; count is how many of the paths, compound paths and live shapes among the objects (through groups, locked and hidden members included, each object once) have the role, or among every object of the document while nothing is selected and ids is left out. foldLines is how many of the Crease, Partial Cut and Perforation lines among them addon.packaging.setFoldAngle can change (those not locked or hidden; none while nothing is selected and ids is left out, or while the selection holds only a layer and objects in it), foldAngle the angle in degrees they all fold at (their own or their role's), null when they fold at different angles or there are none, ownAngles how many of them have an angle of their own, and storedAngles how many hold angle text or have a fold angle their graph stores for their series or line kind, both cleared by setFoldAngle with reset: true",
             has_doc,
             roles
         ),
@@ -399,11 +399,12 @@ fn give_role(
     id: NodeId,
     paint: Option<&Paint>,
     overprint: bool,
-    bands: &mut HashMap<(NodeId, usize), bool>,
+    bands: &mut SeriesBands,
+    counts: &mut SeriesCounts,
 ) -> Option<usize> {
     let had = table.role_of(d.node(id)?);
     if paint.is_none() && had.is_none() {
-        let kept_role = match kept_graph_stroke(d, id, bands) {
+        let kept_role = match kept_graph_stroke(d, id, bands, counts) {
             Some(Paint::Solid { swatch: Some(name), .. }) => table.role_of_swatch(name),
             _ => None,
         };
@@ -446,8 +447,8 @@ fn give_role(
 /// Stores on their graphs the stroke paint and overprint that a role edit (from `before` to `d`) wrote to the series marks
 /// and graph lines of `written` (each with its topmost shown stroke row), so that they are there when a graph is drawn
 /// again. They are stored too when a mark or line already showed them. Giving a role preserves the line kind's finite
-/// positive weight or replaces a missing or zero weight in kept rows with the line's own weight. A series that draws Filled Lines bands
-/// stores no stroke paint, so the overprint it stores stays as it is. Returns whether what a graph stores changed.
+/// positive weight or replaces a missing or zero weight in kept rows with the line's own weight. `marks` leaves out Filled
+/// Lines bands, whose stroke a graph does not store ([`without_bands`]). Returns whether what a graph stores changed.
 fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize)], mut marks: Vec<NodeId>, gives: bool) -> bool {
     let mut graphs = HashSet::new();
     for id in marks.iter().copied().chain(written.iter().filter_map(|(id, _)| graph_line(d, *id).map(|(graph, _)| graph))) {
@@ -517,25 +518,10 @@ fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize
     })
 }
 
-fn excluded_marks<T: Eq + std::hash::Hash>(marks: Vec<T>, kept: Vec<T>) -> Vec<T> {
-    let kept: HashSet<T> = kept.into_iter().collect();
-    marks.into_iter().filter(|id| !kept.contains(id)).collect()
-}
-
-/// Whether a series' last mark is its legend swatch and draws the role stroke again.
-fn swatch_keeps_role(d: &Document, id: NodeId, table: &RoleTable) -> bool {
-    let Some(group) = d.parent_of(id).and_then(|id| d.node(id)) else { return false };
-    let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
-    let Some(g) = d.parent_of(group.id).and_then(|id| d.node(id)).and_then(|n| n.extras().graph.as_deref()) else { return false };
-    if group.children().and_then(|children| children.last()).is_none_or(|n| n.id != id) {
-        return false;
-    }
-    let nser = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    super::super::super::graph::has_swatch(g, nser, index)
-        && g.series_paints.get(index).and_then(|p| p.stroke.as_ref()).is_some_and(|paint| {
-            matches!(paint, Paint::Solid { swatch: Some(name), .. } if table.role_of_swatch(name).is_some())
-                && d.node(id).and_then(|n| n.appearance.stroke()).is_some_and(|stroke| &stroke.paint == paint)
-        })
+/// Whether object `id` loses its stroke when a graph around it is drawn again: the graph keeps another stroke, or none,
+/// for it ([`kept_graph_stroke`]). An object outside a graph keeps its own.
+fn loses_stroke(d: &Document, id: NodeId, bands: &mut SeriesBands, counts: &mut SeriesCounts) -> bool {
+    in_graph(d, id) && kept_graph_stroke(d, id, bands, counts) != d.node(id).and_then(|n| n.appearance.stroke()).map(|stroke| &stroke.paint)
 }
 
 fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
@@ -562,24 +548,25 @@ fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
         // A role swatch made again (its strokes may still name it) is a change of its own.
         let made = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned()) != swatches;
         let table = RoleTable::of(d);
-        let mut bands = HashMap::new();
+        let mut bands = SeriesBands::new();
+        let mut counts = SeriesCounts::default();
         let written: Vec<(NodeId, usize)> =
-            ids.iter().filter_map(|id| Some((*id, give_role(d, &table, *id, paint.as_ref(), overprint, &mut bands)?))).collect();
+            ids.iter().filter_map(|id| Some((*id, give_role(d, &table, *id, paint.as_ref(), overprint, &mut bands, &mut counts)?))).collect();
         let mut marks = series_children_in_paint_order(d, &written.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        marks.retain(|id| d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|group| is_series_group(d, group)));
-        let kept = without_banded_series(d, marks.clone());
-        if role.is_some() {
-            not_kept = excluded_marks(marks, kept.clone()).into_iter().filter(|id| !swatch_keeps_role(d, *id, &table)).map(|id| id.0).collect();
-        }
+        marks.retain(|id| d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|group| counts.is_group(d, group)));
+        let marks = without_bands(d, marks, &mut bands, &mut counts);
         changed = count_changed(d, &before, &ids);
-        stored_changed = keep_on_graphs(&before, d, &written, kept, role.is_some());
+        stored_changed = keep_on_graphs(&before, d, &written, marks, role.is_some());
+        if role.is_some() {
+            not_kept = written.iter().filter(|(id, _)| loses_stroke(d, *id, &mut bands, &mut counts)).map(|(id, _)| id.0).collect();
+        }
         Ok(changed + usize::from(made) + usize::from(stored_changed))
     })?;
     let mut result =
         json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed, "storedChanged": stored_changed, "skipped": skipped });
     if !not_kept.is_empty() {
         result["notKept"] = json!(not_kept);
-        result["warning"] = json!("Filled Lines bands lose their fold line role when the graph is drawn again");
+        result["warning"] = json!("Filled Lines bands and drop shadows lose their fold line role when the graph is drawn again");
     }
     Ok(result)
 }
@@ -607,13 +594,14 @@ fn roles(s: &mut Session, p: &Value) -> Result<Value> {
     let mut counts = [0usize; 4];
     let editable = d.editable();
     let mut angles = super::angle::FoldAngles::default();
+    let mut series_counts = SeriesCounts::default();
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         let Some(r) = table.role_of(n) else { continue };
         if let Some(c) = counts.get_mut(r.index()) {
             *c += 1;
         }
-        if left == 0 && angles_of_all && super::angle::folds(r) && editable(n.id) {
-            angles.add(n, r);
+        if left == 0 && angles_of_all && super::angle::folds(r) && editable(n.id) && super::angle::takes_edit(d, n, false, &mut series_counts) {
+            angles.add(d, n, r, &mut series_counts);
         }
     }
     if !whole && left > 0 {
@@ -754,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn filled_lines_warning_excludes_a_legend_swatch_that_keeps_the_role() {
+    fn filled_lines_warning_lists_only_the_marks_that_lose_the_role() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
         let csv = ",A\nOne,3\nTwo,5";
@@ -767,18 +755,15 @@ mod tests {
             group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>()
         };
         let ids = marks(&s.doc().unwrap().doc);
-        assert!(ids.len() >= 2);
-        let swatch = *ids.last().unwrap();
+        assert_eq!(ids.len(), 4, "a band, two markers and the legend swatch");
         let result = s.execute(SET_ROLE, &json!({"role": "cut", "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
-        let excluded = result["notKept"].as_array().unwrap();
-        assert!(!excluded.is_empty());
-        assert!(!excluded.contains(&json!(swatch.0)));
+        assert_eq!(result["notKept"], json!([ids[0].0]), "the markers that already had the role keep it");
         assert!(result["warning"].is_string());
         s.execute("graph.setData", &json!({"id": graph.0, "csv": csv})).unwrap();
         let d = &s.doc().unwrap().doc;
-        let drawn = marks(d);
-        assert_eq!(RoleTable::of(d).role_of(d.node(*drawn.last().unwrap()).unwrap()), Some(Role::Cut));
-        assert!(drawn.iter().any(|id| RoleTable::of(d).role_of(d.node(*id).unwrap()).is_none()));
+        let table = RoleTable::of(d);
+        let drawn: Vec<_> = marks(d).into_iter().map(|id| table.role_of(d.node(id).unwrap())).collect();
+        assert_eq!(drawn, [None, Some(Role::Cut), Some(Role::Cut), Some(Role::Cut)], "what notKept says");
     }
 
     #[test]
@@ -850,7 +835,7 @@ mod tests {
         let id = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap().id;
         let before = d.clone();
         let paint = role_paint(d, Role::Cut).unwrap();
-        let row = give_role(d, &RoleTable::of(&before), id, Some(&paint), true, &mut HashMap::new()).unwrap();
+        let row = give_role(d, &RoleTable::of(&before), id, Some(&paint), true, &mut HashMap::new(), &mut SeriesCounts::default()).unwrap();
         let graph_before = d.node(graph).unwrap().extras().graph.clone();
         assert!(!keep_on_graphs(&before, d, &[(id, row)], Vec::new(), true));
         assert_eq!(d.node(graph).unwrap().extras().graph, graph_before);
@@ -893,35 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn excluded_marks_use_linear_membership_work_and_preserve_order() {
-        use std::cell::Cell;
-        use std::hash::{Hash, Hasher};
-        use std::rc::Rc;
-
-        #[derive(Clone)]
-        struct Mark(usize, Rc<Cell<usize>>);
-        impl PartialEq for Mark {
-            fn eq(&self, other: &Self) -> bool {
-                self.1.set(self.1.get() + 1);
-                self.0 == other.0
-            }
-        }
-        impl Eq for Mark {}
-        impl Hash for Mark {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.hash(state);
-            }
-        }
-
-        let comparisons = Rc::new(Cell::new(0));
-        let marks: Vec<_> = (0..4096).map(|id| Mark(id, comparisons.clone())).collect();
-        let kept = marks.iter().filter(|id| id.0 % 2 == 0).cloned().collect();
-        let excluded = excluded_marks(marks, kept);
-        assert_eq!(excluded.into_iter().map(|id| id.0).collect::<Vec<_>>(), (0..4096).filter(|id| id % 2 != 0).collect::<Vec<_>>());
-        assert!(comparisons.get() < 4096 * 16, "membership work stays proportional to the mark count");
-    }
-
-    #[test]
     fn stored_strokes_are_checked_only_for_stale_removal_and_cache_each_series() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
@@ -935,14 +891,15 @@ mod tests {
         let paint = role_paint(d, Role::Cut).unwrap();
         let table = RoleTable::of(d);
         let mut bands = HashMap::new();
-        assert!(give_role(d, &table, ids[0], Some(&paint), true, &mut bands).is_some());
+        let mut counts = SeriesCounts::default();
+        assert!(give_role(d, &table, ids[0], Some(&paint), true, &mut bands, &mut counts).is_some());
         assert!(bands.is_empty(), "assignment does not look up a stored stroke");
-        assert!(give_role(d, &table, ids[1], None, true, &mut bands).is_none());
+        assert!(give_role(d, &table, ids[1], None, true, &mut bands, &mut counts).is_none());
         assert_eq!(bands.len(), 1);
-        assert!(give_role(d, &table, ids[2], None, true, &mut bands).is_none());
+        assert!(give_role(d, &table, ids[2], None, true, &mut bands, &mut counts).is_none());
         assert_eq!(bands.len(), 1, "stale marks share the series check");
         bands.clear();
-        assert!(give_role(d, &table, ids[0], None, true, &mut bands).is_some());
+        assert!(give_role(d, &table, ids[0], None, true, &mut bands, &mut counts).is_some());
         assert!(bands.is_empty(), "a shown role does not look up a stored stroke");
     }
 }

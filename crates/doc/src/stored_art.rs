@@ -193,8 +193,8 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
 /// opacity-mask art included, are numbered by their place, and what names them by id follows
 /// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
 /// group. A link to an object outside `art` keeps the id it names. Blends take the matches they draw
-/// with. Two things files do not keep are left out: the measurements of type, with the sizes its
-/// inline graphics take from their symbols, and the session state of an expanded mesh.
+/// with. The comparison leaves out type measurements (including inline graphic sizes), expanded
+/// mesh session state, and Filled Lines tags that can be absent from the same drawn graph art.
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
@@ -216,6 +216,7 @@ fn settle(n: &mut Node) {
         t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|a| a.bounds = None);
     }
     if let Some(e) = n.extras_if_any() {
+        e.filled_line = None;
         e.mesh_ink_sources = None;
         e.mesh_grid = None;
         e.expanded_mesh_session = None;

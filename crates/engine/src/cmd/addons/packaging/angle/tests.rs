@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{FOLD_ANCESTRY_SCANS, KEY, fold_angles, own_angle};
+use crate::cmd::graph::SERIES_COUNT_SCANS;
 use crate::*;
 
 include!("../../../../tests/support/cmd/addons/packaging/angle/tests.rs");
@@ -132,6 +133,22 @@ fn ordinary_top_level_paths_do_not_scan_fold_ancestry() {
     let enabled = find_command(SET).unwrap().enabled;
     assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
     assert_eq!(FOLD_ANCESTRY_SCANS.get(), 0, "an ordinary selection needs no fold ancestry scan");
+}
+
+#[test]
+fn fold_angle_summary_scans_the_data_once_for_many_graph_marks() {
+    let mut s = session();
+    let rows: Vec<_> = (1..=12).map(|n| [n, n + 1]).collect();
+    let params = json!({"type": "column", "x": 10, "y": 10, "width": 300, "height": 200, "rows": rows});
+    let result = s.execute("graph.create", &params).unwrap();
+    let graph = result["id"].as_u64().unwrap();
+    s.execute("addon.packaging.setRole", &json!({"role": "crease", "ids": [graph]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    SERIES_COUNT_SCANS.set(0);
+    let angles = fold_angles(doc, &[NodeId(graph)]);
+    assert!(angles.lines >= rows.len());
+    assert_eq!(angles.settable, angles.lines);
+    assert_eq!(SERIES_COUNT_SCANS.get(), 1);
 }
 
 #[test]

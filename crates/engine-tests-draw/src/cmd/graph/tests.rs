@@ -2797,7 +2797,7 @@ fn a_stroke_is_kept_on_a_scatter_series_of_one_repeated_point() {
 }
 
 /// A radar series whose values all fall below `axisMin` is plotted at the center and draws no band, so a stroke set on its
-/// marks is kept. A radar series with a value above `axisMin` draws a band and stores no stroke.
+/// marks is kept. A radar series with a value above `axisMin` draws a band, whose stroke is not stored.
 #[test]
 fn a_radar_series_draws_a_band_only_for_values_away_from_the_center() {
     for (csv, kept) in [(",a\nQ1,1\nQ2,2\nQ3,3", true), (",a\nQ1,1\nQ2,15\nQ3,3", false)] {

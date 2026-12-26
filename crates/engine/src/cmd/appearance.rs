@@ -913,7 +913,8 @@ pub(crate) fn without_design_art(d: &Document, ids: Vec<NodeId>, cmd: &str) -> R
 /// `ids` without the art of graph designs drawn in graph series, for the paint commands, which leave it out without an
 /// error.
 pub(crate) fn drop_design_art(d: &Document, mut ids: Vec<NodeId>) -> Vec<NodeId> {
-    ids.retain(|id| !super::graph::is_design_art(d, *id));
+    let mut counts = super::graph::SeriesCounts::default();
+    ids.retain(|id| !d.is_graph_design_art_with(*id, |group| counts.is_group(d, group)));
     ids
 }
 

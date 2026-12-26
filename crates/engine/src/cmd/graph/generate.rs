@@ -9,8 +9,8 @@ use super::labels::{
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
 use super::series::{
-    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_gradients, with_series_group_opacity, with_series_opacity,
-    with_series_overprint,
+    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_fold_angle, with_series_gradients, with_series_group_opacity,
+    with_series_opacity, with_series_overprint,
 };
 use super::{
     Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
@@ -347,7 +347,7 @@ fn draws_legend(g: &GraphSpec) -> bool {
 
 /// Whether the legend of graph `g`, whose table has `nser` columns of values, has a swatch for series `s`: a scatter
 /// graph has a series for two columns, named by the first, and a series with a blank label has none.
-pub(crate) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
+pub(super) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
     let (series, column) = if g.kind == GraphKind::Scatter { (nser.div_ceil(2), s * 2) } else { (nser, s) };
     draws_legend(g) && s < series && g.series.get(column).is_some_and(|label| !blank_label(label))
 }
@@ -1089,7 +1089,7 @@ impl<'a> Plot<'a> {
         }
         series.sort_by_key(|(s, _)| self.depth(*s));
         let mut layer = None;
-        for (s, items) in series {
+        for (s, mut items) in series {
             if items.is_empty() {
                 continue;
             }
@@ -1105,8 +1105,15 @@ impl<'a> Plot<'a> {
                     self.b.out.push(Arc::new(grp));
                 }
             }
+            if items.iter().any(|n| self.b.bands.contains(&n.id)) {
+                for n in items.iter_mut().filter(|n| matches!(n.kind, NodeKind::Path { .. })) {
+                    let is_band = self.b.bands.contains(&n.id);
+                    Arc::make_mut(n).extras_mut().filled_line = Some(is_band);
+                }
+            }
             let name = g.series.get(s).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Series {}", s + 1));
-            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)));
+            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)), &self.b.bands);
+            let marks = with_series_fold_angle(g, s, marks);
             let grp = with_series_group_opacity(g, s, self.b.series(&name, s, marks));
             self.b.out.push(grp);
         }
