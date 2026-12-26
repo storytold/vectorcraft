@@ -13021,6 +13021,136 @@ fn type_keeps_fills_strokes_and_effects_of_its_own() {
     }
 }
 
+/// `doc` with its first layer's objects as the art of the symbol `Badge`, in a group when `grouped` and
+/// else the first of them alone, and one instance of it on the layer.
+fn layer_as_symbol(mut doc: Document, grouped: bool) -> Document {
+    let objects = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
+    let art = if grouped { Arc::new(Node::group(doc.alloc_id(), objects)) } else { objects.into_iter().next().unwrap() };
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art });
+    let one = instance(&mut doc, "Badge", Affine::translate((5.0, 5.0)));
+    put(&mut doc, one);
+    doc
+}
+
+/// `doc` with the art of its first symbol in place of its layers.
+fn symbol_as_layer(doc: &Document) -> Document {
+    let mut out = doc.clone();
+    out.layers = vec![doc.symbols[0].art.clone()];
+    out
+}
+
+/// Fails unless the type objects of `got`'s layers are those of `want`'s, in order, with the same
+/// appearances.
+#[track_caller]
+fn same_styled_type(got: &Document, want: &Document, what: &str) {
+    same_lines(&type_lines(got), &type_lines(want));
+    let (mut a, mut b) = (vec![], vec![]);
+    paths(&got.layers, &mut a);
+    paths(&want.layers, &mut b);
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (a, b) in a.iter().zip(&b) {
+        assert!(writer::same_appearance(&a.appearance, &b.appearance), "{what}, {:?}:\n{:?}\n{:?}", b.name, a.appearance, b.appearance);
+    }
+}
+
+/// Type with fills, strokes and live effects of its own in a symbol's art is written as type with an
+/// art style, without a warning, and the symbol comes back with the same type and its instance live,
+/// from the editing data alone and beside the page.
+#[test]
+fn type_in_a_symbols_art_keeps_fills_strokes_and_effects_of_its_own() {
+    let doc = layer_as_symbol(type_with_appearances(), true);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 5, "one text object each: {text}");
+    for i in 1..=5 {
+        assert_eq!(text.matches(&format!("\n1 (Anon {i}) XW\n")).count(), 1, "one style each: {text}");
+    }
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), "alone");
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    let (paged, _, notes) = read_with_page(&doc);
+    assert_eq!(paged.len(), 1, "{notes:?}");
+    assert!(matches!(paged[0].kind, NodeKind::SymbolInstance { .. }), "{:?} {notes:?}", paged[0]);
+}
+
+/// Type that is a symbol's whole art keeps its appearance too, also type whose Offset Path fill makes
+/// its drawn look a group, and hidden type, which the canvas draws as a symbol's art and which comes
+/// back shown.
+#[test]
+fn type_that_is_a_symbols_whole_art_keeps_its_appearance() {
+    let all = type_with_appearances();
+    let count = all.layers[0].children().unwrap().len();
+    assert_eq!(count, 5);
+    for i in 0..count {
+        let mut one = all.clone();
+        let kept = one.layers[0].children().unwrap()[i].clone();
+        *Arc::make_mut(&mut one.layers[0]).children_mut().unwrap() = vec![kept];
+        let mut doc = layer_as_symbol(one, false);
+        let what = format!("{:?}", doc.symbols[0].art.name);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 1, "{what}");
+        let back = read_back(&doc);
+        assert_eq!(back.symbols.len(), 1, "{what}");
+        for s in doc.symbols.iter_mut() {
+            Arc::make_mut(&mut s.art).visible = true;
+        }
+        same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), &what);
+        assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "{what}");
+    }
+}
+
+/// Type on a large canvas, written at 1/10, comes back with the weights and dashes of its strokes and
+/// the sizes of its effects in the document's points, with its opacity mask, and without a warning.
+#[test]
+fn type_on_a_large_canvas_keeps_its_appearance_at_its_size() {
+    let mut doc = on_large_canvas(type_with_appearances());
+    let dash = Dash { pattern: vec![12.0, 6.0], offset: 3.0, align_corners: false };
+    let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(solid(SKY), 5.0) };
+    let effects = vec![fx("stylize.dropShadow", serde_json::json!({"x": 20.0, "y": 30.0, "blur": 10.0}))];
+    for linked in [true, false] {
+        let mut n = label(&mut doc, 20.0, 130.0, if linked { "Linked" } else { "Unlinked" });
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], effects: effects.clone(), contents_index: None }.into();
+        let mask = rect_mask(doc.alloc_id().0, Rect::new(12.0, 90.0, 60.0, 140.0), solid(Color::WHITE), true, false, linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE || w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(text.contains("%AI24_LargeCanvasScale: 10\n"), "{text}");
+    assert_eq!(text.matches("/AI11Text :").count(), 7, "{text}");
+    let back = read_back(&doc);
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        let (NodeKind::Text(g), NodeKind::Text(w)) = (&got.kind, &want.kind) else { panic!("{:?}: {:?}", want.name, got.kind) };
+        assert_eq!(g.plain_text(), w.plain_text());
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
+        let mask_box = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| [b.x0, b.y0, b.x1, b.y1]);
+        let (g, w) = (mask_box(got), mask_box(want));
+        assert_eq!(g.is_some(), w.is_some(), "{:?}", want.name);
+        for (g, w) in g.into_iter().flatten().zip(w.into_iter().flatten()) {
+            assert!((g - w).abs() < 1e-2, "{:?}: the mask is at {g}, not {w}", want.name);
+        }
+    }
+}
+
+/// On a large canvas, type with a stroke of its own in a symbol's art, and in the instance written as
+/// that art, is still written as its outlines, with the warnings about type and about styles there.
+#[test]
+fn type_in_a_symbol_of_a_large_canvas_is_written_as_its_outlines() {
+    let doc = on_large_canvas(layer_as_symbol(type_with_appearances(), true));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for warning in [writer::TYPE, writer::LARGE_CANVAS_STYLES] {
+        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    let text = program(&doc);
+    assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "{text}");
+}
+
 /// Type linked to a graphic style names it and comes back linked. Type whose appearance is no
 /// longer the style's comes back with its own appearance and without the link, with a warning.
 #[test]
@@ -13100,8 +13230,8 @@ fn type_with_an_effect_keeps_its_variable() {
 /// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
 /// can't be written as a pattern: bricks, one repeat of them past the object limit), it is in a thread
 /// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
-/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
-/// nor a style of its own is left behind.
+/// perspective, an opacity mask's art, a clipping object). So is such type in a symbol's art and on a
+/// large canvas. Neither its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -13196,15 +13326,15 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
             put(doc, n);
         }),
-        ("a symbol", |doc| {
-            let art = with(doc, vec![], vec![drop_shadow()]);
+        ("a Warp in a symbol", |doc| {
+            let art = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
             doc.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(art) });
             let n = instance(doc, "Label", Affine::IDENTITY);
             put(doc, n);
         }),
-        ("a large canvas", |doc| {
+        ("a Warp on a large canvas", |doc| {
             doc.artboards[0].rect = Rect::new(0.0, 0.0, 20_000.0, 20_000.0);
-            let n = with(doc, vec![], vec![drop_shadow()]);
+            let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
             put(doc, n);
         }),
     ];
@@ -16030,27 +16160,118 @@ fn the_nested_mask_of_a_styled_object_is_written_as_it_draws() {
     }
 }
 
-/// On a large canvas no art style of an object is written (the reader scales the styles of a large
-/// canvas): objects with effects are written as their vector art with their geometry effects
-/// applied, with a warning. Type's colors keep their swatch links there: the styles of swatch links
-/// hold no lengths.
-#[test]
-fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
-    let mut doc = Document::new(20000.0, 100.0);
-    let n = styled_rect(
-        &mut doc,
-        "Far",
-        Rect::new(10.0, 10.0, 40.0, 40.0),
-        solid(Color::BLACK),
-        Paint::None,
-        vec![fx("stylize.feather", serde_json::json!({}))],
-    );
-    let layer = doc.layers[0].id;
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
-    assert!(!String::from_utf8(out.program).unwrap().contains("ArtStyle"));
+/// Are the warnings of `out` about art styles, effects or links to graphic styles left out?
+fn loses_styles(out: &AiEditingOutput) -> bool {
+    let lost = [writer::LARGE_CANVAS_STYLES, writer::EFFECTS, writer::STYLE_LINKS, writer::WARPED_IMAGES];
+    out.warnings.iter().any(|w| lost.contains(&w.as_str()))
+}
 
+/// Paths, a compound path and groups with live effects, several strokes, opacity masks or a link to a
+/// graphic style, and the graphic styles, come back with the same settings from a large canvas as
+/// from an ordinary one, a Pathfinder effect at its default Precision among them.
+#[test]
+fn art_styles_on_a_large_canvas_come_back_at_their_size() {
+    for large in [false, true] {
+        let mut doc = if large { on_large_canvas(styles_document()) } else { styles_document() };
+        let strokes = [(solid(SKY), 8.0), (solid(Color::BLACK), 2.5)].map(|(paint, width)| AppearanceItem::Stroke(StrokeLayer::new(paint, width)));
+        let two = Appearance { items: strokes.to_vec(), effects: vec![drop_shadow()], contents_index: None };
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(240.0, 130.0, 290.0, 170.0)), two);
+        put(&mut doc, named(n, "Two strokes"));
+        let soft = vec![fx("stylize.feather", serde_json::json!({"radius": 3.5}))];
+        let n = ring(&mut doc, Appearance { effects: soft, ..Appearance::basic(black_fill(), Paint::None, 0.0) });
+        put(&mut doc, named(n, "Ring"));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "large canvas: {large}, {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        same_styles(&back, &doc);
+        let (got, want) = (back.graphic_style("Layered").expect("the style"), doc.graphic_style("Layered").unwrap());
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "large canvas: {large}, {:?}", got.appearance);
+    }
+}
+
+/// An image with a shadow, with a Transform, with both, copies included, with a Gaussian Blur and
+/// with a Warp comes back from a large canvas as the image at its place with the same effects.
+#[test]
+fn images_on_a_large_canvas_keep_their_effects() {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 30.0, "moveV": -4.5, "rotate": 30.0, "scaleH": 50.0, "scaleV": 75.0}));
+    let copied = || fx("distort.transform", serde_json::json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
+    let blurred = || fx("blur.gaussian", serde_json::json!({"radius": 6.0}));
+    let bent = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    for effects in [vec![drop_shadow()], vec![moved()], vec![copied(), drop_shadow()], vec![blurred()], vec![bent()]] {
+        for large in [false, true] {
+            let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+            let what = format!("{ids:?}, large canvas: {large}");
+            let doc = photo_doc(|d| warped_photo(d, effects.clone()));
+            let doc = if large { on_large_canvas(doc) } else { doc };
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(!loses_styles(&out), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+            let NodeKind::Image(im) = &n.kind else { panic!("{what}: {:?}", n.kind) };
+            let at = im.xf.as_coeffs();
+            assert!(at.iter().zip([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]).all(|(g, w)| (g - w).abs() < 1e-2), "{what}: {at:?}");
+            assert!(writer::same_appearance(&n.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{what}: {:?}", n.appearance);
+        }
+    }
+}
+
+/// The art of an opacity mask keeps its live effect on a large canvas, at its size and place, when
+/// the mask moves with its object and when it doesn't, on an object without an art style of its own
+/// and on one with a shadow.
+#[test]
+fn opacity_mask_art_on_a_large_canvas_keeps_its_effect() {
+    let cases = [(false, true, false), (false, false, true), (true, true, false), (true, false, false), (true, true, true), (true, false, true)];
+    for (large, linked, shaded) in cases {
+        let what = format!("large canvas: {large}, linked: {linked}, shaded: {shaded}");
+        let mut doc = Document::new(200.0, 100.0);
+        if large {
+            doc = on_large_canvas(doc);
+        }
+        let grow = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let bounds = Rect::new(25.0, 20.0, 45.0, 40.0);
+        let grown = styled_rect(&mut doc, "Grown", bounds, black_fill(), Paint::None, vec![grow]);
+        let mut n = masked_square(&mut doc, grown);
+        n.extras_mut().mask.as_mut().unwrap().linked = linked;
+        if shaded {
+            n.appearance.effects.push(drop_shadow());
+        }
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let owner = &back.layers[0].children().unwrap()[0];
+        assert_eq!(owner.appearance.effects.len(), usize::from(shaded), "{what}");
+        let art = mask_art_in(owner).expect("an opacity mask");
+        let offset = offset_path_of(&art).unwrap_or_else(|| panic!("{what}: {:?}", art.appearance.effects));
+        assert!((offset - 3.0).abs() < 1e-3, "{what}: {offset}");
+        let got = art.geometric_bounds().unwrap();
+        let apart = [got.x0 - bounds.x0, got.y0 - bounds.y0, got.x1 - bounds.x1, got.y1 - bounds.y1];
+        assert!(apart.into_iter().all(|d| d.abs() < 1e-2), "{what}: {got:?}");
+    }
+}
+
+/// An object whose effect the editing data can't hold at a large canvas's scale (a Scribble with a
+/// Stroke Width of 0.05 pt, under the least the reader reads there) is written without an art style,
+/// with a warning, and keeps it on an ordinary canvas.
+#[test]
+fn an_effect_too_small_for_a_large_canvas_is_applied_with_a_warning() {
+    for large in [false, true] {
+        let doc = Document::new(200.0, 100.0);
+        let mut doc = if large { on_large_canvas(doc) } else { doc };
+        let n = plain_rect(&mut doc, "Fine", vec![fx("stylize.scribble", serde_json::json!({"strokeWidth": 0.05}))]);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), large, "{:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("1 (Anon 1) XW"), !large);
+        assert_eq!(read_back(&doc).layers[0].children().unwrap()[0].appearance.effects.len(), usize::from(!large));
+    }
+}
+
+/// Type's colors keep their swatch links on a large canvas: the styles of swatch links hold no
+/// lengths.
+#[test]
+fn a_large_canvas_writes_the_art_styles_of_type_colors() {
     let mut typed = Document::new(20000.0, 100.0);
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let mut swatches: Vec<Swatch> = typed.swatches.iter().cloned().collect();
@@ -21259,35 +21480,34 @@ fn a_styled_objects_gradient_is_placed_as_a_plain_objects_is() {
     }
 }
 
-/// On a large canvas a document with only graphic styles, an object linked to one and an object with
-/// an effect all warn, and the object comes back as its drawn look at its place.
+/// On a large canvas the graphic styles of a document with nothing else come back at their size, a new
+/// document's own styles aren't written, and an object that no longer has its graphic style's
+/// appearance loses its link with the warning about links alone.
 #[test]
-fn a_large_canvas_writes_every_object_as_its_look() {
-    let warns = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES);
+fn a_large_canvas_keeps_the_graphic_styles_panel() {
     let mut styles_only = Document::new(20000.0, 100.0);
-    styles_only.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Mine", Appearance::basic(black_fill(), Paint::None, 0.0)));
-    assert!(warns(&styles_only));
-    assert_eq!(read_back(&styles_only).graphic_style("Mine"), None);
+    let mine = Appearance { effects: vec![drop_shadow()], ..Appearance::basic(black_fill(), solid(SKY), 4.0) };
+    styles_only.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Mine", mine.clone()));
+    let out = export_ai_editing(&styles_only, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES || w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&styles_only);
+    let got = &back.graphic_style("Mine").expect("the style").appearance;
+    assert!(writer::same_appearance(got, &mine), "{got:?}");
     let mut plain = Document::new(20000.0, 100.0);
     let n = plain_rect(&mut plain, "None", vec![]);
     put(&mut plain, n);
-    assert!(!warns(&plain));
+    let out = export_ai_editing(&plain, &opts()).unwrap();
+    assert!(!loses_styles(&out), "{:?}", out.warnings);
+    assert!(!shown(&out.program).contains("ArtStyle"));
     let mut linked_doc = Document::new(20000.0, 100.0);
     let id = linked_doc.graphic_style("Sunshine").unwrap().id;
     let mut n = plain_rect(&mut linked_doc, "Linked", vec![]);
     n.extras_mut().graphic_style = Some(id);
     put(&mut linked_doc, n);
-    assert!(warns(&linked_doc));
+    let out = export_ai_editing(&linked_doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
     assert_eq!(read_back(&linked_doc).layers[0].children().unwrap()[0].extras().graphic_style, None);
-    let mut shaded = Document::new(20000.0, 100.0);
-    let n = plain_rect(&mut shaded, "Shaded", vec![drop_shadow()]);
-    put(&mut shaded, n);
-    assert!(warns(&shaded));
-    let back = read_back(&shaded);
-    let n = &back.layers[0].children().unwrap()[0];
-    assert!(n.appearance.effects.is_empty());
-    let p = n.path_data().unwrap().subpaths[0].anchors[0].p;
-    assert!((p.x - 10.0).abs() < 1e-2 && (p.y - 10.0).abs() < 1e-2, "{p:?}");
 }
 
 // ---------- brushes ----------
@@ -25903,20 +26123,6 @@ fn area_type_wrapped_by_objects_with_art_styles_stays_type() {
     }
 }
 
-/// On a large canvas no object has an art style: area type wrapped by a path with a half opaque fill
-/// and a stroke, which is a group of two there, is written as outlines.
-#[test]
-fn area_type_wrapped_by_a_split_path_on_a_large_canvas_is_written_as_outlines() {
-    let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-        let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
-        vec![wrapped(painted(doc, shapes::rectangle(Rect::new(3000.0, 3000.0, 5000.0, 6000.0)), items), 12.5, false)]
-    });
-    assert_eq!(area_type(&doc).unwrap().2, 1);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    assert!(area_type(&read_back(&doc)).is_none());
-}
-
 /// Whether a wrap object has an art style is asked once for each object that may have one, however
 /// many frames of area type it wraps; when one has none, the frames under it are not held; and past
 /// the reader's limit on wrap shapes nothing is asked.
@@ -26145,29 +26351,30 @@ fn area_type_wrapped_past_the_object_limit_is_written_as_outlines() {
 
 /// On a large canvas, area type wrapped by a plain path is written as type and reopens with the
 /// same wrap shapes, the offset at its size; and so is type wrapped by a path with an opaque fill
-/// under a hidden one, which is one path there, without an art style or its hidden fill.
+/// under a hidden one, or with a half opaque fill and a stroke, which keep them in an art style.
 #[test]
 fn area_type_wrapped_on_a_large_canvas_stays_type() {
-    for hidden in [false, true] {
+    let half = || clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal);
+    let line = || clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal);
+    let gray = || AppearanceItem::Fill(FillLayer::new(solid(Color::gray(0.5))));
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) });
+    let cases = [("plain", vec![gray()], false), ("a hidden fill", vec![gray(), hidden()], true), ("split", vec![half(), line()], true)];
+    for (name, items, styled) in cases {
         let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-            let mut n = square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5));
-            if hidden {
-                let fill = FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) };
-                n.appearance.items.push(AppearanceItem::Fill(fill));
-            }
-            vec![wrapped(n, -12.5, true)]
+            vec![wrapped(painted(doc, shapes::rectangle(Rect::new(3000.0, 3000.0, 5000.0, 6000.0)), items), -12.5, true)]
         });
-        let over = doc.layers[0].children().unwrap()[1].id;
-        assert_eq!(writer::styled_objects(&doc).contains_key(&over), hidden, "may have an art style");
+        let over = doc.layers[0].children().unwrap()[1].clone();
+        assert_eq!(writer::styled_objects(&doc).contains_key(&over.id), styled, "{name}: may have an art style");
         let before = area_type(&doc).unwrap();
-        assert_ne!(before.2, 0, "hidden: {hidden}");
+        assert_ne!(before.2, 0, "{name}");
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "hidden: {hidden}, {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{name}: {:?}", out.warnings);
         let back = read_back(&doc);
         let after = area_type(&back).expect("area type");
-        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "hidden: {hidden}");
+        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "{name}");
         let path = &back.layers[0].children().unwrap()[1];
-        assert!(matches!(path.kind, NodeKind::Path { .. }), "hidden: {hidden}, {path:?}");
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "{name}: {path:?}");
+        assert!(writer::same_appearance(&path.appearance, &over.appearance), "{name}: {:?}", path.appearance);
         let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
         let close = b.len() == a.len()
             && b.iter().zip(&a).all(|(b, a)| {
@@ -26176,7 +26383,7 @@ fn area_type_wrapped_on_a_large_canvas_stays_type() {
                     && (b.1 - a.1).abs() < 1e-3
                     && b.2 == a.2
             });
-        assert!(close, "hidden: {hidden}, {b:?}\n{a:?}");
+        assert!(close, "{name}: {b:?}\n{a:?}");
     }
 }
 
@@ -30437,7 +30644,7 @@ fn a_stroke_given_to_type_keeps_its_width() {
     }
 }
 
-/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
+/// Type with a stroke of its object's own can be a group of its outlines in the definition, which a new
 /// fill would paint over: an instance that gives it one is written as its art, with the fill under
 /// the stroke. One that changes its opacity stays live.
 #[test]
